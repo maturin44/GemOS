@@ -5,6 +5,7 @@
 #include "core/raii.hpp"
 #include "hal/board_rev4.hpp"
 #include "net/scraper.hpp"
+#include "version.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -349,7 +350,7 @@ void MenuRenderer::render_about(hal::FpgaBus& fpga, int scroll_offset, int& out_
     if (!strip_) return;
     struct AboutLine { const char* text; uint16_t col; };
     static constexpr AboutLine kLines[] = {
-        { "GEM OS v1.0",                                theme::ACCENT },
+        { "GEM OS v" GEM_OS_VERSION,                    theme::ACCENT },
         { "Community Firmware for Game Bub (Rev 4)",    theme::TEXT },
         { "Target: ESP32-S3 + Xilinx XC7A35T FPGA",     theme::DIM },
         { "",                                           theme::DIM },
@@ -459,7 +460,7 @@ void MenuRenderer::render_diagnostics(hal::FpgaBus& fpga,
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
         fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG);
-        draw_header_bar(sy, "GEM OS v1.0 - DIAGNOSTICS", theme::GREEN, 30);
+        draw_header_bar(sy, "GEM OS v" GEM_OS_VERSION " - DIAGNOSTICS", theme::GREEN, 30);
 
         draw_text_in_strip(sy, 14,  30, "MEMORY", theme::ACCENT, 20);
         draw_text_in_strip(sy, 14,  44, l_sram,  theme::TEXT, 40);
@@ -479,7 +480,7 @@ void MenuRenderer::render_diagnostics(hal::FpgaBus& fpga,
             draw_text_in_strip(sy, 18, 181, "REBOOT TO DFU? A:Confirm B:Cancel", theme::TEXT, 40);
             draw_text_in_strip(sy, 18, 196, "Hold VOL- + A for UF2 USB drive", theme::AMBER, 40);
         } else {
-            draw_text_in_strip(sy, 14, 184, "Build: GEM OS v1.0 (C++20 / ESP32-S3)", theme::DIM, 40);
+            draw_text_in_strip(sy, 14, 184, "Build: GEM OS v" GEM_OS_VERSION " (C++20 / ESP32-S3)", theme::DIM, 40);
         }
 
         draw_footer_bar(sy, dfu_confirm ? "A:DFU  VOL-+A:UF2 Drive  B:Cancel" : "X:Reboot to DFU  SEL:Shot  B:Back");
@@ -873,7 +874,7 @@ void MenuRenderer::render_settings(hal::FpgaBus& fpga,
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
         fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG);
-        draw_header_bar(sy, "GEM OS v1.0 - SETTINGS", theme::TEXT, 26);
+        draw_header_bar(sy, "GEM OS v" GEM_OS_VERSION " - SETTINGS", theme::TEXT, 26);
 
         for (int vis = 0; vis < kVisibleRows && (scroll_top + vis) < kTotalRows; ++vis) {
             int row = scroll_top + vis;

@@ -1,4 +1,4 @@
-# GEM OS v1.0
+# GEM OS v1.1
 
 Custom C++20 / ESP-IDF firmware for the **Game Bub (Rev 4)** open-source FPGA handheld (ESP32-S3 + Xilinx XC7A35T).
 
@@ -16,7 +16,7 @@ idf.py set-target esp32s3
 idf.py build
 python pack_uf2.py
 ```
-Copy `gem_os.uf2` (prebuilt at the repository root and also written to `build/gem_os.uf2`) onto the Game Bub DFU UF2 drive.
+Copy `gem_os.uf2` (prebuilt at the repository root, attached to each [GitHub Release](../../releases), and also written to `build/gem_os.uf2`) onto the Game Bub DFU UF2 drive.
 
 ## Attribution & Licenses
 - **Game Bub Hardware & Stock Firmware:** Eli Lipsitz (`https://github.com/elipsitz/gamebub`).

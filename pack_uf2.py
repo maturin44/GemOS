@@ -23,6 +23,15 @@ def get_factory_partition(csv_path: Path):
             return parse_num(off), parse_num(size)
     raise SystemExit(f"No 'factory' partition found in {csv_path}")
 
+def get_version() -> str:
+    ver_path = Path(__file__).resolve().parent / "VERSION"
+    if ver_path.is_file():
+        ver = ver_path.read_text(encoding="utf-8").strip()
+        if ver:
+            return ver
+    return "1.1"
+
+
 def build_uf2(bin_path: Path, csv_path: Path, out_path: Path, hw_rev: int = 4):
     offset, max_size = get_factory_partition(csv_path)
     fw = bin_path.read_bytes()
@@ -30,10 +39,11 @@ def build_uf2(bin_path: Path, csv_path: Path, out_path: Path, hw_rev: int = 4):
         raise SystemExit(f"Firmware ({len(fw)} B) exceeds factory partition ({max_size} B)")
 
     fw = pad(fw, 4096)
+    version = get_version()
     ext = bytearray()
     for tag, data in [
         (UF2_EXT_DEVICE_TYPE, b"bub!" + bytes([0, 0, hw_rev, 1])),
-        (UF2_EXT_COMMIT, b"gem-os-v1.0"),
+        (UF2_EXT_COMMIT, f"gem-os-v{version}".encode("ascii")),
     ]:
         ext.extend(struct.pack("<I", (tag << 8) | (4 + len(data))))
         ext.extend(pad(data, 4))

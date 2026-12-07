@@ -1,0 +1,58 @@
+name: Release GemOS UF2
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "gem_os.uf2"
+      - "VERSION"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish-uf2-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Verify root gem_os.uf2 and VERSION
+        run: |
+          if [ ! -f "gem_os.uf2" ]; then
+            echo "Expected gem_os.uf2 at repository root." >&2
+            exit 1
+          fi
+          if [ ! -f "VERSION" ]; then
+            echo "Expected VERSION file at repository root." >&2
+            exit 1
+          fi
+          ls -lh gem_os.uf2
+          sha256sum gem_os.uf2
+          echo "VERSION=$(tr -d '[:space:]' < VERSION)"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          TAG="v${VERSION}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            TAG="v${VERSION}-${SHORT_SHA}"
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              TAG="${TAG}-r${GITHUB_RUN_NUMBER}"
+            fi
+          fi
+          gh release create "$TAG" "gem_os.uf2" \
+            --target "$GITHUB_SHA" \
+            --title "GemOS ${TAG}" \
+            --generate-notes \
+            --latest
