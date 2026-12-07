@@ -15,6 +15,7 @@
 #include "net/wifi_mgr.hpp"
 #include "net/scraper.hpp"
 #include "ui/menu_renderer.hpp"
+#include "version.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -579,7 +580,7 @@ static void ui_task(void*) {
             std::snprintf(footer, sizeof(footer), "A:Play B:Back SEL:Shot START:Menu");
 
             std::string clk_str = format_clock_hhmm(last_clock_min);
-            g_ui.render_menu(g_fpga, "GEM OS v1.0  " + cur_dir, footer,
+            g_ui.render_menu(g_fpga, std::string("GEM OS v" GEM_OS_VERSION "  ") + cur_dir, footer,
                              g_wifi.is_enabled(), wifi_now, window, cursor - window_start,
                              show_art_panel, art, clk_str,
                              cursor, g_index.count(), g_batt_pct, g_batt_charging);
@@ -1379,7 +1380,7 @@ extern "C" void app_main(void) {
     REG_SET_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_DP_PULLUP);
     REG_CLR_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_PAD_PULL_OVERRIDE);
 
-    ESP_LOGI(TAG, "Booting GEM OS v1.0 (Rev 4, C++20 / ESP-IDF 6.1)");
+    ESP_LOGI(TAG, "Booting GEM OS v" GEM_OS_VERSION " (Rev 4, C++20 / ESP-IDF 6.1)");
 
     esp_err_t nvs_err = nvs_flash_init();
     if (nvs_err == ESP_ERR_NVS_NO_FREE_PAGES || nvs_err == ESP_ERR_NVS_NEW_VERSION_FOUND) {

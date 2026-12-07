@@ -1,6 +1,7 @@
 #include "net/scraper.hpp"
 #include "core/raii.hpp"
 #include "hal/board_rev4.hpp"
+#include "version.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -466,7 +467,7 @@ bool BoxArtScraper::ensure_http_client(const std::string& url) {
     cfg.keep_alive_idle       = 30;
     cfg.keep_alive_interval   = 5;
     cfg.keep_alive_count      = 3;
-    cfg.user_agent            = "GemOS/1.0";
+    cfg.user_agent            = "GemOS/" GEM_OS_VERSION;
 
     http_client_ = esp_http_client_init(&cfg);
     return http_client_ != nullptr;
@@ -550,7 +551,7 @@ bool BoxArtScraper::ensure_system_index(core::SystemType sys, const std::string&
     cfg.buffer_size_tx        = 1024;
     cfg.disable_auto_redirect = false;
     cfg.max_redirection_count = 3;
-    cfg.user_agent            = "GemOS/1.0";
+    cfg.user_agent            = "GemOS/" GEM_OS_VERSION;
 
     ESP_LOGI(TAG, "Fetching thumbnail index for %s...", gh_repo.c_str());
     esp_http_client_handle_t client = esp_http_client_init(&cfg);

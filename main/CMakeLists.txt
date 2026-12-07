@@ -40,3 +40,4 @@ idf_component_register(
 )
 
 target_compile_options(${COMPONENT_LIB} PRIVATE -std=gnu++20 -Wall -Wextra -Wno-missing-field-initializers)
+target_compile_definitions(${COMPONENT_LIB} PRIVATE GEM_OS_VERSION="${PROJECT_VER}")
