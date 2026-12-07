@@ -1,0 +1,5 @@
+dependencies:
+  idf:
+    version: ">=5.4.0"
+  espressif/libpng: "^1.6.59"
+  espressif/esp_tinyusb: "^2.4.0"

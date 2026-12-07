@@ -1,0 +1,421 @@
+#include "core/core_registry.hpp"
+#include "core/raii.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <esp_log.h>
+
+namespace gamebub::core {
+
+static constexpr const char* TAG = "core_registry";
+static constexpr const char* FOLDER_PREFS_PATH = "/sdcard/system/folder_cores.cfg";
+
+namespace {
+
+class JsonParser {
+public:
+    explicit JsonParser(const char* src) : p_(src) {}
+
+    struct Value {
+        enum class Kind { Null, Bool, Number, String, Array, Object };
+        Kind kind{Kind::Null};
+        bool bval{false};
+        double nval{0.0};
+        std::string sval;
+        std::vector<Value> arr;
+        std::vector<std::pair<std::string, Value>> obj;
+
+        const Value* get(const char* key) const {
+            if (kind != Kind::Object || !key) return nullptr;
+            for (const auto& kv : obj) {
+                if (kv.first == key) return &kv.second;
+            }
+            return nullptr;
+        }
+        bool is_object() const { return kind == Kind::Object; }
+        bool is_array()  const { return kind == Kind::Array; }
+        bool is_string() const { return kind == Kind::String; }
+        bool is_number() const { return kind == Kind::Number; }
+        bool is_bool()   const { return kind == Kind::Bool; }
+    };
+
+    bool parse_root(Value& out) {
+        skip_ws();
+        if (!parse_value(out)) return false;
+        skip_ws();
+        return *p_ == '\0';
+    }
+
+private:
+    const char* p_;
+
+    void skip_ws() {
+        while (*p_ == ' ' || *p_ == '\t' || *p_ == '\r' || *p_ == '\n') ++p_;
+    }
+
+    bool parse_value(Value& v) {
+        skip_ws();
+        if (*p_ == '{') return parse_object(v);
+        if (*p_ == '[') return parse_array(v);
+        if (*p_ == '"') {
+            v.kind = Value::Kind::String;
+            return parse_string(v.sval);
+        }
+        if (*p_ == 't' && std::strncmp(p_, "true", 4) == 0) {
+            p_ += 4;
+            v.kind = Value::Kind::Bool;
+            v.bval = true;
+            return true;
+        }
+        if (*p_ == 'f' && std::strncmp(p_, "false", 5) == 0) {
+            p_ += 5;
+            v.kind = Value::Kind::Bool;
+            v.bval = false;
+            return true;
+        }
+        if (*p_ == 'n' && std::strncmp(p_, "null", 4) == 0) {
+            p_ += 4;
+            v.kind = Value::Kind::Null;
+            return true;
+        }
+        if (*p_ == '-' || (*p_ >= '0' && *p_ <= '9')) {
+            char* endp = nullptr;
+            double val = std::strtod(p_, &endp);
+            if (endp == p_) return false;
+            p_ = endp;
+            v.kind = Value::Kind::Number;
+            v.nval = val;
+            return true;
+        }
+        return false;
+    }
+
+    bool parse_string(std::string& out) {
+        if (*p_ != '"') return false;
+        ++p_;
+        out.clear();
+        while (*p_ != '\0') {
+            char c = *p_++;
+            if (c == '"') return true;
+            if (c == '\\') {
+                char esc = *p_++;
+                if (esc == '\0') return false;
+                switch (esc) {
+                    case '"':  out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/':  out.push_back('/'); break;
+                    case 'b':  out.push_back('\b'); break;
+                    case 'f':  out.push_back('\f'); break;
+                    case 'n':  out.push_back('\n'); break;
+                    case 'r':  out.push_back('\r'); break;
+                    case 't':  out.push_back('\t'); break;
+                    case 'u': {
+                        if (std::strlen(p_) < 4) return false;
+                        unsigned int cp = static_cast<unsigned int>(std::strtoul(std::string(p_, 4).c_str(), nullptr, 16));
+                        p_ += 4;
+                        if (cp < 0x80) out.push_back(static_cast<char>(cp));
+                        else out.push_back('?');
+                        break;
+                    }
+                    default: out.push_back(esc); break;
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        return false;
+    }
+
+    bool parse_array(Value& v) {
+        if (*p_ != '[') return false;
+        ++p_;
+        v.kind = Value::Kind::Array;
+        v.arr.clear();
+        skip_ws();
+        if (*p_ == ']') { ++p_; return true; }
+        while (*p_ != '\0') {
+            Value elem;
+            if (!parse_value(elem)) return false;
+            v.arr.push_back(std::move(elem));
+            skip_ws();
+            if (*p_ == ',') { ++p_; continue; }
+            if (*p_ == ']') { ++p_; return true; }
+            return false;
+        }
+        return false;
+    }
+
+    bool parse_object(Value& v) {
+        if (*p_ != '{') return false;
+        ++p_;
+        v.kind = Value::Kind::Object;
+        v.obj.clear();
+        skip_ws();
+        if (*p_ == '}') { ++p_; return true; }
+        while (*p_ != '\0') {
+            skip_ws();
+            std::string key;
+            if (!parse_string(key)) return false;
+            skip_ws();
+            if (*p_ != ':') return false;
+            ++p_;
+            Value val;
+            if (!parse_value(val)) return false;
+            v.obj.emplace_back(std::move(key), std::move(val));
+            skip_ws();
+            if (*p_ == ',') { ++p_; continue; }
+            if (*p_ == '}') { ++p_; return true; }
+            return false;
+        }
+        return false;
+    }
+};
+
+uint32_t parse_u32_val(const JsonParser::Value* item, uint32_t def_val = 0) {
+    if (!item) return def_val;
+    if (item->is_number()) return static_cast<uint32_t>(item->nval);
+    if (item->is_string() && !item->sval.empty()) {
+        return static_cast<uint32_t>(std::strtoul(item->sval.c_str(), nullptr, 0));
+    }
+    return def_val;
+}
+
+hal::WordSize parse_word_size_val(const JsonParser::Value* item) {
+    if (!item) return hal::WordSize::Bits32;
+    if (item->is_number()) {
+        int v = static_cast<int>(item->nval);
+        if (v == 8)  return hal::WordSize::Bits8;
+        if (v == 16) return hal::WordSize::Bits16;
+        if (v == 64) return hal::WordSize::Bits64;
+        return hal::WordSize::Bits32;
+    }
+    if (item->is_string() && !item->sval.empty()) {
+        std::string s = item->sval;
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (s.find("8")  != std::string::npos) return hal::WordSize::Bits8;
+        if (s.find("16") != std::string::npos) return hal::WordSize::Bits16;
+        if (s.find("64") != std::string::npos) return hal::WordSize::Bits64;
+    }
+    return hal::WordSize::Bits32;
+}
+
+} // namespace
+
+static bool file_exists(const std::string& path) {
+    struct stat st{};
+    return (stat(path.c_str(), &st) == 0) && S_ISREG(st.st_mode);
+}
+
+static std::string to_lower_ascii(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+static std::string read_text_file(const std::string& path) {
+    ScopedFile f(std::fopen(path.c_str(), "rb"));
+    if (!f) return {};
+    std::fseek(f.get(), 0, SEEK_END);
+    long sz = std::ftell(f.get());
+    if (sz <= 0 || sz > 64 * 1024) return {};
+    std::fseek(f.get(), 0, SEEK_SET);
+    std::string out(static_cast<size_t>(sz), '\0');
+    std::fread(out.data(), 1, out.size(), f.get());
+    return out;
+}
+
+std::string CoreRegistry::extract_ext_lower(const std::string& path) {
+    size_t dot   = path.find_last_of('.');
+    size_t slash = path.find_last_of('/');
+    if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) return {};
+    return to_lower_ascii(path.substr(dot));
+}
+
+bool ExternalCoreInfo::supports_extension(const std::string& ext_lower) const {
+    if (ext_lower.empty()) return false;
+    for (const auto& slot : files) {
+        if (slot.id != 0) continue;
+        for (const auto& e : slot.extensions) {
+            if (e == ext_lower) return true;
+        }
+    }
+    return false;
+}
+
+bool CoreRegistry::parse_core_dir(const std::string& dir_path, ExternalCoreInfo& out) {
+    std::string core_txt  = read_text_file(dir_path + "/core.json");
+    std::string files_txt = read_text_file(dir_path + "/files.json");
+    if (core_txt.empty() || files_txt.empty()) return false;
+
+    JsonParser::Value cj;
+    if (!JsonParser(core_txt.c_str()).parse_root(cj)) return false;
+
+    out = ExternalCoreInfo{};
+    out.dir_path = dir_path;
+
+    const auto* meta = cj.get("metadata");
+    if (meta && meta->is_object()) {
+        if (const auto* id = meta->get("id"); id && id->is_string()) out.id = id->sval;
+        if (const auto* nm = meta->get("name"); nm && nm->is_string()) out.name = nm->sval;
+        if (const auto* au = meta->get("author"); au && au->is_string()) out.author = au->sval;
+    }
+
+    const auto* bitstreams = cj.get("bitstreams");
+    if (bitstreams && bitstreams->is_array()) {
+        for (const auto& bs : bitstreams->arr) {
+            if (!bs.is_object()) continue;
+            const auto* tgt = bs.get("target");
+            const auto* fn  = bs.get("filename");
+            if (tgt && fn && tgt->is_string() && fn->is_string() &&
+                tgt->sval == "gamebub_rev4") {
+                std::string p1 = dir_path + "/" + fn->sval;
+                std::string p2 = p1 + ".hs";
+                if (file_exists(p1))       out.bitstream_path = p1;
+                else if (file_exists(p2))  out.bitstream_path = p2;
+                break;
+            }
+        }
+    }
+
+    if (out.id.empty() || out.bitstream_path.empty()) return false;
+    if (out.name.empty()) out.name = out.id;
+
+    JsonParser::Value fj;
+    if (!JsonParser(files_txt.c_str()).parse_root(fj)) return false;
+
+    const auto* arr = fj.is_array() ? &fj : fj.get("files");
+    if (arr && arr->is_array()) {
+        for (const auto& item : arr->arr) {
+            if (!item.is_object()) continue;
+            CoreFileSlot slot;
+            slot.id               = static_cast<uint16_t>(parse_u32_val(item.get("id"), 0));
+            slot.address          = parse_u32_val(item.get("address"), 0);
+            slot.max_size         = parse_u32_val(item.get("max_size"), 0);
+            slot.exact_size       = parse_u32_val(item.get("exact_size"), 0);
+            slot.max_transfer_khz = parse_u32_val(item.get("max_transfer_speed"), 10000);
+            slot.word_size        = parse_word_size_val(item.get("transfer_word_size"));
+
+            if (const auto* lb = item.get("label"); lb && lb->is_string()) slot.label = lb->sval;
+            if (const auto* op = item.get("optional"); op && op->is_bool()) slot.optional = op->bval;
+            if (const auto* ro = item.get("read_only"); ro && ro->is_bool()) slot.read_only = ro->bval;
+            if (const auto* dp = item.get("dependent_on_0"); dp && dp->is_bool()) slot.dependent_on_0 = dp->bval;
+            if (const auto* in = item.get("initialize"); in && in->is_bool()) slot.initialize = in->bval;
+
+            const auto* exts = item.get("extensions");
+            if (exts && exts->is_array()) {
+                for (const auto& e : exts->arr) {
+                    if (e.is_string() && !e.sval.empty()) {
+                        std::string ext = to_lower_ascii(e.sval);
+                        if (ext[0] != '.') ext = "." + ext;
+                        slot.extensions.push_back(std::move(ext));
+                    }
+                }
+            }
+            out.files.push_back(std::move(slot));
+        }
+    }
+
+    return !out.files.empty();
+}
+
+void CoreRegistry::scan(const std::string& cores_root) {
+    cores_.clear();
+    known_exts_.clear();
+    load_folder_prefs();
+
+    ScopedDir dir(opendir(cores_root.c_str()));
+    if (!dir) {
+        ESP_LOGI(TAG, "No external cores directory at %s", cores_root.c_str());
+        return;
+    }
+
+    struct dirent* ent = nullptr;
+    while ((ent = readdir(dir.get())) != nullptr) {
+        if (ent->d_name[0] == '.') continue;
+        std::string sub = cores_root + "/" + ent->d_name;
+        struct stat st{};
+        if (stat(sub.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+
+        ExternalCoreInfo info;
+        if (parse_core_dir(sub, info)) {
+            ESP_LOGI(TAG, "Discovered core: %s (%s) -> %s",
+                     info.id.c_str(), info.name.c_str(), info.bitstream_path.c_str());
+            for (const auto& slot : info.files) {
+                if (slot.id != 0) continue;
+                for (const auto& ext : slot.extensions) {
+                    if (ext != ".gb" && ext != ".gbc" && ext != ".gba") {
+                        known_exts_.insert(ext);
+                    }
+                }
+            }
+            cores_.push_back(std::move(info));
+        }
+    }
+
+    std::sort(cores_.begin(), cores_.end(), [](const ExternalCoreInfo& a, const ExternalCoreInfo& b) {
+        return a.name < b.name;
+    });
+    ESP_LOGI(TAG, "Total external cores discovered: %u", static_cast<unsigned>(cores_.size()));
+}
+
+std::vector<const ExternalCoreInfo*> CoreRegistry::find_matching_cores(const std::string& rom_path) const {
+    std::vector<const ExternalCoreInfo*> out;
+    std::string ext = extract_ext_lower(rom_path);
+    if (ext.empty()) return out;
+    for (const auto& c : cores_) {
+        if (c.supports_extension(ext)) out.push_back(&c);
+    }
+    return out;
+}
+
+const ExternalCoreInfo* CoreRegistry::find_by_id(const std::string& core_id) const {
+    for (const auto& c : cores_) {
+        if (c.id == core_id) return &c;
+    }
+    return nullptr;
+}
+
+void CoreRegistry::load_folder_prefs() {
+    folder_prefs_.clear();
+    ScopedFile f(std::fopen(FOLDER_PREFS_PATH, "r"));
+    if (!f) return;
+    char line[320];
+    while (std::fgets(line, sizeof(line), f.get())) {
+        size_t len = std::strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
+        char* eq = std::strchr(line, '=');
+        if (eq && eq > line && eq[1] != '\0') {
+            *eq = '\0';
+            folder_prefs_[line] = (eq + 1);
+        }
+    }
+}
+
+void CoreRegistry::save_folder_prefs() const {
+    mkdir("/sdcard/system", 0755);
+    ScopedFile f(std::fopen(FOLDER_PREFS_PATH, "w"));
+    if (!f) return;
+    for (const auto& [dir, cid] : folder_prefs_) {
+        std::fprintf(f.get(), "%s=%s\n", dir.c_str(), cid.c_str());
+    }
+}
+
+std::string CoreRegistry::get_folder_core(const std::string& dir_path) const {
+    auto it = folder_prefs_.find(dir_path);
+    return (it != folder_prefs_.end()) ? it->second : std::string{};
+}
+
+void CoreRegistry::set_folder_core(const std::string& dir_path, const std::string& core_id) {
+    folder_prefs_[dir_path] = core_id;
+    save_folder_prefs();
+}
+
+void CoreRegistry::clear_folder_core(const std::string& dir_path) {
+    if (folder_prefs_.erase(dir_path) > 0) save_folder_prefs();
+}
+
+} // namespace gamebub::core

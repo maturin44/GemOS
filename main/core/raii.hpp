@@ -1,0 +1,48 @@
+#pragma once
+
+#include <cstdio>
+#include <dirent.h>
+#include <nvs.h>
+
+namespace gamebub::core {
+
+// Lightweight C++20 RAII guards for C/ESP-IDF resources.
+struct ScopedFile {
+    FILE* ptr{nullptr};
+    explicit ScopedFile(FILE* f = nullptr) noexcept : ptr(f) {}
+    ~ScopedFile() { if (ptr) std::fclose(ptr); }
+    ScopedFile(const ScopedFile&) = delete;
+    ScopedFile& operator=(const ScopedFile&) = delete;
+    ScopedFile(ScopedFile&& o) noexcept : ptr(o.ptr) { o.ptr = nullptr; }
+    ScopedFile& operator=(ScopedFile&& o) noexcept {
+        if (this != &o) { if (ptr) std::fclose(ptr); ptr = o.ptr; o.ptr = nullptr; }
+        return *this;
+    }
+    explicit operator bool() const noexcept { return ptr != nullptr; }
+    FILE* get() const noexcept { return ptr; }
+};
+
+struct ScopedDir {
+    DIR* ptr{nullptr};
+    explicit ScopedDir(DIR* d = nullptr) noexcept : ptr(d) {}
+    ~ScopedDir() { if (ptr) closedir(ptr); }
+    ScopedDir(const ScopedDir&) = delete;
+    ScopedDir& operator=(const ScopedDir&) = delete;
+    explicit operator bool() const noexcept { return ptr != nullptr; }
+    DIR* get() const noexcept { return ptr; }
+};
+
+struct ScopedNvs {
+    nvs_handle_t handle{0};
+    bool open{false};
+    ScopedNvs() = default;
+    ScopedNvs(const char* ns, nvs_open_mode_t mode) {
+        open = (nvs_open(ns, mode, &handle) == ESP_OK);
+    }
+    ~ScopedNvs() { if (open) nvs_close(handle); }
+    ScopedNvs(const ScopedNvs&) = delete;
+    ScopedNvs& operator=(const ScopedNvs&) = delete;
+    explicit operator bool() const noexcept { return open; }
+};
+
+} // namespace gamebub::core

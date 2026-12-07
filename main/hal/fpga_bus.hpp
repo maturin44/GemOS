@@ -1,0 +1,54 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <span>
+#include <esp_err.h>
+#include <driver/spi_master.h>
+
+namespace gamebub::hal {
+
+enum class WordSize : uint8_t {
+    Bits8  = 0,
+    Bits16 = 1,
+    Bits32 = 2,
+    Bits64 = 3,
+};
+
+class FpgaBus {
+public:
+    esp_err_t init();
+
+    // Supports both uncompressed .bit and Heatshrink-compressed .bit.hs (W=9, L=6)
+    esp_err_t program_from_file(const char* path);
+    esp_err_t program_from_memory(const uint8_t* data, size_t size, bool is_hs, const char* label);
+
+    esp_err_t write_u32(uint32_t addr, uint32_t value);
+    esp_err_t read_u32(uint32_t addr, uint32_t& out_value);
+    esp_err_t write_block(uint32_t max_hz, WordSize ws, uint32_t addr, std::span<const uint8_t> data);
+    esp_err_t read_block(uint32_t max_hz, WordSize ws, uint32_t addr, std::span<uint8_t> out);
+    esp_err_t write_overlay(uint32_t byte_offset, std::span<const uint16_t> pixels);
+    esp_err_t set_internal_display_mode();
+
+    void set_system_clock_hz(uint32_t hz) { sysclk_hz_ = hz; }
+
+private:
+    static constexpr uint32_t MAX_READ_HZ = 16'000'000;
+    static constexpr size_t   DMA_CHUNK   = 16 * 1024;
+
+    spi_device_handle_t spi_prog_{nullptr};
+    spi_device_handle_t spi_40m_{nullptr};
+    spi_device_handle_t spi_20m_{nullptr};
+    spi_device_handle_t spi_16m_{nullptr};
+    spi_device_handle_t spi_10m_{nullptr};
+    uint32_t sysclk_hz_{8 * 1024 * 1024};
+
+    esp_err_t program_from_stream(FILE* f, bool is_hs, const char* label);
+    static uint8_t make_cmd(bool read, WordSize ws, bool swap = true, bool inc = true);
+    spi_device_handle_t select_device(uint32_t max_hz) const;
+    esp_err_t qspi_write(uint32_t max_hz, uint8_t cmd, uint32_t addr, std::span<const uint8_t> data);
+    esp_err_t qspi_read(uint32_t max_hz, uint8_t cmd, uint32_t addr, std::span<uint8_t> out);
+};
+
+} // namespace gamebub::hal

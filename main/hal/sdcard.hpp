@@ -1,0 +1,30 @@
+#pragma once
+
+#include <esp_err.h>
+#include <sdmmc_cmd.h>
+#include <tinyusb_msc.h>
+
+namespace gamebub::hal {
+
+class SdCard {
+public:
+    esp_err_t mount(const char* mount_point = "/sdcard");
+    void unmount();
+    bool is_mounted() const { return card_ != nullptr; }
+
+    esp_err_t begin_usb_msc();
+    esp_err_t end_usb_msc();
+    bool is_usb_msc_active() const { return usb_msc_active_; }
+
+    // Mounts the stock read-only internal flash 'system_data' FAT partition at /system
+    static esp_err_t mount_system_data(const char* mount_point = "/system");
+
+private:
+    sdmmc_card_t*                card_{nullptr};
+    sdmmc_card_t*                usb_card_{nullptr};
+    tinyusb_msc_storage_handle_t msc_hdl_{nullptr};
+    bool                         usb_msc_active_{false};
+    const char*                  mount_point_{"/sdcard"};
+};
+
+} // namespace gamebub::hal

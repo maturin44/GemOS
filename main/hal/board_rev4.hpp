@@ -1,0 +1,89 @@
+#pragma once
+
+#include <cstdint>
+#include <driver/gpio.h>
+
+namespace gamebub::rev4 {
+
+// --- System & Controls ---
+constexpr gpio_num_t PIN_LED          = GPIO_NUM_42;
+constexpr gpio_num_t PIN_IRQ          = GPIO_NUM_6;
+constexpr gpio_num_t PIN_BTN_HOME     = GPIO_NUM_0;
+constexpr gpio_num_t PIN_BTN_VOL_UP   = GPIO_NUM_2;
+constexpr gpio_num_t PIN_BTN_VOL_DOWN = GPIO_NUM_1;
+constexpr gpio_num_t PIN_BTN_POWER    = GPIO_NUM_8;
+constexpr gpio_num_t PIN_VBUS_PGOOD   = GPIO_NUM_9;
+constexpr gpio_num_t PIN_BATT_CHG     = GPIO_NUM_3;
+
+// --- LCD (ILI9806E on SPI3, 5 MHz, 9-bit SPI) ---
+constexpr gpio_num_t PIN_LCD_BACKLIGHT = GPIO_NUM_45;
+constexpr gpio_num_t PIN_LCD_RESET     = GPIO_NUM_13;
+constexpr gpio_num_t PIN_LCD_CS        = GPIO_NUM_12;
+constexpr gpio_num_t PIN_LCD_SPI_CLK   = GPIO_NUM_11;
+constexpr gpio_num_t PIN_LCD_SPI_D0    = GPIO_NUM_10;
+
+// --- FPGA Control & Quad SPI (SPI2) ---
+constexpr gpio_num_t PIN_FPGA_POWER     = GPIO_NUM_46;
+constexpr gpio_num_t PIN_FPGA_INIT_B    = GPIO_NUM_18;
+constexpr gpio_num_t PIN_FPGA_DONE      = GPIO_NUM_16;
+constexpr gpio_num_t PIN_FPGA_PROGRAM_B = GPIO_NUM_17;
+constexpr gpio_num_t PIN_FPGA_SPI_CS    = GPIO_NUM_21;
+constexpr gpio_num_t PIN_FPGA_SPI_CLK   = GPIO_NUM_48;
+constexpr gpio_num_t PIN_FPGA_SPI_D0    = GPIO_NUM_34;
+constexpr gpio_num_t PIN_FPGA_SPI_D1    = GPIO_NUM_33;
+constexpr gpio_num_t PIN_FPGA_SPI_D2    = GPIO_NUM_47;
+constexpr gpio_num_t PIN_FPGA_SPI_D3    = GPIO_NUM_26;
+
+// --- I2C0 (400 kHz: PCF8563 RTC @ 0x51, BQ27427, LSM6DS3TRC, TLV320DAC3101) ---
+constexpr gpio_num_t PIN_I2C_SCL       = GPIO_NUM_4;
+constexpr gpio_num_t PIN_I2C_SDA       = GPIO_NUM_5;
+constexpr gpio_num_t PIN_DAC_RESET     = GPIO_NUM_7;
+constexpr uint8_t    I2C_ADDR_RTC      = 0x51;
+
+// --- SDMMC (4-bit SDIO) ---
+constexpr gpio_num_t PIN_SDIO_CLK      = GPIO_NUM_38;
+constexpr gpio_num_t PIN_SDIO_CMD      = GPIO_NUM_37;
+constexpr gpio_num_t PIN_SDIO_D0       = GPIO_NUM_39;
+constexpr gpio_num_t PIN_SDIO_D1       = GPIO_NUM_40;
+constexpr gpio_num_t PIN_SDIO_D2       = GPIO_NUM_35;
+constexpr gpio_num_t PIN_SDIO_D3       = GPIO_NUM_36;
+constexpr gpio_num_t PIN_SD_DETECT     = GPIO_NUM_41;
+
+// --- Cartridge Slot ---
+constexpr gpio_num_t PIN_CART_SWITCH   = GPIO_NUM_14;
+constexpr gpio_num_t PIN_CART_POWER    = GPIO_NUM_15;
+
+// --- FPGA Register Map ---
+namespace reg {
+    constexpr uint32_t INFO_FRAMEWORK_VER = 0xF100'0000;
+    constexpr uint32_t INFO_SYSCLK_HZ     = 0xF100'0004;
+    constexpr uint32_t INFO_VIDEO_DIM     = 0xF100'0100;
+    constexpr uint32_t INFO_VIDEO_DEPTH   = 0xF100'0104;
+
+    constexpr uint32_t CTRL_IRQ_ENABLE    = 0xF100'1000;
+    constexpr uint32_t CTRL_IRQ_PENDING   = 0xF100'1004;
+    constexpr uint32_t CTRL_BUTTON_FORCE  = 0xF100'1008;
+    constexpr uint32_t CTRL_DOCK          = 0xF100'100C;
+    constexpr uint32_t CTRL_FOCUS         = 0xF100'1010;
+    constexpr uint32_t CTRL_VIBRATE       = 0xF100'1014;
+
+    constexpr uint32_t CTRL_CMD_HOST      = 0xF100'1100;
+    constexpr uint32_t CTRL_CMD_CORE      = 0xF100'1104;
+
+    constexpr uint32_t STATUS_BUTTON      = 0xF100'2000;
+    constexpr uint32_t STATUS_CART_SWITCH = 0xF100'2004;
+
+    constexpr uint32_t CMD_HOST_BASE      = 0xF000'0000;
+    constexpr uint32_t CMD_CORE_BASE      = 0xF000'1000;
+    constexpr uint32_t OVERLAY_BASE       = 0xF200'0000;
+} // namespace reg
+
+// --- ARGB1555 Pixel Helper ---
+constexpr uint16_t rgb888_to_argb1555(uint8_t r, uint8_t g, uint8_t b, bool opaque = true) {
+    return (opaque ? 0x8000u : 0x0000u)
+         | ((static_cast<uint16_t>(r) & 0xF8u) << 7)
+         | ((static_cast<uint16_t>(g) & 0xF8u) << 2)
+         | ((static_cast<uint16_t>(b) & 0xF8u) >> 3);
+}
+
+} // namespace gamebub::rev4

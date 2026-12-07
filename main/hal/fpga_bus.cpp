@@ -1,0 +1,302 @@
+#include "hal/fpga_bus.hpp"
+#include "hal/board_rev4.hpp"
+#include "core/heatshrink.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <esp_heap_caps.h>
+#include <esp_log.h>
+#include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+
+namespace gamebub::hal {
+
+using namespace gamebub::rev4;
+static constexpr const char* TAG = "fpga_bus";
+
+esp_err_t FpgaBus::init() {
+    gpio_config_t out_cfg{};
+    out_cfg.pin_bit_mask = (1ULL << PIN_FPGA_POWER) | (1ULL << PIN_FPGA_SPI_CS);
+    out_cfg.mode = GPIO_MODE_OUTPUT;
+    ESP_ERROR_CHECK(gpio_config(&out_cfg));
+    gpio_set_level(PIN_FPGA_SPI_CS, 1);
+
+    gpio_config_t od_cfg{};
+    od_cfg.pin_bit_mask = (1ULL << PIN_FPGA_PROGRAM_B);
+    od_cfg.mode = GPIO_MODE_OUTPUT_OD;
+    ESP_ERROR_CHECK(gpio_config(&od_cfg));
+    gpio_set_level(PIN_FPGA_PROGRAM_B, 1);
+
+    gpio_config_t in_cfg{};
+    in_cfg.pin_bit_mask = (1ULL << PIN_FPGA_INIT_B) | (1ULL << PIN_FPGA_DONE);
+    in_cfg.mode = GPIO_MODE_INPUT;
+    ESP_ERROR_CHECK(gpio_config(&in_cfg));
+
+    // Force a clean cold power-cycle of the FPGA even after a warm DFU reboot
+    gpio_set_level(PIN_FPGA_POWER, 0);
+    vTaskDelay(pdMS_TO_TICKS(50));
+    gpio_set_level(PIN_FPGA_POWER, 1);
+    vTaskDelay(pdMS_TO_TICKS(20));
+
+    spi_bus_config_t bus_cfg{};
+    bus_cfg.mosi_io_num     = PIN_FPGA_SPI_D0;
+    bus_cfg.miso_io_num     = PIN_FPGA_SPI_D1;
+    bus_cfg.sclk_io_num     = PIN_FPGA_SPI_CLK;
+    bus_cfg.quadwp_io_num   = PIN_FPGA_SPI_D2;
+    bus_cfg.quadhd_io_num   = PIN_FPGA_SPI_D3;
+    bus_cfg.data4_io_num    = -1;
+    bus_cfg.data5_io_num    = -1;
+    bus_cfg.data6_io_num    = -1;
+    bus_cfg.data7_io_num    = -1;
+    bus_cfg.max_transfer_sz = DMA_CHUNK;
+    bus_cfg.flags           = SPICOMMON_BUSFLAG_MASTER | SPICOMMON_BUSFLAG_QUAD;
+    ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &bus_cfg, SPI_DMA_CH_AUTO));
+
+    spi_device_interface_config_t prog_cfg{};
+    prog_cfg.clock_speed_hz = 80'000'000;
+    prog_cfg.mode           = 0;
+    prog_cfg.spics_io_num   = -1;
+    prog_cfg.queue_size     = 1;
+    ESP_ERROR_CHECK(spi_bus_add_device(SPI2_HOST, &prog_cfg, &spi_prog_));
+
+    spi_device_interface_config_t data_cfg{};
+    data_cfg.mode           = 0;
+    data_cfg.spics_io_num   = -1;
+    data_cfg.queue_size     = 1;
+    data_cfg.flags          = SPI_DEVICE_HALFDUPLEX;
+    data_cfg.command_bits   = 8;
+    data_cfg.address_bits   = 32;
+
+    data_cfg.clock_speed_hz = 40'000'000;
+    ESP_ERROR_CHECK(spi_bus_add_device(SPI2_HOST, &data_cfg, &spi_40m_));
+
+    data_cfg.clock_speed_hz = 20'000'000;
+    ESP_ERROR_CHECK(spi_bus_add_device(SPI2_HOST, &data_cfg, &spi_20m_));
+
+    data_cfg.clock_speed_hz = 16'000'000;
+    ESP_ERROR_CHECK(spi_bus_add_device(SPI2_HOST, &data_cfg, &spi_16m_));
+
+    data_cfg.clock_speed_hz = 10'000'000;
+    ESP_ERROR_CHECK(spi_bus_add_device(SPI2_HOST, &data_cfg, &spi_10m_));
+
+    return ESP_OK;
+}
+
+uint8_t FpgaBus::make_cmd(bool read, WordSize ws, bool swap, bool inc) {
+    constexpr uint8_t QUAD_WIDTH_BITS = (2u << 5);
+    return (read ? 1u : 0u)
+         | (static_cast<uint8_t>(ws) << 1)
+         | (swap ? (1u << 3) : 0u)
+         | (inc  ? (1u << 4) : 0u)
+         | QUAD_WIDTH_BITS;
+}
+
+spi_device_handle_t FpgaBus::select_device(uint32_t max_hz) const {
+    if (max_hz >= 40'000'000) return spi_40m_;
+    if (max_hz >= 20'000'000) return spi_20m_;
+    if (max_hz >= 16'000'000) return spi_16m_;
+    return spi_10m_;
+}
+
+esp_err_t FpgaBus::qspi_write(uint32_t max_hz, uint8_t cmd, uint32_t addr, std::span<const uint8_t> data) {
+    spi_device_handle_t dev = select_device(max_hz);
+    spi_transaction_ext_t t{};
+    t.base.flags     = SPI_TRANS_MODE_QIO | SPI_TRANS_MULTILINE_ADDR;
+    t.base.cmd       = cmd;
+    t.base.addr      = addr;
+    t.base.length    = data.size() * 8;
+    t.base.tx_buffer = data.data();
+
+    gpio_set_level(PIN_FPGA_SPI_CS, 0);
+    esp_err_t err = spi_device_polling_transmit(dev, reinterpret_cast<spi_transaction_t*>(&t));
+    gpio_set_level(PIN_FPGA_SPI_CS, 1);
+    return err;
+}
+
+esp_err_t FpgaBus::qspi_read(uint32_t max_hz, uint8_t cmd, uint32_t addr, std::span<uint8_t> out) {
+    spi_device_handle_t dev = select_device(max_hz);
+    spi_transaction_ext_t t{};
+    t.base.flags     = SPI_TRANS_MODE_QIO | SPI_TRANS_MULTILINE_ADDR | SPI_TRANS_VARIABLE_DUMMY;
+    t.base.cmd       = cmd;
+    t.base.addr      = addr;
+    t.dummy_bits     = 16;
+    t.base.rxlength  = out.size() * 8;
+    t.base.rx_buffer = out.data();
+
+    gpio_set_level(PIN_FPGA_SPI_CS, 0);
+    esp_err_t err = spi_device_polling_transmit(dev, reinterpret_cast<spi_transaction_t*>(&t));
+    gpio_set_level(PIN_FPGA_SPI_CS, 1);
+    return err;
+}
+
+esp_err_t FpgaBus::write_u32(uint32_t addr, uint32_t value) {
+    uint8_t buf[4];
+    std::memcpy(buf, &value, 4);
+    return qspi_write(10'000'000, make_cmd(false, WordSize::Bits32), addr, buf);
+}
+
+esp_err_t FpgaBus::read_u32(uint32_t addr, uint32_t& out_value) {
+    uint8_t buf[4]{};
+    esp_err_t err = qspi_read(10'000'000, make_cmd(true, WordSize::Bits32), addr, buf);
+    if (err == ESP_OK) std::memcpy(&out_value, buf, 4);
+    return err;
+}
+
+esp_err_t FpgaBus::write_block(uint32_t max_hz, WordSize ws, uint32_t addr, std::span<const uint8_t> data) {
+    const uint8_t* ptr = data.data();
+    size_t rem = data.size();
+    uint8_t cmd = make_cmd(false, ws);
+    while (rem > 0) {
+        size_t chunk = std::min(rem, DMA_CHUNK);
+        esp_err_t err = qspi_write(max_hz, cmd, addr, {ptr, chunk});
+        if (err != ESP_OK) return err;
+        ptr  += chunk;
+        addr += static_cast<uint32_t>(chunk);
+        rem  -= chunk;
+    }
+    return ESP_OK;
+}
+
+esp_err_t FpgaBus::read_block(uint32_t max_hz, WordSize ws, uint32_t addr, std::span<uint8_t> out) {
+    uint8_t* ptr = out.data();
+    size_t rem = out.size();
+    uint8_t cmd = make_cmd(true, ws);
+    uint32_t clk = std::min(max_hz, MAX_READ_HZ);
+    while (rem > 0) {
+        size_t chunk = std::min(rem, DMA_CHUNK);
+        esp_err_t err = qspi_read(clk, cmd, addr, {ptr, chunk});
+        if (err != ESP_OK) return err;
+        ptr  += chunk;
+        addr += static_cast<uint32_t>(chunk);
+        rem  -= chunk;
+    }
+    return ESP_OK;
+}
+
+esp_err_t FpgaBus::set_internal_display_mode() {
+    return write_u32(reg::CTRL_DOCK, 0);
+}
+
+esp_err_t FpgaBus::write_overlay(uint32_t byte_offset, std::span<const uint16_t> pixels) {
+    const uint32_t max_hz = 10'000'000;
+    const auto* bytes = reinterpret_cast<const uint8_t*>(pixels.data());
+    return write_block(max_hz, WordSize::Bits16, reg::OVERLAY_BASE | byte_offset, {bytes, pixels.size_bytes()});
+}
+
+esp_err_t FpgaBus::program_from_file(const char* path) {
+    FILE* f = std::fopen(path, "rb");
+    if (!f) {
+        ESP_LOGE(TAG, "Bitstream not found: %s", path);
+        return ESP_ERR_NOT_FOUND;
+    }
+    size_t plen = std::strlen(path);
+    bool is_hs = (plen >= 3 && std::strcmp(path + plen - 3, ".hs") == 0);
+    return program_from_stream(f, is_hs, path);
+}
+
+esp_err_t FpgaBus::program_from_memory(const uint8_t* data, size_t size, bool is_hs, const char* label) {
+    if (!data || size == 0) return ESP_ERR_INVALID_ARG;
+    FILE* f = fmemopen(const_cast<uint8_t*>(data), size, "rb");
+    if (!f) {
+        ESP_LOGE(TAG, "fmemopen failed for %s", label ? label : "embedded");
+        return ESP_ERR_NO_MEM;
+    }
+    return program_from_stream(f, is_hs, label ? label : "embedded");
+}
+
+esp_err_t FpgaBus::program_from_stream(FILE* f, bool is_hs, const char* path) {
+    core::HeatshrinkStream hs(f);
+
+    auto read_exact = [&](uint8_t* dst, size_t n) -> bool {
+        if (is_hs) return hs.read_exact(dst, n);
+        return std::fread(dst, 1, n, f) == n;
+    };
+    auto read_be16 = [&](uint16_t& v) {
+        uint8_t b[2];
+        if (!read_exact(b, 2)) return false;
+        v = static_cast<uint16_t>((b[0] << 8) | b[1]);
+        return true;
+    };
+    auto read_be32 = [&](uint32_t& v) {
+        uint8_t b[4];
+        if (!read_exact(b, 4)) return false;
+        v = (static_cast<uint32_t>(b[0]) << 24) | (static_cast<uint32_t>(b[1]) << 16)
+          | (static_cast<uint32_t>(b[2]) << 8)  | b[3];
+        return true;
+    };
+
+    uint16_t hdr_len = 0, ver = 0;
+    uint8_t hdr_magic[9]{};
+    if (!read_be16(hdr_len) || hdr_len != 9 || !read_exact(hdr_magic, 9)) {
+        ESP_LOGE(TAG, "Invalid Xilinx .bit header in %s", path);
+        std::fclose(f);
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!read_be16(ver) || ver != 1) {
+        std::fclose(f);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    uint32_t payload_len = 0;
+    uint8_t skip_buf[64];
+    while (true) {
+        uint8_t tag = 0;
+        if (!read_exact(&tag, 1)) { std::fclose(f); return ESP_ERR_INVALID_ARG; }
+        if (tag == 0x65) {
+            if (!read_be32(payload_len)) { std::fclose(f); return ESP_ERR_INVALID_ARG; }
+            break;
+        }
+        uint16_t tlen = 0;
+        if (!read_be16(tlen)) { std::fclose(f); return ESP_ERR_INVALID_ARG; }
+        while (tlen > 0) {
+            size_t n = std::min<size_t>(tlen, sizeof(skip_buf));
+            if (!read_exact(skip_buf, n)) { std::fclose(f); return ESP_ERR_INVALID_ARG; }
+            tlen -= static_cast<uint16_t>(n);
+        }
+    }
+
+    int64_t t0 = esp_timer_get_time();
+    while (gpio_get_level(PIN_FPGA_INIT_B) == 0) {
+        if (esp_timer_get_time() - t0 > 35'000) { std::fclose(f); return ESP_ERR_TIMEOUT; }
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+
+    gpio_set_level(PIN_FPGA_PROGRAM_B, 0);
+    vTaskDelay(pdMS_TO_TICKS(1));
+    gpio_set_level(PIN_FPGA_PROGRAM_B, 1);
+    vTaskDelay(pdMS_TO_TICKS(5));
+    if (gpio_get_level(PIN_FPGA_INIT_B) == 0) {
+        std::fclose(f);
+        return ESP_ERR_TIMEOUT;
+    }
+
+    auto* dma_buf = static_cast<uint8_t*>(heap_caps_malloc(DMA_CHUNK, MALLOC_CAP_DMA));
+    if (!dma_buf) { std::fclose(f); return ESP_ERR_NO_MEM; }
+
+    int64_t prog_start = esp_timer_get_time();
+    uint32_t sent = 0;
+    while (sent < payload_len) {
+        size_t n = std::min<size_t>(DMA_CHUNK, payload_len - sent);
+        if (!read_exact(dma_buf, n)) break;
+
+        spi_transaction_t t{};
+        t.length    = n * 8;
+        t.tx_buffer = dma_buf;
+        spi_device_polling_transmit(spi_prog_, &t);
+        sent += static_cast<uint32_t>(n);
+    }
+
+    heap_caps_free(dma_buf);
+    std::fclose(f);
+
+    bool done = (gpio_get_level(PIN_FPGA_DONE) == 1);
+    int64_t ms = (esp_timer_get_time() - prog_start) / 1000;
+    ESP_LOGI(TAG, "Programmed %lu bytes from %s in %lld ms, DONE=%d",
+             static_cast<unsigned long>(sent), path, static_cast<long long>(ms), done);
+    return done ? ESP_OK : ESP_FAIL;
+}
+
+} // namespace gamebub::hal
