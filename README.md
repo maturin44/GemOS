@@ -16,7 +16,7 @@ idf.py set-target esp32s3
 idf.py build
 python pack_uf2.py
 ```
-Copy `build/gem_os.uf2` onto the Game Bub DFU UF2 drive.
+Copy `gem_os.uf2` (prebuilt at the repository root and also written to `build/gem_os.uf2`) onto the Game Bub DFU UF2 drive.
 
 ## Attribution & Licenses
 - **Game Bub Hardware & Stock Firmware:** Eli Lipsitz (`https://github.com/elipsitz/gamebub`).
