@@ -28,6 +28,11 @@ struct ScopedDir {
     ~ScopedDir() { if (ptr) closedir(ptr); }
     ScopedDir(const ScopedDir&) = delete;
     ScopedDir& operator=(const ScopedDir&) = delete;
+    ScopedDir(ScopedDir&& o) noexcept : ptr(o.ptr) { o.ptr = nullptr; }
+    ScopedDir& operator=(ScopedDir&& o) noexcept {
+        if (this != &o) { if (ptr) closedir(ptr); ptr = o.ptr; o.ptr = nullptr; }
+        return *this;
+    }
     explicit operator bool() const noexcept { return ptr != nullptr; }
     DIR* get() const noexcept { return ptr; }
 };

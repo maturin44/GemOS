@@ -46,22 +46,24 @@ public:
 
     bool parse_root(Value& out) {
         skip_ws();
-        if (!parse_value(out)) return false;
+        if (!parse_value(out, 0)) return false;
         skip_ws();
         return *p_ == '\0';
     }
 
 private:
+    static constexpr int MAX_DEPTH = 16;
     const char* p_;
 
     void skip_ws() {
         while (*p_ == ' ' || *p_ == '\t' || *p_ == '\r' || *p_ == '\n') ++p_;
     }
 
-    bool parse_value(Value& v) {
+    bool parse_value(Value& v, int depth) {
+        if (depth > MAX_DEPTH) return false;
         skip_ws();
-        if (*p_ == '{') return parse_object(v);
-        if (*p_ == '[') return parse_array(v);
+        if (*p_ == '{') return parse_object(v, depth + 1);
+        if (*p_ == '[') return parse_array(v, depth + 1);
         if (*p_ == '"') {
             v.kind = Value::Kind::String;
             return parse_string(v.sval);
@@ -131,7 +133,7 @@ private:
         return false;
     }
 
-    bool parse_array(Value& v) {
+    bool parse_array(Value& v, int depth) {
         if (*p_ != '[') return false;
         ++p_;
         v.kind = Value::Kind::Array;
@@ -140,7 +142,7 @@ private:
         if (*p_ == ']') { ++p_; return true; }
         while (*p_ != '\0') {
             Value elem;
-            if (!parse_value(elem)) return false;
+            if (!parse_value(elem, depth)) return false;
             v.arr.push_back(std::move(elem));
             skip_ws();
             if (*p_ == ',') { ++p_; continue; }
@@ -150,7 +152,7 @@ private:
         return false;
     }
 
-    bool parse_object(Value& v) {
+    bool parse_object(Value& v, int depth) {
         if (*p_ != '{') return false;
         ++p_;
         v.kind = Value::Kind::Object;
@@ -165,7 +167,7 @@ private:
             if (*p_ != ':') return false;
             ++p_;
             Value val;
-            if (!parse_value(val)) return false;
+            if (!parse_value(val, depth)) return false;
             v.obj.emplace_back(std::move(key), std::move(val));
             skip_ws();
             if (*p_ == ',') { ++p_; continue; }
@@ -178,7 +180,7 @@ private:
 
 uint32_t parse_u32_val(const JsonParser::Value* item, uint32_t def_val = 0) {
     if (!item) return def_val;
-    if (item->is_number()) return static_cast<uint32_t>(item->nval);
+    if (item->is_number()) return (item->nval >= 0.0) ? static_cast<uint32_t>(item->nval) : def_val;
     if (item->is_string() && !item->sval.empty()) {
         return static_cast<uint32_t>(std::strtoul(item->sval.c_str(), nullptr, 0));
     }
@@ -224,7 +226,8 @@ static std::string read_text_file(const std::string& path) {
     if (sz <= 0 || sz > 64 * 1024) return {};
     std::fseek(f.get(), 0, SEEK_SET);
     std::string out(static_cast<size_t>(sz), '\0');
-    std::fread(out.data(), 1, out.size(), f.get());
+    size_t got = std::fread(out.data(), 1, out.size(), f.get());
+    out.resize(got);
     return out;
 }
 

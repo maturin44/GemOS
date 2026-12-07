@@ -8,15 +8,15 @@ Custom C++20 / ESP-IDF firmware for the **Game Bub (Rev 4)** open-source FPGA ha
 - **Dynamic External Core Discovery (`/sdcard/cores/`):** Drop any community core folder containing `core.json`, `files.json`, and its `gamebub_rev4` `.bit`/`.bit.hs` bitstream into `/sdcard/cores/`. GEM OS automatically indexes supported ROM extensions, auto-launches single-match cores, and offers a **Select Core** menu with per-folder memory (`/sdcard/system/folder_cores.cfg`) when multiple cores share an extension.
 - **GB / GBC / GBA Color & Palettes:** Stock mGBA DMG palettes (**Grayscale**, **DMG Green**, **GB Pocket**) and Pokefan531/hunterk color correction profiles (**Off**, **GBC / GBA**, **GBA AGS-101**, **Nintendo DS**, **DS Lite**, **NSO GBA**) persisted in NVS.
 - **Battery & Power Optimizations:** BQ27427 fuel gauge telemetry (voltage, %, live mA/mW draw), Wi-Fi `WIFI_PS_MIN_MODEM` power save, adaptive idle UI polling, and explicit LSM6DS3TRC IMU power-down on game exit.
-- **Full Utility Suite:** Volume/brightness/timezone NVS persistence, Wi-Fi scanner + OSK, physical cartridge boot, box-art scraping, USB SD mass storage, Factory Reset with 4-digit PIN confirmation, **About & Credits**, and hidden **Diagnostics** (`L + R + START`) with per-core CPU %, SRAM, live mA/mW draw, and **Reboot to DFU** (`X`).
+- **Full Utility Suite:** Volume/brightness/timezone NVS persistence, Wi-Fi scanner + OSK, physical cartridge boot, smart fuzzy box-art scraping (N64, NES, SNES, GB, GBC, GBA) with clean full-width browsing for unsupported systems, OS menu screenshots (`SELECT` -> `/sdcard/screenshots/` with toast notification), USB SD mass storage, Factory Reset with 4-digit PIN confirmation, **About & Credits**, and **System Diagnostics** in Settings (with safety prompt) showing per-core CPU %, SRAM, live mA/mW draw, and **Reboot to DFU** (`X`; hold `VOL-` while confirming to also mount the UF2 USB drive).
 
-## Build & Flash (ESP-IDF v5.3+ / v6.x)
+## Build & Flash (ESP-IDF v6.x)
 ```powershell
 idf.py set-target esp32s3
 idf.py build
 python pack_uf2.py
 ```
-Copy `build/gem_os.uf2` onto the Game Bub TinyUF2 DFU drive.
+Copy `build/gem_os.uf2` onto the Game Bub DFU UF2 drive.
 
 ## Attribution & Licenses
 - **Game Bub Hardware & Stock Firmware:** Eli Lipsitz (`https://github.com/elipsitz/gamebub`).

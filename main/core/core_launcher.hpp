@@ -49,26 +49,29 @@ private:
     bool        running_{false};
     bool        lcd_awake_{false};
     SystemType  active_sys_{SystemType::Unknown};
-    std::string active_sav_path_;
-    uint32_t    active_sav_size_{0};
-    uint16_t    active_sav_file_id_{1};
-    uint32_t    active_sav_addr_{0x4000'0000};
-    bool        active_has_rtc_{false};
-    bool        active_has_accel_{false};
-    bool        active_has_gyro_{false};
+    std::string   active_sav_path_;
+    uint32_t      active_sav_size_{0};
+    uint16_t      active_sav_file_id_{1};
+    uint32_t      active_sav_addr_{0x4000'0000};
+    hal::WordSize active_sav_word_size_{hal::WordSize::Bits16};
+    uint32_t      active_sav_max_hz_{10'000'000};
+    bool          active_has_rtc_{false};
+    bool          active_has_accel_{false};
+    bool          active_has_gyro_{false};
     hal::ImuLsm6ds3trc* imu_{nullptr};
-    int         dmg_palette_{0};
-    int         color_profile_{1};
+    int           dmg_palette_{0};
+    int           color_profile_{1};
 
     esp_err_t reprogram_with_lcd_guard(const std::string& bit_path, uint32_t sysclk_hz);
-    esp_err_t reprogram_with_lcd_guard_mem(const uint8_t* data, size_t size, bool is_hs, const char* label, uint32_t sysclk_hz);
     esp_err_t run_cmd(std::span<const uint32_t> req, std::span<uint32_t> resp = {}, uint32_t timeout_ms = 100);
     esp_err_t poll_status(uint32_t expected, uint32_t timeout_ms = 200);
+    esp_err_t start_core_execution(uint32_t setup_timeout_ms = 500);
     esp_err_t load_file_to_fpga(uint16_t file_id, const std::string& path,
                                 uint32_t addr, uint32_t max_hz, hal::WordSize ws,
                                 uint32_t* out_size = nullptr,
                                 void (*chunk_cb)(void*, const uint8_t*, size_t) = nullptr,
-                                void* cb_ctx = nullptr);
+                                void* cb_ctx = nullptr,
+                                uint32_t max_bytes = 0);
     esp_err_t clear_file_slot(uint16_t file_id, uint32_t addr, uint32_t len,
                               uint32_t max_hz, hal::WordSize ws);
     esp_err_t write_dmg_palette(int palette_idx);

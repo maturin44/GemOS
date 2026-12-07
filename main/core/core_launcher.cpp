@@ -1,4 +1,5 @@
 #include "core/core_launcher.hpp"
+#include "core/raii.hpp"
 #include "hal/board_rev4.hpp"
 
 #include <algorithm>
@@ -14,10 +15,6 @@
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
-
-
-extern "C" {
-}
 
 namespace gamebub::core {
 
@@ -170,10 +167,17 @@ static bool file_exists(const std::string& p) {
     return (stat(p.c_str(), &st) == 0) && S_ISREG(st.st_mode);
 }
 
-static std::string make_sav_path(const std::string& rom_path) {
+static std::string make_ext_path(const std::string& rom_path, const char* new_ext) {
     size_t dot = rom_path.find_last_of('.');
-    if (dot != std::string::npos) return rom_path.substr(0, dot) + ".sav";
-    return rom_path + ".sav";
+    size_t slash = rom_path.find_last_of('/');
+    if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) {
+        return rom_path.substr(0, dot) + new_ext;
+    }
+    return rom_path + new_ext;
+}
+
+static std::string make_sav_path(const std::string& rom_path) {
+    return make_ext_path(rom_path, ".sav");
 }
 
 CoreLauncher::CoreLauncher(hal::FpgaBus& fpga, hal::LcdIli9806e& lcd, hal::Backlight& bl)
@@ -208,29 +212,6 @@ esp_err_t CoreLauncher::reprogram_with_lcd_guard(const std::string& bit_path, ui
     lcd_.exit_sleep();
     lcd_awake_ = true;
     vTaskDelay(pdMS_TO_TICKS(200)); // Stock empirical LCD stabilize delay
-    bl_.set_enabled(true);
-    return err;
-}
-
-esp_err_t CoreLauncher::reprogram_with_lcd_guard_mem(const uint8_t* data, size_t size, bool is_hs,
-                                                     const char* label, uint32_t sysclk_hz) {
-    if (lcd_awake_) {
-        bl_.set_enabled(false);
-        lcd_.enter_sleep();
-        lcd_awake_ = false;
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
-
-    esp_err_t err = fpga_.program_from_memory(data, size, is_hs, label);
-    if (err == ESP_OK) {
-        fpga_.set_system_clock_hz(sysclk_hz);
-        fpga_.set_internal_display_mode();
-        fpga_.write_u32(reg::CTRL_IRQ_ENABLE, 1u << 1); // Button IRQ
-    }
-
-    lcd_.exit_sleep();
-    lcd_awake_ = true;
-    vTaskDelay(pdMS_TO_TICKS(200));
     bl_.set_enabled(true);
     return err;
 }
@@ -309,25 +290,45 @@ esp_err_t CoreLauncher::poll_status(uint32_t expected, uint32_t timeout_ms) {
     return ESP_ERR_TIMEOUT;
 }
 
+esp_err_t CoreLauncher::start_core_execution(uint32_t setup_timeout_ms) {
+    uint32_t setup_done[1] = {cmd::SETUP_COMPLETE};
+    esp_err_t err = run_cmd(setup_done, {}, setup_timeout_ms);
+    if (err != ESP_OK) return err;
+    if ((err = poll_status(cmd::STATUS_CORE_HALT, setup_timeout_ms)) != ESP_OK) return err;
+
+    uint32_t run_req[1] = {cmd::CORE_RUN};
+    run_cmd(run_req, {}, 500);
+    fpga_.write_u32(reg::CTRL_FOCUS, 1);
+    uint32_t focus_req[2] = {cmd::NOTIFY_FOCUS, 1};
+    run_cmd(focus_req, {}, 500);
+    return ESP_OK;
+}
+
 esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& path,
                                           uint32_t addr, uint32_t max_hz, hal::WordSize ws,
                                           uint32_t* out_size,
                                           void (*chunk_cb)(void*, const uint8_t*, size_t),
-                                          void* cb_ctx) {
-    FILE* f = std::fopen(path.c_str(), "rb");
+                                          void* cb_ctx,
+                                          uint32_t max_bytes) {
+    ScopedFile f(std::fopen(path.c_str(), "rb"));
     if (!f) return ESP_ERR_NOT_FOUND;
 
     uint32_t start_req[2] = {cmd::FILE_WRITE_START, file_id};
     esp_err_t err = run_cmd(start_req, {}, 1000);
-    if (err != ESP_OK) { std::fclose(f); return err; }
+    if (err != ESP_OK) return err;
 
     constexpr size_t CHUNK = 16 * 1024;
     auto* buf = static_cast<uint8_t*>(heap_caps_malloc(CHUNK, MALLOC_CAP_DMA));
-    if (!buf) { std::fclose(f); return ESP_ERR_NO_MEM; }
+    if (!buf) return ESP_ERR_NO_MEM;
 
     uint32_t total = 0;
     while (true) {
-        size_t n = std::fread(buf, 1, CHUNK, f);
+        size_t to_read = CHUNK;
+        if (max_bytes > 0) {
+            if (total >= max_bytes) break;
+            to_read = std::min<size_t>(CHUNK, max_bytes - total);
+        }
+        size_t n = std::fread(buf, 1, to_read, f.get());
         if (n == 0) break;
         err = fpga_.write_block(max_hz, ws, addr + total, {buf, n});
         if (err != ESP_OK) break;
@@ -336,7 +337,6 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
     }
 
     heap_caps_free(buf);
-    std::fclose(f);
     if (err != ESP_OK) return err;
 
     uint32_t end_req[4] = {cmd::FILE_WRITE_END, file_id, total, 0};
@@ -361,10 +361,12 @@ esp_err_t CoreLauncher::clear_file_slot(uint16_t file_id, uint32_t addr, uint32_
     uint32_t pos = 0;
     while (pos < len) {
         size_t n = std::min<size_t>(CHUNK, len - pos);
-        fpga_.write_block(max_hz, ws, addr + pos, {buf, n});
+        err = fpga_.write_block(max_hz, ws, addr + pos, {buf, n});
+        if (err != ESP_OK) break;
         pos += static_cast<uint32_t>(n);
     }
     heap_caps_free(buf);
+    if (err != ESP_OK) return err;
 
     uint32_t end_req[4] = {cmd::FILE_WRITE_END, file_id, len, 0};
     return run_cmd(end_req, {}, 1000);
@@ -504,12 +506,19 @@ esp_err_t CoreLauncher::launch_gb(const std::string& rom_path, bool is_dmg) {
 
     if ((err = load_file_to_fpga(0, rom_path, 0x3000'0000, 16'000'000, hal::WordSize::Bits32)) != ESP_OK) return err;
 
-    active_sav_path_ = make_sav_path(rom_path);
-    active_sav_size_ = ram_size;
-    if (file_exists(active_sav_path_)) {
-        if ((err = load_file_to_fpga(1, active_sav_path_, 0x4000'0000, 10'000'000, hal::WordSize::Bits16)) != ESP_OK) return err;
-    } else if (ram_size > 0) {
-        if ((err = clear_file_slot(1, 0x4000'0000, ram_size, 10'000'000, hal::WordSize::Bits16)) != ESP_OK) return err;
+    active_sav_path_      = make_sav_path(rom_path);
+    active_sav_size_      = ram_size;
+    active_sav_file_id_   = 1;
+    active_sav_addr_      = 0x4000'0000;
+    active_sav_word_size_ = hal::WordSize::Bits16;
+    active_sav_max_hz_    = 10'000'000;
+    if (ram_size > 0) {
+        if (file_exists(active_sav_path_)) {
+            if ((err = load_file_to_fpga(1, active_sav_path_, 0x4000'0000, 10'000'000,
+                                         hal::WordSize::Bits16, nullptr, nullptr, nullptr, ram_size)) != ESP_OK) return err;
+        } else {
+            if ((err = clear_file_slot(1, 0x4000'0000, ram_size, 10'000'000, hal::WordSize::Bits16)) != ESP_OK) return err;
+        }
     }
 
     if ((err = load_file_to_fpga(2, resolve_system_file("gameboy.bios-cgb.bin"), 0x1000'0100, 10'000'000, hal::WordSize::Bits8)) != ESP_OK) return err;
@@ -529,15 +538,7 @@ esp_err_t CoreLauncher::launch_gb(const std::string& rom_path, bool is_dmg) {
     }
     write_color_correction(0x5000'0000, color_profile_);
 
-    uint32_t setup_done[1] = {cmd::SETUP_COMPLETE};
-    if ((err = run_cmd(setup_done, {}, 500)) != ESP_OK) return err;
-    if ((err = poll_status(cmd::STATUS_CORE_HALT, 500)) != ESP_OK) return err;
-
-    uint32_t run_req[1] = {cmd::CORE_RUN};
-    run_cmd(run_req, {}, 500);
-    fpga_.write_u32(reg::CTRL_FOCUS, 1);
-    uint32_t focus_req[2] = {cmd::NOTIFY_FOCUS, 1};
-    run_cmd(focus_req, {}, 500);
+    if ((err = start_core_execution(500)) != ESP_OK) return err;
 
     active_has_rtc_   = has_rtc;
     active_has_accel_ = (ct == 0x22);
@@ -545,10 +546,10 @@ esp_err_t CoreLauncher::launch_gb(const std::string& rom_path, bool is_dmg) {
     if (has_rtc) {
         GbRtcState st{}, latched{};
         bool loaded_rtc = false;
-        if (FILE* rf = std::fopen(active_sav_path_.c_str(), "rb")) {
-            if (std::fseek(rf, static_cast<long>(ram_size), SEEK_SET) == 0) {
+        if (ScopedFile rf(std::fopen(active_sav_path_.c_str(), "rb")); rf) {
+            if (std::fseek(rf.get(), static_cast<long>(ram_size), SEEK_SET) == 0) {
                 uint8_t rbuf[48]{};
-                if (std::fread(rbuf, 1, 48, rf) == 48) {
+                if (std::fread(rbuf, 1, 48, rf.get()) == 48) {
                     st = GbRtcState::from_disk(rbuf);
                     latched = GbRtcState::from_disk(rbuf + 20);
                     uint64_t saved_ts = 0;
@@ -560,7 +561,6 @@ esp_err_t CoreLauncher::launch_gb(const std::string& rom_path, bool is_dmg) {
                     loaded_rtc = true;
                 }
             }
-            std::fclose(rf);
         }
         if (!loaded_rtc) {
             time_t now = std::time(nullptr);
@@ -600,6 +600,13 @@ static void gba_scan_chunk(void* ctx, const uint8_t* data, size_t len) {
 }
 
 esp_err_t CoreLauncher::launch_gba(const std::string& rom_path) {
+    // Read GBA header first so DB overrides (save size/type, RTC, gyro, accel) apply before loading .sav
+    uint8_t gba_hdr[0xC0]{};
+    if (ScopedFile hf(std::fopen(rom_path.c_str(), "rb")); hf) {
+        std::fread(gba_hdr, 1, sizeof(gba_hdr), hf.get());
+    }
+    const GbaDbEntry* db = lookup_gba_db(gba_hdr + 0xAC);
+
     esp_err_t err = reprogram_with_lcd_guard(resolve_system_file("gba.bit.hs"), 16 * 1024 * 1024);
     if (err != ESP_OK) return err;
     if ((err = poll_status(cmd::STATUS_SETUP, 500)) != ESP_OK) return err;
@@ -609,23 +616,25 @@ esp_err_t CoreLauncher::launch_gba(const std::string& rom_path) {
     if ((err = load_file_to_fpga(0, rom_path, 0x3000'0000, 20'000'000, hal::WordSize::Bits32,
                                  &rom_size, &gba_scan_chunk, &det)) != ESP_OK) return err;
 
-    active_sav_path_ = make_sav_path(rom_path);
-    active_sav_size_ = det.save_size;
-    if (file_exists(active_sav_path_)) {
-        if ((err = load_file_to_fpga(1, active_sav_path_, 0x4000'0000, 16'000'000, hal::WordSize::Bits16)) != ESP_OK) return err;
-    } else if (det.save_size > 0) {
-        if ((err = clear_file_slot(1, 0x4000'0000, det.save_size, 16'000'000, hal::WordSize::Bits16)) != ESP_OK) return err;
+    const uint32_t save_code = db ? db->save_code : det.save_code;
+    const uint32_t save_size = db ? db->save_size : det.save_size;
+    active_sav_path_      = make_sav_path(rom_path);
+    active_sav_size_      = save_size;
+    active_sav_file_id_   = 1;
+    active_sav_addr_      = 0x4000'0000;
+    active_sav_word_size_ = hal::WordSize::Bits16;
+    active_sav_max_hz_    = 16'000'000;
+    if (save_size > 0) {
+        if (file_exists(active_sav_path_)) {
+            if ((err = load_file_to_fpga(1, active_sav_path_, 0x4000'0000, 16'000'000,
+                                         hal::WordSize::Bits16, nullptr, nullptr, nullptr, save_size)) != ESP_OK) return err;
+        } else {
+            if ((err = clear_file_slot(1, 0x4000'0000, save_size, 16'000'000, hal::WordSize::Bits16)) != ESP_OK) return err;
+        }
     }
 
     if ((err = load_file_to_fpga(2, resolve_system_file("gba.bios.bin"), 0x1000'0000, 16'000'000, hal::WordSize::Bits32)) != ESP_OK) return err;
 
-    uint8_t gba_hdr[0xC0]{};
-    if (FILE* hf = std::fopen(rom_path.c_str(), "rb")) {
-        std::fread(gba_hdr, 1, sizeof(gba_hdr), hf);
-        std::fclose(hf);
-    }
-    const GbaDbEntry* db = lookup_gba_db(gba_hdr + 0xAC);
-    uint32_t save_code = db ? db->save_code : det.save_code;
     bool has_rtc    = db ? db->has_rtc    : (save_code == 0b0110);
     bool has_rumble = db ? db->has_rumble : false;
     bool has_accel  = db ? db->has_accel  : false;
@@ -650,15 +659,7 @@ esp_err_t CoreLauncher::launch_gba(const std::string& rom_path) {
         if (has_gyro)  imu_->enable_gyro(true);
     }
 
-    uint32_t setup_done[1] = {cmd::SETUP_COMPLETE};
-    if ((err = run_cmd(setup_done, {}, 500)) != ESP_OK) return err;
-    if ((err = poll_status(cmd::STATUS_CORE_HALT, 500)) != ESP_OK) return err;
-
-    uint32_t run_req[1] = {cmd::CORE_RUN};
-    run_cmd(run_req, {}, 500);
-    fpga_.write_u32(reg::CTRL_FOCUS, 1);
-    uint32_t focus_req[2] = {cmd::NOTIFY_FOCUS, 1};
-    run_cmd(focus_req, {}, 500);
+    if ((err = start_core_execution(500)) != ESP_OK) return err;
 
     running_ = true;
     active_sys_ = SystemType::GBA;
@@ -682,15 +683,6 @@ static std::string resolve_core_bitstream(const char* core_dir, const char* file
     return {};
 }
 
-static std::string make_ext_path(const std::string& rom_path, const char* new_ext) {
-    size_t dot = rom_path.find_last_of('.');
-    size_t slash = rom_path.find_last_of('/');
-    if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) {
-        return rom_path.substr(0, dot) + new_ext;
-    }
-    return rom_path + new_ext;
-}
-
 esp_err_t CoreLauncher::launch_nes(const std::string& rom_path) {
     esp_err_t err = ESP_OK;
     std::string bit = resolve_core_bitstream("jeremy.NES", "nes_rev4.bit");
@@ -712,12 +704,15 @@ esp_err_t CoreLauncher::launch_nes(const std::string& rom_path) {
     }
 
     // File 2: Save (.sav) @ 0x303C0000 (max 256 KB)
-    active_sav_path_    = make_ext_path(rom_path, ".sav");
-    active_sav_size_    = 0x40000;
-    active_sav_file_id_ = 2;
-    active_sav_addr_    = 0x303C'0000;
+    active_sav_path_      = make_ext_path(rom_path, ".sav");
+    active_sav_size_      = 0x40000;
+    active_sav_file_id_   = 2;
+    active_sav_addr_      = 0x303C'0000;
+    active_sav_word_size_ = hal::WordSize::Bits32;
+    active_sav_max_hz_    = 10'000'000;
     if (file_exists(active_sav_path_)) {
-        if ((err = load_file_to_fpga(2, active_sav_path_, 0x303C'0000, 10'000'000, hal::WordSize::Bits32)) != ESP_OK) return err;
+        if ((err = load_file_to_fpga(2, active_sav_path_, 0x303C'0000, 10'000'000,
+                                     hal::WordSize::Bits32, nullptr, nullptr, nullptr, active_sav_size_)) != ESP_OK) return err;
     } else {
         if ((err = clear_file_slot(2, 0x303C'0000, active_sav_size_, 10'000'000, hal::WordSize::Bits32)) != ESP_OK) return err;
     }
@@ -728,15 +723,7 @@ esp_err_t CoreLauncher::launch_nes(const std::string& rom_path) {
     fpga_.write_u32(0x0000'0028, 0x0000'0026u);
     fpga_.write_u32(0x0000'002C, 0u);
 
-    uint32_t setup_done[1] = {cmd::SETUP_COMPLETE};
-    if ((err = run_cmd(setup_done, {}, 1000)) != ESP_OK) return err;
-    if ((err = poll_status(cmd::STATUS_CORE_HALT, 1000)) != ESP_OK) return err;
-
-    uint32_t run_req[1] = {cmd::CORE_RUN};
-    run_cmd(run_req, {}, 500);
-    fpga_.write_u32(reg::CTRL_FOCUS, 1);
-    uint32_t focus_req[2] = {cmd::NOTIFY_FOCUS, 1};
-    run_cmd(focus_req, {}, 500);
+    if ((err = start_core_execution(1000)) != ESP_OK) return err;
 
     active_has_rtc_ = active_has_accel_ = active_has_gyro_ = false;
     running_ = true;
@@ -759,12 +746,15 @@ esp_err_t CoreLauncher::launch_snes(const std::string& rom_path) {
     if ((err = load_file_to_fpga(0, rom_path, 0x3000'0000, 10'000'000, hal::WordSize::Bits32)) != ESP_OK) return err;
 
     // File 1: Save (.srm) @ 0x40000000 (max 256 KB)
-    active_sav_path_    = make_ext_path(rom_path, ".srm");
-    active_sav_size_    = 0x40000;
-    active_sav_file_id_ = 1;
-    active_sav_addr_    = 0x4000'0000;
+    active_sav_path_      = make_ext_path(rom_path, ".srm");
+    active_sav_size_      = 0x40000;
+    active_sav_file_id_   = 1;
+    active_sav_addr_      = 0x4000'0000;
+    active_sav_word_size_ = hal::WordSize::Bits32;
+    active_sav_max_hz_    = 10'000'000;
     if (file_exists(active_sav_path_)) {
-        if ((err = load_file_to_fpga(1, active_sav_path_, 0x4000'0000, 10'000'000, hal::WordSize::Bits32)) != ESP_OK) return err;
+        if ((err = load_file_to_fpga(1, active_sav_path_, 0x4000'0000, 10'000'000,
+                                     hal::WordSize::Bits32, nullptr, nullptr, nullptr, active_sav_size_)) != ESP_OK) return err;
     } else {
         if ((err = clear_file_slot(1, 0x4000'0000, active_sav_size_, 10'000'000, hal::WordSize::Bits32)) != ESP_OK) return err;
     }
@@ -775,15 +765,7 @@ esp_err_t CoreLauncher::launch_snes(const std::string& rom_path) {
     fpga_.write_u32(0x0000'0028, 0x0000'0026u);
     fpga_.write_u32(0x0000'002C, 0u);
 
-    uint32_t setup_done[1] = {cmd::SETUP_COMPLETE};
-    if ((err = run_cmd(setup_done, {}, 1000)) != ESP_OK) return err;
-    if ((err = poll_status(cmd::STATUS_CORE_HALT, 1000)) != ESP_OK) return err;
-
-    uint32_t run_req[1] = {cmd::CORE_RUN};
-    run_cmd(run_req, {}, 500);
-    fpga_.write_u32(reg::CTRL_FOCUS, 1);
-    uint32_t focus_req[2] = {cmd::NOTIFY_FOCUS, 1};
-    run_cmd(focus_req, {}, 500);
+    if ((err = start_core_execution(1000)) != ESP_OK) return err;
 
     active_has_rtc_ = active_has_accel_ = active_has_gyro_ = false;
     running_ = true;
@@ -800,13 +782,15 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core, const
     }
 
     esp_err_t err = reprogram_with_lcd_guard(core.bitstream_path, 10 * 1024 * 1024);
-    if (err != ESP_OK) return err;
-    if ((err = poll_status(cmd::STATUS_SETUP, 2000)) != ESP_OK) return err;
+    if (err != ESP_OK) { load_boot_menu(); return err; }
+    if ((err = poll_status(cmd::STATUS_SETUP, 2000)) != ESP_OK) { load_boot_menu(); return err; }
 
     active_sav_path_.clear();
-    active_sav_size_    = 0;
-    active_sav_file_id_ = 1;
-    active_sav_addr_    = 0;
+    active_sav_size_      = 0;
+    active_sav_file_id_   = 1;
+    active_sav_addr_      = 0;
+    active_sav_word_size_ = hal::WordSize::Bits32;
+    active_sav_max_hz_    = 10'000'000;
 
     for (const auto& slot : core.files) {
         uint32_t max_hz = std::max<uint32_t>(slot.max_transfer_khz * 1000u, 1'000'000u);
@@ -819,13 +803,16 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core, const
             std::string dep_path = make_ext_path(rom_path, slot.extensions[0].c_str());
             uint32_t slot_len = slot.max_size ? slot.max_size : slot.exact_size;
             if (!slot.read_only) {
-                active_sav_path_    = dep_path;
-                active_sav_size_    = slot_len;
-                active_sav_file_id_ = slot.id;
-                active_sav_addr_    = slot.address;
+                active_sav_path_      = dep_path;
+                active_sav_size_      = slot_len;
+                active_sav_file_id_   = slot.id;
+                active_sav_addr_      = slot.address;
+                active_sav_word_size_ = slot.word_size;
+                active_sav_max_hz_    = max_hz;
             }
             if (file_exists(dep_path)) {
-                if ((err = load_file_to_fpga(slot.id, dep_path, slot.address, max_hz, slot.word_size)) != ESP_OK) {
+                if ((err = load_file_to_fpga(slot.id, dep_path, slot.address, max_hz,
+                                             slot.word_size, nullptr, nullptr, nullptr, slot_len)) != ESP_OK) {
                     load_boot_menu();
                     return err;
                 }
@@ -848,17 +835,14 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core, const
         fpga_.write_u32(0x0000'0018, 0u);
         fpga_.write_u32(0x0000'0028, 0x0000'0026u);
         fpga_.write_u32(0x0000'002C, 0u);
+    } else if (core.id == "jeremy.SNES") {
+        fpga_.write_u32(0x0000'0000, 0x0000'8000u);
+        fpga_.write_u32(0x0000'0018, 0u);
+        fpga_.write_u32(0x0000'0028, 0x0000'0026u);
+        fpga_.write_u32(0x0000'002C, 0u);
     }
 
-    uint32_t setup_done[1] = {cmd::SETUP_COMPLETE};
-    if ((err = run_cmd(setup_done, {}, 1000)) != ESP_OK) { load_boot_menu(); return err; }
-    if ((err = poll_status(cmd::STATUS_CORE_HALT, 1000)) != ESP_OK) { load_boot_menu(); return err; }
-
-    uint32_t run_req[1] = {cmd::CORE_RUN};
-    run_cmd(run_req, {}, 500);
-    fpga_.write_u32(reg::CTRL_FOCUS, 1);
-    uint32_t focus_req[2] = {cmd::NOTIFY_FOCUS, 1};
-    run_cmd(focus_req, {}, 500);
+    if ((err = start_core_execution(1000)) != ESP_OK) { load_boot_menu(); return err; }
 
     active_has_rtc_ = active_has_accel_ = active_has_gyro_ = false;
     running_ = true;
@@ -867,9 +851,12 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core, const
 }
 
 esp_err_t CoreLauncher::launch_rom(SystemType sys, const std::string& rom_path) {
+    if (running_) exit_game();
     ESP_LOGI(TAG, "Launching ROM: %s", rom_path.c_str());
-    active_sav_file_id_ = 1;
-    active_sav_addr_    = 0x4000'0000;
+    active_sav_file_id_   = 1;
+    active_sav_addr_      = 0x4000'0000;
+    active_sav_word_size_ = hal::WordSize::Bits16;
+    active_sav_max_hz_    = 10'000'000;
     esp_err_t err = ESP_ERR_NOT_SUPPORTED;
     if (sys == SystemType::GB)        err = launch_gb(rom_path, true);
     else if (sys == SystemType::GBC)  err = launch_gb(rom_path, false);
@@ -886,6 +873,7 @@ esp_err_t CoreLauncher::launch_rom(SystemType sys, const std::string& rom_path) 
 
 
 esp_err_t CoreLauncher::launch_physical_cart(bool is_gb_cart) {
+    if (running_) exit_game();
     ESP_LOGI(TAG, "Launching physical cartridge (%s)", is_gb_cart ? "GB/GBC" : "GBA");
 
     // Ensure cartridge slot power stays off while FPGA bitstream loads
@@ -942,19 +930,9 @@ esp_err_t CoreLauncher::launch_physical_cart(bool is_gb_cart) {
         }
     }
 
-    if (err == ESP_OK) {
-        uint32_t setup_done[1] = {cmd::SETUP_COMPLETE};
-        err = run_cmd(setup_done, {}, 500);
-    }
-    if (err == ESP_OK) err = poll_status(cmd::STATUS_CORE_HALT, 1000);
+    if (err == ESP_OK) err = start_core_execution(1000);
 
     if (err == ESP_OK) {
-        uint32_t run_req[1] = {cmd::CORE_RUN};
-        run_cmd(run_req, {}, 500);
-        fpga_.write_u32(reg::CTRL_FOCUS, 1);
-        uint32_t focus_req[2] = {cmd::NOTIFY_FOCUS, 1};
-        run_cmd(focus_req, {}, 500);
-
         active_sav_path_.clear();
         active_sav_size_ = 0;
         running_ = true;
@@ -978,46 +956,65 @@ esp_err_t CoreLauncher::exit_game() {
         uint32_t rstart[2] = {cmd::FILE_READ_START, active_sav_file_id_};
         uint32_t reported_sz[1] = {0};
         if (run_cmd(rstart, reported_sz, 1000) == ESP_OK) {
-            FILE* f = std::fopen(active_sav_path_.c_str(), "wb");
-            if (f) {
-                constexpr size_t CHUNK = 8 * 1024;
-                auto* buf = static_cast<uint8_t*>(heap_caps_malloc(CHUNK, MALLOC_CAP_DMA));
-                if (buf) {
-                    uint32_t pos = 0;
-                    while (pos < active_sav_size_) {
-                        size_t n = std::min<size_t>(CHUNK, active_sav_size_ - pos);
-                        fpga_.read_block(10'000'000, (active_sys_ == SystemType::NES || active_sys_ == SystemType::SNES) ? hal::WordSize::Bits32 : hal::WordSize::Bits16, active_sav_addr_ + pos, {buf, n});
-                        std::fwrite(buf, 1, n, f);
-                        pos += static_cast<uint32_t>(n);
+            const std::string tmp_sav = active_sav_path_ + ".tmp";
+            bool save_ok = false;
+            {
+                ScopedFile f(std::fopen(tmp_sav.c_str(), "wb"));
+                if (f) {
+                    constexpr size_t CHUNK = 8 * 1024;
+                    auto* buf = static_cast<uint8_t*>(heap_caps_malloc(CHUNK, MALLOC_CAP_DMA));
+                    if (buf) {
+                        save_ok = true;
+                        uint32_t pos = 0;
+                        while (pos < active_sav_size_) {
+                            size_t n = std::min<size_t>(CHUNK, active_sav_size_ - pos);
+                            if (fpga_.read_block(active_sav_max_hz_, active_sav_word_size_, active_sav_addr_ + pos, {buf, n}) != ESP_OK ||
+                                std::fwrite(buf, 1, n, f.get()) != n) {
+                                save_ok = false;
+                                break;
+                            }
+                            pos += static_cast<uint32_t>(n);
+                        }
+                        heap_caps_free(buf);
                     }
-                    heap_caps_free(buf);
-                }
-                if (active_has_rtc_) {
-                    if (active_sys_ == SystemType::GBA) {
-                        uint32_t lo = 0, hi = 0;
-                        fpga_.read_u32(0x0000'0200, lo);
-                        fpga_.read_u32(0x0000'0204, hi);
-                        uint8_t rbuf[16]{};
-                        std::memcpy(rbuf, &lo, 4);
-                        std::memcpy(rbuf + 4, &hi, 4);
-                        uint64_t ts = static_cast<uint64_t>(std::time(nullptr));
-                        std::memcpy(rbuf + 8, &ts, 8);
-                        std::fwrite(rbuf, 1, 16, f);
-                    } else if (active_sys_ == SystemType::GB || active_sys_ == SystemType::GBC) {
-                        uint32_t s = 0, l = 0;
-                        fpga_.read_u32(0x0000'0018, s);
-                        fpga_.read_u32(0x0000'001C, l);
-                        uint8_t rbuf[48]{};
-                        GbRtcState::from_fpga(s).to_disk(rbuf);
-                        GbRtcState::from_fpga(l).to_disk(rbuf + 20);
-                        uint64_t ts = static_cast<uint64_t>(std::time(nullptr));
-                        std::memcpy(rbuf + 40, &ts, 8);
-                        std::fwrite(rbuf, 1, 48, f);
+                    if (save_ok && active_has_rtc_) {
+                        if (active_sys_ == SystemType::GBA) {
+                            uint32_t lo = 0, hi = 0;
+                            fpga_.read_u32(0x0000'0200, lo);
+                            fpga_.read_u32(0x0000'0204, hi);
+                            uint8_t rbuf[16]{};
+                            std::memcpy(rbuf, &lo, 4);
+                            std::memcpy(rbuf + 4, &hi, 4);
+                            uint64_t ts = static_cast<uint64_t>(std::time(nullptr));
+                            std::memcpy(rbuf + 8, &ts, 8);
+                            if (std::fwrite(rbuf, 1, 16, f.get()) != 16) save_ok = false;
+                        } else if (active_sys_ == SystemType::GB || active_sys_ == SystemType::GBC) {
+                            uint32_t s = 0, l = 0;
+                            fpga_.read_u32(0x0000'0018, s);
+                            fpga_.read_u32(0x0000'001C, l);
+                            uint8_t rbuf[48]{};
+                            GbRtcState::from_fpga(s).to_disk(rbuf);
+                            GbRtcState::from_fpga(l).to_disk(rbuf + 20);
+                            uint64_t ts = static_cast<uint64_t>(std::time(nullptr));
+                            std::memcpy(rbuf + 40, &ts, 8);
+                            if (std::fwrite(rbuf, 1, 48, f.get()) != 48) save_ok = false;
+                        }
                     }
+                    if (save_ok && std::fflush(f.get()) != 0) save_ok = false;
                 }
-                std::fclose(f);
-                ESP_LOGI(TAG, "Saved %lu bytes to %s",
-                         static_cast<unsigned long>(active_sav_size_), active_sav_path_.c_str());
+            }
+            if (save_ok) {
+                std::remove(active_sav_path_.c_str());
+                if (std::rename(tmp_sav.c_str(), active_sav_path_.c_str()) == 0) {
+                    ESP_LOGI(TAG, "Saved %lu bytes to %s",
+                             static_cast<unsigned long>(active_sav_size_), active_sav_path_.c_str());
+                } else {
+                    ESP_LOGE(TAG, "Failed to finalize save %s", active_sav_path_.c_str());
+                    std::remove(tmp_sav.c_str());
+                }
+            } else {
+                ESP_LOGE(TAG, "Save read/write error for %s (preserved previous save)", active_sav_path_.c_str());
+                std::remove(tmp_sav.c_str());
             }
             uint32_t rend[2] = {cmd::FILE_READ_END, active_sav_file_id_};
             run_cmd(rend, {}, 500);
