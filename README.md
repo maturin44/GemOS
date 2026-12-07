@@ -23,3 +23,7 @@ Copy `build/gem_os.uf2` onto the Game Bub TinyUF2 DFU drive.
 - **Libraries:** ESP-IDF (Apache-2.0), Heatshrink by Scott Vokes (ISC License).
 - **Co-Development & Branding:** Created with Gemini (Google).
 - **Release License:** `GPL-3.0-or-later`.
+
+> [!TIP]
+> **Optional Companion Tool — [GemOSUpdater](https://github.com/maturin44/GemOSUpdater)**
+> Want an easier way to manage community cores? Drop **GemOSUpdater** onto your SD card to browse, install, update, and remove cores from `cores.gamebub.net` directly into `/sdcard/cores/`—no manual downloading or unzipping required.
