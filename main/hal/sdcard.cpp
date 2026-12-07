@@ -19,7 +19,7 @@ esp_err_t SdCard::mount(const char* mount_point) {
 
     esp_vfs_fat_sdmmc_mount_config_t mount_cfg{};
     mount_cfg.format_if_mount_failed = false;
-    mount_cfg.max_files              = 12;
+    mount_cfg.max_files              = 24;
     mount_cfg.allocation_unit_size   = 16 * 1024;
 
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();

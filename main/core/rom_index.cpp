@@ -1,4 +1,5 @@
 #include "core/rom_index.hpp"
+#include "core/raii.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -38,6 +39,15 @@ static bool entry_less(const RomEntry& a, const RomEntry& b) {
     return strcasecmp_ascii(a.display_name, b.display_name) < 0;
 }
 
+static uint32_t fnv1a_str(const char* s) {
+    uint32_t h = 2166136261u;
+    for (; *s; ++s) {
+        h ^= static_cast<uint8_t>(*s);
+        h *= 16777619u;
+    }
+    return h;
+}
+
 static std::unordered_set<std::string> g_extra_exts;
 
 void RomIndex::set_extra_extensions(const std::unordered_set<std::string>& exts) {
@@ -73,24 +83,22 @@ void RomIndex::load_hidden_list() {
     if (hidden_loaded_) return;
     hidden_loaded_ = true;
     hidden_paths_.clear();
-    FILE* f = std::fopen(HIDDEN_FILE_PATH, "r");
+    ScopedFile f(std::fopen(HIDDEN_FILE_PATH, "r"));
     if (!f) return;
     char line[320];
-    while (std::fgets(line, sizeof(line), f)) {
+    while (std::fgets(line, sizeof(line), f.get())) {
         size_t len = std::strlen(line);
         while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
         if (len > 0) hidden_paths_.insert(std::string(line, len));
     }
-    std::fclose(f);
 }
 
 void RomIndex::save_hidden_list() const {
-    FILE* f = std::fopen(HIDDEN_FILE_PATH, "w");
+    ScopedFile f(std::fopen(HIDDEN_FILE_PATH, "w"));
     if (!f) return;
     for (const auto& p : hidden_paths_) {
-        std::fprintf(f, "%s\n", p.c_str());
+        std::fprintf(f.get(), "%s\n", p.c_str());
     }
-    std::fclose(f);
 }
 
 bool RomIndex::is_hidden(const std::string& full_path) const {
@@ -113,29 +121,33 @@ bool RomIndex::toggle_hidden(const std::string& full_path) {
 }
 
 uint32_t RomIndex::compute_dir_fingerprint(const std::string& dir_path) const {
-    DIR* d = opendir(dir_path.c_str());
+    ScopedDir d(opendir(dir_path.c_str()));
     if (!d) return 0;
     uint32_t hash = 2166136261u;
-    while (dirent* ent = readdir(d)) {
+    while (dirent* ent = readdir(d.get())) {
         if (ent->d_name[0] == '.') continue;
         for (const char* p = ent->d_name; *p; ++p) {
             hash ^= static_cast<uint8_t>(*p);
             hash *= 16777619u;
         }
     }
-    closedir(d);
     hash ^= show_hidden_ ? 0x5Au : 0xA5u;
     hash *= 16777619u;
-    hash ^= static_cast<uint32_t>(g_extra_exts.size()) + 0x9E3779B9u;
+    // Order-independent hash over extra extensions & hidden paths in this directory
+    uint32_t ext_mix = 0;
+    for (const auto& e : g_extra_exts) ext_mix ^= fnv1a_str(e.c_str());
+    hash ^= ext_mix + static_cast<uint32_t>(g_extra_exts.size()) * 0x9E3779B9u;
     hash *= 16777619u;
+
+    uint32_t hidden_mix = 0;
+    const std::string prefix = dir_path + "/";
     for (const auto& hp : hidden_paths_) {
-        if (hp.rfind(dir_path + "/", 0) == 0) {
-            for (char c : hp) {
-                hash ^= static_cast<uint8_t>(c);
-                hash *= 16777619u;
-            }
+        if (hp.rfind(prefix, 0) == 0) {
+            hidden_mix ^= fnv1a_str(hp.c_str());
         }
     }
+    hash ^= hidden_mix;
+    hash *= 16777619u;
     return hash;
 }
 
@@ -147,46 +159,91 @@ esp_err_t RomIndex::open_directory(const std::string& dir_path, bool force_rebui
 
     uint32_t fp = compute_dir_fingerprint(dir_path_);
     if (!force_rebuild) {
-        if (FILE* f = std::fopen(index_path_.c_str(), "rb")) {
+        if (ScopedFile f(std::fopen(index_path_.c_str(), "rb")); f) {
             GbidxHeader hdr{};
-            if (std::fread(&hdr, sizeof(hdr), 1, f) == 1 &&
+            if (std::fread(&hdr, sizeof(hdr), 1, f.get()) == 1 &&
                 std::memcmp(hdr.magic, "GBIX", 4) == 0 &&
                 hdr.version == 1 && hdr.dir_fingerprint == fp) {
                 total_entries_ = hdr.entry_count;
-                std::fclose(f);
                 ESP_LOGI(TAG, "Loaded cached .gbidx (%lu entries)", static_cast<unsigned long>(total_entries_));
                 return ESP_OK;
             }
-            std::fclose(f);
         }
     }
     return rebuild_index(fp);
 }
 
+static bool merge_runs_into_file(const std::vector<std::string>& inputs,
+                                 const std::string& out_path,
+                                 const GbidxHeader* header) {
+    struct RunCursor {
+        ScopedFile f;
+        RomEntry head{};
+        bool valid{false};
+    };
+    std::vector<RunCursor> cursors(inputs.size());
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        cursors[i].f = ScopedFile(std::fopen(inputs[i].c_str(), "rb"));
+        if (!cursors[i].f) return false;
+        if (std::fread(&cursors[i].head, sizeof(RomEntry), 1, cursors[i].f.get()) == 1) {
+            cursors[i].valid = true;
+        }
+    }
+
+    ScopedFile out(std::fopen(out_path.c_str(), "wb"));
+    if (!out) return false;
+    if (header && std::fwrite(header, sizeof(*header), 1, out.get()) != 1) return false;
+
+    while (true) {
+        int best = -1;
+        for (size_t i = 0; i < cursors.size(); ++i) {
+            if (!cursors[i].valid) continue;
+            if (best < 0 || entry_less(cursors[i].head, cursors[best].head)) best = static_cast<int>(i);
+        }
+        if (best < 0) break;
+        if (std::fwrite(&cursors[best].head, sizeof(RomEntry), 1, out.get()) != 1) return false;
+        if (std::fread(&cursors[best].head, sizeof(RomEntry), 1, cursors[best].f.get()) != 1) {
+            cursors[best].valid = false;
+        }
+    }
+    return true;
+}
+
 esp_err_t RomIndex::rebuild_index(uint32_t fingerprint) {
-    DIR* d = opendir(dir_path_.c_str());
+    ScopedDir d(opendir(dir_path_.c_str()));
     if (!d) return ESP_ERR_NOT_FOUND;
 
     constexpr size_t RUN_CAP = 128;
+    constexpr size_t MAX_MERGE_WAY = 8; // Stay well under FatFs max_files
     std::vector<RomEntry> chunk;
     chunk.reserve(RUN_CAP);
     std::vector<std::string> run_files;
+    uint32_t next_run_id = 0;
     uint32_t total = 0;
+
+    auto cleanup_runs = [&]() {
+        for (const auto& p : run_files) std::remove(p.c_str());
+        run_files.clear();
+    };
 
     auto flush_run = [&]() -> bool {
         if (chunk.empty()) return true;
         std::sort(chunk.begin(), chunk.end(), entry_less);
-        std::string rpath = dir_path_ + "/.gbidx_r" + std::to_string(run_files.size());
-        FILE* rf = std::fopen(rpath.c_str(), "wb");
+        std::string rpath = dir_path_ + "/.gbidx_r" + std::to_string(next_run_id++);
+        ScopedFile rf(std::fopen(rpath.c_str(), "wb"));
         if (!rf) return false;
-        std::fwrite(chunk.data(), sizeof(RomEntry), chunk.size(), rf);
-        std::fclose(rf);
-        run_files.push_back(rpath);
+        bool ok = (std::fwrite(chunk.data(), sizeof(RomEntry), chunk.size(), rf.get()) == chunk.size());
+        if (!ok) {
+            rf = ScopedFile();
+            std::remove(rpath.c_str());
+            return false;
+        }
+        run_files.push_back(std::move(rpath));
         chunk.clear();
         return true;
     };
 
-    while (dirent* ent = readdir(d)) {
+    while (dirent* ent = readdir(d.get())) {
         if (ent->d_name[0] == '.') continue;
         std::string full_item = dir_path_ + "/" + ent->d_name;
         bool item_hidden = is_hidden(full_item);
@@ -210,56 +267,77 @@ esp_err_t RomIndex::rebuild_index(uint32_t fingerprint) {
         ++total;
 
         if (chunk.size() >= RUN_CAP && !flush_run()) {
-            closedir(d);
+            cleanup_runs();
             return ESP_FAIL;
         }
     }
-    closedir(d);
+    d = ScopedDir();
 
-    FILE* out = std::fopen(index_path_.c_str(), "wb");
-    if (!out) return ESP_FAIL;
-
-    GbidxHeader hdr{ {'G','B','I','X'}, 1, total, fingerprint };
-    std::fwrite(&hdr, sizeof(hdr), 1, out);
+    const std::string tmp_index = index_path_ + ".tmp";
+    const GbidxHeader hdr{ {'G','B','I','X'}, 1, total, fingerprint };
 
     if (run_files.empty()) {
+        ScopedFile out(std::fopen(tmp_index.c_str(), "wb"));
+        if (!out) return ESP_FAIL;
         std::sort(chunk.begin(), chunk.end(), entry_less);
-        if (!chunk.empty()) std::fwrite(chunk.data(), sizeof(RomEntry), chunk.size(), out);
-        std::fclose(out);
+        bool ok = (std::fwrite(&hdr, sizeof(hdr), 1, out.get()) == 1) &&
+                  (chunk.empty() || std::fwrite(chunk.data(), sizeof(RomEntry), chunk.size(), out.get()) == chunk.size());
+        out = ScopedFile();
+        if (!ok) {
+            std::remove(tmp_index.c_str());
+            return ESP_FAIL;
+        }
+        std::remove(index_path_.c_str());
+        if (std::rename(tmp_index.c_str(), index_path_.c_str()) != 0) {
+            std::remove(tmp_index.c_str());
+            return ESP_FAIL;
+        }
         total_entries_ = total;
         return ESP_OK;
     }
 
-    if (!chunk.empty()) flush_run();
+    if (!chunk.empty() && !flush_run()) {
+        cleanup_runs();
+        return ESP_FAIL;
+    }
     chunk.shrink_to_fit();
 
-    struct RunCursor { FILE* f{nullptr}; RomEntry head{}; bool valid{false}; };
-    std::vector<RunCursor> cursors(run_files.size());
-    for (size_t i = 0; i < run_files.size(); ++i) {
-        cursors[i].f = std::fopen(run_files[i].c_str(), "rb");
-        if (cursors[i].f && std::fread(&cursors[i].head, sizeof(RomEntry), 1, cursors[i].f) == 1) {
-            cursors[i].valid = true;
+    // Multi-pass bounded merge so open files never exceed MAX_MERGE_WAY + 1
+    while (run_files.size() > MAX_MERGE_WAY) {
+        std::vector<std::string> next_level;
+        for (size_t i = 0; i < run_files.size(); i += MAX_MERGE_WAY) {
+            size_t end = std::min(run_files.size(), i + MAX_MERGE_WAY);
+            if (end - i == 1) {
+                next_level.push_back(run_files[i]);
+                continue;
+            }
+            std::vector<std::string> batch(run_files.begin() + static_cast<ptrdiff_t>(i),
+                                           run_files.begin() + static_cast<ptrdiff_t>(end));
+            std::string merged = dir_path_ + "/.gbidx_r" + std::to_string(next_run_id++);
+            if (!merge_runs_into_file(batch, merged, nullptr)) {
+                std::remove(merged.c_str());
+                cleanup_runs();
+                for (const auto& p : next_level) std::remove(p.c_str());
+                return ESP_FAIL;
+            }
+            for (const auto& p : batch) std::remove(p.c_str());
+            next_level.push_back(std::move(merged));
         }
+        run_files = std::move(next_level);
     }
 
-    while (true) {
-        int best = -1;
-        for (size_t i = 0; i < cursors.size(); ++i) {
-            if (!cursors[i].valid) continue;
-            if (best < 0 || entry_less(cursors[i].head, cursors[best].head)) best = static_cast<int>(i);
-        }
-        if (best < 0) break;
-        std::fwrite(&cursors[best].head, sizeof(RomEntry), 1, out);
-        if (std::fread(&cursors[best].head, sizeof(RomEntry), 1, cursors[best].f) != 1) {
-            cursors[best].valid = false;
-        }
+    bool ok = merge_runs_into_file(run_files, tmp_index, &hdr);
+    cleanup_runs();
+    if (!ok) {
+        std::remove(tmp_index.c_str());
+        return ESP_FAIL;
     }
 
-    for (size_t i = 0; i < cursors.size(); ++i) {
-        if (cursors[i].f) std::fclose(cursors[i].f);
-        std::remove(run_files[i].c_str());
+    std::remove(index_path_.c_str());
+    if (std::rename(tmp_index.c_str(), index_path_.c_str()) != 0) {
+        std::remove(tmp_index.c_str());
+        return ESP_FAIL;
     }
-    std::fclose(out);
     total_entries_ = total;
     return ESP_OK;
 }

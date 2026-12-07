@@ -5,10 +5,30 @@
 #include "net/wifi_mgr.hpp"
 
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <vector>
 
 namespace gamebub::ui {
+
+enum class SettingsItem : int {
+    Volume = 0,
+    Brightness,
+    TimeZone,
+    DmgPalette,
+    ColorProfile,
+    WifiRadio,
+    WifiScan,
+    BootCart,
+    BatchScrape,
+    UsbMsc,
+    Diagnostics,
+    Reboot,
+    PowerOff,
+    About,
+    FactoryReset,
+    Count
+};
 
 class MenuRenderer {
 public:
@@ -16,16 +36,30 @@ public:
     static constexpr uint16_t HEIGHT  = 240;
     static constexpr uint16_t STRIP_H = 16;
 
+    MenuRenderer() = default;
+    ~MenuRenderer();
+    MenuRenderer(const MenuRenderer&) = delete;
+    MenuRenderer& operator=(const MenuRenderer&) = delete;
+
     bool init();
 
-    // Custom animated boot splash screen
-    void render_boot_splash(hal::FpgaBus& fpga, int progress_pct);
+    // Streaming PNG screenshot capture (zero full-frame SRAM buffer).
+    // Call begin_screenshot(), re-render the current screen, then end_screenshot().
+    bool begin_screenshot(const std::string& path);
+    bool end_screenshot();
+    bool is_capturing_screenshot() const { return cap_fp_ != nullptr; }
 
     // Set volume OSD state so menu renders composite it with zero flicker
     void set_volume_osd(bool visible, uint8_t volume, bool headphones) {
         osd_visible_ = visible;
         osd_volume_  = volume;
         osd_hp_      = headphones;
+    }
+
+    // Set brief toast notification (e.g. "Screenshot saved") composited on all menu screens
+    void set_toast(bool visible, const std::string& message = "") {
+        toast_visible_ = visible && !message.empty();
+        toast_msg_     = message;
     }
 
     // Standalone volume OSD for in-game transparent overlay only
@@ -38,6 +72,7 @@ public:
                      bool wifi_connected,
                      const std::vector<core::RomEntry>& visible_rows,
                      uint32_t selected_in_window,
+                     bool show_art_panel,
                      const std::string& selected_art_path,
                      const std::string& clock_str,
                      uint32_t cursor_idx,
@@ -47,6 +82,7 @@ public:
 
     void render_splash(hal::FpgaBus& fpga);
     void render_about(hal::FpgaBus& fpga, int scroll_offset, int& out_max_scroll);
+    void render_diagnostics_warning(hal::FpgaBus& fpga);
     void render_diagnostics(hal::FpgaBus& fpga,
                             size_t sram_free, size_t sram_min, size_t sram_total,
                             size_t sram_largest,
@@ -96,12 +132,26 @@ private:
     bool      osd_visible_{false};
     uint8_t   osd_volume_{180};
     bool      osd_hp_{false};
+    bool      toast_visible_{false};
+    std::string toast_msg_;
+
+    // Active streaming PNG screenshot state (opaque pointers to avoid pulling <png.h> into header)
+    FILE*       cap_fp_{nullptr};
+    void*       cap_png_{nullptr};
+    void*       cap_info_{nullptr};
+    uint8_t*    cap_row_rgb_{nullptr};
+    bool        cap_ok_{false};
+    std::string cap_tmp_path_;
+    std::string cap_final_path_;
 
     void fill_rect_in_strip(int strip_y, int x, int y, int w, int h, uint16_t color);
     void draw_char_in_strip(int strip_y, int x, int y, char c, uint16_t fg);
     void draw_text_in_strip(int strip_y, int x, int y, const char* text, uint16_t fg, int max_chars);
-    void draw_text_scaled_in_strip(int strip_y, int x, int y, const char* text, uint16_t fg, int scale);
+    void draw_header_bar(int strip_y, const char* title, uint16_t title_col, int max_chars = 36);
+    void draw_footer_bar(int strip_y, const char* hint, int max_chars = 42);
     void draw_volume_osd_in_strip(int strip_y, uint8_t volume, bool headphones);
+    void draw_toast_in_strip(int strip_y);
+    void draw_overlays_in_strip(int strip_y);
     void flush_strip(hal::FpgaBus& fpga, int sy);
 };
 

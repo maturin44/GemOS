@@ -17,27 +17,46 @@ esp_err_t Pcf8563Rtc::init(i2c_master_bus_handle_t bus) {
     return i2c_master_bus_add_device(bus, &cfg, &dev_);
 }
 
+namespace {
+
+// Howard Hinnant's civil-from-days inverse: days since 1970-01-01 (UTC).
+int64_t days_from_civil(int y, unsigned m, unsigned d) {
+    y -= (m <= 2) ? 1 : 0;
+    const int era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = static_cast<unsigned>(y - era * 400);
+    const unsigned doy = (153u * (m + (m > 2 ? static_cast<unsigned>(-3) : 9u)) + 2u) / 5u + d - 1u;
+    const unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+    return static_cast<int64_t>(era) * 146097 + static_cast<int64_t>(doe) - 719468;
+}
+
+} // namespace
+
 esp_err_t Pcf8563Rtc::read_unix_time(time_t& out_ts) {
+    if (!dev_) return ESP_ERR_INVALID_STATE;
     uint8_t reg = 0x02;
     uint8_t data[7]{};
     esp_err_t err = i2c_master_transmit_receive(dev_, &reg, 1, data, sizeof(data), 50);
     if (err != ESP_OK) return err;
     if (data[0] & 0x80) return ESP_ERR_INVALID_STATE;
 
-    struct tm t{};
-    t.tm_sec  = decode_bcd(data[0] & 0x7F);
-    t.tm_min  = decode_bcd(data[1] & 0x7F);
-    t.tm_hour = decode_bcd(data[2] & 0x3F);
-    t.tm_mday = decode_bcd(data[3] & 0x3F);
-    t.tm_wday = decode_bcd(data[4] & 0x07);
-    t.tm_mon  = decode_bcd(data[5] & 0x1F) - 1;
-    int year  = 2000 + decode_bcd(data[6]) + ((data[5] & 0x80) ? 100 : 0);
-    t.tm_year = year - 1900;
-    out_ts = mktime(&t);
+    const int sec  = decode_bcd(data[0] & 0x7F);
+    const int min  = decode_bcd(data[1] & 0x7F);
+    const int hour = decode_bcd(data[2] & 0x3F);
+    const int mday = decode_bcd(data[3] & 0x3F);
+    const int mon  = decode_bcd(data[5] & 0x1F);
+    const int year = 2000 + decode_bcd(data[6]) + ((data[5] & 0x80) ? 100 : 0);
+
+    if (sec > 59 || min > 59 || hour > 23 || mday < 1 || mday > 31 || mon < 1 || mon > 12) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+
+    const int64_t days = days_from_civil(year, static_cast<unsigned>(mon), static_cast<unsigned>(mday));
+    out_ts = static_cast<time_t>(days * 86400LL + hour * 3600LL + min * 60LL + sec);
     return ESP_OK;
 }
 
 esp_err_t Pcf8563Rtc::write_unix_time(time_t ts) {
+    if (!dev_) return ESP_ERR_INVALID_STATE;
     struct tm t{};
     gmtime_r(&ts, &t);
     int yr = (t.tm_year + 1900) - 2000;

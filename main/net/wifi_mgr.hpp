@@ -7,6 +7,8 @@
 #include <vector>
 #include <esp_err.h>
 #include <esp_event.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 
 namespace gamebub::net {
 
@@ -28,14 +30,15 @@ public:
     bool      is_enabled() const { return enabled_.load(); }
     bool      is_connected() const { return connected_.load(); }
 
-    std::string current_ssid() const { return ssid_; }
-    std::string ip_address() const { return ip_str_; }
+    std::string current_ssid() const;
+    std::string ip_address() const;
 
     esp_err_t scan_networks(std::vector<WifiNetwork>& out);
     esp_err_t connect_and_save(const std::string& ssid, const std::string& pass);
     bool fetch_auto_tz_offset_min(int& out_offset_min);
 
 private:
+    SemaphoreHandle_t mtx_{nullptr};
     std::atomic<bool> initialized_{false};
     std::atomic<bool> enabled_{false};
     std::atomic<bool> connected_{false};

@@ -46,32 +46,37 @@
 static constexpr const char* TAG = "gem_os";
 static constexpr const char* NVS_SYS = "gb_sys";
 
-static gamebub::hal::SdCard        g_sd;
-static gamebub::hal::LcdIli9806e   g_lcd;
-static gamebub::hal::Backlight     g_backlight;
-static gamebub::hal::DacTlv320     g_dac;
-static gamebub::hal::FpgaBus       g_fpga;
-static gamebub::hal::Input         g_input;
-static gamebub::hal::Pcf8563Rtc       g_rtc;
-static gamebub::hal::FuelGaugeBq27427 g_fuel_gauge;
-static gamebub::hal::ImuLsm6ds3trc    g_imu;
+static gamebub::hal::SdCard            g_sd;
+static gamebub::hal::LcdIli9806e       g_lcd;
+static gamebub::hal::Backlight         g_backlight;
+static gamebub::hal::DacTlv320         g_dac;
+static gamebub::hal::FpgaBus           g_fpga;
+static gamebub::hal::Input             g_input;
+static gamebub::hal::Pcf8563Rtc        g_rtc;
+static gamebub::hal::FuelGaugeBq27427  g_fuel_gauge;
+static gamebub::hal::ImuLsm6ds3trc     g_imu;
 static int   g_batt_pct      = -1;
 static bool  g_batt_charging = false;
-static gamebub::core::RomIndex     g_index;
-static gamebub::core::CoreRegistry g_cores;
-static gamebub::net::WifiManager   g_wifi;
-static gamebub::net::BoxArtScraper g_scraper;
-static gamebub::ui::MenuRenderer   g_ui;
-static gamebub::core::CoreLauncher* g_launcher = nullptr;
-static std::atomic<bool>           g_art_dirty{false};
-static bool                        g_hp_plugged = false;
-static bool                        g_sleeping   = false;
+static gamebub::core::RomIndex         g_index;
+static gamebub::core::CoreRegistry     g_cores;
+static gamebub::net::WifiManager       g_wifi;
+static gamebub::net::BoxArtScraper     g_scraper;
+static gamebub::ui::MenuRenderer       g_ui;
+static gamebub::core::CoreLauncher*    g_launcher = nullptr;
+static std::atomic<bool>               g_art_dirty{false};
+static bool                            g_hp_plugged = false;
+static bool                            g_sleeping   = false;
 
+static bool                            g_tz_auto          = true;
+static int                             g_tz_offset_min    = 0;
+static std::atomic<int>                g_tz_detected_min{0};
+static std::atomic<bool>               g_tz_dirty{false};
+static std::atomic<bool>               g_tz_fetching{false};
 
-static bool                        g_tz_auto          = true;
-static int                         g_tz_offset_min    = 0;
-static std::atomic<bool>           g_tz_dirty{false};
-static std::atomic<bool>           g_tz_fetching{false};
+static int64_t                         g_vol_osd_until_us = 0;
+static bool                            g_vol_osd_visible  = false;
+static int64_t                         g_toast_until_us   = 0;
+static bool                            g_toast_visible    = false;
 
 static void apply_timezone() {
     // POSIX TZ sign is inverted relative to UTC offset (UTC-6 -> "UTC+6:00")
@@ -85,24 +90,22 @@ static void apply_timezone() {
 }
 
 static void save_tz_settings() {
-    nvs_handle_t h{};
-    if (nvs_open(NVS_SYS, NVS_READWRITE, &h) != ESP_OK) return;
-    nvs_set_u8(h, "tz_auto", g_tz_auto ? 1 : 0);
-    nvs_set_i32(h, "tz_off", g_tz_offset_min);
-    nvs_commit(h);
-    nvs_close(h);
+    gamebub::core::ScopedNvs nvs(NVS_SYS, NVS_READWRITE);
+    if (!nvs) return;
+    nvs_set_u8(nvs.handle, "tz_auto", g_tz_auto ? 1 : 0);
+    nvs_set_i32(nvs.handle, "tz_off", g_tz_offset_min);
+    nvs_commit(nvs.handle);
 }
 
 static void load_tz_settings() {
     g_tz_auto = true;
     g_tz_offset_min = 0;
-    nvs_handle_t h{};
-    if (nvs_open(NVS_SYS, NVS_READONLY, &h) != ESP_OK) return;
+    gamebub::core::ScopedNvs nvs(NVS_SYS, NVS_READONLY);
+    if (!nvs) return;
     uint8_t a = 1;
     int32_t off = 0;
-    if (nvs_get_u8(h, "tz_auto", &a) == ESP_OK) g_tz_auto = (a != 0);
-    if (nvs_get_i32(h, "tz_off", &off) == ESP_OK) g_tz_offset_min = static_cast<int>(off);
-    nvs_close(h);
+    if (nvs_get_u8(nvs.handle, "tz_auto", &a) == ESP_OK) g_tz_auto = (a != 0);
+    if (nvs_get_i32(nvs.handle, "tz_off", &off) == ESP_OK) g_tz_offset_min = static_cast<int>(off);
 }
 
 static std::string format_tz_label() {
@@ -133,12 +136,8 @@ static std::string format_clock_hhmm(int& out_min) {
 static void tz_fetch_task(void*) {
     int detected = 0;
     if (g_wifi.fetch_auto_tz_offset_min(detected)) {
-        if (g_tz_auto) {
-            g_tz_offset_min = detected;
-            apply_timezone();
-            save_tz_settings();
-            g_tz_dirty.store(true);
-        }
+        g_tz_detected_min.store(detected);
+        g_tz_dirty.store(true);
     }
     g_tz_fetching.store(false);
     vTaskDelete(nullptr);
@@ -151,9 +150,6 @@ static void trigger_auto_tz_fetch() {
     }
 }
 
-static int64_t                     g_vol_osd_until_us = 0;
-static bool                        g_vol_osd_visible  = false;
-
 enum class UiScreen {
     Browser,
     Settings,
@@ -164,8 +160,15 @@ enum class UiScreen {
     FactoryResetChoice,
     FactoryResetPin,
     About,
+    DiagnosticsWarning,
     Diagnostics,
     CoreSelect
+};
+
+struct DirHistoryEntry {
+    std::string path;
+    uint32_t    cursor{0};
+    uint32_t    window_start{0};
 };
 
 static bool dir_exists(const char* path) {
@@ -173,6 +176,36 @@ static bool dir_exists(const char* path) {
     return (stat(path, &st) == 0) && S_ISDIR(st.st_mode);
 }
 
+static bool file_exists(const char* path) {
+    struct stat st{};
+    return (stat(path, &st) == 0) && S_ISREG(st.st_mode);
+}
+
+static std::string make_screenshot_path() {
+    mkdir("/sdcard/screenshots", 0755);
+    time_t now = std::time(nullptr);
+    struct tm lt{};
+    localtime_r(&now, &lt);
+    char base[64];
+    if (lt.tm_year + 1900 >= 2020) {
+        std::snprintf(base, sizeof(base), "/sdcard/screenshots/gemos_%04d%02d%02d_%02d%02d%02d",
+                      lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday,
+                      lt.tm_hour, lt.tm_min, lt.tm_sec);
+        std::string candidate = std::string(base) + ".png";
+        if (!file_exists(candidate.c_str())) return candidate;
+        for (int n = 1; n < 100; ++n) {
+            char suff[16];
+            std::snprintf(suff, sizeof(suff), "_%02d.png", n);
+            candidate = std::string(base) + suff;
+            if (!file_exists(candidate.c_str())) return candidate;
+        }
+    }
+    for (int n = 1; n < 10000; ++n) {
+        std::snprintf(base, sizeof(base), "/sdcard/screenshots/gemos_%04d.png", n);
+        if (!file_exists(base)) return std::string(base);
+    }
+    return "/sdcard/screenshots/gemos_latest.png";
+}
 
 static void wipe_directory_contents(const std::string& dir_path) {
     gamebub::core::ScopedDir dir(opendir(dir_path.c_str()));
@@ -257,7 +290,12 @@ static void adjust_volume(int delta, bool& needs_redraw) {
     }
 }
 
-
+static void show_toast(const std::string& msg, bool& needs_redraw, int64_t duration_us = 1'800'000) {
+    g_toast_visible  = true;
+    g_toast_until_us = esp_timer_get_time() + duration_us;
+    g_ui.set_toast(true, msg);
+    needs_redraw = true;
+}
 
 static void read_cpu_usage(int& out_cpu0, int& out_cpu1) {
 #ifdef CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS
@@ -297,8 +335,7 @@ static void read_cpu_usage(int& out_cpu0, int& out_cpu1) {
 #endif
 }
 
-static void clean_reboot() {
-    ESP_LOGI(TAG, "Rebooting cleanly");
+static void prepare_peripherals_for_reboot() {
     g_scraper.disconnect_now();
     g_backlight.set_enabled(false);
     g_lcd.enter_sleep();
@@ -307,14 +344,47 @@ static void clean_reboot() {
     gpio_set_level(gamebub::rev4::PIN_FPGA_POWER, 0);
     g_sd.unmount();
     vTaskDelay(pdMS_TO_TICKS(50));
+}
+
+static void clean_reboot() {
+    ESP_LOGI(TAG, "Rebooting cleanly");
+    prepare_peripherals_for_reboot();
     esp_restart();
 }
 
 static void clean_reboot_dfu() {
     constexpr uint32_t DFU_HINT = 0x1B01u;
-    ESP_LOGI(TAG, "Setting DFU hint (0x%04lX) and rebooting", static_cast<unsigned long>(DFU_HINT));
+    ESP_LOGI(TAG, "Preparing USB PHY handoff and rebooting to DFU (hint 0x%04lX)",
+             static_cast<unsigned long>(DFU_HINT));
+    prepare_peripherals_for_reboot();
+
+    // 1. Force a clean electrical USB disconnect on USB Serial/JTAG D+ so the host OS
+    //    tears down the COM port before handheld-dfu enumerates on USB OTG (1209:B010).
+    REG_SET_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_PAD_PULL_OVERRIDE);
+    REG_CLR_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_DP_PULLUP);
+    REG_SET_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_DP_PULLDOWN);
+    vTaskDelay(pdMS_TO_TICKS(150));
+
+    // 2. Disable the Serial/JTAG USB pad and hand the internal FSLS PHY back to USB OTG
+    //    so stock handheld-dfu (esp-hal USB0) cleanly owns the PHY across software reset.
+    REG_CLR_BIT(USB_SERIAL_JTAG_CONF0_REG,
+                USB_SERIAL_JTAG_USB_PAD_ENABLE |
+                USB_SERIAL_JTAG_DP_PULLUP |
+                USB_SERIAL_JTAG_DP_PULLDOWN |
+                USB_SERIAL_JTAG_PAD_PULL_OVERRIDE);
+
+    usb_phy_config_t otg_phy_conf = {};
+    otg_phy_conf.controller = USB_PHY_CTRL_OTG;
+    otg_phy_conf.target     = USB_PHY_TARGET_INT;
+    otg_phy_conf.otg_mode   = USB_OTG_MODE_DEVICE;
+    usb_phy_handle_t otg_phy = nullptr;
+    if (usb_new_phy(&otg_phy_conf, &otg_phy) == ESP_OK && otg_phy) {
+        usb_del_phy(otg_phy);
+    }
+
+    // 3. Set stock bootloader DFU hint right before esp_restart()
     esp_reset_reason_set_hint(static_cast<esp_reset_reason_t>(DFU_HINT));
-    clean_reboot();
+    esp_restart();
 }
 
 static void clean_power_off() {
@@ -379,15 +449,40 @@ static void clear_overlay_transparent() {
     heap_caps_free(line);
 }
 
+static void poll_battery_if_due(int64_t& last_batt_us, UiScreen screen, bool& needs_redraw) {
+    int64_t now_us = esp_timer_get_time();
+    if (now_us - last_batt_us < 60'000'000) return;
+    last_batt_us = now_us;
+
+    int np = g_batt_pct;
+    float nv = 4.0f;
+    bool nc = g_batt_charging;
+    if (g_fuel_gauge.read_status(np, nv, nc) == ESP_OK) {
+        if (np != g_batt_pct || nc != g_batt_charging) {
+            g_batt_pct = np;
+            g_batt_charging = nc;
+            if (screen == UiScreen::Browser && !(g_launcher && g_launcher->is_running())) {
+                needs_redraw = true;
+            }
+        }
+        if (nv > 1.0f && nv <= 3.3f && !nc) {
+            ESP_LOGW(TAG, "Battery critically low (%.2fV), saving and powering off", nv);
+            if (g_launcher && g_launcher->is_running()) g_launcher->exit_game();
+            clean_power_off();
+        }
+    }
+}
+
 static void ui_task(void*) {
     constexpr uint32_t PAGE_SIZE = 13;
+    constexpr int kSettingsCount = static_cast<int>(gamebub::ui::SettingsItem::Count);
 
     // Display embedded GEM OS 8-bit splash logo (~1.2s, zero-heap streaming)
     g_ui.render_splash(g_fpga);
     vTaskDelay(pdMS_TO_TICKS(1200));
 
     std::string cur_dir = dir_exists("/sdcard/roms") ? "/sdcard/roms" : "/sdcard";
-    std::vector<std::string> dir_stack;
+    std::vector<DirHistoryEntry> dir_stack;
     g_index.open_directory(cur_dir);
 
     UiScreen screen       = UiScreen::Browser;
@@ -429,6 +524,8 @@ static void ui_task(void*) {
     uint32_t clk_tick     = 0;
     bool prev_pwr         = false;
     uint32_t hp_poll_tick = 0;
+    int64_t last_batt_us  = esp_timer_get_time();
+    int64_t last_input_us = esp_timer_get_time();
     gamebub::hal::InputState prev{};
     std::vector<gamebub::core::RomEntry> window;
 
@@ -443,6 +540,89 @@ static void ui_task(void*) {
         "QWERTYUIOP{}",
         "ASDFGHJKL:\"|",
         "ZXCVBNM<>?~ "
+    };
+
+    auto render_current_screen = [&](bool wifi_now, bool allow_scrape_enqueue) {
+        if (screen == UiScreen::Browser) {
+            std::string art;
+            bool show_art_panel = false;
+            if (g_index.count() > 0) {
+                g_index.read_window(window_start, PAGE_SIZE, window);
+                uint32_t rel = cursor - window_start;
+                if (rel < window.size() && !(window[rel].flags & 0x01)) {
+                    auto sys = static_cast<gamebub::core::SystemType>(window[rel].system);
+                    if (gamebub::net::BoxArtScraper::is_supported(sys)) {
+                        show_art_panel = true;
+                        std::string stem = gamebub::net::BoxArtScraper::strip_extension(window[rel].filename);
+                        art = gamebub::net::BoxArtScraper::art_path_for(sys, stem.c_str());
+                        if (allow_scrape_enqueue && wifi_now) g_scraper.enqueue(sys, stem.c_str(), true);
+                    }
+                }
+                // Prefetch next 3 visible supported ROMs in the background so scrolling feels instant
+                if (allow_scrape_enqueue && wifi_now) {
+                    for (uint32_t pf = 1; pf <= 3 && (rel + pf) < window.size(); ++pf) {
+                        const auto& entry = window[rel + pf];
+                        if (!(entry.flags & 0x01)) {
+                            auto psys = static_cast<gamebub::core::SystemType>(entry.system);
+                            if (gamebub::net::BoxArtScraper::is_supported(psys)) {
+                                std::string pstem = gamebub::net::BoxArtScraper::strip_extension(entry.filename);
+                                g_scraper.enqueue(psys, pstem.c_str(), false);
+                            }
+                        }
+                    }
+                }
+            } else {
+                window.clear();
+            }
+
+            char footer[64];
+            std::snprintf(footer, sizeof(footer), "A:Play B:Back SEL:Shot START:Menu");
+
+            std::string clk_str = format_clock_hhmm(last_clock_min);
+            g_ui.render_menu(g_fpga, "GEM OS v1.0  " + cur_dir, footer,
+                             g_wifi.is_enabled(), wifi_now, window, cursor - window_start,
+                             show_art_panel, art, clk_str,
+                             cursor, g_index.count(), g_batt_pct, g_batt_charging);
+        } else if (screen == UiScreen::Settings) {
+            g_ui.render_settings(g_fpga, settings_row, g_dac.get_volume(), g_backlight.brightness(),
+                                 g_wifi.is_enabled(), wifi_now, g_wifi.current_ssid(), g_wifi.ip_address(),
+                                 format_tz_label(), dmg_palette_label(g_dmg_palette), color_profile_label(g_color_profile));
+        } else if (screen == UiScreen::WifiScan) {
+            g_ui.render_wifi_scan(g_fpga, wifi_nets, wifi_sel, wifi_status);
+        } else if (screen == UiScreen::WifiOsk) {
+            g_ui.render_osk(g_fpga, "PASS: " + osk_ssid, osk_pass, osk_row, osk_col, osk_shift);
+        } else if (screen == UiScreen::UsbMsc) {
+            g_ui.render_message(g_fpga, "USB SD CARD MOUNTED", "Eject drive on PC, then press B");
+        } else if (screen == UiScreen::FactoryResetChoice) {
+            g_ui.render_factory_reset_choice(g_fpga, reset_choice);
+        } else if (screen == UiScreen::FactoryResetPin) {
+            g_ui.render_factory_reset_pin(g_fpga, reset_wipe_sd, reset_target_pin,
+                                          reset_entered_pin, reset_pin_cursor, reset_pin_mismatch);
+        } else if (screen == UiScreen::About) {
+            g_ui.render_about(g_fpga, about_scroll, about_max_scroll);
+        } else if (screen == UiScreen::DiagnosticsWarning) {
+            g_ui.render_diagnostics_warning(g_fpga);
+        } else if (screen == UiScreen::Diagnostics) {
+            int bp = -1, bma = 0, cpu0 = -1, cpu1 = -1;
+            float bv = 0.0f; bool bc = false;
+            g_fuel_gauge.read_status(bp, bv, bc, &bma);
+            read_cpu_usage(cpu0, cpu1);
+            g_ui.render_diagnostics(g_fpga,
+                                    heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                                    heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+                                    heap_caps_get_total_size(MALLOC_CAP_INTERNAL),
+                                    heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                                    cpu0, cpu1,
+                                    bp, bv, bma, bc,
+                                    static_cast<uint32_t>(esp_timer_get_time() / 1'000'000),
+                                    g_wifi.ip_address(),
+                                    dfu_confirm);
+        } else if (screen == UiScreen::CoreSelect) {
+            std::vector<std::string> names;
+            names.reserve(cs_matches.size());
+            for (const auto* c : cs_matches) names.push_back(c->name);
+            g_ui.render_core_select(g_fpga, cs_rom_name, names, cs_sel);
+        }
     };
 
     while (true) {
@@ -477,8 +657,20 @@ static void ui_task(void*) {
             }
         }
 
-        // When a game is running on the FPGA, watch HOME (exit & save) and Vol+/Vol-
+        // Auto-hide Toast notification after timeout
+        if (g_toast_visible && esp_timer_get_time() >= g_toast_until_us) {
+            g_toast_visible = false;
+            g_ui.set_toast(false);
+            if (!(g_launcher && g_launcher->is_running())) {
+                needs_redraw = true;
+            }
+        }
+
+        // When a game is running on the FPGA, watch HOME (exit & save), Vol+/Vol-, IMU, and battery
         if (g_launcher && g_launcher->is_running()) {
+            g_launcher->poll_imu();
+            poll_battery_if_due(last_batt_us, screen, needs_redraw);
+
             bool home_now = g_input.is_home_pressed();
             bool vup_now  = (gpio_get_level(gamebub::rev4::PIN_BTN_VOL_UP) == 0);
             bool vdn_now  = (gpio_get_level(gamebub::rev4::PIN_BTN_VOL_DOWN) == 0);
@@ -497,30 +689,48 @@ static void ui_task(void*) {
             prev.home     = home_now;
             prev.vol_up   = vup_now;
             prev.vol_down = vdn_now;
-            vTaskDelay(pdMS_TO_TICKS(50));
+            vTaskDelay(pdMS_TO_TICKS(16));
             continue;
         }
 
         auto cur = g_input.poll(g_fpga);
         auto edge = [](bool now, bool was) { return now && !was; };
+        bool had_activity = (cur.raw_fpga != prev.raw_fpga) ||
+                            (cur.vol_up != prev.vol_up) ||
+                            (cur.vol_down != prev.vol_down);
 
-        if (edge(cur.vol_up, prev.vol_up)) {
-            adjust_volume(+16, needs_redraw);
-        } else if (edge(cur.vol_down, prev.vol_down)) {
-            adjust_volume(-16, needs_redraw);
+        // Suppress volume adjustment during DFU confirmation so holding VOL- + A for UF2 drive is seamless
+        const bool suppress_vol = (screen == UiScreen::Diagnostics && dfu_confirm);
+        if (!suppress_vol) {
+            if (edge(cur.vol_up, prev.vol_up)) {
+                adjust_volume(+16, needs_redraw);
+            } else if (edge(cur.vol_down, prev.vol_down)) {
+                adjust_volume(-16, needs_redraw);
+            }
+        }
+
+        // Global OS menu screenshot via SELECT (excluded during USB MSC / BatchScrape)
+        if (edge(cur.select, prev.select) &&
+            screen != UiScreen::UsbMsc &&
+            screen != UiScreen::BatchScrape) {
+            if (!g_sd.is_mounted()) {
+                show_toast("Screenshot failed: no SD", needs_redraw);
+            } else {
+                std::string shot_path = make_screenshot_path();
+                bool ok = false;
+                if (g_ui.begin_screenshot(shot_path)) {
+                    render_current_screen(g_wifi.is_connected(), false);
+                    ok = g_ui.end_screenshot();
+                }
+                show_toast(ok ? "Screenshot saved!" : "Screenshot failed", needs_redraw);
+            }
         }
 
         if (screen == UiScreen::Browser) {
             uint32_t total = g_index.count();
             if (edge(cur.start, prev.start)) {
-                if (cur.l1 && cur.r1) {
-                    screen = UiScreen::Diagnostics;
-                    last_diag_us = 0;
-                    dfu_confirm = false;
-                } else {
-                    screen = UiScreen::Settings;
-                    settings_row = 0;
-                }
+                screen = UiScreen::Settings;
+                settings_row = 0;
                 needs_redraw = true;
             } else if (total > 0) {
                 if (edge(cur.down, prev.down)) {
@@ -540,9 +750,6 @@ static void ui_task(void*) {
                     needs_redraw = true;
                 } else if (edge(cur.l1, prev.l1)) {
                     cursor = g_index.find_next_letter(cursor, false);
-                    needs_redraw = true;
-                } else if (edge(cur.select, prev.select)) {
-                    cursor = g_index.find_next_letter(cursor, true);
                     needs_redraw = true;
                 } else if (edge(cur.x, prev.x)) {
                     std::vector<gamebub::core::RomEntry> sel;
@@ -566,7 +773,7 @@ static void ui_task(void*) {
                     std::vector<gamebub::core::RomEntry> sel;
                     if (g_index.read_window(cursor, 1, sel) == ESP_OK && !sel.empty()) {
                         if (sel[0].flags & 0x01) {
-                            dir_stack.push_back(cur_dir);
+                            dir_stack.push_back({cur_dir, cursor, window_start});
                             cur_dir = cur_dir + "/" + sel[0].filename;
                             g_index.open_directory(cur_dir);
                             cursor = 0;
@@ -582,7 +789,9 @@ static void ui_task(void*) {
                                 g_scraper.disconnect_now();
                                 if (g_launcher->launch_rom(sys, full_path) == ESP_OK) {
                                     g_vol_osd_visible = false;
+                                    g_toast_visible   = false;
                                     g_ui.set_volume_osd(false, g_dac.get_volume(), g_hp_plugged);
+                                    g_ui.set_toast(false);
                                     clear_overlay_transparent();
                                     g_dac.set_power_down(0, false);
                                     prev = cur;
@@ -610,7 +819,9 @@ static void ui_task(void*) {
                                         g_scraper.disconnect_now();
                                         if (g_launcher->launch_external_core(*chosen, full_path) == ESP_OK) {
                                             g_vol_osd_visible = false;
+                                            g_toast_visible   = false;
                                             g_ui.set_volume_osd(false, g_dac.get_volume(), g_hp_plugged);
+                                            g_ui.set_toast(false);
                                             clear_overlay_transparent();
                                             g_dac.set_power_down(0, false);
                                             prev = cur;
@@ -632,174 +843,210 @@ static void ui_task(void*) {
                 }
             }
             if (edge(cur.b, prev.b) && !dir_stack.empty()) {
-                cur_dir = dir_stack.back();
+                auto prev_dir = std::move(dir_stack.back());
                 dir_stack.pop_back();
+                cur_dir = std::move(prev_dir.path);
                 g_index.open_directory(cur_dir);
-                cursor = 0;
-                window_start = 0;
+                uint32_t new_total = g_index.count();
+                cursor = (new_total > 0) ? std::min(prev_dir.cursor, new_total - 1) : 0;
+                window_start = (new_total > 0) ? std::min(prev_dir.window_start, cursor) : 0;
                 needs_redraw = true;
             }
             if (cursor < window_start) window_start = cursor;
             else if (cursor >= window_start + PAGE_SIZE) window_start = cursor - PAGE_SIZE + 1;
         }
         else if (screen == UiScreen::Settings) {
-            if (edge(cur.start, prev.start) && cur.l1 && cur.r1) {
+            using SI = gamebub::ui::SettingsItem;
+            if (edge(cur.b, prev.b) || edge(cur.start, prev.start)) {
+                screen = UiScreen::Browser;
+                needs_redraw = true;
+            } else if (edge(cur.down, prev.down)) {
+                settings_row = (settings_row + 1) % kSettingsCount;
+                needs_redraw = true;
+            } else if (edge(cur.up, prev.up)) {
+                settings_row = (settings_row + kSettingsCount - 1) % kSettingsCount;
+                needs_redraw = true;
+            } else {
+                switch (static_cast<SI>(settings_row)) {
+                    case SI::Volume:
+                        if (edge(cur.right, prev.right)) adjust_volume(+16, needs_redraw);
+                        else if (edge(cur.left, prev.left)) adjust_volume(-16, needs_redraw);
+                        break;
+                    case SI::Brightness:
+                        if (edge(cur.right, prev.right)) {
+                            g_backlight.set_brightness(g_backlight.brightness() + 0.10f);
+                            save_sys_settings(g_dac.get_volume(), g_backlight.brightness());
+                            needs_redraw = true;
+                        } else if (edge(cur.left, prev.left)) {
+                            g_backlight.set_brightness(g_backlight.brightness() - 0.10f);
+                            save_sys_settings(g_dac.get_volume(), g_backlight.brightness());
+                            needs_redraw = true;
+                        }
+                        break;
+                    case SI::TimeZone:
+                        if (edge(cur.a, prev.a)) {
+                            g_tz_auto = !g_tz_auto;
+                            save_tz_settings();
+                            if (g_tz_auto) trigger_auto_tz_fetch();
+                            needs_redraw = true;
+                        } else if (edge(cur.right, prev.right)) {
+                            g_tz_auto = false;
+                            g_tz_offset_min += 60;
+                            if (g_tz_offset_min > 840) g_tz_offset_min = -720;
+                            apply_timezone();
+                            save_tz_settings();
+                            needs_redraw = true;
+                        } else if (edge(cur.left, prev.left)) {
+                            g_tz_auto = false;
+                            g_tz_offset_min -= 60;
+                            if (g_tz_offset_min < -720) g_tz_offset_min = 840;
+                            apply_timezone();
+                            save_tz_settings();
+                            needs_redraw = true;
+                        }
+                        break;
+                    case SI::DmgPalette:
+                        if (edge(cur.right, prev.right) || edge(cur.a, prev.a)) {
+                            g_dmg_palette = (g_dmg_palette + 1) % 3;
+                            if (g_launcher) g_launcher->set_dmg_palette(g_dmg_palette);
+                            save_sys_settings(g_dac.get_volume(), g_backlight.brightness());
+                            needs_redraw = true;
+                        } else if (edge(cur.left, prev.left)) {
+                            g_dmg_palette = (g_dmg_palette + 2) % 3;
+                            if (g_launcher) g_launcher->set_dmg_palette(g_dmg_palette);
+                            save_sys_settings(g_dac.get_volume(), g_backlight.brightness());
+                            needs_redraw = true;
+                        }
+                        break;
+                    case SI::ColorProfile:
+                        if (edge(cur.right, prev.right) || edge(cur.a, prev.a)) {
+                            g_color_profile = (g_color_profile + 1) % 6;
+                            if (g_launcher) g_launcher->set_color_profile(g_color_profile);
+                            save_sys_settings(g_dac.get_volume(), g_backlight.brightness());
+                            needs_redraw = true;
+                        } else if (edge(cur.left, prev.left)) {
+                            g_color_profile = (g_color_profile + 5) % 6;
+                            if (g_launcher) g_launcher->set_color_profile(g_color_profile);
+                            save_sys_settings(g_dac.get_volume(), g_backlight.brightness());
+                            needs_redraw = true;
+                        }
+                        break;
+                    case SI::WifiRadio:
+                        if (edge(cur.a, prev.a) || edge(cur.left, prev.left) || edge(cur.right, prev.right)) {
+                            g_wifi.set_enabled(!g_wifi.is_enabled());
+                            needs_redraw = true;
+                        }
+                        break;
+                    case SI::WifiScan:
+                        if (edge(cur.a, prev.a)) {
+                            g_ui.render_message(g_fpga, "SCANNING WI-FI...", "Please wait");
+                            wifi_sel = 0;
+                            if (g_wifi.scan_networks(wifi_nets) != ESP_OK || wifi_nets.empty()) {
+                                wifi_status = "No networks found. Press START to rescan.";
+                            }
+                            screen = UiScreen::WifiScan;
+                            needs_redraw = true;
+                        }
+                        break;
+                    case SI::BootCart:
+                        if (edge(cur.a, prev.a) && g_launcher) {
+                            bool is_gb = (gpio_get_level(gamebub::rev4::PIN_CART_SWITCH) == 1);
+                            g_scraper.disconnect_now();
+                            g_ui.render_message(g_fpga, "BOOTING CARTRIDGE...",
+                                                is_gb ? "Detected: GB / GBC Slot" : "Detected: GBA Slot");
+                            if (g_launcher->launch_physical_cart(is_gb) == ESP_OK) {
+                                g_vol_osd_visible = false;
+                                g_toast_visible   = false;
+                                g_ui.set_volume_osd(false, g_dac.get_volume(), g_hp_plugged);
+                                g_ui.set_toast(false);
+                                clear_overlay_transparent();
+                                g_dac.set_power_down(0, false);
+                                prev = cur;
+                                continue;
+                            }
+                            needs_redraw = true;
+                        }
+                        break;
+                    case SI::BatchScrape:
+                        if (edge(cur.a, prev.a)) {
+                            if (!g_wifi.is_connected()) {
+                                g_ui.render_message(g_fpga, "WI-FI NOT CONNECTED", "Connect to Wi-Fi first");
+                                vTaskDelay(pdMS_TO_TICKS(1500));
+                                needs_redraw = true;
+                            } else if (g_index.count() == 0) {
+                                g_ui.render_message(g_fpga, "FOLDER IS EMPTY", "Open a ROM folder first");
+                                vTaskDelay(pdMS_TO_TICKS(1500));
+                                needs_redraw = true;
+                            } else {
+                                batch_idx   = 0;
+                                batch_total = g_index.count();
+                                batch_found = 0;
+                                g_wifi.set_power_save(false);
+                                screen = UiScreen::BatchScrape;
+                                needs_redraw = true;
+                            }
+                        }
+                        break;
+                    case SI::UsbMsc:
+                        if (edge(cur.a, prev.a)) {
+                            g_scraper.disconnect_now();
+                            g_ui.render_message(g_fpga, "MOUNTING USB SD...", "Please wait");
+                            if (g_sd.begin_usb_msc() == ESP_OK) {
+                                screen = UiScreen::UsbMsc;
+                            } else {
+                                g_ui.render_message(g_fpga, "USB MOUNT FAILED", "Check SD card and retry");
+                                vTaskDelay(pdMS_TO_TICKS(1500));
+                            }
+                            needs_redraw = true;
+                        }
+                        break;
+                    case SI::Diagnostics:
+                        if (edge(cur.a, prev.a)) {
+                            screen = UiScreen::DiagnosticsWarning;
+                            needs_redraw = true;
+                        }
+                        break;
+                    case SI::Reboot:
+                        if (edge(cur.a, prev.a)) {
+                            g_ui.render_message(g_fpga, "REBOOTING...", "Please wait");
+                            clean_reboot();
+                        }
+                        break;
+                    case SI::PowerOff:
+                        if (edge(cur.a, prev.a)) {
+                            g_ui.render_message(g_fpga, "POWERING OFF...", "Goodbye");
+                            vTaskDelay(pdMS_TO_TICKS(300));
+                            clean_power_off();
+                        }
+                        break;
+                    case SI::About:
+                        if (edge(cur.a, prev.a)) {
+                            about_scroll = 0;
+                            screen = UiScreen::About;
+                            needs_redraw = true;
+                        }
+                        break;
+                    case SI::FactoryReset:
+                        if (edge(cur.a, prev.a)) {
+                            reset_choice = 0;
+                            screen = UiScreen::FactoryResetChoice;
+                            needs_redraw = true;
+                        }
+                        break;
+                    default:
+                        break;
+                }
+            }
+        }
+        else if (screen == UiScreen::DiagnosticsWarning) {
+            if (edge(cur.b, prev.b)) {
+                screen = UiScreen::Settings;
+                needs_redraw = true;
+            } else if (edge(cur.a, prev.a)) {
                 screen = UiScreen::Diagnostics;
                 last_diag_us = 0;
                 dfu_confirm = false;
                 needs_redraw = true;
-            } else if (edge(cur.b, prev.b) || edge(cur.start, prev.start)) {
-                screen = UiScreen::Browser;
-                needs_redraw = true;
-            } else if (edge(cur.down, prev.down)) {
-                settings_row = (settings_row + 1) % 14;
-                needs_redraw = true;
-            } else if (edge(cur.up, prev.up)) {
-                settings_row = (settings_row + 13) % 14;
-                needs_redraw = true;
-            } else if (settings_row == 0) {
-                if (edge(cur.right, prev.right)) { adjust_volume(+16, needs_redraw); }
-                else if (edge(cur.left, prev.left)) { adjust_volume(-16, needs_redraw); }
-            } else if (settings_row == 1) {
-                if (edge(cur.right, prev.right)) {
-                    g_backlight.set_brightness(g_backlight.brightness() + 0.10f);
-                    save_sys_settings(g_dac.get_volume(), g_backlight.brightness());
-                    needs_redraw = true;
-                } else if (edge(cur.left, prev.left)) {
-                    g_backlight.set_brightness(g_backlight.brightness() - 0.10f);
-                    save_sys_settings(g_dac.get_volume(), g_backlight.brightness());
-                    needs_redraw = true;
-                }
-            } else if (settings_row == 2) {
-                if (edge(cur.a, prev.a)) {
-                    g_tz_auto = !g_tz_auto;
-                    save_tz_settings();
-                    if (g_tz_auto) trigger_auto_tz_fetch();
-                    needs_redraw = true;
-                } else if (edge(cur.right, prev.right)) {
-                    g_tz_auto = false;
-                    g_tz_offset_min += 60;
-                    if (g_tz_offset_min > 840) g_tz_offset_min = -720;
-                    apply_timezone();
-                    save_tz_settings();
-                    needs_redraw = true;
-                } else if (edge(cur.left, prev.left)) {
-                    g_tz_auto = false;
-                    g_tz_offset_min -= 60;
-                    if (g_tz_offset_min < -720) g_tz_offset_min = 840;
-                    apply_timezone();
-                    save_tz_settings();
-                    needs_redraw = true;
-                }
-            } else if (settings_row == 3) {
-                if (edge(cur.right, prev.right) || edge(cur.a, prev.a)) {
-                    g_dmg_palette = (g_dmg_palette + 1) % 3;
-                    if (g_launcher) g_launcher->set_dmg_palette(g_dmg_palette);
-                    save_sys_settings(g_dac.get_volume(), g_backlight.brightness());
-                    needs_redraw = true;
-                } else if (edge(cur.left, prev.left)) {
-                    g_dmg_palette = (g_dmg_palette + 2) % 3;
-                    if (g_launcher) g_launcher->set_dmg_palette(g_dmg_palette);
-                    save_sys_settings(g_dac.get_volume(), g_backlight.brightness());
-                    needs_redraw = true;
-                }
-            } else if (settings_row == 4) {
-                if (edge(cur.right, prev.right) || edge(cur.a, prev.a)) {
-                    g_color_profile = (g_color_profile + 1) % 6;
-                    if (g_launcher) g_launcher->set_color_profile(g_color_profile);
-                    save_sys_settings(g_dac.get_volume(), g_backlight.brightness());
-                    needs_redraw = true;
-                } else if (edge(cur.left, prev.left)) {
-                    g_color_profile = (g_color_profile + 5) % 6;
-                    if (g_launcher) g_launcher->set_color_profile(g_color_profile);
-                    save_sys_settings(g_dac.get_volume(), g_backlight.brightness());
-                    needs_redraw = true;
-                }
-            } else if (settings_row == 5) {
-                if (edge(cur.a, prev.a) || edge(cur.left, prev.left) || edge(cur.right, prev.right)) {
-                    g_wifi.set_enabled(!g_wifi.is_enabled());
-                    needs_redraw = true;
-                }
-            } else if (settings_row == 6) {
-                if (edge(cur.a, prev.a)) {
-                    g_ui.render_message(g_fpga, "SCANNING WI-FI...", "Please wait");
-                    wifi_sel = 0;
-                    if (g_wifi.scan_networks(wifi_nets) != ESP_OK || wifi_nets.empty()) {
-                        wifi_status = "No networks found. Press START to rescan.";
-                    }
-                    screen = UiScreen::WifiScan;
-                    needs_redraw = true;
-                }
-            } else if (settings_row == 7) {
-                if (edge(cur.a, prev.a) && g_launcher) {
-                    bool is_gb = (gpio_get_level(gamebub::rev4::PIN_CART_SWITCH) == 1);
-                    g_scraper.disconnect_now();
-                    g_ui.render_message(g_fpga, "BOOTING CARTRIDGE...",
-                                        is_gb ? "Detected: GB / GBC Slot" : "Detected: GBA Slot");
-                    if (g_launcher->launch_physical_cart(is_gb) == ESP_OK) {
-                        g_vol_osd_visible = false;
-                        g_ui.set_volume_osd(false, g_dac.get_volume(), g_hp_plugged);
-                        clear_overlay_transparent();
-                        g_dac.set_power_down(0, false);
-                        prev = cur;
-                        continue;
-                    }
-                    needs_redraw = true;
-                }
-            } else if (settings_row == 8) {
-                if (edge(cur.a, prev.a)) {
-                    if (!g_wifi.is_connected()) {
-                        g_ui.render_message(g_fpga, "WI-FI NOT CONNECTED", "Connect to Wi-Fi first");
-                        vTaskDelay(pdMS_TO_TICKS(1500));
-                        needs_redraw = true;
-                    } else if (g_index.count() == 0) {
-                        g_ui.render_message(g_fpga, "FOLDER IS EMPTY", "Open a ROM folder first");
-                        vTaskDelay(pdMS_TO_TICKS(1500));
-                        needs_redraw = true;
-                    } else {
-                        batch_idx   = 0;
-                        batch_total = g_index.count();
-                        batch_found = 0;
-                        g_wifi.set_power_save(false);
-                        screen = UiScreen::BatchScrape;
-                        needs_redraw = true;
-                    }
-                }
-            } else if (settings_row == 9) {
-                if (edge(cur.a, prev.a)) {
-                    g_scraper.disconnect_now();
-                    g_ui.render_message(g_fpga, "MOUNTING USB SD...", "Please wait");
-                    if (g_sd.begin_usb_msc() == ESP_OK) {
-                        screen = UiScreen::UsbMsc;
-                    } else {
-                        g_ui.render_message(g_fpga, "USB MOUNT FAILED", "Check SD card and retry");
-                        vTaskDelay(pdMS_TO_TICKS(1500));
-                    }
-                    needs_redraw = true;
-                }
-            } else if (settings_row == 10) {
-                if (edge(cur.a, prev.a)) {
-                    g_ui.render_message(g_fpga, "REBOOTING...", "Please wait");
-                    clean_reboot();
-                }
-            } else if (settings_row == 11) {
-                if (edge(cur.a, prev.a)) {
-                    g_ui.render_message(g_fpga, "POWERING OFF...", "Goodbye");
-                    vTaskDelay(pdMS_TO_TICKS(300));
-                    clean_power_off();
-                }
-            } else if (settings_row == 12) {
-                if (edge(cur.a, prev.a)) {
-                    about_scroll = 0;
-                    screen = UiScreen::About;
-                    needs_redraw = true;
-                }
-            } else if (settings_row == 13) {
-                if (edge(cur.a, prev.a)) {
-                    reset_choice = 0;
-                    screen = UiScreen::FactoryResetChoice;
-                    needs_redraw = true;
-                }
             }
         }
         else if (screen == UiScreen::FactoryResetChoice) {
@@ -885,7 +1132,9 @@ static void ui_task(void*) {
         else if (screen == UiScreen::Diagnostics) {
             if (dfu_confirm) {
                 if (edge(cur.a, prev.a)) {
-                    g_ui.render_message(g_fpga, "REBOOTING TO DFU...", "Connect USB for UF2 drive");
+                    g_ui.render_message(g_fpga, "REBOOTING TO DFU...",
+                                        cur.vol_down ? "Keep holding VOL- for UF2 drive"
+                                                     : "Connect USB (hold VOL- for UF2)");
                     vTaskDelay(pdMS_TO_TICKS(300));
                     clean_reboot_dfu();
                 } else if (edge(cur.b, prev.b)) {
@@ -894,7 +1143,7 @@ static void ui_task(void*) {
                 }
             } else {
                 if (edge(cur.b, prev.b)) {
-                    screen = UiScreen::Browser;
+                    screen = UiScreen::Settings;
                     needs_redraw = true;
                 } else if (edge(cur.x, prev.x)) {
                     dfu_confirm = true;
@@ -925,7 +1174,9 @@ static void ui_task(void*) {
                 screen = UiScreen::Browser;
                 if (g_launcher->launch_external_core(*chosen, cs_rom_path) == ESP_OK) {
                     g_vol_osd_visible = false;
+                    g_toast_visible   = false;
                     g_ui.set_volume_osd(false, g_dac.get_volume(), g_hp_plugged);
+                    g_ui.set_toast(false);
                     clear_overlay_transparent();
                     g_dac.set_power_down(0, false);
                     prev = cur;
@@ -942,6 +1193,7 @@ static void ui_task(void*) {
                 needs_redraw = true;
             } else if (batch_idx >= batch_total) {
                 g_scraper.disconnect_now();
+                g_wifi.set_power_save(true);
                 char done_msg[48];
                 std::snprintf(done_msg, sizeof(done_msg), "Cached %lu / %lu items",
                               static_cast<unsigned long>(batch_found),
@@ -954,14 +1206,16 @@ static void ui_task(void*) {
                 std::vector<gamebub::core::RomEntry> one;
                 if (g_index.read_window(batch_idx, 1, one) == ESP_OK && !one.empty() && !(one[0].flags & 0x01)) {
                     auto sys = static_cast<gamebub::core::SystemType>(one[0].system);
-                    std::string stem = gamebub::net::BoxArtScraper::strip_extension(one[0].filename);
-                    char hdr[48];
-                    std::snprintf(hdr, sizeof(hdr), "SCRAPING %lu/%lu (B:Cancel)",
-                                  static_cast<unsigned long>(batch_idx + 1),
-                                  static_cast<unsigned long>(batch_total));
-                    g_ui.render_message(g_fpga, hdr, one[0].display_name);
-                    if (g_scraper.scrape_sync(sys, stem.c_str())) {
-                        ++batch_found;
+                    if (gamebub::net::BoxArtScraper::is_supported(sys)) {
+                        std::string stem = gamebub::net::BoxArtScraper::strip_extension(one[0].filename);
+                        char hdr[48];
+                        std::snprintf(hdr, sizeof(hdr), "SCRAPING %lu/%lu (B:Cancel)",
+                                      static_cast<unsigned long>(batch_idx + 1),
+                                      static_cast<unsigned long>(batch_total));
+                        g_ui.render_message(g_fpga, hdr, one[0].display_name);
+                        if (g_scraper.scrape_sync(sys, stem.c_str())) {
+                            ++batch_found;
+                        }
                     }
                 }
                 ++batch_idx;
@@ -1070,29 +1324,13 @@ static void ui_task(void*) {
             if (wifi_now) trigger_auto_tz_fetch();
             needs_redraw = true;
         }
-        if (g_tz_dirty.exchange(false)) needs_redraw = true;
-        if (g_launcher && g_launcher->is_running()) {
-            g_launcher->poll_imu();
+        if (g_tz_dirty.exchange(false) && g_tz_auto) {
+            g_tz_offset_min = g_tz_detected_min.load();
+            apply_timezone();
+            save_tz_settings();
+            needs_redraw = true;
         }
-        static uint32_t batt_tick = 0;
-        if (++batt_tick >= 1800) {
-            batt_tick = 0;
-            int np = g_batt_pct;
-            float nv = 4.0f;
-            bool nc = g_batt_charging;
-            if (g_fuel_gauge.read_status(np, nv, nc) == ESP_OK) {
-                if (np != g_batt_pct || nc != g_batt_charging) {
-                    g_batt_pct = np;
-                    g_batt_charging = nc;
-                    if (screen == UiScreen::Browser) needs_redraw = true;
-                }
-                if (nv > 1.0f && nv <= 3.3f && !nc) {
-                    ESP_LOGW(TAG, "Battery critically low (%.2fV), powering off", nv);
-                    if (g_launcher && g_launcher->is_running()) g_launcher->exit_game();
-                    clean_power_off();
-                }
-            }
-        }
+        poll_battery_if_due(last_batt_us, screen, needs_redraw);
         if (screen == UiScreen::Browser && (++clk_tick >= 30)) {
             clk_tick = 0;
             int cur_min = -1;
@@ -1101,89 +1339,18 @@ static void ui_task(void*) {
         }
         if (g_art_dirty.exchange(false) && screen == UiScreen::Browser) needs_redraw = true;
 
-        if (needs_redraw && !(g_launcher && g_launcher->is_running())) {
-            needs_redraw = false;
-            if (screen == UiScreen::Browser) {
-                std::string art;
-                if (g_index.count() > 0) {
-                    g_index.read_window(window_start, PAGE_SIZE, window);
-                    uint32_t rel = cursor - window_start;
-                    if (rel < window.size() && !(window[rel].flags & 0x01)) {
-                        auto sys = static_cast<gamebub::core::SystemType>(window[rel].system);
-                        std::string stem = gamebub::net::BoxArtScraper::strip_extension(window[rel].filename);
-                        art = gamebub::net::BoxArtScraper::art_path_for(sys, stem.c_str());
-                        if (wifi_now) g_scraper.enqueue(sys, stem.c_str(), true);
-                    }
-                    // Prefetch next 3 visible ROMs in the background so scrolling feels instant
-                    if (wifi_now) {
-                        for (uint32_t pf = 1; pf <= 3 && (rel + pf) < window.size(); ++pf) {
-                            const auto& entry = window[rel + pf];
-                            if (!(entry.flags & 0x01)) {
-                                auto psys = static_cast<gamebub::core::SystemType>(entry.system);
-                                std::string pstem = gamebub::net::BoxArtScraper::strip_extension(entry.filename);
-                                g_scraper.enqueue(psys, pstem.c_str(), false);
-                            }
-                        }
-                    }
-                } else {
-                    window.clear();
-                }
-
-                char footer[64];
-                std::snprintf(footer, sizeof(footer), "%lu/%lu A:Play B:Back START:Settings",
-                              static_cast<unsigned long>(g_index.count() ? cursor + 1 : 0),
-                              static_cast<unsigned long>(g_index.count()));
-
-                std::string clk_str = format_clock_hhmm(last_clock_min);
-                g_ui.render_menu(g_fpga, "GEM OS v1.0  " + cur_dir, footer,
-                                 g_wifi.is_enabled(), wifi_now, window, cursor - window_start, art, clk_str,
-                                 cursor, g_index.count(), g_batt_pct, g_batt_charging);
-            } else if (screen == UiScreen::Settings) {
-                g_ui.render_settings(g_fpga, settings_row, g_dac.get_volume(), g_backlight.brightness(),
-                                     g_wifi.is_enabled(), wifi_now, g_wifi.current_ssid(), g_wifi.ip_address(),
-                                     format_tz_label(), dmg_palette_label(g_dmg_palette), color_profile_label(g_color_profile));
-            } else if (screen == UiScreen::WifiScan) {
-                g_ui.render_wifi_scan(g_fpga, wifi_nets, wifi_sel, wifi_status);
-            } else if (screen == UiScreen::WifiOsk) {
-                g_ui.render_osk(g_fpga, "PASS: " + osk_ssid, osk_pass, osk_row, osk_col, osk_shift);
-            } else if (screen == UiScreen::UsbMsc) {
-                g_ui.render_message(g_fpga, "USB SD CARD MOUNTED", "Eject drive on PC, then press B");
-            } else if (screen == UiScreen::FactoryResetChoice) {
-                g_ui.render_factory_reset_choice(g_fpga, reset_choice);
-            } else if (screen == UiScreen::FactoryResetPin) {
-                g_ui.render_factory_reset_pin(g_fpga, reset_wipe_sd, reset_target_pin,
-                                              reset_entered_pin, reset_pin_cursor, reset_pin_mismatch);
-            } else if (screen == UiScreen::About) {
-                g_ui.render_about(g_fpga, about_scroll, about_max_scroll);
-            } else if (screen == UiScreen::Diagnostics) {
-                int bp = -1, bma = 0, cpu0 = -1, cpu1 = -1;
-                float bv = 0.0f; bool bc = false;
-                g_fuel_gauge.read_status(bp, bv, bc, &bma);
-                read_cpu_usage(cpu0, cpu1);
-                g_ui.render_diagnostics(g_fpga,
-                                        heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-                                        heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
-                                        heap_caps_get_total_size(MALLOC_CAP_INTERNAL),
-                                        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
-                                        cpu0, cpu1,
-                                        bp, bv, bma, bc,
-                                        static_cast<uint32_t>(esp_timer_get_time() / 1'000'000),
-                                        g_wifi.ip_address(),
-                                        dfu_confirm);
-            } else if (screen == UiScreen::CoreSelect) {
-                std::vector<std::string> names;
-                names.reserve(cs_matches.size());
-                for (const auto* c : cs_matches) names.push_back(c->name);
-                g_ui.render_core_select(g_fpga, cs_rom_name, names, cs_sel);
-            }
-        }
-
-        static int64_t last_input_us = esp_timer_get_time();
-        if (cur.raw_fpga != prev.raw_fpga || needs_redraw) {
+        if (had_activity || needs_redraw) {
             last_input_us = esp_timer_get_time();
         }
+
+        if (needs_redraw && !(g_launcher && g_launcher->is_running())) {
+            needs_redraw = false;
+            render_current_screen(wifi_now, true);
+        }
+
         prev = cur;
         const bool idle = (screen == UiScreen::Browser || screen == UiScreen::Settings) &&
+                          !g_vol_osd_visible && !g_toast_visible &&
                           (esp_timer_get_time() - last_input_us > 5'000'000);
         vTaskDelay(pdMS_TO_TICKS(idle ? 100 : 30));
     }
@@ -1202,7 +1369,7 @@ extern "C" void app_main(void) {
         }
     }
 
-    // Force a true electrical USB D+ disconnect/reconnect so Windows re-enumerates COM5 after UF2 flash
+    // Force a true electrical USB D+ disconnect/reconnect so host re-enumerates COM port after UF2 flash
     REG_SET_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_USB_PAD_ENABLE);
     REG_SET_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_PAD_PULL_OVERRIDE);
     REG_CLR_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_DP_PULLUP);
@@ -1212,7 +1379,7 @@ extern "C" void app_main(void) {
     REG_SET_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_DP_PULLUP);
     REG_CLR_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_PAD_PULL_OVERRIDE);
 
-    ESP_LOGI(TAG, "Booting Game Bub OS v5 (Rev 4, C++20 / ESP-IDF 6.1)");
+    ESP_LOGI(TAG, "Booting GEM OS v1.0 (Rev 4, C++20 / ESP-IDF 6.1)");
 
     esp_err_t nvs_err = nvs_flash_init();
     if (nvs_err == ESP_ERR_NVS_NO_FREE_PAGES || nvs_err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -1290,6 +1457,7 @@ extern "C" void app_main(void) {
     // 5. Load stock boot.bit.hs straight from /system (internal flash)
     static gamebub::core::CoreLauncher launcher(g_fpga, g_lcd, g_backlight);
     g_launcher = &launcher;
+    g_launcher->set_imu(&g_imu);
     g_launcher->set_dmg_palette(g_dmg_palette);
     g_launcher->set_color_profile(g_color_profile);
     g_launcher->load_boot_menu();

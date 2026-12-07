@@ -13,6 +13,7 @@ using namespace gamebub::rev4;
 static constexpr const char* TAG = "dac";
 
 esp_err_t DacTlv320::set_page(uint8_t page) {
+    if (!dev_) return ESP_ERR_INVALID_STATE;
     if (page_ == page) return ESP_OK;
     uint8_t buf[2] = {0x00, page};
     esp_err_t err = i2c_master_transmit(dev_, buf, sizeof(buf), 50);
@@ -78,9 +79,8 @@ esp_err_t DacTlv320::init(i2c_master_bus_handle_t bus) {
 
     // Processing block PRB_P7 + adaptive filtering (matches stock dac.rs)
     if ((err = write_reg(0, 0x3C, 0x07)) != ESP_OK) return err;
-    if ((err = write_reg(0, 0x00, 0x08)) != ESP_OK) return err;
-    if ((err = write_reg(0, 0x01, 0x04)) != ESP_OK) return err;
-    if ((err = write_reg(0, 0x00, 0x00)) != ESP_OK) return err;
+    if ((err = write_reg(8, 0x01, 0x04)) != ESP_OK) return err;
+    if ((err = set_page(0)) != ESP_OK) return err;
 
     // DAC volume control via register
     if ((err = write_reg(0, 0x74, 0x00)) != ESP_OK) return err;
