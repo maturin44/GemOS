@@ -55,3 +55,6 @@ def build_uf2(bin_path: Path, csv_path: Path, out_path: Path, hw_rev: int = 4):
 
 if __name__ == "__main__":
     build_uf2(Path("build/gem_os.bin"), Path("partitions.csv"), Path("build/gem_os.uf2"))
+    root_uf2 = Path("gem_os.uf2")
+    root_uf2.write_bytes(Path("build/gem_os.uf2").read_bytes())
+    print(f"Copied build/gem_os.uf2 -> {root_uf2}")
