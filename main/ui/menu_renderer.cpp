@@ -12,6 +12,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <vector>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
@@ -289,10 +291,10 @@ void MenuRenderer::flush_strip(hal::FpgaBus& fpga, int sy) {
         return;
     }
 
-    for (int row = 0; row < STRIP_H && (sy + row) < HEIGHT; ++row) {
-        uint32_t off = static_cast<uint32_t>(sy + row) * WIDTH * sizeof(uint16_t);
-        fpga.write_overlay(off, {strip_ + row * WIDTH, WIDTH});
-    }
+    const int rows = std::min<int>(STRIP_H, static_cast<int>(HEIGHT) - sy);
+    if (rows <= 0) return;
+    const uint32_t off = static_cast<uint32_t>(sy) * WIDTH * sizeof(uint16_t);
+    fpga.write_overlay(off, {strip_, static_cast<size_t>(rows) * WIDTH});
 }
 
 void MenuRenderer::render_volume_osd_ingame(hal::FpgaBus& fpga, uint8_t volume, bool headphones, bool clear_transparent) {
@@ -312,7 +314,8 @@ void MenuRenderer::render_splash(hal::FpgaBus& fpga) {
     core::ScopedFile f(fmemopen(const_cast<uint8_t*>(kSplashLogoHs), kSplashHsByteCount, "rb"));
     if (!f) return;
 
-    core::HeatshrinkStream hs(f.get());
+    std::unique_ptr<core::HeatshrinkStream> hs(new (std::nothrow) core::HeatshrinkStream(f.get()));
+    if (!hs) return;
     uint16_t run_rem = 0;
     uint16_t run_col = 0x8000u; // opaque black
     bool stream_ok   = true;
@@ -320,7 +323,7 @@ void MenuRenderer::render_splash(hal::FpgaBus& fpga) {
     auto next_pixel_argb1555 = [&]() -> uint16_t {
         if (run_rem == 0 && stream_ok) {
             uint8_t raw[4];
-            if (hs.read_exact(raw, 4)) {
+            if (hs->read_exact(raw, 4)) {
                 run_rem = static_cast<uint16_t>(raw[0] | (static_cast<uint16_t>(raw[1]) << 8));
                 uint16_t p565 = static_cast<uint16_t>(raw[2] | (static_cast<uint16_t>(raw[3]) << 8));
                 uint16_t r = (p565 >> 11) & 0x1Fu;
@@ -691,6 +694,7 @@ void MenuRenderer::render_menu(hal::FpgaBus& fpga,
         if (art_file) {
             if (std::fread(&art_hdr, sizeof(art_hdr), 1, art_file.get()) == 1 &&
                 std::memcmp(art_hdr.magic, "GBAR", 4) == 0 &&
+                art_hdr.width > 0 && art_hdr.height > 0 &&
                 art_hdr.width <= 148 && art_hdr.height <= 190) {
                 art_ox = 209 + (142 - static_cast<int>(art_hdr.width)) / 2;
                 art_oy = 36  + (170 - static_cast<int>(art_hdr.height)) / 2;

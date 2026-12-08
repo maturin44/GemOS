@@ -27,17 +27,7 @@ static constexpr const char* TMP_PNG_PATH = "/sdcard/art/.tmp.png";
 
 namespace {
 
-struct ScopedLock {
-    SemaphoreHandle_t mtx;
-    explicit ScopedLock(SemaphoreHandle_t m) : mtx(m) {
-        if (mtx) xSemaphoreTake(mtx, portMAX_DELAY);
-    }
-    ~ScopedLock() {
-        if (mtx) xSemaphoreGive(mtx);
-    }
-    ScopedLock(const ScopedLock&) = delete;
-    ScopedLock& operator=(const ScopedLock&) = delete;
-};
+using ScopedLock = core::ScopedMutex;
 
 bool contains_ci_raw(const char* haystack, size_t hlen, const char* needle) {
     const size_t nlen = std::strlen(needle);
@@ -780,6 +770,13 @@ void BoxArtScraper::disconnect_and_wait(uint32_t timeout_ms) {
         ESP_LOGW(TAG, "Timed out waiting for scraper idle before SD unmount");
     }
     abort_active_.store(false, std::memory_order_release);
+}
+
+void BoxArtScraper::clear_attempted_cache() {
+    if (!state_mtx_) return;
+    ScopedLock lock(state_mtx_);
+    attempted_.clear();
+    index_retry_after_us_.clear();
 }
 
 void BoxArtScraper::worker_task(void* arg) {

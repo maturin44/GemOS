@@ -48,6 +48,7 @@ public:
     bool show_hidden() const { return show_hidden_; }
     bool toggle_hidden(const std::string& full_path);
     bool is_hidden(const std::string& full_path) const;
+    void reload_hidden_list() { hidden_loaded_ = false; load_hidden_list(); }
     const std::string& directory() const { return dir_path_; }
 
     static void set_extra_extensions(const std::unordered_set<std::string>& exts);

@@ -102,6 +102,8 @@ esp_err_t FuelGaugeBq27427::init(i2c_master_bus_handle_t bus) {
     uint16_t id = 0;
     if (read_ctrl(0x0001, id) != ESP_OK || id != BQ_CHIP_ID) {
         ESP_LOGW(TAG, "BQ27427 not detected (id=0x%04X)", id);
+        i2c_master_bus_rm_device(dev_);
+        dev_ = nullptr;
         return ESP_ERR_NOT_FOUND;
     }
 
@@ -137,9 +139,9 @@ esp_err_t FuelGaugeBq27427::read_status(int& out_pct, float& out_volts, bool& ou
     uint16_t soc = 0, mv = 0, flags = 0, cur_u = 0;
     esp_err_t err = read_std(0x1C, soc);
     if (err != ESP_OK) return err;
-    read_std(0x04, mv);
-    read_std(0x06, flags);
-    read_std(0x10, cur_u);
+    if ((err = read_std(0x04, mv)) != ESP_OK) return err;
+    if ((err = read_std(0x06, flags)) != ESP_OK) return err;
+    if ((err = read_std(0x10, cur_u)) != ESP_OK) return err;
 
     out_pct = std::clamp(static_cast<int>(soc) + 1, 0, 100);
     out_volts = static_cast<float>(mv) / 1000.0f;

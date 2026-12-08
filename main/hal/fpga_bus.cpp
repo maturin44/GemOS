@@ -7,8 +7,11 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <memory>
+#include <new>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <esp_rom_sys.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -52,7 +55,7 @@ esp_err_t FpgaBus::init() {
     bus_cfg.data5_io_num    = -1;
     bus_cfg.data6_io_num    = -1;
     bus_cfg.data7_io_num    = -1;
-    bus_cfg.max_transfer_sz = DMA_CHUNK;
+    bus_cfg.max_transfer_sz = PROG_DMA_CHUNK;
     bus_cfg.flags           = SPICOMMON_BUSFLAG_MASTER | SPICOMMON_BUSFLAG_QUAD;
     ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &bus_cfg, SPI_DMA_CH_AUTO));
 
@@ -83,6 +86,9 @@ esp_err_t FpgaBus::init() {
     data_cfg.clock_speed_hz = 10'000'000;
     ESP_ERROR_CHECK(spi_bus_add_device(SPI2_HOST, &data_cfg, &spi_10m_));
 
+    data_cfg.clock_speed_hz = 4'000'000;
+    ESP_ERROR_CHECK(spi_bus_add_device(SPI2_HOST, &data_cfg, &spi_4m_));
+
     return ESP_OK;
 }
 
@@ -99,7 +105,8 @@ spi_device_handle_t FpgaBus::select_device(uint32_t max_hz) const {
     if (max_hz >= 40'000'000) return spi_40m_;
     if (max_hz >= 20'000'000) return spi_20m_;
     if (max_hz >= 16'000'000) return spi_16m_;
-    return spi_10m_;
+    if (max_hz >= 10'000'000) return spi_10m_;
+    return spi_4m_;
 }
 
 esp_err_t FpgaBus::qspi_write(uint32_t max_hz, uint8_t cmd, uint32_t addr, std::span<const uint8_t> data) {
@@ -115,6 +122,17 @@ esp_err_t FpgaBus::qspi_write(uint32_t max_hz, uint8_t cmd, uint32_t addr, std::
     gpio_set_level(PIN_FPGA_SPI_CS, 0);
     esp_err_t err = spi_device_polling_transmit(dev, reinterpret_cast<spi_transaction_t*>(&t));
     gpio_set_level(PIN_FPGA_SPI_CS, 1);
+
+    // FPGA SpiReceiverFifo only resets regLineWidth back to 1-bit command mode after
+    // nCS goes HIGH, fifoRequest finishes draining in clockSystemHz, and XpmCdcSingle
+    // clears keepAlive -> spiReset. For block writes (up to 8 KiB), this idle window
+    // also lets BurstSdramController pay down deferred SDRAM refreshes so urgent
+    // refresh never stalls a burst and overflows the 512-word request FIFO.
+    if (data.size() <= 64) {
+        esp_rom_delay_us(6);
+    } else {
+        esp_rom_delay_us(sysclk_hz_ <= 10'000'000u ? 65 : 35);
+    }
     return err;
 }
 
@@ -132,6 +150,9 @@ esp_err_t FpgaBus::qspi_read(uint32_t max_hz, uint8_t cmd, uint32_t addr, std::s
     gpio_set_level(PIN_FPGA_SPI_CS, 0);
     esp_err_t err = spi_device_polling_transmit(dev, reinterpret_cast<spi_transaction_t*>(&t));
     gpio_set_level(PIN_FPGA_SPI_CS, 1);
+
+    // Ensure SpiReceiverFifo clears keepAlive and resets regLineWidth to 1-bit mode
+    esp_rom_delay_us(6);
     return err;
 }
 
@@ -153,7 +174,7 @@ esp_err_t FpgaBus::write_block(uint32_t max_hz, WordSize ws, uint32_t addr, std:
     size_t rem = data.size();
     uint8_t cmd = make_cmd(false, ws);
     while (rem > 0) {
-        size_t chunk = std::min(rem, DMA_CHUNK);
+        size_t chunk = std::min(rem, QSPI_DMA_CHUNK);
         esp_err_t err = qspi_write(max_hz, cmd, addr, {ptr, chunk});
         if (err != ESP_OK) return err;
         ptr  += chunk;
@@ -169,7 +190,7 @@ esp_err_t FpgaBus::read_block(uint32_t max_hz, WordSize ws, uint32_t addr, std::
     uint8_t cmd = make_cmd(true, ws);
     uint32_t clk = std::min(max_hz, MAX_READ_HZ);
     while (rem > 0) {
-        size_t chunk = std::min(rem, DMA_CHUNK);
+        size_t chunk = std::min(rem, QSPI_DMA_CHUNK);
         esp_err_t err = qspi_read(clk, cmd, addr, {ptr, chunk});
         if (err != ESP_OK) return err;
         ptr  += chunk;
@@ -184,7 +205,8 @@ esp_err_t FpgaBus::set_internal_display_mode() {
 }
 
 esp_err_t FpgaBus::write_overlay(uint32_t byte_offset, std::span<const uint16_t> pixels) {
-    const uint32_t max_hz = 10'000'000;
+    // 16 bits/transfer, 2 sysclk cycles/transfer -> max QSPI clock = (sysclk * 16) / (4 * 2) = sysclk * 2
+    const uint32_t max_hz = std::clamp<uint32_t>(sysclk_hz_ * 2u, 4'000'000u, 20'000'000u);
     const auto* bytes = reinterpret_cast<const uint8_t*>(pixels.data());
     return write_block(max_hz, WordSize::Bits16, reg::OVERLAY_BASE | byte_offset, {bytes, pixels.size_bytes()});
 }
@@ -213,10 +235,14 @@ esp_err_t FpgaBus::program_from_memory(const uint8_t* data, size_t size, bool is
 esp_err_t FpgaBus::program_from_stream(FILE* raw_f, bool is_hs, const char* path) {
     core::ScopedFile file_guard(raw_f);
     FILE* f = file_guard.get();
-    core::HeatshrinkStream hs(f);
+    std::unique_ptr<core::HeatshrinkStream> hs;
+    if (is_hs) {
+        hs.reset(new (std::nothrow) core::HeatshrinkStream(f));
+        if (!hs) return ESP_ERR_NO_MEM;
+    }
 
     auto read_exact = [&](uint8_t* dst, size_t n) -> bool {
-        if (is_hs) return hs.read_exact(dst, n);
+        if (hs) return hs->read_exact(dst, n);
         return std::fread(dst, 1, n, f) == n;
     };
     auto read_be16 = [&](uint16_t& v) {
@@ -275,7 +301,7 @@ esp_err_t FpgaBus::program_from_stream(FILE* raw_f, bool is_hs, const char* path
         return ESP_ERR_TIMEOUT;
     }
 
-    size_t buf_sz = DMA_CHUNK;
+    size_t buf_sz = PROG_DMA_CHUNK;
     auto* dma_buf = static_cast<uint8_t*>(heap_caps_malloc(buf_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
     if (!dma_buf) {
         buf_sz = 16 * 1024;

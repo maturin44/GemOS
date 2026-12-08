@@ -40,6 +40,7 @@ public:
     bool enqueue(core::SystemType sys, const char* rom_stem, bool high_priority = false);
     void disconnect_now();
     void disconnect_and_wait(uint32_t timeout_ms = 2500);
+    void clear_attempted_cache();
     bool is_cached(core::SystemType sys, const char* rom_stem) const;
     bool scrape_sync(core::SystemType sys, const char* rom_stem);
 

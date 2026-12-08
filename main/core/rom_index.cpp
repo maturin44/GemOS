@@ -71,6 +71,8 @@ SystemType RomIndex::detect_system(const char* filename) {
 }
 
 void RomIndex::make_display_name(const char* filename, char* out, size_t out_len) {
+    if (!out || out_len == 0) return;
+    if (!filename) { out[0] = '\0'; return; }
     std::strncpy(out, filename, out_len - 1);
     out[out_len - 1] = '\0';
     if (char* dot = std::strrchr(out, '.')) *dot = '\0';
@@ -164,9 +166,17 @@ esp_err_t RomIndex::open_directory(const std::string& dir_path, bool force_rebui
             if (std::fread(&hdr, sizeof(hdr), 1, f.get()) == 1 &&
                 std::memcmp(hdr.magic, "GBIX", 4) == 0 &&
                 hdr.version == 1 && hdr.dir_fingerprint == fp) {
-                total_entries_ = hdr.entry_count;
-                ESP_LOGI(TAG, "Loaded cached .gbidx (%lu entries)", static_cast<unsigned long>(total_entries_));
-                return ESP_OK;
+                std::fseek(f.get(), 0, SEEK_END);
+                long file_sz = std::ftell(f.get());
+                uint64_t expected_sz = sizeof(GbidxHeader) +
+                                       static_cast<uint64_t>(hdr.entry_count) * sizeof(RomEntry);
+                if (file_sz >= 0 && static_cast<uint64_t>(file_sz) >= expected_sz) {
+                    total_entries_ = hdr.entry_count;
+                    ESP_LOGI(TAG, "Loaded cached .gbidx (%lu entries)", static_cast<unsigned long>(total_entries_));
+                    return ESP_OK;
+                }
+                ESP_LOGW(TAG, "Cached .gbidx truncated (%ld < %llu), rebuilding",
+                         file_sz, static_cast<unsigned long long>(expected_sz));
             }
         }
     }
@@ -347,34 +357,45 @@ esp_err_t RomIndex::read_window(uint32_t start_idx, uint32_t count, std::vector<
     if (start_idx >= total_entries_ || count == 0) return ESP_OK;
 
     uint32_t to_read = std::min(count, total_entries_ - start_idx);
-    FILE* f = std::fopen(index_path_.c_str(), "rb");
+    ScopedFile f(std::fopen(index_path_.c_str(), "rb"));
     if (!f) return ESP_ERR_NOT_FOUND;
 
     long offset = static_cast<long>(sizeof(GbidxHeader) + static_cast<size_t>(start_idx) * sizeof(RomEntry));
-    std::fseek(f, offset, SEEK_SET);
+    if (std::fseek(f.get(), offset, SEEK_SET) != 0) return ESP_FAIL;
 
     out_entries.resize(to_read);
-    size_t got = std::fread(out_entries.data(), sizeof(RomEntry), to_read, f);
-    std::fclose(f);
+    size_t got = std::fread(out_entries.data(), sizeof(RomEntry), to_read, f.get());
     out_entries.resize(got);
     return ESP_OK;
 }
 
 uint32_t RomIndex::find_next_letter(uint32_t current_idx, bool forward) const {
-    if (total_entries_ == 0) return 0;
-    std::vector<RomEntry> cur;
-    if (read_window(current_idx, 1, cur) != ESP_OK || cur.empty()) return current_idx;
+    if (total_entries_ == 0 || current_idx >= total_entries_) return 0;
 
-    char start_ch = static_cast<char>(std::toupper(static_cast<unsigned char>(cur[0].display_name[0])));
-    constexpr uint32_t CHUNK = 32;
+    ScopedFile f(std::fopen(index_path_.c_str(), "rb"));
+    if (!f) return current_idx;
+
+    auto read_chunk = [&](uint32_t idx, uint32_t count, std::vector<RomEntry>& buf) -> size_t {
+        buf.resize(count);
+        long offset = static_cast<long>(sizeof(GbidxHeader) + static_cast<size_t>(idx) * sizeof(RomEntry));
+        if (std::fseek(f.get(), offset, SEEK_SET) != 0) return 0;
+        return std::fread(buf.data(), sizeof(RomEntry), count, f.get());
+    };
+
     std::vector<RomEntry> page;
+    if (read_chunk(current_idx, 1, page) != 1) return current_idx;
+
+    const char start_ch = static_cast<char>(std::toupper(static_cast<unsigned char>(page[0].display_name[0])));
+    constexpr uint32_t CHUNK = 32;
 
     if (forward) {
         for (uint32_t i = current_idx + 1; i < total_entries_; i += CHUNK) {
-            read_window(i, CHUNK, page);
-            for (uint32_t j = 0; j < page.size(); ++j) {
+            uint32_t want = std::min(CHUNK, total_entries_ - i);
+            size_t got = read_chunk(i, want, page);
+            if (got == 0) break;
+            for (size_t j = 0; j < got; ++j) {
                 char c = static_cast<char>(std::toupper(static_cast<unsigned char>(page[j].display_name[0])));
-                if (c != start_ch) return i + j;
+                if (c != start_ch) return i + static_cast<uint32_t>(j);
             }
         }
         return total_entries_ - 1;
@@ -382,8 +403,9 @@ uint32_t RomIndex::find_next_letter(uint32_t current_idx, bool forward) const {
         uint32_t i = current_idx;
         while (i > 0) {
             uint32_t begin = (i > CHUNK) ? (i - CHUNK) : 0;
-            read_window(begin, i - begin, page);
-            for (int j = static_cast<int>(page.size()) - 1; j >= 0; --j) {
+            size_t got = read_chunk(begin, i - begin, page);
+            if (got == 0) break;
+            for (int j = static_cast<int>(got) - 1; j >= 0; --j) {
                 char c = static_cast<char>(std::toupper(static_cast<unsigned char>(page[j].display_name[0])));
                 if (c != start_ch) return begin + static_cast<uint32_t>(j);
             }

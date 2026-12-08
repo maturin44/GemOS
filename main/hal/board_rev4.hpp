@@ -66,6 +66,7 @@ namespace reg {
     constexpr uint32_t CTRL_DOCK          = 0xF100'100C;
     constexpr uint32_t CTRL_FOCUS         = 0xF100'1010;
     constexpr uint32_t CTRL_VIBRATE       = 0xF100'1014;
+    constexpr uint32_t CTRL_VIDEO_FILTER  = 0xF100'1018;
 
     constexpr uint32_t CTRL_CMD_HOST      = 0xF100'1100;
     constexpr uint32_t CTRL_CMD_CORE      = 0xF100'1104;
@@ -76,6 +77,14 @@ namespace reg {
     constexpr uint32_t CMD_HOST_BASE      = 0xF000'0000;
     constexpr uint32_t CMD_CORE_BASE      = 0xF000'1000;
     constexpr uint32_t OVERLAY_BASE       = 0xF200'0000;
+
+    namespace irq {
+        constexpr uint32_t CORE_VBLANK        = 1u << 0;
+        constexpr uint32_t BUTTON             = 1u << 1;
+        constexpr uint32_t SPI_REQ_OVERFLOW   = 1u << 2;
+        constexpr uint32_t SPI_RESP_UNDERFLOW = 1u << 3;
+        constexpr uint32_t CORE_REQUEST       = 1u << 4;
+    } // namespace irq
 } // namespace reg
 
 // --- ARGB1555 Pixel Helper ---

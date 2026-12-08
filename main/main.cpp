@@ -72,6 +72,8 @@ static int                             g_tz_offset_min    = 0;
 static std::atomic<int>                g_tz_detected_min{0};
 static std::atomic<bool>               g_tz_dirty{false};
 static std::atomic<bool>               g_tz_fetching{false};
+static std::atomic<int64_t>            g_sntp_pending_ts{0};
+static std::atomic<bool>               g_sntp_rtc_dirty{false};
 
 static int64_t                         g_vol_osd_until_us = 0;
 static bool                            g_vol_osd_visible  = false;
@@ -146,7 +148,9 @@ static void tz_fetch_task(void*) {
 static void trigger_auto_tz_fetch() {
     if (!g_tz_auto || !g_wifi.is_connected()) return;
     if (!g_tz_fetching.exchange(true)) {
-        xTaskCreatePinnedToCore(&tz_fetch_task, "tz_fetch", 4096, nullptr, 3, nullptr, 0);
+        if (xTaskCreatePinnedToCore(&tz_fetch_task, "tz_fetch", 4096, nullptr, 3, nullptr, 0) != pdPASS) {
+            g_tz_fetching.store(false);
+        }
     }
 }
 
@@ -207,20 +211,40 @@ static std::string make_screenshot_path() {
     return "/sdcard/screenshots/gemos_latest.png";
 }
 
-static void wipe_directory_contents(const std::string& dir_path) {
-    gamebub::core::ScopedDir dir(opendir(dir_path.c_str()));
-    if (!dir) return;
-    struct dirent* ent = nullptr;
-    while ((ent = readdir(dir.get())) != nullptr) {
-        if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) continue;
-        std::string full = dir_path + "/" + ent->d_name;
-        struct stat st{};
-        if (stat(full.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
-            wipe_directory_contents(full);
-            rmdir(full.c_str());
-        } else {
-            unlink(full.c_str());
+// Iterative directory wipe (at most 1 open DIR* at a time + periodic yields to keep WDT happy)
+static void wipe_directory_contents(const std::string& root_path) {
+    std::vector<std::string> pending_scan{root_path};
+    std::vector<std::string> dirs_to_rmdir;
+    uint32_t ops = 0;
+
+    while (!pending_scan.empty()) {
+        std::string cur = std::move(pending_scan.back());
+        pending_scan.pop_back();
+
+        gamebub::core::ScopedDir dir(opendir(cur.c_str()));
+        if (!dir) continue;
+        struct dirent* ent = nullptr;
+        while ((ent = readdir(dir.get())) != nullptr) {
+            if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) continue;
+            std::string full = cur + "/" + ent->d_name;
+            bool is_dir = (ent->d_type == DT_DIR);
+            if (!is_dir && ent->d_type == DT_UNKNOWN) {
+                struct stat st{};
+                is_dir = (stat(full.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
+            }
+            if (is_dir) {
+                pending_scan.push_back(full);
+                dirs_to_rmdir.push_back(std::move(full));
+            } else {
+                unlink(full.c_str());
+                if ((++ops & 31u) == 0u) vTaskDelay(1);
+            }
         }
+    }
+
+    for (auto it = dirs_to_rmdir.rbegin(); it != dirs_to_rmdir.rend(); ++it) {
+        rmdir(it->c_str());
+        if ((++ops & 31u) == 0u) vTaskDelay(1);
     }
 }
 
@@ -336,7 +360,7 @@ static void read_cpu_usage(int& out_cpu0, int& out_cpu1) {
 }
 
 static void prepare_peripherals_for_reboot() {
-    g_scraper.disconnect_now();
+    g_scraper.disconnect_and_wait();
     g_backlight.set_enabled(false);
     g_lcd.enter_sleep();
     // Hold DAC in reset so it doesn't interfere with I2C on reboot (matches stock mod.rs)
@@ -354,8 +378,8 @@ static void clean_reboot() {
 
 static void clean_power_off() {
     ESP_LOGI(TAG, "Powering off cleanly (stock mod.rs sequence)");
-    g_scraper.disconnect_now();
-    g_dac.set_power_down(1, true);
+    g_scraper.disconnect_and_wait();
+    g_dac.deinit();
     g_backlight.set_enabled(false);
     g_lcd.enter_sleep();
     g_sd.unmount();
@@ -595,6 +619,11 @@ static void ui_task(void*) {
 
         gamebub::hal::usb_serial_jtag_poll_reconnect_log();
 
+        // Apply SNTP->PCF8563 RTC write on Core 1 so all I2C0 access stays single-threaded
+        if (g_sntp_rtc_dirty.exchange(false)) {
+            g_rtc.write_unix_time(static_cast<time_t>(g_sntp_pending_ts.load()));
+        }
+
         if (++hp_poll_tick >= 10) {
             hp_poll_tick = 0;
             update_audio_routing(false);
@@ -741,7 +770,7 @@ static void ui_task(void*) {
                                 sys == gamebub::core::SystemType::GBA) {
                                 std::string rom_title = sel[0].display_name;
                                 g_ui.render_message(g_fpga, "LOADING GAME...", rom_title);
-                                g_scraper.disconnect_now();
+                                g_scraper.disconnect_and_wait(1500);
                                 g_launcher->set_progress_callback([rom_title](uint8_t pct, bool bar_only) {
                                     g_ui.render_loading_progress(g_fpga, "LOADING GAME...", rom_title, pct, bar_only);
                                 });
@@ -776,7 +805,7 @@ static void ui_task(void*) {
                                     if (chosen) {
                                         std::string rom_title = sel[0].display_name;
                                         g_ui.render_message(g_fpga, "LOADING GAME...", rom_title);
-                                        g_scraper.disconnect_now();
+                                        g_scraper.disconnect_and_wait(1500);
                                         g_launcher->set_progress_callback([rom_title](uint8_t pct, bool bar_only) {
                                             g_ui.render_loading_progress(g_fpga, "LOADING GAME...", rom_title, pct, bar_only);
                                         });
@@ -915,7 +944,7 @@ static void ui_task(void*) {
                     case SI::BootCart:
                         if (edge(cur.a, prev.a) && g_launcher) {
                             bool is_gb = (gpio_get_level(gamebub::rev4::PIN_CART_SWITCH) == 1);
-                            g_scraper.disconnect_now();
+                            g_scraper.disconnect_and_wait(1500);
                             g_ui.render_message(g_fpga, "BOOTING CARTRIDGE...",
                                                 is_gb ? "Detected: GB / GBC Slot" : "Detected: GBA Slot");
                             if (g_launcher->launch_physical_cart(is_gb) == ESP_OK) {
@@ -1067,7 +1096,7 @@ static void ui_task(void*) {
                     reset_pin_mismatch = true;
                     needs_redraw = true;
                 } else {
-                    g_scraper.disconnect_now();
+                    g_scraper.disconnect_and_wait();
                     g_ui.render_message(g_fpga, "FACTORY RESETTING...", "Erasing NVS settings...");
                     nvs_flash_erase();
                     if (reset_wipe_sd) {
@@ -1117,7 +1146,7 @@ static void ui_task(void*) {
                     g_cores.set_folder_core(cur_dir, chosen->id);
                 }
                 g_ui.render_message(g_fpga, "LOADING GAME...", cs_rom_name);
-                g_scraper.disconnect_now();
+                g_scraper.disconnect_and_wait(1500);
                 screen = UiScreen::Browser;
                 g_launcher->set_progress_callback([title = cs_rom_name](uint8_t pct, bool bar_only) {
                     g_ui.render_loading_progress(g_fpga, "LOADING GAME...", title, pct, bar_only);
@@ -1137,12 +1166,20 @@ static void ui_task(void*) {
             }
         }
         else if (screen == UiScreen::BatchScrape) {
-            if (edge(cur.b, prev.b)) {
+            if (cur.b || !g_wifi.is_connected()) {
+                const bool lost_wifi = !g_wifi.is_connected();
                 g_batch_scraping.store(false);
                 g_scraper.disconnect_now();
                 g_wifi.set_power_save(true);
+                if (lost_wifi) {
+                    g_ui.render_message(g_fpga, "SCRAPE STOPPED", "Wi-Fi connection lost");
+                    vTaskDelay(pdMS_TO_TICKS(1500));
+                }
                 screen = UiScreen::Settings;
                 needs_redraw = true;
+                prev = g_input.poll(g_fpga);
+                prev.b = true;
+                continue;
             } else if (batch_idx >= batch_total) {
                 g_batch_scraping.store(false);
                 g_scraper.disconnect_now();
@@ -1162,7 +1199,7 @@ static void ui_task(void*) {
                     if (gamebub::net::BoxArtScraper::is_supported(sys)) {
                         std::string stem = gamebub::net::BoxArtScraper::strip_extension(one[0].filename);
                         char hdr[48];
-                        std::snprintf(hdr, sizeof(hdr), "SCRAPING %lu/%lu (B:Cancel)",
+                        std::snprintf(hdr, sizeof(hdr), "SCRAPING %lu/%lu (Hold B:Cancel)",
                                       static_cast<unsigned long>(batch_idx + 1),
                                       static_cast<unsigned long>(batch_total));
                         g_ui.render_message(g_fpga, hdr, one[0].display_name);
@@ -1182,6 +1219,12 @@ static void ui_task(void*) {
                     g_ui.render_message(g_fpga, "REMOUNTING SD...", "Scanning cores...");
                     g_cores.scan("/sdcard/cores");
                     gamebub::core::RomIndex::set_extra_extensions(g_cores.known_extensions());
+                    g_index.reload_hidden_list();
+                    g_scraper.clear_attempted_cache();
+                    if (!dir_exists(cur_dir.c_str())) {
+                        dir_stack.clear();
+                        cur_dir = dir_exists("/sdcard/roms") ? "/sdcard/roms" : "/sdcard";
+                    }
                     g_ui.render_message(g_fpga, "REMOUNTING SD...", "Re-indexing ROMs...");
                     g_index.open_directory(cur_dir, true);
                 } else {
@@ -1413,7 +1456,8 @@ extern "C" void app_main(void) {
 
     // 7. Start Core 0 networking: Wi-Fi (NVS + fallback /sdcard/wifi.cfg) + Box Art Scraper
     g_wifi.init("/sdcard/wifi.cfg", [](time_t synced_ts) {
-        g_rtc.write_unix_time(synced_ts);
+        g_sntp_pending_ts.store(static_cast<int64_t>(synced_ts));
+        g_sntp_rtc_dirty.store(true);
     });
     g_scraper.start(
         [](const std::string& path, bool ok) {

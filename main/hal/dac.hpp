@@ -13,6 +13,7 @@ public:
     esp_err_t init(i2c_master_bus_handle_t bus);
     esp_err_t reset();
     esp_err_t reset_hold();
+    void      deinit();
 
     esp_err_t set_volume(uint8_t volume);
     uint8_t   get_volume() const { return volume_; }
