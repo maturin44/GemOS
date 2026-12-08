@@ -406,9 +406,9 @@ void MenuRenderer::render_diagnostics_warning(hal::FpgaBus& fpga) {
         draw_text_in_strip(sy, 28,  52, "ADVANCED HARDWARE & FIRMWARE MENU", theme::AMBER, 38);
         draw_text_in_strip(sy, 28,  72, "Displays live SRAM, CPU, battery,", theme::TEXT, 38);
         draw_text_in_strip(sy, 28,  86, "and power telemetry, and includes", theme::TEXT, 38);
-        draw_text_in_strip(sy, 28, 100, "Reboot to DFU for USB flashing.", theme::TEXT, 38);
-        draw_text_in_strip(sy, 28, 124, "Only use DFU mode when updating", theme::DIM, 38);
-        draw_text_in_strip(sy, 28, 138, "firmware over USB.", theme::DIM, 38);
+        draw_text_in_strip(sy, 28, 100, "UF2 Flash Mode for USB updates.", theme::TEXT, 38);
+        draw_text_in_strip(sy, 28, 124, "Only use UF2 Flash Mode when", theme::DIM, 38);
+        draw_text_in_strip(sy, 28, 138, "updating firmware over USB.", theme::DIM, 38);
 
         draw_text_in_strip(sy, 56, 180, "Proceed to System Diagnostics?", theme::ACCENT, 34);
 
@@ -424,7 +424,7 @@ void MenuRenderer::render_diagnostics(hal::FpgaBus& fpga,
                                       int cpu0_pct, int cpu1_pct,
                                       int batt_pct, float batt_volts, int batt_ma, bool batt_charging,
                                       uint32_t uptime_sec, const std::string& wifi_ip,
-                                      bool dfu_confirm, bool vol_down_held) {
+                                      bool dfu_confirm) {
     if (!strip_) return;
 
     char l_sram[48], l_smin[48], l_lrg[48], l_cpu[48], l_batt[48], l_pwr[48], l_up[48], l_wifi[48];
@@ -475,27 +475,123 @@ void MenuRenderer::render_diagnostics(hal::FpgaBus& fpga,
         draw_text_in_strip(sy, 14, 146, l_up,    theme::TEXT, 40);
         draw_text_in_strip(sy, 14, 160, l_wifi,  theme::TEXT, 40);
         if (dfu_confirm) {
-            const uint16_t box_bg = vol_down_held ? rgb888_to_argb1555(20, 74, 38)
-                                                  : rgb888_to_argb1555(110, 30, 24);
-            const uint16_t box_bd = vol_down_held ? theme::GREEN : theme::WARN;
-            fill_rect_in_strip(sy, 10, 174, 340, 38, box_bg);
-            fill_rect_in_strip(sy, 10, 174, 340, 1, box_bd);
-            fill_rect_in_strip(sy, 10, 211, 340, 1, box_bd);
-            if (vol_down_held) {
-                draw_text_in_strip(sy, 18, 181, "VOL- HELD! Press A -> UF2 Drive", theme::GREEN, 40);
-                draw_text_in_strip(sy, 18, 196, "KEEP HOLDING VOL- until LED blinks!", theme::TEXT, 40);
-            } else {
-                draw_text_in_strip(sy, 18, 181, "UF2 Drive: HOLD VOL- + press A", theme::AMBER, 40);
-                draw_text_in_strip(sy, 18, 196, "A only: WebUSB DFU  |  B: Cancel", theme::TEXT, 40);
-            }
+            constexpr uint16_t COL_BOX_BG = rgb888_to_argb1555(24, 48, 76);
+            fill_rect_in_strip(sy, 10, 174, 340, 38, COL_BOX_BG);
+            fill_rect_in_strip(sy, 10, 174, 340, 1, theme::ACCENT);
+            fill_rect_in_strip(sy, 10, 211, 340, 1, theme::ACCENT);
+            draw_text_in_strip(sy, 18, 181, "ENTER UF2 FLASH MODE? (Press A)", theme::ACCENT, 40);
+            draw_text_in_strip(sy, 18, 196, "Mounts GAME BUB drive (no buttons held)", theme::TEXT, 40);
         } else {
             draw_text_in_strip(sy, 14, 184, "Build: GEM OS v" GEM_OS_VERSION " (C++20 / ESP32-S3)", theme::DIM, 40);
         }
 
         draw_footer_bar(sy, dfu_confirm
-                                ? (vol_down_held ? "A:Reboot to UF2 Drive  B:Cancel"
-                                                 : "HOLD VOL-+A:UF2 Drive  A:WebUSB  B:Back")
-                                : "X:Reboot to DFU  SEL:Shot  B:Back");
+                                ? "A:UF2 Drive  Y:WebUSB DFU  B:Cancel"
+                                : "X:UF2 Flash Mode  SEL:Shot  B:Back");
+        draw_overlays_in_strip(sy);
+        flush_strip(fpga, sy);
+    }
+}
+
+void MenuRenderer::render_uf2_flash(hal::FpgaBus& fpga,
+                                    int phase,
+                                    uint32_t blocks_rx,
+                                    uint32_t blocks_total,
+                                    const std::string& error_msg) {
+    if (!strip_) return;
+
+    const int pct = (blocks_total > 0u)
+                  ? std::clamp(static_cast<int>((static_cast<uint64_t>(blocks_rx) * 100u) / blocks_total), 0, 100)
+                  : 0;
+    char prog_line[48]{};
+    if (blocks_total > 0u) {
+        std::snprintf(prog_line, sizeof(prog_line), "Blocks: %lu / %lu (%d%%)",
+                      static_cast<unsigned long>(blocks_rx),
+                      static_cast<unsigned long>(blocks_total),
+                      pct);
+    }
+
+    constexpr uint16_t COL_ALERT_BG = rgb888_to_argb1555(78, 22, 22);
+    constexpr uint16_t COL_OK_BG    = rgb888_to_argb1555(18, 46, 36);
+
+    for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG);
+
+        if (phase == 0) {
+            // Waiting for .uf2 file
+            draw_header_bar(sy, "GEM OS - UF2 FLASH MODE", theme::GBC, 30);
+
+            fill_rect_in_strip(sy, 16, 36, 328, 30, COL_OK_BG);
+            fill_rect_in_strip(sy, 16, 36, 328, 1, theme::GREEN);
+            fill_rect_in_strip(sy, 16, 65, 328, 1, theme::GREEN);
+            draw_text_in_strip(sy, 26, 47, "USB DRIVE MOUNTED: GAME BUB", theme::GREEN, 38);
+
+            draw_text_in_strip(sy, 20,  84, "1. Connect USB-C cable to your PC.", theme::TEXT, 40);
+            draw_text_in_strip(sy, 20, 102, "2. Drag-and-drop any Game Bub Rev 4", theme::TEXT, 40);
+            draw_text_in_strip(sy, 20, 116, "   .uf2 file onto the GAME BUB drive.", theme::TEXT, 40);
+            draw_text_in_strip(sy, 20, 134, "3. Device verifies, flashes & reboots.", theme::TEXT, 40);
+
+            draw_text_in_strip(sy, 20, 164, "No buttons need to be held.", theme::ACCENT, 40);
+            draw_text_in_strip(sy, 20, 180, "Hardware failsafe (Power+VOL-) intact.", theme::DIM, 40);
+
+            draw_footer_bar(sy, "Drop .uf2 on GAME BUB drive  |  B:Exit");
+        } else if (phase == 1) {
+            // Receiving & staging blocks
+            draw_header_bar(sy, "UF2 FLASH - RECEIVING", theme::ACCENT, 30);
+
+            draw_text_in_strip(sy, 24, 58, "RECEIVING FIRMWARE OVER USB...", theme::ACCENT, 38);
+            draw_text_in_strip(sy, 24, 80, prog_line, theme::TEXT, 38);
+
+            // Progress bar
+            constexpr int BX = 24, BY = 106, BW = 312, BH = 22;
+            fill_rect_in_strip(sy, BX, BY, BW, BH, theme::TRACK);
+            fill_rect_in_strip(sy, BX, BY, BW, 1, theme::BORDER);
+            fill_rect_in_strip(sy, BX, BY + BH - 1, BW, 1, theme::BORDER);
+            int fill_w = ((BW - 4) * pct) / 100;
+            if (fill_w > 0) {
+                fill_rect_in_strip(sy, BX + 2, BY + 2, fill_w, BH - 4, theme::FILL);
+            }
+
+            draw_text_in_strip(sy, 24, 146, "Staging safely to upper flash...", theme::DIM, 38);
+            draw_text_in_strip(sy, 24, 164, "Do not unplug the USB cable!", theme::AMBER, 38);
+
+            draw_footer_bar(sy, "Transferring firmware... please wait");
+        } else if (phase == 2) {
+            // Phase 2: IRAM commit in progress
+            draw_header_bar(sy, "UF2 FLASH - APPLYING", theme::WARN, 30);
+
+            fill_rect_in_strip(sy, 16, 46, 328, 118, COL_ALERT_BG);
+            fill_rect_in_strip(sy, 16, 46, 328, 2, theme::WARN);
+            fill_rect_in_strip(sy, 16, 163, 328, 1, theme::WARN);
+            fill_rect_in_strip(sy, 16, 46, 1, 118, theme::WARN);
+            fill_rect_in_strip(sy, 343, 46, 1, 118, theme::WARN);
+
+            draw_text_in_strip(sy, 28,  64, "APPLYING VERIFIED UPDATE...", theme::AMBER, 38);
+            draw_text_in_strip(sy, 28,  88, "DO NOT POWER OFF!", theme::WARN, 38);
+            draw_text_in_strip(sy, 28, 114, "Writing internal flash with readback", theme::TEXT, 38);
+            draw_text_in_strip(sy, 28, 128, "verification. Purple LED will pulse.", theme::TEXT, 38);
+            draw_text_in_strip(sy, 28, 146, "Device will reboot automatically.", theme::GREEN, 38);
+
+            draw_footer_bar(sy, "Flashing internal memory - do not power off");
+        } else {
+            // Error state
+            draw_header_bar(sy, "UF2 FLASH - ERROR", theme::WARN, 30);
+
+            fill_rect_in_strip(sy, 16, 46, 328, 96, COL_ALERT_BG);
+            fill_rect_in_strip(sy, 16, 46, 328, 2, theme::WARN);
+            fill_rect_in_strip(sy, 16, 141, 328, 1, theme::WARN);
+            fill_rect_in_strip(sy, 16, 46, 1, 96, theme::WARN);
+            fill_rect_in_strip(sy, 343, 46, 1, 96, theme::WARN);
+
+            draw_text_in_strip(sy, 28,  62, "UF2 UPDATE REJECTED:", theme::WARN, 38);
+            draw_text_in_strip(sy, 28,  84, error_msg.empty() ? "Invalid UF2 file" : error_msg.c_str(), theme::TEXT, 38);
+            draw_text_in_strip(sy, 28, 114, "Existing GEM OS was NOT modified.", theme::GREEN, 38);
+
+            draw_text_in_strip(sy, 24, 164, "Press A to retry or B to exit.", theme::DIM, 38);
+
+            draw_footer_bar(sy, "A:Retry (Clear Error)  B:Exit");
+        }
+
         draw_overlays_in_strip(sy);
         flush_strip(fpga, sy);
     }

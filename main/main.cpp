@@ -8,6 +8,7 @@
 #include "hal/imu.hpp"
 #include "hal/rtc.hpp"
 #include "hal/sdcard.hpp"
+#include "hal/uf2_flasher.hpp"
 #include "core/core_launcher.hpp"
 #include "core/raii.hpp"
 #include "core/core_registry.hpp"
@@ -37,6 +38,7 @@
 #include <esp_private/system_internal.h>
 #include <esp_random.h>
 #include <esp_timer.h>
+#include <esp_wifi.h>
 #include <nvs.h>
 #include <nvs_flash.h>
 #include <soc/usb_serial_jtag_reg.h>
@@ -56,6 +58,7 @@ static gamebub::hal::Input             g_input;
 static gamebub::hal::Pcf8563Rtc        g_rtc;
 static gamebub::hal::FuelGaugeBq27427  g_fuel_gauge;
 static gamebub::hal::ImuLsm6ds3trc     g_imu;
+static gamebub::hal::Uf2Flasher        g_uf2;
 static int   g_batt_pct      = -1;
 static bool  g_batt_charging = false;
 static gamebub::core::RomIndex         g_index;
@@ -164,6 +167,7 @@ enum class UiScreen {
     About,
     DiagnosticsWarning,
     Diagnostics,
+    Uf2Flash,
     CoreSelect
 };
 
@@ -497,6 +501,8 @@ static void ui_task(void*) {
     int about_max_scroll  = 0;
     int64_t last_diag_us  = 0;
     bool dfu_confirm      = false;
+    auto uf2_last_state   = gamebub::hal::Uf2Flasher::State::Idle;
+    int  uf2_last_pct     = -1;
     std::string cs_rom_path;
     std::string cs_rom_name;
     std::vector<const gamebub::core::ExternalCoreInfo*> cs_matches;
@@ -610,7 +616,6 @@ static void ui_task(void*) {
             float bv = 0.0f; bool bc = false;
             g_fuel_gauge.read_status(bp, bv, bc, &bma);
             read_cpu_usage(cpu0, cpu1);
-            bool vol_down_held = (gpio_get_level(gamebub::rev4::PIN_BTN_VOL_DOWN) == 0);
             g_ui.render_diagnostics(g_fpga,
                                     heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                                     heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
@@ -620,7 +625,15 @@ static void ui_task(void*) {
                                     bp, bv, bma, bc,
                                     static_cast<uint32_t>(esp_timer_get_time() / 1'000'000),
                                     g_wifi.ip_address(),
-                                    dfu_confirm, vol_down_held);
+                                    dfu_confirm);
+        } else if (screen == UiScreen::Uf2Flash) {
+            using Uf2St = gamebub::hal::Uf2Flasher::State;
+            auto st = g_uf2.status();
+            int phase = 0;
+            if (st.state == Uf2St::Receiving || st.state == Uf2St::ReadyToCommit) phase = 1;
+            else if (st.state == Uf2St::Applying) phase = 2;
+            else if (st.state == Uf2St::Error)    phase = 3;
+            g_ui.render_uf2_flash(g_fpga, phase, st.blocks_received, st.total_blocks, st.error_msg);
         } else if (screen == UiScreen::CoreSelect) {
             std::vector<std::string> names;
             names.reserve(cs_matches.size());
@@ -631,7 +644,7 @@ static void ui_task(void*) {
 
     while (true) {
         bool pwr_now = (gpio_get_level(gamebub::rev4::PIN_BTN_POWER) == 0);
-        if (pwr_now && !prev_pwr) {
+        if (pwr_now && !prev_pwr && screen != UiScreen::Uf2Flash) {
             if (g_sleeping) exit_sleep(needs_redraw);
             else enter_sleep();
             prev_pwr = pwr_now;
@@ -703,9 +716,7 @@ static void ui_task(void*) {
                             (cur.vol_up != prev.vol_up) ||
                             (cur.vol_down != prev.vol_down);
 
-        // Suppress volume adjustment during DFU confirmation so holding VOL- + A for UF2 drive is seamless
-        const bool suppress_vol = (screen == UiScreen::Diagnostics && dfu_confirm);
-        if (!suppress_vol) {
+        if (screen != UiScreen::Uf2Flash) {
             if (edge(cur.vol_up, prev.vol_up)) {
                 adjust_volume(+16, needs_redraw);
             } else if (edge(cur.vol_down, prev.vol_down)) {
@@ -713,9 +724,10 @@ static void ui_task(void*) {
             }
         }
 
-        // Global OS menu screenshot via SELECT (excluded during USB MSC / BatchScrape)
+        // Global OS menu screenshot via SELECT (excluded during USB MSC / UF2 Flash / BatchScrape)
         if (edge(cur.select, prev.select) &&
             screen != UiScreen::UsbMsc &&
+            screen != UiScreen::Uf2Flash &&
             screen != UiScreen::BatchScrape) {
             if (!g_sd.is_mounted()) {
                 show_toast("Screenshot failed: no SD", needs_redraw);
@@ -1136,15 +1148,23 @@ static void ui_task(void*) {
         }
         else if (screen == UiScreen::Diagnostics) {
             if (dfu_confirm) {
-                if (cur.vol_down != prev.vol_down) {
-                    needs_redraw = true;
-                }
                 if (edge(cur.a, prev.a)) {
-                    g_ui.render_message(g_fpga,
-                                        cur.vol_down ? "REBOOTING TO UF2 DRIVE..." : "REBOOTING TO WEBUSB DFU...",
-                                        cur.vol_down ? "KEEP HOLDING VOL- until LED blinks!"
-                                                     : "Connect to update.gamebub.net");
-                    vTaskDelay(pdMS_TO_TICKS(cur.vol_down ? 50 : 200));
+                    g_scraper.disconnect_now();
+                    g_ui.render_message(g_fpga, "MOUNTING UF2 DRIVE...", "Switching USB to GAME BUB");
+                    if (g_uf2.begin() == ESP_OK) {
+                        dfu_confirm    = false;
+                        uf2_last_state = gamebub::hal::Uf2Flasher::State::Idle;
+                        uf2_last_pct   = -1;
+                        screen         = UiScreen::Uf2Flash;
+                    } else {
+                        g_ui.render_message(g_fpga, "UF2 MOUNT FAILED", "Could not start USB MSC");
+                        vTaskDelay(pdMS_TO_TICKS(1500));
+                        dfu_confirm = false;
+                    }
+                    needs_redraw = true;
+                } else if (edge(cur.y, prev.y)) {
+                    g_ui.render_message(g_fpga, "REBOOTING TO WEBUSB DFU...", "Connect to update.gamebub.net");
+                    vTaskDelay(pdMS_TO_TICKS(200));
                     clean_reboot_dfu();
                 } else if (edge(cur.b, prev.b)) {
                     dfu_confirm = false;
@@ -1160,6 +1180,59 @@ static void ui_task(void*) {
                 } else if (esp_timer_get_time() - last_diag_us >= 1'000'000) {
                     last_diag_us = esp_timer_get_time();
                     needs_redraw = true;
+                }
+            }
+        }
+        else if (screen == UiScreen::Uf2Flash) {
+            using Uf2St = gamebub::hal::Uf2Flasher::State;
+            g_uf2.update_led();
+            auto st = g_uf2.status();
+            int pct = (st.total_blocks > 0u)
+                    ? static_cast<int>((static_cast<uint64_t>(st.blocks_received) * 100u) / st.total_blocks)
+                    : -1;
+            if (st.state != uf2_last_state || pct != uf2_last_pct) {
+                uf2_last_state = st.state;
+                uf2_last_pct   = pct;
+                needs_redraw   = true;
+            }
+
+            if (st.state == Uf2St::Waiting) {
+                if (edge(cur.b, prev.b)) {
+                    g_ui.render_message(g_fpga, "EXITING UF2 MODE...", "Restoring USB Serial");
+                    g_uf2.cancel();
+                    screen       = UiScreen::Diagnostics;
+                    last_diag_us = 0;
+                    needs_redraw = true;
+                }
+            } else if (st.state == Uf2St::Error) {
+                if (edge(cur.a, prev.a)) {
+                    g_uf2.reset_transfer();
+                    uf2_last_state = Uf2St::Idle;
+                    uf2_last_pct   = -1;
+                    needs_redraw   = true;
+                } else if (edge(cur.b, prev.b)) {
+                    g_ui.render_message(g_fpga, "EXITING UF2 MODE...", "Restoring USB Serial");
+                    g_uf2.cancel();
+                    screen       = UiScreen::Diagnostics;
+                    last_diag_us = 0;
+                    needs_redraw = true;
+                }
+            } else if (st.state == Uf2St::ReadyToCommit) {
+                // Allow 350 ms grace period for host OS to flush trailing FAT metadata
+                if (esp_timer_get_time() - st.completed_us >= 350'000) {
+                    if (g_uf2.prepare_and_validate() == ESP_OK) {
+                        // Paint final Applying warning onto FPGA overlay (persists while CPU flashes)
+                        g_ui.render_uf2_flash(g_fpga, 2, st.total_blocks, st.total_blocks, "");
+                        g_scraper.disconnect_now();
+                        (void)esp_wifi_stop();
+                        g_sd.unmount();
+                        g_dac.reset_hold();
+                        vTaskDelay(pdMS_TO_TICKS(50));
+                        g_uf2.commit_and_reboot();
+                    } else {
+                        uf2_last_state = Uf2St::Idle;
+                        needs_redraw   = true;
+                    }
                 }
             }
         }
