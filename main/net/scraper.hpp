@@ -4,13 +4,14 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <functional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <esp_err.h>
 #include <esp_http_client.h>
 #include <freertos/FreeRTOS.h>
-#include <freertos/queue.h>
 #include <freertos/semphr.h>
 
 namespace gamebub::net {
@@ -29,11 +30,12 @@ struct ScrapeJob {
 class BoxArtScraper {
 public:
     using DoneCallback = std::function<void(const std::string& art_path, bool ok)>;
+    using BusyCallback = std::function<void(bool active)>;
 
     static constexpr uint16_t TARGET_W = 140;
     static constexpr uint16_t TARGET_H = 140;
 
-    esp_err_t start(DoneCallback on_done = nullptr);
+    esp_err_t start(DoneCallback on_done = nullptr, BusyCallback on_busy = nullptr);
     bool enqueue(core::SystemType sys, const char* rom_stem, bool high_priority = false);
     void disconnect_now();
     bool is_cached(core::SystemType sys, const char* rom_stem) const;
@@ -44,15 +46,28 @@ public:
     static std::string strip_extension(const char* filename);
 
 private:
-    static constexpr size_t MAX_ATTEMPTED_CACHE = 512;
+    enum class DownloadStatus { Ok, NotFound, TransportError };
+    enum class ScrapeOutcome  { Found, NotFound, NetworkError };
 
-    QueueHandle_t            queue_{nullptr};
+    static constexpr size_t  MAX_ATTEMPTED_CACHE      = 512;
+    static constexpr size_t  MAX_PREFETCH_QUEUE       = 4;
+    static constexpr int64_t INDEX_RETRY_COOLDOWN_US  = 5LL * 60LL * 1000000LL; // 5 minutes
+
+    SemaphoreHandle_t        work_sem_{nullptr};
     SemaphoreHandle_t        state_mtx_{nullptr};
     SemaphoreHandle_t        scrape_mtx_{nullptr};
     DoneCallback             on_done_;
-    std::unordered_set<std::string> attempted_;
-    std::unordered_set<uint8_t>     index_failed_;
-    esp_http_client_handle_t http_client_{nullptr};
+    BusyCallback             on_busy_;
+
+    bool                     has_priority_job_{false};
+    ScrapeJob                priority_job_{};
+    std::deque<ScrapeJob>    prefetch_queue_;
+    bool                     disconnect_req_{false};
+    std::string              active_path_;
+
+    std::unordered_set<std::string>          attempted_;
+    std::unordered_map<uint8_t, int64_t>     index_retry_after_us_;
+    esp_http_client_handle_t                 http_client_{nullptr};
 
     struct DownloadCtx {
         FILE*  fp{nullptr};
@@ -66,15 +81,16 @@ private:
 
     bool ensure_http_client(const std::string& url);
     void reset_http_client();
-    bool process_job(const ScrapeJob& job);
-    bool download_to_file(const std::string& url, const char* tmp_path);
+    ScrapeOutcome process_job(const ScrapeJob& job);
+    DownloadStatus download_to_file(const std::string& url, const char* tmp_path);
     bool ensure_system_index(core::SystemType sys, const std::string& gh_repo, std::string& out_index_path);
     bool find_best_index_match(const std::string& index_path, const char* rom_stem,
-                               std::string& out_folder, std::string& out_name) const;
+                               std::string& out_name) const;
     bool stream_decode_resize_save(const char* tmp_png_path, const std::string& out_path);
 
     static const char* libretro_system_dir(core::SystemType sys);
     static const char* short_system_dir(core::SystemType sys);
+    static std::string index_path_for(core::SystemType sys);
     static std::string sanitize_libretro_name(const std::string& name);
     static std::string strip_tags(const std::string& name);
     static std::string shift_leading_article(const std::string& name);

@@ -65,6 +65,7 @@ static gamebub::net::BoxArtScraper     g_scraper;
 static gamebub::ui::MenuRenderer       g_ui;
 static gamebub::core::CoreLauncher*    g_launcher = nullptr;
 static std::atomic<bool>               g_art_dirty{false};
+static std::atomic<bool>               g_batch_scraping{false};
 static bool                            g_hp_plugged = false;
 static bool                            g_sleeping   = false;
 
@@ -364,24 +365,25 @@ static void clean_reboot_dfu() {
     REG_SET_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_PAD_PULL_OVERRIDE);
     REG_CLR_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_DP_PULLUP);
     REG_SET_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_DP_PULLDOWN);
-    vTaskDelay(pdMS_TO_TICKS(150));
+    vTaskDelay(pdMS_TO_TICKS(120));
 
-    // 2. Disable the Serial/JTAG USB pad and hand the internal FSLS PHY back to USB OTG
-    //    so stock handheld-dfu (esp-hal USB0) cleanly owns the PHY across software reset.
+    // 2. Disable the Serial/JTAG USB pad, detach USJ from the internal PHY (PHY_SEL=1),
+    //    and hand the internal FSLS PHY to USB OTG (matching stock firmware state before
+    //    esp_restart()). Intentionally skip usb_del_phy() so USB_WRAP clock, GPIO19/20
+    //    40mA drive strength, and RTCCNTL.usb_conf stay armed for handheld-dfu.
     REG_CLR_BIT(USB_SERIAL_JTAG_CONF0_REG,
                 USB_SERIAL_JTAG_USB_PAD_ENABLE |
                 USB_SERIAL_JTAG_DP_PULLUP |
                 USB_SERIAL_JTAG_DP_PULLDOWN |
                 USB_SERIAL_JTAG_PAD_PULL_OVERRIDE);
+    REG_SET_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_PHY_SEL);
 
     usb_phy_config_t otg_phy_conf = {};
     otg_phy_conf.controller = USB_PHY_CTRL_OTG;
     otg_phy_conf.target     = USB_PHY_TARGET_INT;
     otg_phy_conf.otg_mode   = USB_OTG_MODE_DEVICE;
     usb_phy_handle_t otg_phy = nullptr;
-    if (usb_new_phy(&otg_phy_conf, &otg_phy) == ESP_OK && otg_phy) {
-        usb_del_phy(otg_phy);
-    }
+    (void)usb_new_phy(&otg_phy_conf, &otg_phy);
 
     // 3. Set stock bootloader DFU hint right before esp_restart()
     esp_reset_reason_set_hint(static_cast<esp_reset_reason_t>(DFU_HINT));
@@ -559,9 +561,9 @@ static void ui_task(void*) {
                         if (allow_scrape_enqueue && wifi_now) g_scraper.enqueue(sys, stem.c_str(), true);
                     }
                 }
-                // Prefetch next 3 visible supported ROMs in the background so scrolling feels instant
+                // Prefetch next 2 visible supported ROMs in the background so scrolling feels instant
                 if (allow_scrape_enqueue && wifi_now) {
-                    for (uint32_t pf = 1; pf <= 3 && (rel + pf) < window.size(); ++pf) {
+                    for (uint32_t pf = 1; pf <= 2 && (rel + pf) < window.size(); ++pf) {
                         const auto& entry = window[rel + pf];
                         if (!(entry.flags & 0x01)) {
                             auto psys = static_cast<gamebub::core::SystemType>(entry.system);
@@ -608,6 +610,7 @@ static void ui_task(void*) {
             float bv = 0.0f; bool bc = false;
             g_fuel_gauge.read_status(bp, bv, bc, &bma);
             read_cpu_usage(cpu0, cpu1);
+            bool vol_down_held = (gpio_get_level(gamebub::rev4::PIN_BTN_VOL_DOWN) == 0);
             g_ui.render_diagnostics(g_fpga,
                                     heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                                     heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
@@ -617,7 +620,7 @@ static void ui_task(void*) {
                                     bp, bv, bma, bc,
                                     static_cast<uint32_t>(esp_timer_get_time() / 1'000'000),
                                     g_wifi.ip_address(),
-                                    dfu_confirm);
+                                    dfu_confirm, vol_down_held);
         } else if (screen == UiScreen::CoreSelect) {
             std::vector<std::string> names;
             names.reserve(cs_matches.size());
@@ -982,6 +985,7 @@ static void ui_task(void*) {
                                 batch_idx   = 0;
                                 batch_total = g_index.count();
                                 batch_found = 0;
+                                g_batch_scraping.store(true);
                                 g_wifi.set_power_save(false);
                                 screen = UiScreen::BatchScrape;
                                 needs_redraw = true;
@@ -1132,11 +1136,15 @@ static void ui_task(void*) {
         }
         else if (screen == UiScreen::Diagnostics) {
             if (dfu_confirm) {
+                if (cur.vol_down != prev.vol_down) {
+                    needs_redraw = true;
+                }
                 if (edge(cur.a, prev.a)) {
-                    g_ui.render_message(g_fpga, "REBOOTING TO DFU...",
-                                        cur.vol_down ? "Keep holding VOL- for UF2 drive"
-                                                     : "Connect USB (hold VOL- for UF2)");
-                    vTaskDelay(pdMS_TO_TICKS(300));
+                    g_ui.render_message(g_fpga,
+                                        cur.vol_down ? "REBOOTING TO UF2 DRIVE..." : "REBOOTING TO WEBUSB DFU...",
+                                        cur.vol_down ? "KEEP HOLDING VOL- until LED blinks!"
+                                                     : "Connect to update.gamebub.net");
+                    vTaskDelay(pdMS_TO_TICKS(cur.vol_down ? 50 : 200));
                     clean_reboot_dfu();
                 } else if (edge(cur.b, prev.b)) {
                     dfu_confirm = false;
@@ -1188,11 +1196,13 @@ static void ui_task(void*) {
         }
         else if (screen == UiScreen::BatchScrape) {
             if (edge(cur.b, prev.b)) {
+                g_batch_scraping.store(false);
                 g_scraper.disconnect_now();
                 g_wifi.set_power_save(true);
                 screen = UiScreen::Settings;
                 needs_redraw = true;
             } else if (batch_idx >= batch_total) {
+                g_batch_scraping.store(false);
                 g_scraper.disconnect_now();
                 g_wifi.set_power_save(true);
                 char done_msg[48];
@@ -1471,9 +1481,18 @@ extern "C" void app_main(void) {
     g_wifi.init("/sdcard/wifi.cfg", [](time_t synced_ts) {
         g_rtc.write_unix_time(synced_ts);
     });
-    g_scraper.start([](const std::string& path, bool ok) {
-        if (ok) g_art_dirty.store(true);
-    });
+    g_scraper.start(
+        [](const std::string& path, bool ok) {
+            (void)path;
+            if (ok) g_art_dirty.store(true);
+        },
+        [](bool active) {
+            if (active) {
+                g_wifi.set_power_save(false);
+            } else if (!g_batch_scraping.load()) {
+                g_wifi.set_power_save(true);
+            }
+        });
 
     // 8. Launch Core 1 real-time UI & game launcher task
     xTaskCreatePinnedToCore(&ui_task, "ui_task", 12 * 1024, nullptr, 5, nullptr, 1);

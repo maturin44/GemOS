@@ -8,11 +8,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <vector>
 #include <sys/stat.h>
 #include <esp_crt_bundle.h>
 #include <esp_log.h>
+#include <esp_timer.h>
+#include <freertos/task.h>
 #include <png.h>
+#include <zlib.h>
 
 namespace gamebub::net {
 
@@ -33,20 +37,119 @@ struct ScopedLock {
     ScopedLock& operator=(const ScopedLock&) = delete;
 };
 
-// Streaming parser for GitHub git/trees JSON that extracts "path":"Named_Boxarts/*.png"
-// and "path":"Named_Titles/*.png" using < 512 bytes of RAM.
+bool equals_ci(const char* a, const char* b) {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        if (std::tolower(static_cast<unsigned char>(*a)) !=
+            std::tolower(static_cast<unsigned char>(*b))) {
+            return false;
+        }
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+bool contains_ci_raw(const char* haystack, size_t hlen, const char* needle) {
+    const size_t nlen = std::strlen(needle);
+    if (nlen == 0 || hlen < nlen) return false;
+    for (size_t i = 0; i + nlen <= hlen; ++i) {
+        bool ok = true;
+        for (size_t j = 0; j < nlen; ++j) {
+            if (std::tolower(static_cast<unsigned char>(haystack[i + j])) !=
+                std::tolower(static_cast<unsigned char>(needle[j]))) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
+bool contains_ci(const std::string& haystack, const char* needle) {
+    return contains_ci_raw(haystack.data(), haystack.size(), needle);
+}
+
+// Streaming parser for GitHub git/trees/master:Named_Boxarts JSON with optional
+// on-the-fly gzip decompression (40x smaller wire transfer on ESP32-S3).
 struct TreeIndexCtx {
     FILE*  fp{nullptr};
     bool   write_ok{true};
     size_t count{0};
+    size_t rx_bytes{0};
 
-    enum class State { ScanKey, MatchPathKey, ScanColon, ScanQuote, CollectVal, Escape } state{State::ScanKey};
+    bool     is_gzip{false};
+    bool     checked_magic{false};
+    bool     z_init{false};
+    bool     z_err{false};
+    z_stream zs{};
+    uint8_t  inflate_buf[1024]{};
+
+    enum class State {
+        ScanKey, MatchPathKey, SkipStr, SkipStrEscape,
+        ScanColon, ScanQuote, CollectVal, Escape
+    } state{State::ScanKey};
     char   key_buf[8]{};
     size_t key_pos{0};
     char   val_buf[240]{};
     size_t val_len{0};
 
-    void feed(const char* data, size_t len) {
+    ~TreeIndexCtx() {
+        if (z_init) {
+            inflateEnd(&zs);
+            z_init = false;
+        }
+    }
+
+    void feed_raw(const uint8_t* data, size_t len) {
+        if (len == 0 || !write_ok || z_err) return;
+        rx_bytes += len;
+
+        if (!checked_magic) {
+            checked_magic = true;
+            if (len >= 2 && data[0] == 0x1F && data[1] == 0x8B) {
+                is_gzip = true;
+            }
+        }
+
+        if (!is_gzip) {
+            feed_json(reinterpret_cast<const char*>(data), len);
+            return;
+        }
+
+        if (!z_init) {
+            std::memset(&zs, 0, sizeof(zs));
+            if (inflateInit2(&zs, 16 + MAX_WBITS) != Z_OK) {
+                ESP_LOGW(TAG, "zlib inflateInit2 failed");
+                z_err = true;
+                return;
+            }
+            z_init = true;
+        }
+
+        zs.next_in  = const_cast<Bytef*>(data);
+        zs.avail_in = static_cast<uInt>(len);
+        while (zs.avail_in > 0 && write_ok) {
+            zs.next_out  = inflate_buf;
+            zs.avail_out = sizeof(inflate_buf);
+            int ret = inflate(&zs, Z_NO_FLUSH);
+            size_t produced = sizeof(inflate_buf) - zs.avail_out;
+            if (produced > 0) {
+                feed_json(reinterpret_cast<const char*>(inflate_buf), produced);
+            }
+            if (ret == Z_STREAM_END) {
+                break;
+            }
+            if (ret != Z_OK && ret != Z_BUF_ERROR) {
+                ESP_LOGW(TAG, "zlib inflate error %d", ret);
+                z_err = true;
+                break;
+            }
+        }
+    }
+
+    void feed_json(const char* data, size_t len) {
         for (size_t i = 0; i < len; ++i) {
             char c = data[i];
             switch (state) {
@@ -64,16 +167,29 @@ struct TreeIndexCtx {
                             state = State::ScanKey;
                         }
                     } else if (c == '\\') {
-                        state = State::ScanKey;
+                        state = State::SkipStrEscape;
                     } else if (key_pos < sizeof(key_buf)) {
                         key_buf[key_pos++] = c;
                     } else {
+                        state = State::SkipStr;
+                    }
+                    break;
+                case State::SkipStr:
+                    if (c == '\\') {
+                        state = State::SkipStrEscape;
+                    } else if (c == '"') {
                         state = State::ScanKey;
                     }
+                    break;
+                case State::SkipStrEscape:
+                    state = State::SkipStr;
                     break;
                 case State::ScanColon:
                     if (c == ':') {
                         state = State::ScanQuote;
+                    } else if (c == '"') {
+                        key_pos = 0;
+                        state = State::MatchPathKey;
                     } else if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
                         state = State::ScanKey;
                     }
@@ -107,26 +223,21 @@ struct TreeIndexCtx {
     }
 
     void emit_path() {
-        if (!fp || !write_ok || val_len < 18) return;
+        if (!fp || !write_ok || val_len < 5) return;
         val_buf[val_len] = '\0';
-        // Must end with ".png"
         if (std::strcmp(val_buf + val_len - 4, ".png") != 0) return;
 
-        char kind = '\0';
-        const char* name_start = nullptr;
+        const char* name_start = val_buf;
         if (std::strncmp(val_buf, "Named_Boxarts/", 14) == 0) {
-            kind = 'B';
             name_start = val_buf + 14;
-        } else if (std::strncmp(val_buf, "Named_Titles/", 13) == 0) {
-            kind = 'T';
-            name_start = val_buf + 13;
-        } else {
+        }
+        size_t name_len = static_cast<size_t>((val_buf + val_len - 4) - name_start);
+        if (name_len == 0 ||
+            std::memchr(name_start, '/', name_len) != nullptr ||
+            std::memchr(name_start, '\n', name_len) != nullptr) {
             return;
         }
-
-        size_t name_len = (val_buf + val_len - 4) - name_start;
-        if (name_len == 0 || std::memchr(name_start, '\n', name_len) != nullptr) return;
-        if (std::fprintf(fp, "%c|%.*s\n", kind, static_cast<int>(name_len), name_start) < 0) {
+        if (std::fwrite(name_start, 1, name_len, fp) != name_len || std::fputc('\n', fp) == EOF) {
             write_ok = false;
         } else {
             ++count;
@@ -137,49 +248,117 @@ struct TreeIndexCtx {
 esp_err_t tree_http_event_handler(esp_http_client_event_t* evt) {
     auto* ctx = static_cast<TreeIndexCtx*>(evt->user_data);
     if (!ctx) return ESP_OK;
-    if (evt->event_id == HTTP_EVENT_ON_DATA && evt->data_len > 0) {
+    if (evt->event_id == HTTP_EVENT_ON_HEADER) {
+        if (evt->header_key && evt->header_value &&
+            equals_ci(evt->header_key, "content-encoding") &&
+            contains_ci_raw(evt->header_value, std::strlen(evt->header_value), "gzip")) {
+            ctx->is_gzip = true;
+        }
+    } else if (evt->event_id == HTTP_EVENT_ON_DATA && evt->data_len > 0) {
         if (esp_http_client_get_status_code(evt->client) == 200) {
-            ctx->feed(static_cast<const char*>(evt->data), static_cast<size_t>(evt->data_len));
+            ctx->feed_raw(static_cast<const uint8_t*>(evt->data), static_cast<size_t>(evt->data_len));
         }
     }
     return ESP_OK;
 }
 
-std::string normalize_roman_token(const std::string& tok) {
-    if (tok == "ii")   return "2";
-    if (tok == "iii")  return "3";
-    if (tok == "iv")   return "4";
-    if (tok == "v")    return "5";
-    if (tok == "vi")   return "6";
-    if (tok == "vii")  return "7";
-    if (tok == "viii") return "8";
-    if (tok == "ix")   return "9";
-    if (tok == "x")    return "10";
-    return tok;
+struct TokSlice {
+    const char* ptr;
+    uint8_t     len;
+};
+
+constexpr size_t MAX_TOKENS = 24;
+
+struct StackTokens {
+    char     buf[200];
+    char     compact[200];
+    TokSlice toks[MAX_TOKENS];
+    size_t   count{0};
+    size_t   compact_len{0};
+};
+
+// Map lowercase Roman numeral tokens ("ii".."x") to digits so e.g. "II" matches "2".
+const char* map_roman_literal(const char* p, size_t len, uint8_t& out_len) {
+    if (len == 1 && p[0] == 'v') { out_len = 1; return "5"; }
+    if (len == 1 && p[0] == 'x') { out_len = 2; return "10"; }
+    if (len == 2) {
+        if (std::memcmp(p, "ii", 2) == 0) { out_len = 1; return "2"; }
+        if (std::memcmp(p, "iv", 2) == 0) { out_len = 1; return "4"; }
+        if (std::memcmp(p, "vi", 2) == 0) { out_len = 1; return "6"; }
+        if (std::memcmp(p, "ix", 2) == 0) { out_len = 1; return "9"; }
+    } else if (len == 3) {
+        if (std::memcmp(p, "iii", 3) == 0) { out_len = 1; return "3"; }
+        if (std::memcmp(p, "vii", 3) == 0) { out_len = 1; return "7"; }
+    } else if (len == 4 && std::memcmp(p, "viii", 4) == 0) {
+        out_len = 1;
+        return "8";
+    }
+    return nullptr;
 }
 
-// Tokenize title (already stripped of parenthetical/bracket tags) into normalized lowercase words.
-std::vector<std::string> tokenize_title(const std::string& stripped) {
-    std::vector<std::string> tokens;
-    std::string cur;
-    auto flush = [&]() {
-        if (cur.empty()) return;
-        if (cur != "the" && cur != "a" && cur != "an") {
-            tokens.push_back(normalize_roman_token(cur));
+// Zero-allocation single-pass tokenizer: strips (...) / [...], lowercases, joins apostrophes,
+// drops English articles, normalizes Roman numerals, and builds compact joined form.
+void tokenize_title_stack(const char* src, size_t len, StackTokens& out) {
+    out.count = 0;
+    out.compact_len = 0;
+
+    size_t buf_pos = 0;
+    size_t tok_start = 0;
+    int depth_p = 0;
+    int depth_b = 0;
+
+    auto append_tok = [&](const char* p, uint8_t tlen) {
+        if (tlen == 0 || out.count >= MAX_TOKENS) return;
+        out.toks[out.count++] = { p, tlen };
+        size_t copy_n = std::min<size_t>(tlen, sizeof(out.compact) - 1 - out.compact_len);
+        if (copy_n > 0) {
+            std::memcpy(out.compact + out.compact_len, p, copy_n);
+            out.compact_len += copy_n;
         }
-        cur.clear();
     };
 
-    for (size_t i = 0; i < stripped.size(); ++i) {
-        unsigned char uc = static_cast<unsigned char>(stripped[i]);
+    auto flush = [&]() {
+        size_t tlen = buf_pos - tok_start;
+        if (tlen == 0) return;
+        const char* p = out.buf + tok_start;
+        if ((tlen == 3 && (std::memcmp(p, "the", 3) == 0 || std::memcmp(p, "and", 3) == 0)) ||
+            (tlen == 1 && p[0] == 'a') ||
+            (tlen == 2 && std::memcmp(p, "an", 2) == 0)) {
+            buf_pos = tok_start;
+            return;
+        }
+        uint8_t rlen = 0;
+        if (const char* r = map_roman_literal(p, tlen, rlen)) {
+            append_tok(r, rlen);
+            buf_pos = tok_start;
+            return;
+        }
+        append_tok(p, static_cast<uint8_t>(std::min<size_t>(tlen, 255)));
+        tok_start = buf_pos;
+    };
+
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char uc = static_cast<unsigned char>(src[i]);
+        if (uc == '(') { ++depth_p; flush(); continue; }
+        if (uc == ')') { if (depth_p > 0) --depth_p; continue; }
+        if (uc == '[') { ++depth_b; flush(); continue; }
+        if (uc == ']') { if (depth_b > 0) --depth_b; continue; }
+        if (depth_p > 0 || depth_b > 0) continue;
+
         if (std::isalnum(uc)) {
-            cur.push_back(static_cast<char>(std::tolower(uc)));
-        } else if (uc == '\'' || uc == '\xE2') {
-            // Join apostrophes (e.g. "Link's" -> "links") instead of splitting
+            if (buf_pos < sizeof(out.buf)) {
+                out.buf[buf_pos++] = static_cast<char>(std::tolower(uc));
+            }
+        } else if (uc == '\'') {
+            // Join apostrophes ("Link's" -> "links")
             continue;
-        } else if (uc == '&') {
-            flush();
-            tokens.emplace_back("and");
+        } else if (uc == 0xE2 && i + 2 < len &&
+                   static_cast<unsigned char>(src[i + 1]) == 0x80 &&
+                   (static_cast<unsigned char>(src[i + 2]) == 0x99 ||
+                    static_cast<unsigned char>(src[i + 2]) == 0x98)) {
+            // Join UTF-8 curly apostrophes
+            i += 2;
+            continue;
         } else {
             flush();
         }
@@ -187,35 +366,34 @@ std::vector<std::string> tokenize_title(const std::string& stripped) {
     flush();
 
     // If stripping articles removed everything (e.g. a title that is literally "A"), keep raw alnum
-    if (tokens.empty()) {
-        std::string fallback;
-        for (unsigned char uc : stripped) {
-            if (std::isalnum(uc)) fallback.push_back(static_cast<char>(std::tolower(uc)));
-        }
-        if (!fallback.empty()) tokens.push_back(std::move(fallback));
-    }
-    return tokens;
-}
-
-std::string join_tokens_compact(const std::vector<std::string>& toks) {
-    std::string out;
-    for (const auto& t : toks) out += t;
-    return out;
-}
-
-bool contains_ci(const std::string& haystack, const char* needle) {
-    const size_t nlen = std::strlen(needle);
-    if (nlen == 0 || haystack.size() < nlen) return false;
-    for (size_t i = 0; i + nlen <= haystack.size(); ++i) {
-        bool ok = true;
-        for (size_t j = 0; j < nlen; ++j) {
-            if (std::tolower(static_cast<unsigned char>(haystack[i + j])) !=
-                std::tolower(static_cast<unsigned char>(needle[j]))) {
-                ok = false;
-                break;
+    if (out.count == 0) {
+        buf_pos = 0;
+        depth_p = depth_b = 0;
+        for (size_t i = 0; i < len; ++i) {
+            unsigned char uc = static_cast<unsigned char>(src[i]);
+            if (uc == '(') { ++depth_p; continue; }
+            if (uc == ')') { if (depth_p > 0) --depth_p; continue; }
+            if (uc == '[') { ++depth_b; continue; }
+            if (uc == ']') { if (depth_b > 0) --depth_b; continue; }
+            if (depth_p == 0 && depth_b == 0 && std::isalnum(uc) && buf_pos < sizeof(out.buf)) {
+                out.buf[buf_pos++] = static_cast<char>(std::tolower(uc));
             }
         }
-        if (ok) return true;
+        if (buf_pos > 0) {
+            append_tok(out.buf, static_cast<uint8_t>(std::min<size_t>(buf_pos, 255)));
+        }
+    }
+    out.compact[out.compact_len] = '\0';
+}
+
+bool tok_equal(const TokSlice& a, const TokSlice& b) {
+    return a.len == b.len && std::memcmp(a.ptr, b.ptr, a.len) == 0;
+}
+
+bool mem_contains(const char* hay, size_t hlen, const char* needle, size_t nlen) {
+    if (nlen == 0 || hlen < nlen) return false;
+    for (size_t i = 0; i + nlen <= hlen; ++i) {
+        if (hay[i] == needle[0] && std::memcmp(hay + i, needle, nlen) == 0) return true;
     }
     return false;
 }
@@ -257,6 +435,10 @@ std::string BoxArtScraper::art_path_for(core::SystemType sys, const char* rom_st
     return std::string("/sdcard/art/") + short_system_dir(sys) + "/" + rom_stem + ".raw";
 }
 
+std::string BoxArtScraper::index_path_for(core::SystemType sys) {
+    return std::string("/sdcard/art/") + short_system_dir(sys) + "/.index_v2.txt";
+}
+
 std::string BoxArtScraper::sanitize_libretro_name(const std::string& name) {
     std::string out = name;
     const char* bad = "&*/:`<>?\\|\"";
@@ -275,7 +457,6 @@ std::string BoxArtScraper::strip_tags(const std::string& name) {
         if (c == ']') { if (depth_b > 0) --depth_b; continue; }
         if (depth_p == 0 && depth_b == 0) out.push_back(c);
     }
-    // Replace underscores with spaces and collapse repeated spaces
     std::string collapsed;
     collapsed.reserve(out.size());
     bool prev_space = true;
@@ -295,7 +476,6 @@ std::string BoxArtScraper::strip_tags(const std::string& name) {
 }
 
 std::string BoxArtScraper::shift_leading_article(const std::string& name) {
-    // Convert "The Legend of Zelda - Link's Awakening" -> "Legend of Zelda, The - Link's Awakening"
     static constexpr const char* kArticles[] = { "The ", "A ", "An " };
     for (const char* art : kArticles) {
         const size_t alen = std::strlen(art);
@@ -337,38 +517,64 @@ std::string BoxArtScraper::url_encode(const std::string& s) {
     return out;
 }
 
-esp_err_t BoxArtScraper::start(DoneCallback on_done) {
+esp_err_t BoxArtScraper::start(DoneCallback on_done, BusyCallback on_busy) {
     on_done_ = std::move(on_done);
+    on_busy_ = std::move(on_busy);
     esp_log_level_set("esp-x509-crt-bundle", ESP_LOG_WARN);
     if (!state_mtx_)  state_mtx_  = xSemaphoreCreateMutex();
     if (!scrape_mtx_) scrape_mtx_ = xSemaphoreCreateMutex();
-    if (!state_mtx_ || !scrape_mtx_) return ESP_ERR_NO_MEM;
-    queue_ = xQueueCreate(24, sizeof(ScrapeJob));
-    if (!queue_) return ESP_ERR_NO_MEM;
-    BaseType_t ok = xTaskCreatePinnedToCore(&worker_task, "art_scraper", 12 * 1024, this, 4, nullptr, 0);
+    if (!work_sem_)   work_sem_   = xSemaphoreCreateBinary();
+    if (!state_mtx_ || !scrape_mtx_ || !work_sem_) return ESP_ERR_NO_MEM;
+    BaseType_t ok = xTaskCreatePinnedToCore(&worker_task, "art_scraper", 12 * 1024, this, 3, nullptr, 0);
     return (ok == pdPASS) ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
 bool BoxArtScraper::enqueue(core::SystemType sys, const char* rom_stem, bool high_priority) {
-    if (!queue_ || !libretro_system_dir(sys) || !rom_stem || !rom_stem[0]) return false;
+    if (!work_sem_ || !libretro_system_dir(sys) || !rom_stem || !rom_stem[0]) return false;
     std::string path = art_path_for(sys, rom_stem);
     struct stat st{};
     if (stat(path.c_str(), &st) == 0) return false;
 
-    {
-        ScopedLock lock(state_mtx_);
-        if (attempted_.count(path)) return false;
-        if (attempted_.size() >= MAX_ATTEMPTED_CACHE) attempted_.clear();
-        attempted_.insert(path);
-    }
-
     ScrapeJob job{};
     job.system = sys;
     std::strncpy(job.rom_stem, rom_stem, sizeof(job.rom_stem) - 1);
-    if (high_priority) {
-        return xQueueSendToFront(queue_, &job, 0) == pdTRUE;
+
+    auto same_job = [](const ScrapeJob& a, const ScrapeJob& b) {
+        return a.system == b.system && std::strcmp(a.rom_stem, b.rom_stem) == 0;
+    };
+
+    bool signaled = false;
+    {
+        ScopedLock lock(state_mtx_);
+        if (attempted_.count(path)) return false;
+        if (active_path_ == path) return false;
+
+        if (high_priority) {
+            // Always replace any unstarted cursor selection so rapid scrolling never stalls or drops
+            priority_job_     = job;
+            has_priority_job_ = true;
+            for (auto it = prefetch_queue_.begin(); it != prefetch_queue_.end(); ) {
+                if (same_job(*it, job)) it = prefetch_queue_.erase(it);
+                else ++it;
+            }
+            signaled = true;
+        } else {
+            if (has_priority_job_ && same_job(priority_job_, job)) return false;
+            for (const auto& queued : prefetch_queue_) {
+                if (same_job(queued, job)) return false;
+            }
+            if (prefetch_queue_.size() >= MAX_PREFETCH_QUEUE) {
+                prefetch_queue_.pop_front();
+            }
+            prefetch_queue_.push_back(job);
+            signaled = true;
+        }
     }
-    return xQueueSendToBack(queue_, &job, 0) == pdTRUE;
+
+    if (signaled) {
+        xSemaphoreGive(work_sem_);
+    }
+    return signaled;
 }
 
 bool BoxArtScraper::is_cached(core::SystemType sys, const char* rom_stem) const {
@@ -384,52 +590,117 @@ bool BoxArtScraper::scrape_sync(core::SystemType sys, const char* rom_stem) {
     job.system = sys;
     std::strncpy(job.rom_stem, rom_stem, sizeof(job.rom_stem) - 1);
 
-    bool ok = false;
+    ScrapeOutcome outcome = ScrapeOutcome::NotFound;
     {
         ScopedLock lock(scrape_mtx_);
-        ok = process_job(job);
+        outcome = process_job(job);
     }
-    {
+    if (outcome == ScrapeOutcome::NotFound) {
         ScopedLock lock(state_mtx_);
         if (attempted_.size() >= MAX_ATTEMPTED_CACHE) attempted_.clear();
         attempted_.insert(art_path_for(sys, rom_stem));
     }
-    return ok;
+    return outcome == ScrapeOutcome::Found;
 }
 
 void BoxArtScraper::disconnect_now() {
-    if (!queue_) return;
-    ScrapeJob sentinel{};
-    sentinel.system = core::SystemType::Unknown;
-    xQueueSendToFront(queue_, &sentinel, 0);
+    if (!work_sem_) return;
+    {
+        ScopedLock lock(state_mtx_);
+        disconnect_req_   = true;
+        has_priority_job_ = false;
+        prefetch_queue_.clear();
+    }
+    xSemaphoreGive(work_sem_);
 }
 
 void BoxArtScraper::worker_task(void* arg) {
     auto* self = static_cast<BoxArtScraper*>(arg);
-    ScrapeJob job{};
+    bool wifi_boosted = false;
+    int64_t last_work_us = 0;
+
+    auto set_boost = [&](bool active) {
+        if (wifi_boosted != active) {
+            wifi_boosted = active;
+            if (self->on_busy_) self->on_busy_(active);
+        }
+    };
+
     while (true) {
-        // If TLS keep-alive is open, auto-close after 15s of no uncached fetches
-        TickType_t wait_ticks = self->http_client_ ? pdMS_TO_TICKS(15000) : portMAX_DELAY;
-        if (xQueueReceive(self->queue_, &job, wait_ticks) == pdTRUE) {
-            if (job.system == core::SystemType::Unknown) {
-                ScopedLock lock(self->scrape_mtx_);
-                if (self->http_client_) {
-                    ESP_LOGI(TAG, "Closing TLS keep-alive on sleep/launch");
-                    self->reset_http_client();
-                }
-                continue;
+        ScrapeJob job{};
+        bool has_job = false;
+        bool do_disconnect = false;
+
+        {
+            ScopedLock lock(self->state_mtx_);
+            if (self->disconnect_req_) {
+                self->disconnect_req_ = false;
+                do_disconnect = true;
+            } else if (self->has_priority_job_) {
+                job = self->priority_job_;
+                self->has_priority_job_ = false;
+                self->active_path_ = art_path_for(job.system, job.rom_stem);
+                has_job = true;
+            } else if (!self->prefetch_queue_.empty()) {
+                job = self->prefetch_queue_.front();
+                self->prefetch_queue_.pop_front();
+                self->active_path_ = art_path_for(job.system, job.rom_stem);
+                has_job = true;
             }
-            bool ok = false;
-            {
-                ScopedLock lock(self->scrape_mtx_);
-                ok = self->process_job(job);
-            }
-            if (self->on_done_) self->on_done_(art_path_for(job.system, job.rom_stem), ok);
-        } else {
+        }
+
+        if (do_disconnect) {
             ScopedLock lock(self->scrape_mtx_);
             if (self->http_client_) {
-                ESP_LOGI(TAG, "Scraper idle 15s (or cached hits only), closing TLS keep-alive");
+                ESP_LOGI(TAG, "Closing TLS keep-alive on sleep/launch");
                 self->reset_http_client();
+            }
+            set_boost(false);
+            continue;
+        }
+
+        if (has_job) {
+            set_boost(true);
+            ScrapeOutcome outcome = ScrapeOutcome::NotFound;
+            {
+                ScopedLock lock(self->scrape_mtx_);
+                outcome = self->process_job(job);
+            }
+            std::string path = art_path_for(job.system, job.rom_stem);
+            {
+                ScopedLock lock(self->state_mtx_);
+                self->active_path_.clear();
+                if (outcome == ScrapeOutcome::NotFound) {
+                    if (self->attempted_.size() >= MAX_ATTEMPTED_CACHE) self->attempted_.clear();
+                    self->attempted_.insert(path);
+                }
+            }
+            last_work_us = esp_timer_get_time();
+            if (self->on_done_) self->on_done_(path, outcome == ScrapeOutcome::Found);
+            continue;
+        }
+
+        // Queue is currently empty: restore Wi-Fi power save after 3s idle, close TLS after 15s idle
+        TickType_t wait_ticks = portMAX_DELAY;
+        if (wifi_boosted) {
+            wait_ticks = pdMS_TO_TICKS(3000);
+        } else if (self->http_client_) {
+            int64_t elapsed_ms = (esp_timer_get_time() - last_work_us) / 1000;
+            int64_t rem_ms = 15000 - elapsed_ms;
+            wait_ticks = pdMS_TO_TICKS(rem_ms > 200 ? static_cast<uint32_t>(rem_ms) : 200u);
+        }
+
+        if (xSemaphoreTake(self->work_sem_, wait_ticks) == pdFALSE) {
+            int64_t idle_ms = (esp_timer_get_time() - last_work_us) / 1000;
+            if (wifi_boosted && idle_ms >= 2900) {
+                set_boost(false);
+            }
+            if (self->http_client_ && idle_ms >= 14800) {
+                ScopedLock lock(self->scrape_mtx_);
+                if (self->http_client_) {
+                    ESP_LOGI(TAG, "Scraper idle 15s, closing TLS keep-alive");
+                    self->reset_http_client();
+                }
             }
         }
     }
@@ -458,7 +729,7 @@ bool BoxArtScraper::ensure_http_client(const std::string& url) {
     cfg.event_handler         = &BoxArtScraper::http_event_handler;
     cfg.user_data             = this;
     cfg.crt_bundle_attach     = esp_crt_bundle_attach;
-    cfg.timeout_ms            = 8000;
+    cfg.timeout_ms            = 6000;
     cfg.buffer_size           = 8192;
     cfg.buffer_size_tx        = 1024;
     cfg.disable_auto_redirect = false;
@@ -480,16 +751,16 @@ void BoxArtScraper::reset_http_client() {
     }
 }
 
-bool BoxArtScraper::download_to_file(const std::string& url, const char* tmp_path) {
+BoxArtScraper::DownloadStatus BoxArtScraper::download_to_file(const std::string& url, const char* tmp_path) {
     mkdir("/sdcard/art", 0755);
 
     for (int attempt = 0; attempt < 2; ++attempt) {
-        if (!ensure_http_client(url)) return false;
+        if (!ensure_http_client(url)) return DownloadStatus::TransportError;
 
         dl_ctx_.fp       = std::fopen(tmp_path, "wb");
         dl_ctx_.total    = 0;
         dl_ctx_.write_ok = true;
-        if (!dl_ctx_.fp) return false;
+        if (!dl_ctx_.fp) return DownloadStatus::TransportError;
 
         esp_err_t err = esp_http_client_perform(http_client_);
         int status    = esp_http_client_get_status_code(http_client_);
@@ -497,133 +768,173 @@ bool BoxArtScraper::download_to_file(const std::string& url, const char* tmp_pat
         dl_ctx_.fp = nullptr;
 
         if (err == ESP_OK && status == 200 && dl_ctx_.write_ok && dl_ctx_.total > 64) {
-            ESP_LOGI(TAG, "HTTP 200 (%u bytes): %s", static_cast<unsigned>(dl_ctx_.total), url.c_str());
-            return true;
+            ESP_LOGI(TAG, "HTTP 200 (%u B): %s", static_cast<unsigned>(dl_ctx_.total), url.c_str());
+            return DownloadStatus::Ok;
         }
 
         std::remove(tmp_path);
 
-        // If the server returned a clean HTTP error (e.g. 404), keep the TLS connection alive
         if (err == ESP_OK && status > 0) {
             ESP_LOGD(TAG, "HTTP %d: %s", status, url.c_str());
-            return false;
+            return (status == 404 || status == 410) ? DownloadStatus::NotFound
+                                                    : DownloadStatus::TransportError;
         }
 
-        // Transport/socket dropped: reset persistent handle and retry once
         ESP_LOGW(TAG, "Transport err (%s), resetting keep-alive client", esp_err_to_name(err));
         reset_http_client();
     }
-    return false;
+    return DownloadStatus::TransportError;
 }
 
 bool BoxArtScraper::ensure_system_index(core::SystemType sys, const std::string& gh_repo, std::string& out_index_path) {
     const std::string sys_dir = std::string("/sdcard/art/") + short_system_dir(sys);
-    out_index_path = sys_dir + "/.index.txt";
+    out_index_path = index_path_for(sys);
 
     struct stat st{};
-    if (stat(out_index_path.c_str(), &st) == 0 && st.st_size > 128) {
+    if (stat(out_index_path.c_str(), &st) == 0 && st.st_size > 64) {
         return true;
     }
 
+    const int64_t now_us = esp_timer_get_time();
     {
         ScopedLock lock(state_mtx_);
-        if (index_failed_.count(static_cast<uint8_t>(sys))) return false;
+        auto it = index_retry_after_us_.find(static_cast<uint8_t>(sys));
+        if (it != index_retry_after_us_.end() && now_us < it->second) {
+            return false;
+        }
     }
+
+    // Free persistent raw.githubusercontent.com TLS session first so we never hold
+    // two concurrent mbedTLS sessions (~90 KB) in 512 KB internal SRAM.
+    reset_http_client();
 
     mkdir("/sdcard/art", 0755);
     mkdir(sys_dir.c_str(), 0755);
 
     const std::string tmp_idx = out_index_path + ".tmp";
+    // Fetch ONLY the Named_Boxarts tree with gzip (~47 KB - 374 KB vs 6-16.5 MB recursive JSON)
     const std::string api_url = "https://api.github.com/repos/libretro-thumbnails/" + gh_repo +
-                                "/git/trees/master?recursive=1";
+                                "/git/trees/master:Named_Boxarts";
 
-    TreeIndexCtx ctx{};
-    ctx.fp = std::fopen(tmp_idx.c_str(), "wb");
-    if (!ctx.fp) return false;
+    auto ctx = std::make_unique<TreeIndexCtx>();
+    if (!ctx) return false;
+    ctx->fp = std::fopen(tmp_idx.c_str(), "wb");
+    if (!ctx->fp) return false;
+
+    std::vector<char> out_buf(2048);
+    std::setvbuf(ctx->fp, out_buf.data(), _IOFBF, out_buf.size());
 
     esp_http_client_config_t cfg{};
     cfg.url                   = api_url.c_str();
     cfg.event_handler         = &tree_http_event_handler;
-    cfg.user_data             = &ctx;
+    cfg.user_data             = ctx.get();
     cfg.crt_bundle_attach     = esp_crt_bundle_attach;
-    cfg.timeout_ms            = 12000;
-    cfg.buffer_size           = 4096;
+    cfg.timeout_ms            = 20000;
+    cfg.buffer_size           = 8192;
     cfg.buffer_size_tx        = 1024;
     cfg.disable_auto_redirect = false;
     cfg.max_redirection_count = 3;
     cfg.user_agent            = "GemOS/" GEM_OS_VERSION;
 
-    ESP_LOGI(TAG, "Fetching thumbnail index for %s...", gh_repo.c_str());
+    ESP_LOGI(TAG, "Fetching gzipped Named_Boxarts index for %s...", gh_repo.c_str());
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     bool ok = false;
     if (client) {
+        esp_http_client_set_header(client, "Accept-Encoding", "gzip");
+        esp_http_client_set_header(client, "Accept", "application/vnd.github+json");
         esp_err_t err = esp_http_client_perform(client);
         int status = esp_http_client_get_status_code(client);
         esp_http_client_cleanup(client);
-        ok = (err == ESP_OK && status == 200 && ctx.write_ok && ctx.count > 0);
+        ok = (err == ESP_OK && status == 200 && ctx->write_ok && !ctx->z_err && ctx->count > 0);
         if (!ok) {
-            ESP_LOGW(TAG, "Index fetch failed for %s (err=%s, status=%d, count=%u)",
-                     gh_repo.c_str(), esp_err_to_name(err), status, static_cast<unsigned>(ctx.count));
+            ESP_LOGW(TAG, "Index fetch failed for %s (err=%s, status=%d, rx=%u, count=%u, zerr=%d)",
+                     gh_repo.c_str(), esp_err_to_name(err), status,
+                     static_cast<unsigned>(ctx->rx_bytes), static_cast<unsigned>(ctx->count),
+                     ctx->z_err ? 1 : 0);
         }
     }
-    std::fclose(ctx.fp);
+    std::fclose(ctx->fp);
+    ctx->fp = nullptr;
 
     if (ok) {
         std::remove(out_index_path.c_str());
         if (std::rename(tmp_idx.c_str(), out_index_path.c_str()) == 0) {
-            ESP_LOGI(TAG, "Cached %u thumbnail entries for %s", static_cast<unsigned>(ctx.count), gh_repo.c_str());
+            ESP_LOGI(TAG, "Cached %u boxart entries for %s (%u B %s)",
+                     static_cast<unsigned>(ctx->count), gh_repo.c_str(),
+                     static_cast<unsigned>(ctx->rx_bytes), ctx->is_gzip ? "gzip" : "raw");
+            ScopedLock lock(state_mtx_);
+            index_retry_after_us_.erase(static_cast<uint8_t>(sys));
             return true;
         }
     }
     std::remove(tmp_idx.c_str());
     {
         ScopedLock lock(state_mtx_);
-        index_failed_.insert(static_cast<uint8_t>(sys));
+        index_retry_after_us_[static_cast<uint8_t>(sys)] = now_us + INDEX_RETRY_COOLDOWN_US;
     }
     return false;
 }
 
 bool BoxArtScraper::find_best_index_match(const std::string& index_path, const char* rom_stem,
-                                          std::string& out_folder, std::string& out_name) const {
+                                          std::string& out_name) const {
     core::ScopedFile f(std::fopen(index_path.c_str(), "rb"));
     if (!f) return false;
 
+    // 4 KB stdio read buffer cuts SD card sector transactions by ~8x
+    std::vector<char> io_buf(4096);
+    std::setvbuf(f.get(), io_buf.data(), _IOFBF, io_buf.size());
+
     const std::string query_raw(rom_stem ? rom_stem : "");
-    const std::string query_stripped = strip_tags(query_raw);
-    const std::vector<std::string> q_toks = tokenize_title(query_stripped);
-    if (q_toks.empty()) return false;
-    const std::string q_compact = join_tokens_compact(q_toks);
+    const std::string exact_sanitized = sanitize_libretro_name(query_raw);
+
+    auto q_toks = std::make_unique<StackTokens>();
+    auto c_toks = std::make_unique<StackTokens>();
+    if (!q_toks || !c_toks) return false;
+
+    tokenize_title_stack(query_raw.data(), query_raw.size(), *q_toks);
+    if (q_toks->count == 0) return false;
 
     const bool q_wants_beta  = contains_ci(query_raw, "beta");
     const bool q_wants_proto = contains_ci(query_raw, "proto");
     const bool q_wants_demo  = contains_ci(query_raw, "demo");
     const bool q_wants_unl   = contains_ci(query_raw, "unl") || contains_ci(query_raw, "pirate");
+    const bool q_wants_eu    = contains_ci(query_raw, "(Europe)") || contains_ci(query_raw, "(E)");
+    const bool q_wants_jp    = contains_ci(query_raw, "(Japan)")  || contains_ci(query_raw, "(J)");
 
     int best_score = 0;
-    char best_kind = '\0';
     std::string best_name;
 
     char line[256];
+    uint32_t line_num = 0;
     while (std::fgets(line, sizeof(line), f.get())) {
+        if ((++line_num & 511u) == 0) {
+            vTaskDelay(1);
+        }
+
         size_t len = std::strlen(line);
         while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
-        if (len < 3 || line[1] != '|') continue;
+        if (len == 0) continue;
 
-        char kind = line[0];
-        const char* cname_cstr = line + 2;
-        std::string cname(cname_cstr, len - 2);
-        std::string cstripped = strip_tags(cname);
-        std::vector<std::string> c_toks = tokenize_title(cstripped);
-        if (c_toks.empty()) continue;
+        // Instant exact match shortcut
+        if (len == exact_sanitized.size() && std::memcmp(line, exact_sanitized.data(), len) == 0) {
+            best_name.assign(line, len);
+            best_score = 2000;
+            break;
+        }
 
-        // Compute token overlap (each query token matched at most once)
+        tokenize_title_stack(line, len, *c_toks);
+        if (c_toks->count == 0) continue;
+
         int matched = 0;
-        uint32_t used_mask = 0;
-        for (const auto& qt : q_toks) {
-            for (size_t ci = 0; ci < c_toks.size() && ci < 32; ++ci) {
-                if (used_mask & (1u << ci)) continue;
-                if (qt == c_toks[ci]) {
-                    used_mask |= (1u << ci);
+        uint32_t q_used_mask = 0;
+        uint32_t c_used_mask = 0;
+        for (size_t qi = 0; qi < q_toks->count; ++qi) {
+            const auto& qt = q_toks->toks[qi];
+            for (size_t ci = 0; ci < c_toks->count; ++ci) {
+                if (c_used_mask & (1u << ci)) continue;
+                if (tok_equal(qt, c_toks->toks[ci])) {
+                    q_used_mask |= (1u << qi);
+                    c_used_mask |= (1u << ci);
                     ++matched;
                     break;
                 }
@@ -631,58 +942,81 @@ bool BoxArtScraper::find_best_index_match(const std::string& index_path, const c
         }
         if (matched == 0) continue;
 
-        // Base Dice/F1 similarity scaled 0..1000
-        int score = (2000 * matched) / static_cast<int>(q_toks.size() + c_toks.size());
+        int score = (2000 * matched) / static_cast<int>(q_toks->count + c_toks->count);
 
-        // Exact normalized title match gets a strong boost
-        const std::string c_compact = join_tokens_compact(c_toks);
-        if (q_compact == c_compact) {
+        if (q_toks->compact_len == c_toks->compact_len &&
+            std::memcmp(q_toks->compact, c_toks->compact, q_toks->compact_len) == 0) {
             score += 300;
-        } else if (matched == static_cast<int>(q_toks.size()) && q_toks.size() >= 2) {
-            // All query words are present in candidate (e.g. "Pokemon Red" -> "Pokemon - Red Version")
-            score += 180;
-            // Prefer candidates with fewer extraneous words
-            int extra = static_cast<int>(c_toks.size()) - matched;
-            score -= std::min(extra * 25, 150);
-        } else if (c_compact.size() >= 6 && q_compact.size() >= 6 &&
-                   (c_compact.find(q_compact) != std::string::npos ||
-                    q_compact.find(c_compact) != std::string::npos)) {
+        } else if (matched == static_cast<int>(q_toks->count) && q_toks->count >= 2) {
+            score += 200;
+            int extra = static_cast<int>(c_toks->count) - matched;
+            score -= std::min(extra * 20, 120);
+        } else if (c_toks->compact_len >= 6 && q_toks->compact_len >= 6 &&
+                   (mem_contains(c_toks->compact, c_toks->compact_len, q_toks->compact, q_toks->compact_len) ||
+                    mem_contains(q_toks->compact, q_toks->compact_len, c_toks->compact, c_toks->compact_len))) {
             score += 100;
         }
 
-        // Must meet a high base similarity before applying region/folder tie-breakers
+        // Penalize mismatched sequel numbers (e.g. "Advance Wars 2" vs "Advance Wars")
+        auto is_digits = [](const TokSlice& t) {
+            if (t.len == 0) return false;
+            for (uint8_t k = 0; k < t.len; ++k) {
+                if (!std::isdigit(static_cast<unsigned char>(t.ptr[k]))) return false;
+            }
+            return true;
+        };
+        for (size_t qi = 0; qi < q_toks->count; ++qi) {
+            if (!(q_used_mask & (1u << qi)) && is_digits(q_toks->toks[qi])) {
+                score -= 240;
+            }
+        }
+        for (size_t ci = 0; ci < c_toks->count; ++ci) {
+            if (!(c_used_mask & (1u << ci)) && is_digits(c_toks->toks[ci])) {
+                score -= 180;
+            }
+        }
+
         if (score < 760) continue;
 
-        // Prefer Named_Boxarts over Named_Titles
-        if (kind == 'B') score += 40;
+        // Region preference tie-breakers (honor explicit ROM region if present, else USA-first)
+        if (q_wants_eu && contains_ci_raw(line, len, "(Europe)"))         score += 34;
+        else if (q_wants_jp && contains_ci_raw(line, len, "(Japan)"))     score += 34;
+        else if (contains_ci_raw(line, len, "(USA)"))                     score += 30;
+        else if (contains_ci_raw(line, len, "(USA, Europe)"))             score += 28;
+        else if (contains_ci_raw(line, len, "(World)"))                   score += 24;
+        else if (contains_ci_raw(line, len, "(Japan, USA)"))              score += 18;
+        else if (contains_ci_raw(line, len, "(Europe)"))                  score += 16;
+        else if (contains_ci_raw(line, len, "(Japan)"))                   score += 8;
 
-        // Region preference tie-breakers
-        if (contains_ci(cname, "(USA)"))             score += 30;
-        else if (contains_ci(cname, "(USA, Europe)")) score += 28;
-        else if (contains_ci(cname, "(World)"))       score += 24;
-        else if (contains_ci(cname, "(Europe)"))      score += 16;
-        else if (contains_ci(cname, "(Japan, USA)"))  score += 18;
-        else if (contains_ci(cname, "(Japan)"))       score += 8;
+        // Prefer clean canonical retail releases over variants/demos/collections/hacks
+        int tag_count = 0;
+        for (size_t k = 0; k < len; ++k) {
+            if (line[k] == '(' || line[k] == '[') ++tag_count;
+        }
+        if (tag_count > 1) score -= std::min((tag_count - 1) * 8, 32);
 
-        // Penalize prototypes/betas/demos/unlicensed unless requested by the ROM filename
-        if (!q_wants_beta  && contains_ci(cname, "(Beta"))   score -= 60;
-        if (!q_wants_proto && contains_ci(cname, "(Proto"))  score -= 60;
-        if (!q_wants_demo  && contains_ci(cname, "(Demo"))   score -= 60;
-        if (!q_wants_unl   && (contains_ci(cname, "(Unl)") || contains_ci(cname, "(Pirate)"))) score -= 50;
-        if (contains_ci(cname, "(Virtual Console)")) score -= 20;
+        if (!q_wants_beta  && contains_ci_raw(line, len, "(Beta"))   score -= 60;
+        if (!q_wants_proto && contains_ci_raw(line, len, "(Proto"))  score -= 60;
+        if (!q_wants_demo  && (contains_ci_raw(line, len, "(Demo") || contains_ci_raw(line, len, "(Kiosk)"))) score -= 60;
+        if (!q_wants_unl   && (contains_ci_raw(line, len, "(Unl)") || contains_ci_raw(line, len, "(Pirate)") ||
+                               contains_ci_raw(line, len, "Hack"))) {
+            score -= 60;
+        }
+        if (contains_ci_raw(line, len, "(Alternate)"))       score -= 30;
+        if (contains_ci_raw(line, len, "(Virtual Console)")) score -= 25;
+        if (contains_ci_raw(line, len, "(Switch Online)"))   score -= 25;
+        if (contains_ci_raw(line, len, "Collection)"))       score -= 25;
 
         if (score > best_score) {
             best_score = score;
-            best_kind  = kind;
-            best_name  = std::move(cname);
+            best_name.assign(line, len);
         }
     }
 
     if (best_score < 760 || best_name.empty()) return false;
-    out_folder = (best_kind == 'B') ? "Named_Boxarts" : "Named_Titles";
-    out_name   = std::move(best_name);
-    ESP_LOGI(TAG, "Fuzzy match '%s' -> %s/%s (score=%d)",
-             query_raw.c_str(), out_folder.c_str(), out_name.c_str(), best_score);
+    out_name = std::move(best_name);
+    ESP_LOGI(TAG, "Index match '%s' -> '%s' (score=%d, scanned=%lu)",
+             query_raw.c_str(), out_name.c_str(), best_score, static_cast<unsigned long>(line_num));
     return true;
 }
 
@@ -794,33 +1128,15 @@ bool BoxArtScraper::stream_decode_resize_save(const char* tmp_png_path, const st
     return true;
 }
 
-bool BoxArtScraper::process_job(const ScrapeJob& job) {
+BoxArtScraper::ScrapeOutcome BoxArtScraper::process_job(const ScrapeJob& job) {
     const char* sys_dir = libretro_system_dir(job.system);
-    if (!sys_dir) return false;
+    if (!sys_dir) return ScrapeOutcome::NotFound;
 
-    std::string exact   = sanitize_libretro_name(job.rom_stem);
-    std::string base    = sanitize_libretro_name(strip_tags(job.rom_stem));
-    std::string shifted = sanitize_libretro_name(shift_leading_article(strip_tags(job.rom_stem)));
+    const std::string out_path = art_path_for(job.system, job.rom_stem);
+    struct stat st{};
+    if (stat(out_path.c_str(), &st) == 0) return ScrapeOutcome::Found;
 
-    std::vector<std::string> fast_candidates;
-    auto add_unique = [&](std::vector<std::string>& list, const std::string& s) {
-        if (!s.empty() && std::find(list.begin(), list.end(), s) == list.end()) {
-            list.push_back(s);
-        }
-    };
-
-    // Stage 1: Fast direct hits (exact No-Intro name & top canonical region suffixes)
-    add_unique(fast_candidates, exact);
-    if (!base.empty()) {
-        add_unique(fast_candidates, base + " (USA)");
-        add_unique(fast_candidates, base + " (USA, Europe)");
-        add_unique(fast_candidates, base + " (World)");
-    }
-    if (!shifted.empty()) {
-        add_unique(fast_candidates, shifted + " (USA)");
-        add_unique(fast_candidates, shifted + " (USA, Europe)");
-        add_unique(fast_candidates, shifted + " (World)");
-    }
+    ESP_LOGI(TAG, "Scraping '%s' (%s)", job.rom_stem, short_system_dir(job.system));
 
     std::string gh_repo = sys_dir;
     for (char& c : gh_repo) if (c == ' ') c = '_';
@@ -831,53 +1147,95 @@ bool BoxArtScraper::process_job(const ScrapeJob& job) {
         return download_to_file(url, TMP_PNG_PATH);
     };
 
-    bool got = false;
-    for (const auto& cand : fast_candidates) {
-        if (try_download("Named_Boxarts", cand)) {
-            got = true;
-            break;
-        }
-    }
+    const std::string exact   = sanitize_libretro_name(job.rom_stem);
+    const std::string base    = sanitize_libretro_name(strip_tags(job.rom_stem));
+    const std::string shifted = sanitize_libretro_name(shift_leading_article(strip_tags(job.rom_stem)));
 
-    // Stage 2: Smart fuzzy match against cached per-system Libretro index
-    if (!got) {
-        std::string index_path;
-        if (ensure_system_index(job.system, gh_repo, index_path)) {
-            std::string match_folder, match_name;
-            if (find_best_index_match(index_path, job.rom_stem, match_folder, match_name)) {
-                got = try_download(match_folder.c_str(), match_name);
-            }
+    bool got = false;
+    bool saw_transport_err = false;
+
+    // Fast path: if local index is already cached on SD, resolve exact/fuzzy match offline
+    // in ~30 ms and perform a SINGLE HTTPS GET (zero wasted 404 round-trips).
+    std::string cached_idx = index_path_for(job.system);
+    struct stat idx_st{};
+    if (stat(cached_idx.c_str(), &idx_st) == 0 && idx_st.st_size > 64) {
+        std::string match_name;
+        if (find_best_index_match(cached_idx, job.rom_stem, match_name)) {
+            DownloadStatus ds = try_download("Named_Boxarts", match_name);
+            if (ds == DownloadStatus::Ok) got = true;
+            else if (ds == DownloadStatus::TransportError) saw_transport_err = true;
         } else {
-            // Fallback when offline/rate-limited for index API: try broader direct variants
-            std::vector<std::string> fallback;
-            if (!base.empty()) {
-                add_unique(fallback, base + " (Europe)");
-                add_unique(fallback, base + " (Japan)");
-                add_unique(fallback, base);
-            }
-            if (!shifted.empty()) {
-                add_unique(fallback, shifted + " (Europe)");
-                add_unique(fallback, shifted);
-            }
-            for (const auto& cand : fallback) {
-                if (try_download("Named_Boxarts", cand)) { got = true; break; }
-            }
-            if (!got) {
-                for (const auto& cand : fast_candidates) {
-                    if (try_download("Named_Titles", cand)) { got = true; break; }
+            // Not in Named_Boxarts index; do one quick Named_Titles check on exact name
+            DownloadStatus ds = try_download("Named_Titles", exact);
+            if (ds == DownloadStatus::Ok) got = true;
+            else if (ds == DownloadStatus::TransportError) saw_transport_err = true;
+        }
+    } else {
+        // Index not cached yet: try 1-2 direct hits first so exact No-Intro ROMs appear instantly
+        std::vector<std::string> quick;
+        if (!exact.empty()) quick.push_back(exact);
+        if (!base.empty() && (base + " (USA)") != exact) quick.push_back(base + " (USA)");
+
+        for (const auto& cand : quick) {
+            DownloadStatus ds = try_download("Named_Boxarts", cand);
+            if (ds == DownloadStatus::Ok) { got = true; break; }
+            if (ds == DownloadStatus::TransportError) { saw_transport_err = true; break; }
+        }
+
+        // If direct hits missed cleanly (404), download compact gzipped Named_Boxarts index once
+        if (!got && !saw_transport_err) {
+            std::string index_path;
+            if (ensure_system_index(job.system, gh_repo, index_path)) {
+                std::string match_name;
+                if (find_best_index_match(index_path, job.rom_stem, match_name)) {
+                    DownloadStatus ds = try_download("Named_Boxarts", match_name);
+                    if (ds == DownloadStatus::Ok) got = true;
+                    else if (ds == DownloadStatus::TransportError) saw_transport_err = true;
+                }
+            } else {
+                // Index API temporarily unavailable/rate-limited: try compact fallback list
+                std::vector<std::string> fallback;
+                auto add_unique = [&](const std::string& s) {
+                    if (!s.empty() && s != exact &&
+                        std::find(fallback.begin(), fallback.end(), s) == fallback.end()) {
+                        fallback.push_back(s);
+                    }
+                };
+                if (!base.empty()) {
+                    add_unique(base + " (USA, Europe)");
+                    add_unique(base + " (World)");
+                    add_unique(base + " (Europe)");
+                    add_unique(base + " (Japan)");
+                }
+                if (!shifted.empty()) {
+                    add_unique(shifted + " (USA)");
+                    add_unique(shifted + " (USA, Europe)");
+                }
+                for (const auto& cand : fallback) {
+                    DownloadStatus ds = try_download("Named_Boxarts", cand);
+                    if (ds == DownloadStatus::Ok) { got = true; break; }
+                    if (ds == DownloadStatus::TransportError) { saw_transport_err = true; break; }
+                }
+                if (!got && !saw_transport_err && !exact.empty()) {
+                    DownloadStatus ds = try_download("Named_Titles", exact);
+                    if (ds == DownloadStatus::Ok) got = true;
+                    else if (ds == DownloadStatus::TransportError) saw_transport_err = true;
                 }
             }
         }
     }
 
-    bool saved = false;
     if (got) {
-        saved = stream_decode_resize_save(TMP_PNG_PATH, art_path_for(job.system, job.rom_stem));
+        bool saved = stream_decode_resize_save(TMP_PNG_PATH, out_path);
         std::remove(TMP_PNG_PATH);
-    } else {
-        ESP_LOGI(TAG, "No box art match found for '%s'", job.rom_stem);
+        return saved ? ScrapeOutcome::Found : ScrapeOutcome::NetworkError;
     }
-    return saved;
+    if (saw_transport_err) {
+        ESP_LOGW(TAG, "Network error scraping '%s' (will retry later)", job.rom_stem);
+        return ScrapeOutcome::NetworkError;
+    }
+    ESP_LOGI(TAG, "No box art match found for '%s'", job.rom_stem);
+    return ScrapeOutcome::NotFound;
 }
 
 } // namespace gamebub::net
