@@ -66,7 +66,7 @@ esp_err_t LcdIli9806e::init() {
     bus_cfg.data6_io_num    = -1;
     bus_cfg.data7_io_num    = -1;
     bus_cfg.max_transfer_sz = 64;
-    ESP_ERROR_CHECK(spi_bus_initialize(SPI3_HOST, &bus_cfg, SPI_DMA_CH_AUTO));
+    ESP_ERROR_CHECK(spi_bus_initialize(SPI3_HOST, &bus_cfg, SPI_DMA_DISABLED));
 
     spi_device_interface_config_t dev_cfg{};
     dev_cfg.clock_speed_hz = 5'000'000;

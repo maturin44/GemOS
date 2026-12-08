@@ -32,16 +32,19 @@ public:
     esp_err_t set_internal_display_mode();
 
     void set_system_clock_hz(uint32_t hz) { sysclk_hz_ = hz; }
+    uint32_t system_clock_hz() const { return sysclk_hz_; }
 
 private:
-    static constexpr uint32_t MAX_READ_HZ = 16'000'000;
-    static constexpr size_t   DMA_CHUNK   = 32 * 1024;
+    static constexpr uint32_t MAX_READ_HZ    = 16'000'000;
+    static constexpr size_t   PROG_DMA_CHUNK = 32 * 1024;
+    static constexpr size_t   QSPI_DMA_CHUNK = 8 * 1024;
 
     spi_device_handle_t spi_prog_{nullptr};
     spi_device_handle_t spi_40m_{nullptr};
     spi_device_handle_t spi_20m_{nullptr};
     spi_device_handle_t spi_16m_{nullptr};
     spi_device_handle_t spi_10m_{nullptr};
+    spi_device_handle_t spi_4m_{nullptr};
     uint32_t sysclk_hz_{8 * 1024 * 1024};
 
     esp_err_t program_from_stream(FILE* f, bool is_hs, const char* label);

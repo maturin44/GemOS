@@ -26,20 +26,23 @@ esp_err_t ImuLsm6ds3trc::init(i2c_master_bus_handle_t bus) {
     uint8_t who = 0;
     if (i2c_master_transmit_receive(dev_, &REG_WHO_AM_I, 1, &who, 1, 50) != ESP_OK || who != 0x6A) {
         ESP_LOGW(TAG, "LSM6DS3TRC not detected (WHO_AM_I=0x%02X)", who);
+        i2c_master_bus_rm_device(dev_);
+        dev_ = nullptr;
         return ESP_ERR_NOT_FOUND;
     }
 
     uint8_t rst[2] = {REG_CTRL3_C, 0x01};
     i2c_master_transmit(dev_, rst, 2, 50);
     for (int i = 0; i < 20; ++i) {
-        uint8_t v = 0;
-        i2c_master_transmit_receive(dev_, &REG_CTRL3_C, 1, &v, 1, 50);
-        if ((v & 1) == 0) break;
+        uint8_t v = 1;
+        if (i2c_master_transmit_receive(dev_, &REG_CTRL3_C, 1, &v, 1, 50) == ESP_OK && (v & 1) == 0) {
+            break;
+        }
         vTaskDelay(pdMS_TO_TICKS(2));
     }
 
     uint8_t c3[2] = {REG_CTRL3_C, 0x54};
-    i2c_master_transmit(dev_, c3, 2, 50);
+    if ((err = i2c_master_transmit(dev_, c3, 2, 50)) != ESP_OK) return err;
     ready_ = true;
     ESP_LOGI(TAG, "LSM6DS3TRC ready");
     return ESP_OK;

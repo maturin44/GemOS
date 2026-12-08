@@ -7,6 +7,7 @@
 #include <vector>
 #include <esp_err.h>
 #include <esp_event.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
@@ -39,10 +40,13 @@ public:
 
 private:
     SemaphoreHandle_t mtx_{nullptr};
+    esp_timer_handle_t reconnect_timer_{nullptr};
     std::atomic<bool> initialized_{false};
     std::atomic<bool> enabled_{false};
+    std::atomic<bool> sta_started_{false};
     std::atomic<bool> connected_{false};
     std::atomic<bool> scanning_{false};
+    std::atomic<uint8_t> reconnect_attempt_{0};
     std::string ssid_;
     std::string pass_;
     std::string ip_str_;
@@ -53,7 +57,10 @@ private:
     void save_creds_nvs(const std::string& ssid, const std::string& pass);
     bool load_from_file(const char* cfg_path, std::string& out_ssid, std::string& out_pass);
     void start_sntp();
+    void schedule_reconnect();
+    void cancel_reconnect();
 
+    static void reconnect_timer_cb(void* arg);
     static void event_handler(void* arg, esp_event_base_t base, int32_t id, void* data);
 };
 

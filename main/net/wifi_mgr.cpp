@@ -10,34 +10,23 @@
 #include <esp_netif.h>
 #include <esp_sntp.h>
 #include <esp_wifi.h>
+#include <freertos/task.h>
 #include <nvs.h>
 
 namespace gamebub::net {
 
+using core::ScopedMutex;
+
 static constexpr const char* TAG = "wifi_mgr";
 static constexpr const char* NVS_NS = "gb_wifi";
 
-namespace {
-struct ScopedLock {
-    SemaphoreHandle_t mtx;
-    explicit ScopedLock(SemaphoreHandle_t m) : mtx(m) {
-        if (mtx) xSemaphoreTake(mtx, portMAX_DELAY);
-    }
-    ~ScopedLock() {
-        if (mtx) xSemaphoreGive(mtx);
-    }
-    ScopedLock(const ScopedLock&) = delete;
-    ScopedLock& operator=(const ScopedLock&) = delete;
-};
-} // namespace
-
 std::string WifiManager::current_ssid() const {
-    ScopedLock lock(mtx_);
+    ScopedMutex lock(mtx_);
     return ssid_;
 }
 
 std::string WifiManager::ip_address() const {
-    ScopedLock lock(mtx_);
+    ScopedMutex lock(mtx_);
     return ip_str_;
 }
 
@@ -51,12 +40,16 @@ bool WifiManager::load_from_nvs(bool& out_enabled, std::string& out_ssid, std::s
     size_t len = 0;
     if (nvs_get_str(nvs.handle, "ssid", nullptr, &len) == ESP_OK && len > 1) {
         out_ssid.resize(len - 1);
-        nvs_get_str(nvs.handle, "ssid", out_ssid.data(), &len);
+        if (nvs_get_str(nvs.handle, "ssid", out_ssid.data(), &len) != ESP_OK) {
+            out_ssid.clear();
+        }
     }
     len = 0;
     if (nvs_get_str(nvs.handle, "pass", nullptr, &len) == ESP_OK && len > 1) {
         out_pass.resize(len - 1);
-        nvs_get_str(nvs.handle, "pass", out_pass.data(), &len);
+        if (nvs_get_str(nvs.handle, "pass", out_pass.data(), &len) != ESP_OK) {
+            out_pass.clear();
+        }
     }
     return !out_ssid.empty();
 }
@@ -107,6 +100,41 @@ void WifiManager::start_sntp() {
     esp_sntp_init();
 }
 
+void WifiManager::cancel_reconnect() {
+    if (reconnect_timer_) {
+        esp_timer_stop(reconnect_timer_);
+    }
+}
+
+void WifiManager::schedule_reconnect() {
+    static constexpr uint64_t kBackoffUs[] = {
+        1'000'000ULL,
+        2'000'000ULL,
+        5'000'000ULL,
+        15'000'000ULL,
+        30'000'000ULL,
+    };
+    uint8_t idx = reconnect_attempt_.load();
+    if (idx < 4) reconnect_attempt_.store(static_cast<uint8_t>(idx + 1));
+    const uint64_t delay_us = kBackoffUs[std::min<size_t>(idx, 4)];
+    if (reconnect_timer_) {
+        esp_timer_stop(reconnect_timer_);
+        esp_timer_start_once(reconnect_timer_, delay_us);
+    } else {
+        esp_wifi_connect();
+    }
+}
+
+void WifiManager::reconnect_timer_cb(void* arg) {
+    auto* self = static_cast<WifiManager*>(arg);
+    if (!self->enabled_.load() || self->scanning_.load() || self->connected_.load()) return;
+    bool has_ssid = false;
+    { ScopedMutex lock(self->mtx_); has_ssid = !self->ssid_.empty(); }
+    if (has_ssid) {
+        esp_wifi_connect();
+    }
+}
+
 bool WifiManager::fetch_auto_tz_offset_min(int& out_offset_min) {
     if (!connected_.load()) return false;
     esp_http_client_config_t cfg{};
@@ -148,21 +176,27 @@ bool WifiManager::fetch_auto_tz_offset_min(int& out_offset_min) {
 void WifiManager::event_handler(void* arg, esp_event_base_t base, int32_t id, void* data) {
     auto* self = static_cast<WifiManager*>(arg);
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
+        self->sta_started_.store(true);
+        self->reconnect_attempt_.store(0);
         bool has_ssid = false;
-        { ScopedLock lock(self->mtx_); has_ssid = !self->ssid_.empty(); }
+        { ScopedMutex lock(self->mtx_); has_ssid = !self->ssid_.empty(); }
         if (self->enabled_.load() && !self->scanning_.load() && has_ssid) {
             esp_wifi_connect();
         }
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_STOP) {
+        self->sta_started_.store(false);
+        self->connected_.store(false);
+        self->cancel_reconnect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         self->connected_.store(false);
         bool has_ssid = false;
         {
-            ScopedLock lock(self->mtx_);
+            ScopedMutex lock(self->mtx_);
             self->ip_str_.clear();
             has_ssid = !self->ssid_.empty();
         }
         if (self->enabled_.load() && !self->scanning_.load() && has_ssid) {
-            esp_wifi_connect();
+            self->schedule_reconnect();
         }
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         auto* ev = static_cast<ip_event_got_ip_t*>(data);
@@ -170,10 +204,12 @@ void WifiManager::event_handler(void* arg, esp_event_base_t base, int32_t id, vo
         std::snprintf(ip_buf, sizeof(ip_buf), IPSTR, IP2STR(&ev->ip_info.ip));
         std::string log_ssid;
         {
-            ScopedLock lock(self->mtx_);
+            ScopedMutex lock(self->mtx_);
             self->ip_str_ = ip_buf;
             log_ssid = self->ssid_;
         }
+        self->cancel_reconnect();
+        self->reconnect_attempt_.store(0);
         self->connected_.store(true);
         ESP_LOGI(TAG, "Connected to '%s' (%s)", log_ssid.c_str(), ip_buf);
         self->start_sntp();
@@ -186,6 +222,14 @@ esp_err_t WifiManager::init(const char* fallback_cfg_path, TimeSyncCallback on_t
 
     if (!mtx_) mtx_ = xSemaphoreCreateMutex();
     if (!mtx_) return ESP_ERR_NO_MEM;
+
+    if (!reconnect_timer_) {
+        esp_timer_create_args_t targs{};
+        targs.callback = &WifiManager::reconnect_timer_cb;
+        targs.arg      = this;
+        targs.name     = "wifi_reconn";
+        ESP_ERROR_CHECK(esp_timer_create(&targs, &reconnect_timer_));
+    }
 
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
@@ -207,7 +251,7 @@ esp_err_t WifiManager::init(const char* fallback_cfg_path, TimeSyncCallback on_t
         }
     }
     {
-        ScopedLock lock(mtx_);
+        ScopedMutex lock(mtx_);
         ssid_ = loaded_ssid;
         pass_ = loaded_pass;
     }
@@ -240,13 +284,15 @@ esp_err_t WifiManager::set_enabled(bool enabled) {
 
     if (enabled) {
         ESP_LOGI(TAG, "Enabling Wi-Fi");
+        reconnect_attempt_.store(0);
         esp_err_t err = esp_wifi_start();
         if (err == ESP_OK) esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
         return err;
     } else {
         ESP_LOGI(TAG, "Disabling Wi-Fi");
+        cancel_reconnect();
         connected_.store(false);
-        { ScopedLock lock(mtx_); ip_str_.clear(); }
+        { ScopedMutex lock(mtx_); ip_str_.clear(); }
         esp_wifi_disconnect();
         return esp_wifi_stop();
     }
@@ -256,11 +302,21 @@ esp_err_t WifiManager::scan_networks(std::vector<WifiNetwork>& out) {
     out.clear();
     if (!initialized_.load()) return ESP_ERR_INVALID_STATE;
 
+    scanning_.store(true);
+    cancel_reconnect();
+
     if (!enabled_.load()) {
-        set_enabled(true);
+        esp_err_t en_err = set_enabled(true);
+        if (en_err != ESP_OK) {
+            scanning_.store(false);
+            return en_err;
+        }
+    }
+    // Wait briefly for WIFI_EVENT_STA_START when radio was just powered on
+    for (int i = 0; i < 50 && !sta_started_.load(); ++i) {
+        vTaskDelay(pdMS_TO_TICKS(20));
     }
 
-    scanning_.store(true);
     esp_wifi_disconnect();
 
     wifi_scan_config_t scfg{};
@@ -300,8 +356,9 @@ esp_err_t WifiManager::scan_networks(std::vector<WifiNetwork>& out) {
     });
 
     scanning_.store(false);
+    reconnect_attempt_.store(0);
     bool has_ssid = false;
-    { ScopedLock lock(mtx_); has_ssid = !ssid_.empty(); }
+    { ScopedMutex lock(mtx_); has_ssid = !ssid_.empty(); }
     if (enabled_.load() && has_ssid && !connected_.load()) {
         esp_wifi_connect();
     }
@@ -310,8 +367,10 @@ esp_err_t WifiManager::scan_networks(std::vector<WifiNetwork>& out) {
 
 esp_err_t WifiManager::connect_and_save(const std::string& ssid, const std::string& pass) {
     if (!initialized_.load()) return ESP_ERR_INVALID_STATE;
+    cancel_reconnect();
+    reconnect_attempt_.store(0);
     {
-        ScopedLock lock(mtx_);
+        ScopedMutex lock(mtx_);
         ssid_ = ssid;
         pass_ = pass;
         ip_str_.clear();

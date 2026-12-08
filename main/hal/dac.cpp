@@ -48,6 +48,18 @@ esp_err_t DacTlv320::reset_hold() {
     return ESP_OK;
 }
 
+void DacTlv320::deinit() {
+    if (dev_) {
+        configure_headphone_detection(false);
+        set_speakers_enabled(false);
+        set_headphones_enabled(false);
+        write_reg(0, 0x3F, 0x00); // Power down DAC L/R channels
+        write_reg(0, 0x0B, 0x00); // Power down NDAC
+        write_reg(0, 0x0C, 0x00); // Power down MDAC
+    }
+    reset_hold();
+}
+
 esp_err_t DacTlv320::init(i2c_master_bus_handle_t bus) {
     gpio_config_t cfg{};
     cfg.pin_bit_mask = (1ULL << PIN_DAC_RESET);

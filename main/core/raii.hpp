@@ -3,10 +3,24 @@
 #include <cstdio>
 #include <dirent.h>
 #include <nvs.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 
 namespace gamebub::core {
 
 // Lightweight C++20 RAII guards for C/ESP-IDF resources.
+struct ScopedMutex {
+    SemaphoreHandle_t mtx{nullptr};
+    explicit ScopedMutex(SemaphoreHandle_t m) noexcept : mtx(m) {
+        if (mtx) xSemaphoreTake(mtx, portMAX_DELAY);
+    }
+    ~ScopedMutex() {
+        if (mtx) xSemaphoreGive(mtx);
+    }
+    ScopedMutex(const ScopedMutex&) = delete;
+    ScopedMutex& operator=(const ScopedMutex&) = delete;
+};
+
 struct ScopedFile {
     FILE* ptr{nullptr};
     explicit ScopedFile(FILE* f = nullptr) noexcept : ptr(f) {}
