@@ -1,4 +1,4 @@
-# GEM OS v1.1.5
+# GEM OS v1.1.6
 
 Custom C++20 / ESP-IDF firmware for the **Game Bub (Rev 4)** open-source FPGA handheld (ESP32-S3 + Xilinx XC7A35T).
 

@@ -16,4 +16,9 @@ bool usb_serial_jtag_restore(bool only_if_needed);
 // TinyUSB OTG (e.g. USB Mass Storage mode).
 void usb_serial_jtag_prepare_for_otg();
 
+// Non-blocking poll called from the main loop after usb_serial_jtag_restore(false).
+// Once the host has re-enumerated and opened the CDC COM port (polling Bulk IN EP1),
+// emits a one-shot confirmation log line so serial monitors visibly show reconnect.
+void usb_serial_jtag_poll_reconnect_log();
+
 } // namespace gamebub::hal
