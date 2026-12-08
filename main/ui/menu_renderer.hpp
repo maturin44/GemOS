@@ -107,6 +107,19 @@ public:
                                  uint8_t pct,
                                  bool bar_only = false);
 
+    struct InGameMenuRow {
+        std::string label;
+        std::string value;
+        bool        is_danger{false};
+        bool        is_accent{false};
+    };
+
+    void render_ingame_menu(hal::FpgaBus& fpga,
+                            const std::string& title,
+                            const std::vector<InGameMenuRow>& rows,
+                            int selected_idx,
+                            const std::string& notice = "");
+
     void render_settings(hal::FpgaBus& fpga,
                          int selected_row,
                          uint8_t volume,

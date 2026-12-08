@@ -74,9 +74,6 @@ esp_err_t FpgaBus::init() {
     data_cfg.command_bits   = 8;
     data_cfg.address_bits   = 32;
 
-    data_cfg.clock_speed_hz = 40'000'000;
-    ESP_ERROR_CHECK(spi_bus_add_device(SPI2_HOST, &data_cfg, &spi_40m_));
-
     data_cfg.clock_speed_hz = 20'000'000;
     ESP_ERROR_CHECK(spi_bus_add_device(SPI2_HOST, &data_cfg, &spi_20m_));
 
@@ -102,7 +99,10 @@ uint8_t FpgaBus::make_cmd(bool read, WordSize ws, bool swap, bool inc) {
 }
 
 spi_device_handle_t FpgaBus::select_device(uint32_t max_hz) const {
-    if (max_hz >= 40'000'000) return spi_40m_;
+    // Cap QSPI data clock at 20 MHz (80 MHz APB / 4 = clean 50% duty cycle).
+    // Rev 4 routes SPI2 through the ESP32-S3 GPIO matrix into SpiReceiverFifo's
+    // 188 MHz 2-FF synchronizers; 40 MHz leaves razor-thin setup/hold margin on
+    // large GBA SDRAM writes while SD card reads already saturate around 10 MB/s.
     if (max_hz >= 20'000'000) return spi_20m_;
     if (max_hz >= 16'000'000) return spi_16m_;
     if (max_hz >= 10'000'000) return spi_10m_;
@@ -125,13 +125,12 @@ esp_err_t FpgaBus::qspi_write(uint32_t max_hz, uint8_t cmd, uint32_t addr, std::
 
     // FPGA SpiReceiverFifo only resets regLineWidth back to 1-bit command mode after
     // nCS goes HIGH, fifoRequest finishes draining in clockSystemHz, and XpmCdcSingle
-    // clears keepAlive -> spiReset. For block writes (up to 8 KiB), this idle window
-    // also lets BurstSdramController pay down deferred SDRAM refreshes so urgent
-    // refresh never stalls a burst and overflows the 512-word request FIFO.
+    // clears keepAlive -> spiReset. For block writes (up to 16 KiB), this idle window
+    // also lets BurstSdramController pay down deferred SDRAM refreshes cleanly.
     if (data.size() <= 64) {
-        esp_rom_delay_us(6);
+        esp_rom_delay_us(10);
     } else {
-        esp_rom_delay_us(sysclk_hz_ <= 10'000'000u ? 65 : 35);
+        esp_rom_delay_us(sysclk_hz_ <= 10'000'000u ? 100 : 60);
     }
     return err;
 }
@@ -152,7 +151,7 @@ esp_err_t FpgaBus::qspi_read(uint32_t max_hz, uint8_t cmd, uint32_t addr, std::s
     gpio_set_level(PIN_FPGA_SPI_CS, 1);
 
     // Ensure SpiReceiverFifo clears keepAlive and resets regLineWidth to 1-bit mode
-    esp_rom_delay_us(6);
+    esp_rom_delay_us(10);
     return err;
 }
 
@@ -205,8 +204,9 @@ esp_err_t FpgaBus::set_internal_display_mode() {
 }
 
 esp_err_t FpgaBus::write_overlay(uint32_t byte_offset, std::span<const uint16_t> pixels) {
-    // 16 bits/transfer, 2 sysclk cycles/transfer -> max QSPI clock = (sysclk * 16) / (4 * 2) = sysclk * 2
-    const uint32_t max_hz = std::clamp<uint32_t>(sysclk_hz_ * 2u, 4'000'000u, 20'000'000u);
+    // 16 bits/transfer, 2 sysclk cycles/transfer -> keep >= 1.5x margin below sysclk*2
+    const uint32_t max_hz = (sysclk_hz_ >= 12'000'000u) ? 16'000'000u
+                          : (sysclk_hz_ >= 8'000'000u  ? 10'000'000u : 4'000'000u);
     const auto* bytes = reinterpret_cast<const uint8_t*>(pixels.data());
     return write_block(max_hz, WordSize::Bits16, reg::OVERLAY_BASE | byte_offset, {bytes, pixels.size_bytes()});
 }

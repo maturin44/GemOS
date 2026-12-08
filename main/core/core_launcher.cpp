@@ -185,8 +185,18 @@ static std::string make_sav_path(const std::string& rom_path) {
     return make_ext_path(rom_path, ".sav");
 }
 
+static std::string make_rom_title(const std::string& rom_path) {
+    size_t slash = rom_path.find_last_of('/');
+    const char* base = (slash != std::string::npos) ? (rom_path.c_str() + slash + 1) : rom_path.c_str();
+    char clean[88]{};
+    RomIndex::make_display_name(base, clean, sizeof(clean));
+    return clean[0] ? std::string(clean) : std::string(base);
+}
+
 CoreLauncher::CoreLauncher(hal::FpgaBus& fpga, hal::LcdIli9806e& lcd, hal::Backlight& bl)
-    : fpga_(fpga), lcd_(lcd), bl_(bl) {}
+    : fpga_(fpga), lcd_(lcd), bl_(bl) {
+    overrides_.load();
+}
 
 std::string CoreLauncher::resolve_system_file(const char* filename) {
     std::string sd = std::string("/sdcard/system/") + filename;
@@ -210,11 +220,6 @@ esp_err_t CoreLauncher::reprogram_with_lcd_guard(const std::string& bit_path, ui
     }
 
     fpga_.set_system_clock_hz(sysclk_hz);
-    uint32_t hw_clk = 0;
-    if (fpga_.read_u32(reg::INFO_SYSCLK_HZ, hw_clk) == ESP_OK &&
-        hw_clk >= 1'000'000u && hw_clk <= 100'000'000u) {
-        fpga_.set_system_clock_hz(hw_clk);
-    }
     fpga_.set_internal_display_mode();
     fpga_.write_u32(reg::CTRL_IRQ_ENABLE, reg::irq::BUTTON);
     if (bit_path.find("boot.bit") != std::string::npos) {
@@ -253,7 +258,7 @@ void CoreLauncher::ensure_lcd_backlight_ready() {
 
 void CoreLauncher::clear_overlay_fast() {
     constexpr uint32_t TOTAL_PIXELS = 360u * 240u; // ARGB1555 360x240 overlay
-    size_t chunk_px = 4096; // 8 KiB matching QSPI_DMA_CHUNK
+    size_t chunk_px = 4096; // 8 KiB
     auto* zeros = static_cast<uint16_t*>(
         heap_caps_calloc(chunk_px, sizeof(uint16_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
     if (!zeros) {
@@ -278,6 +283,13 @@ esp_err_t CoreLauncher::load_boot_menu() {
         if (active_has_gyro_)  imu_->enable_gyro(false);
     }
     active_has_rtc_ = active_has_accel_ = active_has_gyro_ = false;
+    active_has_rumble_ = false;
+    active_default_rtc_ = false;
+    active_rtc_override_ = RtcOverride::Auto;
+    active_cart_cfg_base_ = 0;
+    active_is_physical_cart_ = false;
+    active_rom_path_.clear();
+    active_rom_title_.clear();
     running_ = false;
     active_sys_ = SystemType::Unknown;
     return reprogram_with_lcd_guard(resolve_system_file("boot.bit.hs"), 8 * 1024 * 1024, false);
@@ -362,6 +374,7 @@ esp_err_t CoreLauncher::start_core_execution(uint32_t setup_timeout_ms) {
     clear_overlay_fast();
     drew_progress_ = false;
 
+    fpga_.write_u32(reg::CTRL_VIDEO_FILTER, 0);
     fpga_.write_u32(reg::CTRL_VIBRATE, 1);
 
     uint32_t run_req[1] = {cmd::CORE_RUN};
@@ -701,6 +714,124 @@ esp_err_t CoreLauncher::clear_file_slot(uint16_t file_id, uint32_t addr, uint32_
     return final_err;
 }
 
+void CoreLauncher::sync_hw_sysclk() {
+    uint32_t hw_clk = 0;
+    if (fpga_.read_u32(reg::INFO_SYSCLK_HZ, hw_clk) == ESP_OK &&
+        hw_clk >= 1'000'000u && hw_clk <= 100'000'000u) {
+        fpga_.set_system_clock_hz(hw_clk);
+    }
+}
+
+esp_err_t CoreLauncher::verify_rom_in_sdram(const std::string& rom_path, uint32_t rom_size) {
+    if (rom_size < 64) return ESP_OK;
+
+    // Sample header (0x00), midpoint, and tail of ROM in SDRAM (< 0.5 ms total)
+    struct CheckSpan { uint32_t off; uint32_t len; };
+    CheckSpan spans[3] = {
+        { 0u, std::min<uint32_t>(192u, rom_size & ~3u) },
+        { (rom_size / 2u) & ~3u, 64u },
+        { (rom_size - 64u) & ~3u, 64u },
+    };
+
+    ScopedFile f(std::fopen(rom_path.c_str(), "rb"));
+    if (!f) return ESP_OK;
+
+    uint8_t expect[192]{};
+    auto* actual = static_cast<uint8_t*>(
+        heap_caps_malloc(192, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+    if (!actual) return ESP_OK;
+
+    esp_err_t res = ESP_OK;
+    for (const auto& sp : spans) {
+        if (sp.len < 4 || sp.off + sp.len > rom_size) continue;
+        if (std::fseek(f.get(), static_cast<long>(sp.off), SEEK_SET) != 0 ||
+            std::fread(expect, 1, sp.len, f.get()) != sp.len) {
+            continue;
+        }
+        fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_RESP_UNDERFLOW);
+        if (fpga_.read_block(4'000'000, hal::WordSize::Bits32, 0x3000'0000u + sp.off, {actual, sp.len}) != ESP_OK) {
+            ESP_LOGE(TAG, "SDRAM readback error at 0x%08lX", static_cast<unsigned long>(sp.off));
+            res = ESP_FAIL;
+            break;
+        }
+        uint32_t irq_p = 0;
+        if (fpga_.read_u32(reg::CTRL_IRQ_PENDING, irq_p) == ESP_OK && (irq_p & reg::irq::SPI_RESP_UNDERFLOW)) {
+            ESP_LOGW(TAG, "SPI response underflow verifying SDRAM at 0x%08lX", static_cast<unsigned long>(sp.off));
+            fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_RESP_UNDERFLOW);
+            continue;
+        }
+        if (std::memcmp(expect, actual, sp.len) != 0) {
+            size_t bad = 0;
+            while (bad < sp.len && expect[bad] == actual[bad]) ++bad;
+            const size_t w = bad & ~size_t(3);
+            ESP_LOGE(TAG, "SDRAM ROM mismatch at 0x%08lX: expect %02X %02X %02X %02X, got %02X %02X %02X %02X",
+                     static_cast<unsigned long>(sp.off + bad),
+                     expect[w], expect[w + 1], expect[w + 2], expect[w + 3],
+                     actual[w], actual[w + 1], actual[w + 2], actual[w + 3]);
+            res = ESP_FAIL;
+            break;
+        }
+    }
+    heap_caps_free(actual);
+    return res;
+}
+
+void CoreLauncher::write_gb_rtc_from_save_or_localtime() {
+    GbRtcState st{}, latched{};
+    bool loaded_rtc = false;
+    if (!active_sav_path_.empty()) {
+        if (ScopedFile rf(std::fopen(active_sav_path_.c_str(), "rb")); rf) {
+            if (std::fseek(rf.get(), static_cast<long>(active_sav_size_), SEEK_SET) == 0) {
+                uint8_t rbuf[48]{};
+                if (std::fread(rbuf, 1, 48, rf.get()) == 48) {
+                    st = GbRtcState::from_disk(rbuf);
+                    latched = GbRtcState::from_disk(rbuf + 20);
+                    uint64_t saved_ts = 0;
+                    std::memcpy(&saved_ts, rbuf + 40, 8);
+                    time_t now = std::time(nullptr);
+                    if (now > static_cast<time_t>(saved_ts)) {
+                        st.advance(static_cast<uint64_t>(now - static_cast<time_t>(saved_ts)));
+                    }
+                    loaded_rtc = true;
+                }
+            }
+        }
+    }
+    if (!loaded_rtc) {
+        time_t now = std::time(nullptr);
+        struct tm lt{};
+        localtime_r(&now, &lt);
+        st.sec  = static_cast<uint8_t>(lt.tm_sec);
+        st.min  = static_cast<uint8_t>(lt.tm_min);
+        st.hour = static_cast<uint8_t>(lt.tm_hour);
+        st.days = static_cast<uint16_t>(lt.tm_yday);
+        latched = st;
+    }
+    fpga_.write_u32(0x0000'0018, st.to_fpga());
+    fpga_.write_u32(0x0000'001C, latched.to_fpga());
+}
+
+void CoreLauncher::apply_active_cart_cfg_and_rtc(bool init_rtc) {
+    if (active_is_physical_cart_) return;
+    if (active_sys_ == SystemType::GBA) {
+        const bool has_gpio = active_has_rtc_ || active_has_rumble_ || active_has_gyro_;
+        const uint32_t cart_cfg = active_cart_cfg_base_
+                                | ((has_gpio       ? 1u : 0u) << 5)
+                                | ((active_has_rtc_ ? 1u : 0u) << 7);
+        fpga_.write_u32(0x0000'0000, cart_cfg);
+        if (init_rtc) {
+            write_gba_rtc_from_localtime(fpga_);
+        }
+    } else if (active_sys_ == SystemType::GB || active_sys_ == SystemType::GBC) {
+        if (init_rtc && active_has_rtc_) {
+            write_gb_rtc_from_save_or_localtime();
+        }
+        const uint32_t cart_cfg = active_cart_cfg_base_
+                                | ((active_has_rtc_ ? 1u : 0u) << 5);
+        fpga_.write_u32(0x0000'0004, cart_cfg);
+    }
+}
+
 esp_err_t CoreLauncher::write_dmg_palette(int palette_idx) {
     // Stock mGBA DMG palettes from dmg_palette.rs
     static constexpr uint16_t kPalettes[3][4] = {
@@ -838,9 +969,17 @@ esp_err_t CoreLauncher::launch_gb(const std::string& rom_path, bool is_dmg) {
     esp_err_t err = reprogram_with_lcd_guard(resolve_system_file("gameboy.bit.hs"), 8 * 1024 * 1024, true);
     if (err != ESP_OK) return err;
     if ((err = poll_status(cmd::STATUS_SETUP, 500)) != ESP_OK) return err;
+    sync_hw_sysclk();
 
+    uint32_t loaded_rom_size = 0;
     if ((err = load_file_to_fpga(0, rom_path, 0x3000'0000, 20'000'000, hal::WordSize::Bits32,
-                                 nullptr, nullptr, nullptr, 0, true)) != ESP_OK) return err;
+                                 &loaded_rom_size, nullptr, nullptr, 0, true)) != ESP_OK) return err;
+    if (verify_rom_in_sdram(rom_path, loaded_rom_size) != ESP_OK) {
+        ESP_LOGW(TAG, "GB SDRAM verify failed @ 20 MHz, reloading ROM @ 10 MHz");
+        if ((err = load_file_to_fpga(0, rom_path, 0x3000'0000, 10'000'000, hal::WordSize::Bits32,
+                                     &loaded_rom_size, nullptr, nullptr, 0, true)) != ESP_OK) return err;
+        if ((err = verify_rom_in_sdram(rom_path, loaded_rom_size)) != ESP_OK) return err;
+    }
 
     active_sav_path_      = make_sav_path(rom_path);
     active_sav_size_      = ram_size;
@@ -860,44 +999,26 @@ esp_err_t CoreLauncher::launch_gb(const std::string& rom_path, bool is_dmg) {
     if ((err = load_file_to_fpga(2, resolve_system_file("gameboy.bios-cgb.bin"), 0x1000'0100, 10'000'000, hal::WordSize::Bits8)) != ESP_OK) return err;
     if ((err = load_file_to_fpga(3, resolve_system_file("gameboy.bios-dmg.bin"), 0x1000'0000, 10'000'000, hal::WordSize::Bits8)) != ESP_OK) return err;
 
-    // Load MBC3 RTC state into FPGA BEFORE core execution starts (matches stock gameboy/mod.rs)
-    if (has_rtc) {
-        GbRtcState st{}, latched{};
-        bool loaded_rtc = false;
-        if (ScopedFile rf(std::fopen(active_sav_path_.c_str(), "rb")); rf) {
-            if (std::fseek(rf.get(), static_cast<long>(ram_size), SEEK_SET) == 0) {
-                uint8_t rbuf[48]{};
-                if (std::fread(rbuf, 1, 48, rf.get()) == 48) {
-                    st = GbRtcState::from_disk(rbuf);
-                    latched = GbRtcState::from_disk(rbuf + 20);
-                    uint64_t saved_ts = 0;
-                    std::memcpy(&saved_ts, rbuf + 40, 8);
-                    time_t now = std::time(nullptr);
-                    if (now > static_cast<time_t>(saved_ts)) {
-                        st.advance(static_cast<uint64_t>(now - static_cast<time_t>(saved_ts)));
-                    }
-                    loaded_rtc = true;
-                }
-            }
-        }
-        if (!loaded_rtc) {
-            time_t now = std::time(nullptr);
-            struct tm lt{};
-            localtime_r(&now, &lt);
-            st.sec = static_cast<uint8_t>(lt.tm_sec);
-            st.min = static_cast<uint8_t>(lt.tm_min);
-            st.hour = static_cast<uint8_t>(lt.tm_hour);
-            st.days = static_cast<uint16_t>(lt.tm_yday);
-            latched = st;
-        }
-        fpga_.write_u32(0x0000'0018, st.to_fpga());
-        fpga_.write_u32(0x0000'001C, latched.to_fpga());
-    }
+    const bool default_rtc   = has_rtc;
+    const RtcOverride rtc_ov = overrides_.get_rtc(rom_path);
+    const bool eff_has_rtc   = (rtc_ov == RtcOverride::ForceOn)  ? true
+                             : (rtc_ov == RtcOverride::ForceOff) ? false
+                             : default_rtc;
 
+    active_sys_              = is_dmg ? SystemType::GB : SystemType::GBC;
+    active_rom_path_         = rom_path;
+    active_rom_title_        = make_rom_title(rom_path);
+    active_is_physical_cart_ = false;
+    active_has_rumble_       = has_rumble;
+    active_default_rtc_      = default_rtc;
+    active_rtc_override_     = rtc_ov;
+    active_has_rtc_          = eff_has_rtc;
+    active_cart_cfg_base_    = 1u | (mbc << 1) | ((has_ram ? 1u : 0u) << 4)
+                             | ((has_rumble ? 1u : 0u) << 6);
+
+    // Load MBC3 RTC state & emulated cartridge config BEFORE core execution starts
     fpga_.write_u32(0x0000'0000, is_dmg ? 0u : 1u);
-    uint32_t cart_cfg = 1u | (mbc << 1) | ((has_ram ? 1u : 0u) << 4)
-                      | ((has_rtc ? 1u : 0u) << 5) | ((has_rumble ? 1u : 0u) << 6);
-    fpga_.write_u32(0x0000'0004, cart_cfg);
+    apply_active_cart_cfg_and_rtc(/*init_rtc=*/true);
     fpga_.write_u32(0x0000'0008, 0);
     fpga_.write_u32(0x0000'000C, rom_size - 1);
     fpga_.write_u32(0x0000'0010, 0);
@@ -906,17 +1027,17 @@ esp_err_t CoreLauncher::launch_gb(const std::string& rom_path, bool is_dmg) {
     if (is_dmg) {
         write_dmg_palette(dmg_palette_);
     }
-    // Use identity color correction in DMG mode so DMG palettes are not double-filtered
-    write_color_correction(0x5000'0000, is_dmg ? 0 : color_profile_);
+    // Use identity color correction in DMG mode by default so DMG palettes are not double-filtered;
+    // users can still adjust color correction live via the in-game Home menu.
+    active_color_profile_ = is_dmg ? 0 : color_profile_;
+    write_color_correction(0x5000'0000, active_color_profile_);
 
     if ((err = start_core_execution(500)) != ESP_OK) return err;
 
-    active_has_rtc_   = has_rtc;
     active_has_accel_ = (ct == 0x22);
     active_has_gyro_  = false;
     if (active_has_accel_ && imu_) imu_->enable_accel(true);
     running_ = true;
-    active_sys_ = is_dmg ? SystemType::GB : SystemType::GBC;
     return ESP_OK;
 }
 
@@ -984,13 +1105,20 @@ esp_err_t CoreLauncher::launch_gba(const std::string& rom_path) {
     esp_err_t err = reprogram_with_lcd_guard(resolve_system_file("gba.bit.hs"), 16 * 1024 * 1024, true);
     if (err != ESP_OK) return err;
     if ((err = poll_status(cmd::STATUS_SETUP, 500)) != ESP_OK) return err;
+    sync_hw_sysclk();
 
     GbaSaveDetect det{};
     uint32_t rom_size = 0;
-    // Stock GBA core supports 20 MB/s QSPI writes -> 40 MHz SPI clock (4 bits/clk).
-    // Skip chunk scanning when the ROM code is already in GBA_DB.
-    if ((err = load_file_to_fpga(0, rom_path, 0x3000'0000, 40'000'000, hal::WordSize::Bits32,
+    // Load GBA ROM at 20 MHz QSPI (10 MB/s, clean 50% duty cycle on GPIO matrix,
+    // well below GBA SDRAM's ~22 MB/s drain rate so fifoRequest never backs up).
+    if ((err = load_file_to_fpga(0, rom_path, 0x3000'0000, 20'000'000, hal::WordSize::Bits32,
                                  &rom_size, db ? nullptr : &gba_scan_chunk, &det, 0, true)) != ESP_OK) return err;
+    if (verify_rom_in_sdram(rom_path, rom_size) != ESP_OK) {
+        ESP_LOGW(TAG, "GBA SDRAM verify failed @ 20 MHz, reloading ROM @ 10 MHz");
+        if ((err = load_file_to_fpga(0, rom_path, 0x3000'0000, 10'000'000, hal::WordSize::Bits32,
+                                     &rom_size, nullptr, nullptr, 0, true)) != ESP_OK) return err;
+        if ((err = verify_rom_in_sdram(rom_path, rom_size)) != ESP_OK) return err;
+    }
 
     const uint32_t save_code = db ? db->save_code : det.save_code;
     const uint32_t save_size = db ? db->save_size : det.save_size;
@@ -999,37 +1127,76 @@ esp_err_t CoreLauncher::launch_gba(const std::string& rom_path) {
     active_sav_file_id_   = 1;
     active_sav_addr_      = 0x4000'0000;
     active_sav_word_size_ = hal::WordSize::Bits16;
-    active_sav_max_hz_    = 20'000'000;
+    active_sav_max_hz_    = 10'000'000;
     if (save_size > 0) {
         if (file_exists(active_sav_path_)) {
-            if ((err = load_file_to_fpga(1, active_sav_path_, 0x4000'0000, 20'000'000,
+            if ((err = load_file_to_fpga(1, active_sav_path_, 0x4000'0000, 10'000'000,
                                          hal::WordSize::Bits16, nullptr, nullptr, nullptr, save_size)) != ESP_OK) return err;
         } else {
-            if ((err = clear_file_slot(1, 0x4000'0000, save_size, 20'000'000, hal::WordSize::Bits16)) != ESP_OK) return err;
+            if ((err = clear_file_slot(1, 0x4000'0000, save_size, 10'000'000, hal::WordSize::Bits16)) != ESP_OK) return err;
         }
     }
 
-    if ((err = load_file_to_fpga(2, resolve_system_file("gba.bios.bin"), 0x1000'0000, 40'000'000, hal::WordSize::Bits32)) != ESP_OK) return err;
+    // 16 KiB BIOS at 10 MHz takes ~3 ms with huge timing margin
+    if ((err = load_file_to_fpga(2, resolve_system_file("gba.bios.bin"), 0x1000'0000, 10'000'000, hal::WordSize::Bits32)) != ESP_OK) return err;
 
-    bool has_rtc    = db ? db->has_rtc    : false;
-    bool has_rumble = db ? db->has_rumble : false;
-    bool has_accel  = db ? db->has_accel  : false;
-    bool has_gyro   = db ? db->has_gyro   : false;
-    bool has_gpio   = has_rtc || has_rumble || has_gyro;
-    uint32_t cart_cfg = 1u | (save_code << 1)
-                      | ((has_gpio   ? 1u : 0u) << 5)
-                      | ((has_rumble ? 1u : 0u) << 6)
-                      | ((has_rtc    ? 1u : 0u) << 7)
-                      | ((has_accel  ? 1u : 0u) << 8)
-                      | ((has_gyro   ? 1u : 0u) << 9);
-    fpga_.write_u32(0x0000'0000, cart_cfg);
-    fpga_.write_u32(0x0000'0004, rom_size ? (rom_size - 1) : 0);
+    const bool default_rtc   = db ? db->has_rtc : false;
+    const RtcOverride rtc_ov = overrides_.get_rtc(rom_path);
+    const bool has_rtc       = (rtc_ov == RtcOverride::ForceOn)  ? true
+                             : (rtc_ov == RtcOverride::ForceOff) ? false
+                             : default_rtc;
+    const bool has_rumble    = db ? db->has_rumble : false;
+    const bool has_accel     = db ? db->has_accel  : false;
+    const bool has_gyro      = db ? db->has_gyro   : false;
+
+    active_sys_              = SystemType::GBA;
+    active_rom_path_         = rom_path;
+    active_rom_title_        = make_rom_title(rom_path);
+    active_is_physical_cart_ = false;
+    active_has_rumble_       = has_rumble;
+    active_default_rtc_      = default_rtc;
+    active_rtc_override_     = rtc_ov;
+    active_has_rtc_          = has_rtc;
+    active_has_accel_        = has_accel;
+    active_has_gyro_         = has_gyro;
+    active_cart_cfg_base_    = 1u | (save_code << 1)
+                             | ((has_rumble ? 1u : 0u) << 6)
+                             | ((has_accel  ? 1u : 0u) << 8)
+                             | ((has_gyro   ? 1u : 0u) << 9);
+
+    apply_active_cart_cfg_and_rtc(/*init_rtc=*/true);
+    const uint32_t rom_mask = rom_size ? (rom_size - 1) : 0;
+    fpga_.write_u32(0x0000'0004, rom_mask);
     fpga_.write_u32(0x0000'0008, 0);
-    write_color_correction(0x5000'0000, color_profile_);
-    if (has_rtc) write_gba_rtc_from_localtime(fpga_);
-    active_has_rtc_   = has_rtc;
-    active_has_accel_ = has_accel;
-    active_has_gyro_  = has_gyro;
+
+    // Verify cartridge config & ROM size mask latched cleanly in FPGA registers
+    const uint32_t expected_cfg = active_cart_cfg_base_
+                                | (((has_rtc || has_rumble || has_gyro) ? 1u : 0u) << 5)
+                                | ((has_rtc ? 1u : 0u) << 7);
+    uint32_t rb_cfg = 0, rb_mask = 0;
+    if (fpga_.read_u32(0x0000'0000, rb_cfg) != ESP_OK || rb_cfg != expected_cfg) {
+        ESP_LOGW(TAG, "GBA cart_cfg mismatch (wrote 0x%08lX, read 0x%08lX), rewriting",
+                 static_cast<unsigned long>(expected_cfg), static_cast<unsigned long>(rb_cfg));
+        fpga_.write_u32(0x0000'0000, expected_cfg);
+    }
+    if (fpga_.read_u32(0x0000'0004, rb_mask) != ESP_OK || rb_mask != rom_mask) {
+        ESP_LOGW(TAG, "GBA rom_mask mismatch (wrote 0x%08lX, read 0x%08lX), rewriting",
+                 static_cast<unsigned long>(rom_mask), static_cast<unsigned long>(rb_mask));
+        fpga_.write_u32(0x0000'0004, rom_mask);
+    }
+
+    char code_str[5]{};
+    for (int i = 0; i < 4; ++i) {
+        uint8_t c = gba_hdr[0xAC + i];
+        code_str[i] = (c >= 32 && c <= 126) ? static_cast<char>(c) : '?';
+    }
+    ESP_LOGI(TAG, "GBA ready: code=%s rom=%luB save=%luB(code=%lu) rtc=%d(ov=%d) cfg=0x%08lX",
+             code_str, static_cast<unsigned long>(rom_size),
+             static_cast<unsigned long>(save_size), static_cast<unsigned long>(save_code),
+             has_rtc ? 1 : 0, static_cast<int>(rtc_ov), static_cast<unsigned long>(expected_cfg));
+
+    active_color_profile_ = color_profile_;
+    write_color_correction(0x5000'0000, active_color_profile_);
     if (imu_) {
         if (has_accel) imu_->enable_accel(true);
         if (has_gyro)  imu_->enable_gyro(true);
@@ -1038,7 +1205,6 @@ esp_err_t CoreLauncher::launch_gba(const std::string& rom_path) {
     if ((err = start_core_execution(500)) != ESP_OK) return err;
 
     running_ = true;
-    active_sys_ = SystemType::GBA;
     return ESP_OK;
 }
 
@@ -1069,6 +1235,7 @@ esp_err_t CoreLauncher::launch_nes(const std::string& rom_path) {
     err = reprogram_with_lcd_guard(bit, 10 * 1024 * 1024, true);
     if (err != ESP_OK) return err;
     if ((err = poll_status(cmd::STATUS_SETUP, 2000)) != ESP_OK) return err;
+    sync_hw_sysclk();
 
     // File 0: ROM @ 0x30400000
     if ((err = load_file_to_fpga(0, rom_path, 0x3040'0000, 20'000'000, hal::WordSize::Bits32,
@@ -1102,6 +1269,13 @@ esp_err_t CoreLauncher::launch_nes(const std::string& rom_path) {
 
     if ((err = start_core_execution(1000)) != ESP_OK) return err;
 
+    active_rom_path_         = rom_path;
+    active_rom_title_        = make_rom_title(rom_path);
+    active_is_physical_cart_ = false;
+    active_cart_cfg_base_    = 0;
+    active_has_rumble_       = false;
+    active_default_rtc_      = false;
+    active_rtc_override_     = RtcOverride::Auto;
     active_has_rtc_ = active_has_accel_ = active_has_gyro_ = false;
     running_ = true;
     active_sys_ = SystemType::NES;
@@ -1118,6 +1292,7 @@ esp_err_t CoreLauncher::launch_snes(const std::string& rom_path) {
     err = reprogram_with_lcd_guard(bit, 10 * 1024 * 1024, true);
     if (err != ESP_OK) return err;
     if ((err = poll_status(cmd::STATUS_SETUP, 2000)) != ESP_OK) return err;
+    sync_hw_sysclk();
 
     // File 0: ROM @ 0x30000000
     if ((err = load_file_to_fpga(0, rom_path, 0x3000'0000, 20'000'000, hal::WordSize::Bits32,
@@ -1145,6 +1320,13 @@ esp_err_t CoreLauncher::launch_snes(const std::string& rom_path) {
 
     if ((err = start_core_execution(1000)) != ESP_OK) return err;
 
+    active_rom_path_         = rom_path;
+    active_rom_title_        = make_rom_title(rom_path);
+    active_is_physical_cart_ = false;
+    active_cart_cfg_base_    = 0;
+    active_has_rumble_       = false;
+    active_default_rtc_      = false;
+    active_rtc_override_     = RtcOverride::Auto;
     active_has_rtc_ = active_has_accel_ = active_has_gyro_ = false;
     running_ = true;
     active_sys_ = SystemType::SNES;
@@ -1162,6 +1344,7 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core, const
     esp_err_t err = reprogram_with_lcd_guard(core.bitstream_path, 10 * 1024 * 1024, true);
     if (err != ESP_OK) { load_boot_menu(); return err; }
     if ((err = poll_status(cmd::STATUS_SETUP, 2000)) != ESP_OK) { load_boot_menu(); return err; }
+    sync_hw_sysclk();
 
     active_sav_path_.clear();
     active_sav_size_      = 0;
@@ -1173,7 +1356,7 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core, const
     for (const auto& slot : core.files) {
         // files.json max_transfer_speed is in KB/s; QSPI transfers 4 bits/clk -> clock = KB/s * 2000 Hz
         uint64_t hz64 = static_cast<uint64_t>(slot.max_transfer_khz) * 2000ULL;
-        uint32_t max_hz = static_cast<uint32_t>(std::clamp<uint64_t>(hz64, 1'000'000ULL, 40'000'000ULL));
+        uint32_t max_hz = static_cast<uint32_t>(std::clamp<uint64_t>(hz64, 1'000'000ULL, 20'000'000ULL));
         if (slot.id == 0) {
             if ((err = load_file_to_fpga(0, rom_path, slot.address, max_hz, slot.word_size,
                                          nullptr, nullptr, nullptr, 0, true)) != ESP_OK) {
@@ -1225,6 +1408,13 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core, const
 
     if ((err = start_core_execution(1000)) != ESP_OK) { load_boot_menu(); return err; }
 
+    active_rom_path_         = rom_path;
+    active_rom_title_        = make_rom_title(rom_path);
+    active_is_physical_cart_ = false;
+    active_cart_cfg_base_    = 0;
+    active_has_rumble_       = false;
+    active_default_rtc_      = false;
+    active_rtc_override_     = RtcOverride::Auto;
     active_has_rtc_ = active_has_accel_ = active_has_gyro_ = false;
     running_ = true;
     active_sys_ = SystemType::External;
@@ -1275,6 +1465,7 @@ esp_err_t CoreLauncher::launch_physical_cart(bool is_gb_cart) {
             }
         }
         if (err == ESP_OK) {
+            sync_hw_sysclk();
             gpio_set_level(PIN_CART_POWER, 1);
             vTaskDelay(pdMS_TO_TICKS(50));
             err = load_file_to_fpga(2, resolve_system_file("gameboy.bios-cgb.bin"), 0x1000'0100, 10'000'000, hal::WordSize::Bits8);
@@ -1284,7 +1475,8 @@ esp_err_t CoreLauncher::launch_physical_cart(bool is_gb_cart) {
             fpga_.write_u32(0x0000'0000, 1u);
             fpga_.write_u32(0x0000'0004, 0u);
             write_dmg_palette(dmg_palette_);
-            write_color_correction(0x5000'0000, color_profile_);
+            active_color_profile_ = color_profile_;
+            write_color_correction(0x5000'0000, active_color_profile_);
         }
     } else {
         err = reprogram_with_lcd_guard(resolve_system_file("gba.bit.hs"), 16 * 1024 * 1024, true);
@@ -1300,20 +1492,30 @@ esp_err_t CoreLauncher::launch_physical_cart(bool is_gb_cart) {
             }
         }
         if (err == ESP_OK) {
+            sync_hw_sysclk();
             gpio_set_level(PIN_CART_POWER, 1);
             vTaskDelay(pdMS_TO_TICKS(50));
-            err = load_file_to_fpga(2, resolve_system_file("gba.bios.bin"), 0x1000'0000, 40'000'000, hal::WordSize::Bits32);
+            err = load_file_to_fpga(2, resolve_system_file("gba.bios.bin"), 0x1000'0000, 10'000'000, hal::WordSize::Bits32);
         }
         if (err == ESP_OK) {
             fpga_.write_u32(0x0000'0000, 0u);
             fpga_.write_u32(0x0000'0008, 0u);
-            write_color_correction(0x5000'0000, color_profile_);
+            active_color_profile_ = color_profile_;
+            write_color_correction(0x5000'0000, active_color_profile_);
         }
     }
 
     if (err == ESP_OK) err = start_core_execution(1000);
 
     if (err == ESP_OK) {
+        active_rom_path_.clear();
+        active_rom_title_        = is_gb_cart ? "GB / GBC Cartridge" : "GBA Cartridge";
+        active_is_physical_cart_ = true;
+        active_cart_cfg_base_    = 0;
+        active_has_rumble_       = false;
+        active_default_rtc_      = false;
+        active_rtc_override_     = RtcOverride::Auto;
+        active_has_rtc_ = active_has_accel_ = active_has_gyro_ = false;
         active_sav_path_.clear();
         active_sav_size_ = 0;
         running_ = true;
@@ -1329,6 +1531,8 @@ esp_err_t CoreLauncher::launch_physical_cart(bool is_gb_cart) {
 
 esp_err_t CoreLauncher::exit_game() {
     if (!running_) return ESP_OK;
+
+    fpga_.write_u32(reg::CTRL_VIDEO_FILTER, 0);
 
     uint32_t halt_req[1] = {cmd::CORE_HALT};
     run_cmd(halt_req, {}, 500);
@@ -1462,20 +1666,80 @@ void CoreLauncher::poll_imu() {
 }
 
 
-esp_err_t CoreLauncher::pause_game() {
+esp_err_t CoreLauncher::pause_game(bool darken_video) {
     if (!running_) return ESP_OK;
     // Pause via focus loss (freezes core.io.enable WITHOUT asserting core.reset,
     // unlike CORE_HALT which resets CPU/RAM and wipes unsaved progress!)
     fpga_.write_u32(reg::CTRL_FOCUS, 0);
+    fpga_.write_u32(reg::CTRL_VIDEO_FILTER, darken_video ? 1u : 0u);
     uint32_t focus_req[2] = {cmd::NOTIFY_FOCUS, 0};
     return run_cmd(focus_req, {}, 500);
 }
 
 esp_err_t CoreLauncher::resume_game() {
     if (!running_) return ESP_OK;
+    clear_overlay_fast();
+    fpga_.write_u32(reg::CTRL_VIDEO_FILTER, 0);
     fpga_.write_u32(reg::CTRL_FOCUS, 1);
     uint32_t focus_req[2] = {cmd::NOTIFY_FOCUS, 1};
     return run_cmd(focus_req, {}, 500);
+}
+
+esp_err_t CoreLauncher::restart_core() {
+    if (!running_) return ESP_OK;
+    ESP_LOGI(TAG, "Restarting active core in-place");
+    clear_overlay_fast();
+    fpga_.write_u32(reg::CTRL_VIDEO_FILTER, 0);
+    fpga_.write_u32(reg::CTRL_FOCUS, 0);
+    uint32_t unfocus_req[2] = {cmd::NOTIFY_FOCUS, 0};
+    run_cmd(unfocus_req, {}, 500);
+
+    uint32_t halt_req[1] = {cmd::CORE_HALT};
+    esp_err_t err = run_cmd(halt_req, {}, 500);
+    if (err != ESP_OK) return err;
+    vTaskDelay(pdMS_TO_TICKS(5));
+
+    // Re-apply cartridge config & RTC while core is held in reset (takes effect from cycle 0)
+    apply_active_cart_cfg_and_rtc(/*init_rtc=*/active_sys_ == SystemType::GBA);
+
+    uint32_t run_req[1] = {cmd::CORE_RUN};
+    err = run_cmd(run_req, {}, 500);
+    if (err != ESP_OK) return err;
+
+    fpga_.write_u32(reg::CTRL_VIBRATE, 1);
+    fpga_.write_u32(reg::CTRL_FOCUS, 1);
+    uint32_t focus_req[2] = {cmd::NOTIFY_FOCUS, 1};
+    return run_cmd(focus_req, {}, 500);
+}
+
+esp_err_t CoreLauncher::apply_color_profile_live(int profile_idx) {
+    if (!running_ || !supports_color_correction()) return ESP_ERR_NOT_SUPPORTED;
+    const int clamped = std::clamp(profile_idx, 0, 5);
+    active_color_profile_ = clamped;
+    return write_color_correction(0x5000'0000, clamped);
+}
+
+esp_err_t CoreLauncher::apply_dmg_palette_live(int palette_idx) {
+    if (!running_ || !supports_dmg_palette()) return ESP_ERR_NOT_SUPPORTED;
+    const int clamped = std::clamp(palette_idx, 0, 2);
+    dmg_palette_ = clamped;
+    return write_dmg_palette(clamped);
+}
+
+esp_err_t CoreLauncher::set_active_rtc_override(RtcOverride mode) {
+    if (!running_ || !supports_rtc_override()) return ESP_ERR_NOT_SUPPORTED;
+    const bool prev_has_rtc = active_has_rtc_;
+    active_rtc_override_ = mode;
+    overrides_.set_rtc(active_rom_path_, mode);
+    active_has_rtc_ = (mode == RtcOverride::ForceOn)  ? true
+                    : (mode == RtcOverride::ForceOff) ? false
+                    : active_default_rtc_;
+    apply_active_cart_cfg_and_rtc(/*init_rtc=*/active_has_rtc_ && !prev_has_rtc);
+    ESP_LOGI(TAG, "RTC override for %s -> %s (effective=%d)",
+             active_rom_path_.c_str(),
+             RomOverrides::rtc_label(mode, active_default_rtc_),
+             active_has_rtc_ ? 1 : 0);
+    return ESP_OK;
 }
 
 } // namespace gamebub::core

@@ -1,4 +1,4 @@
-# GEM OS v1.1.7
+# GEM OS v1.1.8
 
 Custom C++20 / ESP-IDF firmware for the **Game Bub (Rev 4)** open-source FPGA handheld (ESP32-S3 + Xilinx XC7A35T).
 
@@ -12,8 +12,9 @@ Custom C++20 / ESP-IDF firmware for the **Game Bub (Rev 4)** open-source FPGA ha
 - **Standalone Distribution:** `gem_os.uf2` bundles both the GEM OS firmware (`factory` partition) and the complete `system_data` FAT partition (`boot.bit.hs`, `gameboy.bit.hs`, `gba.bit.hs`, and open-source DMG/CGB/GBA replacement BIOSes)—no stock firmware flash required beforehand.
 - **Embedded 8-Bit Splash Logo:** Zero-heap streaming Heatshrink + RLE boot splash.
 - **Built-In Handhelds:** Native support for `.gb`, `.gbc`, and `.gba` ROMs (plus physical cartridges) using the bundled `/system/gameboy.bit.hs` and `/system/gba.bit.hs` cores.
+- **In-Game Home Menu Overlay:** Press `HOME` while playing to pause the core over a darkened live frame with **Resume Game**, **Restart Core** (in-place reset without reloading from SD), live **DMG Palette** and **Color Profile** (GB/GBC/GBA), persistent per-ROM **RTC Override** (`Auto` / `Force On` / `Force Off` saved in `/sdcard/system/rom_overrides.cfg`), and **Save & Exit**.
 - **Dynamic External Core Discovery (`/sdcard/cores/`):** Drop any community core folder containing `core.json`, `files.json`, and its `gamebub_rev4` `.bit`/`.bit.hs` bitstream into `/sdcard/cores/`. GEM OS automatically indexes supported ROM extensions, auto-launches single-match cores, and offers a **Select Core** menu with per-folder memory (`/sdcard/system/folder_cores.cfg`) when multiple cores share an extension.
-- **GB / GBC / GBA Color & Palettes:** Stock mGBA DMG palettes (**Grayscale**, **DMG Green**, **GB Pocket**) and Pokefan531/hunterk color correction profiles (**Off**, **GBC / GBA**, **GBA AGS-101**, **Nintendo DS**, **DS Lite**, **NSO GBA**) persisted in NVS.
+- **GB / GBC / GBA Color & Palettes:** Stock mGBA DMG palettes (**Grayscale**, **DMG Green**, **GB Pocket**) and Pokefan531/hunterk color correction profiles (**Off**, **GBC / GBA**, **GBA AGS-101**, **Nintendo DS**, **DS Lite**, **NSO GBA**) persisted in NVS and adjustable live in-game.
 - **Battery & Power Optimizations:** BQ27427 fuel gauge telemetry (voltage, %, live mA/mW draw), Wi-Fi `WIFI_PS_MIN_MODEM` power save (temporarily lifted during active box-art downloads), adaptive idle UI polling, and explicit LSM6DS3TRC IMU power-down on game exit.
 - **Full Utility Suite:** Volume/brightness/timezone NVS persistence, Wi-Fi scanner + OSK, physical cartridge boot, fast gzip-indexed smart fuzzy box-art scraping (N64, NES, SNES, GB, GBC, GBA) with clean full-width browsing for unsupported systems, OS menu screenshots (`SELECT` -> `/sdcard/screenshots/` with toast notification), USB SD mass storage, Factory Reset with 4-digit PIN confirmation, **About & Credits**, and **System Diagnostics** in Settings (with safety prompt) showing per-core CPU %, SRAM, live mA/mW draw, uptime, and Wi-Fi IP.
 
