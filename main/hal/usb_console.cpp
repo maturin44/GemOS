@@ -30,11 +30,16 @@ bool usb_serial_jtag_restore(bool only_if_needed) {
         return false;
     }
 
-    // 1. Ensure USB Serial/JTAG bus clock is active and reset any stale EP/FIFO state
-    //    from a prior USB OTG session (UF2 bootloader or TinyUSB MSC).
+    // 1. Ensure USB Serial/JTAG bus clock is active. Only reset the USJ peripheral
+    //    if its clock was previously disabled (matching ESP-IDF sleep_console.c),
+    //    avoiding a register reset while Core 0's 1 kHz SOF monitor tick hook polls USJ.
     PERIPH_RCC_ATOMIC() {
-        usb_serial_jtag_ll_enable_bus_clock(true);
-        usb_serial_jtag_ll_reset_register();
+        if (!usb_serial_jtag_ll_module_is_enabled()) {
+            usb_serial_jtag_ll_enable_bus_clock(true);
+            usb_serial_jtag_ll_reset_register();
+        } else {
+            usb_serial_jtag_ll_enable_bus_clock(true);
+        }
     }
 
     // 2. Route internal FSLS PHY to USB Serial/JTAG (and configure 40 mA GPIO19/20 drive),
@@ -49,17 +54,17 @@ bool usb_serial_jtag_restore(bool only_if_needed) {
         }
     }
 
-    // 3. Lock PHY mux to USJ and force an electrical SE0 disconnect/reconnect on D+
+    // 3. Lock PHY mux to USJ and force an electrical SE0 disconnect/reconnect on D+/D-
     //    so the host OS tears down the old OTG device and re-enumerates the COM port.
     RTCCNTL.usb_conf.sw_hw_usb_phy_sel = 1;
     RTCCNTL.usb_conf.sw_usb_phy_sel    = 0;
     REG_CLR_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_PHY_SEL);
     REG_SET_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_USB_PAD_ENABLE);
     REG_SET_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_PAD_PULL_OVERRIDE);
-    REG_CLR_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_DP_PULLUP);
-    REG_SET_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_DP_PULLDOWN);
+    REG_CLR_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_DP_PULLUP | USB_SERIAL_JTAG_DM_PULLUP);
+    REG_SET_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_DP_PULLDOWN | USB_SERIAL_JTAG_DM_PULLDOWN);
     vTaskDelay(pdMS_TO_TICKS(120));
-    REG_CLR_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_DP_PULLDOWN);
+    REG_CLR_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_DP_PULLDOWN | USB_SERIAL_JTAG_DM_PULLDOWN);
     REG_SET_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_DP_PULLUP);
     REG_CLR_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_PAD_PULL_OVERRIDE);
     return true;
@@ -76,13 +81,15 @@ void usb_serial_jtag_prepare_for_otg() {
     // Electrically detach USB Serial/JTAG so the host closes the COM port cleanly
     // before TinyUSB OTG enumerates as a Mass Storage device.
     REG_SET_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_PAD_PULL_OVERRIDE);
-    REG_CLR_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_DP_PULLUP);
-    REG_SET_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_DP_PULLDOWN);
+    REG_CLR_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_DP_PULLUP | USB_SERIAL_JTAG_DM_PULLUP);
+    REG_SET_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_DP_PULLDOWN | USB_SERIAL_JTAG_DM_PULLDOWN);
     vTaskDelay(pdMS_TO_TICKS(60));
     REG_CLR_BIT(USB_SERIAL_JTAG_CONF0_REG,
                 USB_SERIAL_JTAG_USB_PAD_ENABLE |
                 USB_SERIAL_JTAG_DP_PULLUP |
+                USB_SERIAL_JTAG_DM_PULLUP |
                 USB_SERIAL_JTAG_DP_PULLDOWN |
+                USB_SERIAL_JTAG_DM_PULLDOWN |
                 USB_SERIAL_JTAG_PAD_PULL_OVERRIDE);
     REG_SET_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_PHY_SEL);
 }

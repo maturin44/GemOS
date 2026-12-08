@@ -23,6 +23,7 @@ private:
     sdmmc_card_t*                card_{nullptr};
     sdmmc_card_t*                usb_card_{nullptr};
     tinyusb_msc_storage_handle_t msc_hdl_{nullptr};
+    bool                         msc_driver_installed_{false};
     bool                         usb_msc_active_{false};
     const char*                  mount_point_{"/sdcard"};
 };

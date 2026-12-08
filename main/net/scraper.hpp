@@ -2,6 +2,7 @@
 
 #include "core/rom_index.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <deque>
@@ -38,6 +39,7 @@ public:
     esp_err_t start(DoneCallback on_done = nullptr, BusyCallback on_busy = nullptr);
     bool enqueue(core::SystemType sys, const char* rom_stem, bool high_priority = false);
     void disconnect_now();
+    void disconnect_and_wait(uint32_t timeout_ms = 2500);
     bool is_cached(core::SystemType sys, const char* rom_stem) const;
     bool scrape_sync(core::SystemType sys, const char* rom_stem);
 
@@ -63,6 +65,7 @@ private:
     ScrapeJob                priority_job_{};
     std::deque<ScrapeJob>    prefetch_queue_;
     bool                     disconnect_req_{false};
+    std::atomic<bool>        abort_active_{false};
     std::string              active_path_;
 
     std::unordered_set<std::string>          attempted_;

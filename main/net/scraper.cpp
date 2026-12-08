@@ -62,14 +62,19 @@ bool contains_ci(const std::string& haystack, const char* needle) {
 
 // Raw streaming download context used while TLS is open (zero zlib / JSON memory overhead)
 struct RawFileDownloadCtx {
-    FILE*  fp{nullptr};
-    bool   write_ok{true};
-    size_t rx_bytes{0};
+    FILE*                    fp{nullptr};
+    bool                     write_ok{true};
+    size_t                   rx_bytes{0};
+    const std::atomic<bool>* abort_flag{nullptr};
 };
 
 esp_err_t raw_file_http_event_handler(esp_http_client_event_t* evt) {
     auto* ctx = static_cast<RawFileDownloadCtx*>(evt->user_data);
     if (!ctx) return ESP_OK;
+    if (ctx->abort_flag && ctx->abort_flag->load(std::memory_order_relaxed)) {
+        ctx->write_ok = false;
+        return ESP_FAIL;
+    }
     if (evt->event_id == HTTP_EVENT_ON_DATA && evt->data_len > 0) {
         if (esp_http_client_get_status_code(evt->client) == 200 && ctx->fp && ctx->write_ok) {
             size_t n = static_cast<size_t>(evt->data_len);
@@ -764,6 +769,19 @@ void BoxArtScraper::disconnect_now() {
     xSemaphoreGive(work_sem_);
 }
 
+void BoxArtScraper::disconnect_and_wait(uint32_t timeout_ms) {
+    if (!work_sem_ || !scrape_mtx_) return;
+    abort_active_.store(true, std::memory_order_release);
+    disconnect_now();
+    if (xSemaphoreTake(scrape_mtx_, pdMS_TO_TICKS(timeout_ms)) == pdTRUE) {
+        reset_http_client();
+        xSemaphoreGive(scrape_mtx_);
+    } else {
+        ESP_LOGW(TAG, "Timed out waiting for scraper idle before SD unmount");
+    }
+    abort_active_.store(false, std::memory_order_release);
+}
+
 void BoxArtScraper::worker_task(void* arg) {
     auto* self = static_cast<BoxArtScraper*>(arg);
     bool wifi_boosted = false;
@@ -859,6 +877,10 @@ void BoxArtScraper::worker_task(void* arg) {
 esp_err_t BoxArtScraper::http_event_handler(esp_http_client_event_t* evt) {
     auto* self = static_cast<BoxArtScraper*>(evt->user_data);
     if (!self) return ESP_OK;
+    if (self->abort_active_.load(std::memory_order_relaxed)) {
+        self->dl_ctx_.write_ok = false;
+        return ESP_FAIL;
+    }
     if (evt->event_id == HTTP_EVENT_ON_DATA && evt->data_len > 0) {
         int status = esp_http_client_get_status_code(evt->client);
         if (status == 200 && self->dl_ctx_.fp) {
@@ -902,9 +924,11 @@ void BoxArtScraper::reset_http_client() {
 }
 
 BoxArtScraper::DownloadStatus BoxArtScraper::download_to_file(const std::string& url, const char* tmp_path) {
+    if (abort_active_.load(std::memory_order_relaxed)) return DownloadStatus::TransportError;
     mkdir("/sdcard/art", 0755);
 
     for (int attempt = 0; attempt < 2; ++attempt) {
+        if (abort_active_.load(std::memory_order_relaxed)) return DownloadStatus::TransportError;
         if (!ensure_http_client(url)) return DownloadStatus::TransportError;
 
         dl_ctx_.fp       = std::fopen(tmp_path, "wb");
@@ -924,6 +948,11 @@ BoxArtScraper::DownloadStatus BoxArtScraper::download_to_file(const std::string&
 
         std::remove(tmp_path);
 
+        if (abort_active_.load(std::memory_order_relaxed)) {
+            reset_http_client();
+            return DownloadStatus::TransportError;
+        }
+
         if (err == ESP_OK && status > 0) {
             ESP_LOGD(TAG, "HTTP %d: %s", status, url.c_str());
             return (status == 404 || status == 410) ? DownloadStatus::NotFound
@@ -939,6 +968,7 @@ BoxArtScraper::DownloadStatus BoxArtScraper::download_to_file(const std::string&
 }
 
 bool BoxArtScraper::ensure_system_index(core::SystemType sys, const std::string& gh_repo, std::string& out_index_path) {
+    if (abort_active_.load(std::memory_order_relaxed)) return false;
     const std::string sys_dir = std::string("/sdcard/art/") + short_system_dir(sys);
     out_index_path = index_path_for(sys);
 
@@ -971,6 +1001,7 @@ bool BoxArtScraper::ensure_system_index(core::SystemType sys, const std::string&
 
     // Phase 1: Stream compressed response directly to SD with ZERO zlib memory overhead
     RawFileDownloadCtx dl{};
+    dl.abort_flag = &abort_active_;
     dl.fp = std::fopen(tmp_gz.c_str(), "wb");
     if (!dl.fp) return false;
 
@@ -999,7 +1030,8 @@ bool BoxArtScraper::ensure_system_index(core::SystemType sys, const std::string&
         esp_err_t err = esp_http_client_perform(client);
         int status = esp_http_client_get_status_code(client);
         esp_http_client_cleanup(client);
-        dl_ok = (err == ESP_OK && status == 200 && dl.write_ok && dl.rx_bytes > 32);
+        dl_ok = (err == ESP_OK && status == 200 && dl.write_ok && dl.rx_bytes > 32 &&
+                 !abort_active_.load(std::memory_order_relaxed));
         if (!dl_ok) {
             ESP_LOGW(TAG, "Index fetch failed for %s (err=%s, status=%d, rx=%u)",
                      gh_repo.c_str(), esp_err_to_name(err), status,
@@ -1020,7 +1052,8 @@ bool BoxArtScraper::ensure_system_index(core::SystemType sys, const std::string&
         if (ctx && in_fp && out_fp) {
             ctx->fp = out_fp.get();
             uint32_t chunks = 0;
-            while (ctx->write_ok && !ctx->z_err && !ctx->z_done) {
+            while (ctx->write_ok && !ctx->z_err && !ctx->z_done &&
+                   !abort_active_.load(std::memory_order_relaxed)) {
                 size_t n = std::fread(ctx->in_buf, 1, sizeof(ctx->in_buf), in_fp.get());
                 if (n == 0) break;
                 ctx->feed_raw(ctx->in_buf, n);
@@ -1031,7 +1064,8 @@ bool BoxArtScraper::ensure_system_index(core::SystemType sys, const std::string&
             ctx->flush_out();
             parsed_count = ctx->count;
             was_gzip     = ctx->is_gzip;
-            ok = (ctx->write_ok && !ctx->z_err && ctx->count > 0);
+            ok = (ctx->write_ok && !ctx->z_err && ctx->count > 0 &&
+                  !abort_active_.load(std::memory_order_relaxed));
             if (!ok) {
                 ESP_LOGW(TAG, "Index parse failed for %s (rx=%u, count=%u, zerr=%d, wok=%d)",
                          gh_repo.c_str(), static_cast<unsigned>(dl.rx_bytes),
@@ -1057,7 +1091,7 @@ bool BoxArtScraper::ensure_system_index(core::SystemType sys, const std::string&
         }
     }
     std::remove(tmp_idx.c_str());
-    {
+    if (!abort_active_.load(std::memory_order_relaxed)) {
         ScopedLock lock(state_mtx_);
         index_retry_after_us_[static_cast<uint8_t>(sys)] = now_us + INDEX_RETRY_COOLDOWN_US;
     }
