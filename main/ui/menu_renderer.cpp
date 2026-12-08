@@ -51,6 +51,19 @@ namespace theme {
     constexpr uint16_t WIFI_OF = rgb888_to_argb1555(100, 110, 132);
 } // namespace theme
 
+// Game core FPGA bitstreams (gba.bit, gameboy.bit, external cores) compile HandheldTop
+// with overlayFullDepth = false, packing the overlay framebuffer into 2 bits per pixel
+// keyed solely off R[7:6] (a=0 -> transparent, R 0..63 -> black, R 64..191 -> gray,
+// R 192..255 -> white). Blue/cyan colors with R < 64 (ACCENT, SEL, BORDER, TRACK) would
+// collapse to black on black, so in-game overlays map GemOS's dark theme onto these
+// three hardware levels (which are also GemOS's own BG_DARK / DIM / TEXT neutrals).
+namespace osd_theme {
+    constexpr uint16_t TRANS = 0x0000;
+    constexpr uint16_t BLACK = theme::BG_DARK; // R=10  -> #000000
+    constexpr uint16_t GRAY  = theme::DIM;     // R=145 -> #808080
+    constexpr uint16_t WHITE = theme::TEXT;    // R=236 -> #FFFFFF
+} // namespace osd_theme
+
 MenuRenderer::~MenuRenderer() {
     if (cap_fp_) end_screenshot();
     if (strip_) {
@@ -207,40 +220,44 @@ void MenuRenderer::draw_footer_bar(int strip_y, const char* hint, int max_chars)
     draw_text_in_strip(strip_y, 8, 226, hint, theme::DIM, max_chars);
 }
 
-void MenuRenderer::draw_volume_osd_in_strip(int strip_y, uint8_t volume, bool headphones) {
+void MenuRenderer::draw_volume_osd_in_strip(int strip_y, uint8_t volume, bool headphones, bool mono_2bit) {
     constexpr int OSD_Y = 8;
     constexpr int OSD_H = 24;
     constexpr int OSD_X = 90;
     constexpr int OSD_W = 180;
     if (strip_y >= OSD_Y + OSD_H || strip_y + STRIP_H <= OSD_Y) return;
 
-    constexpr uint16_t COL_BG   = rgb888_to_argb1555(18, 22, 34);
-    constexpr uint16_t COL_MUTE = rgb888_to_argb1555(230, 80, 80);
+    const uint16_t col_bg     = mono_2bit ? osd_theme::BLACK : theme::BAR_DK;
+    const uint16_t col_border = mono_2bit ? osd_theme::WHITE : theme::ACCENT;
+    const uint16_t col_text   = mono_2bit ? osd_theme::WHITE : theme::TEXT;
+    const uint16_t col_track  = mono_2bit ? osd_theme::GRAY  : theme::TRACK;
+    const uint16_t col_fill   = mono_2bit ? osd_theme::WHITE
+                                          : ((volume == 0) ? theme::WARN : theme::FILL);
 
     int pct = (static_cast<int>(volume) * 100 + 127) / 255;
     char label[24];
     std::snprintf(label, sizeof(label), "%s %3d%%", headphones ? "HP " : "VOL", pct);
 
-    fill_rect_in_strip(strip_y, OSD_X, OSD_Y, OSD_W, OSD_H, COL_BG);
-    fill_rect_in_strip(strip_y, OSD_X, OSD_Y, OSD_W, 1, theme::GREEN);
-    fill_rect_in_strip(strip_y, OSD_X, OSD_Y + OSD_H - 1, OSD_W, 1, theme::GREEN);
-    fill_rect_in_strip(strip_y, OSD_X, OSD_Y, 1, OSD_H, theme::GREEN);
-    fill_rect_in_strip(strip_y, OSD_X + OSD_W - 1, OSD_Y, 1, OSD_H, theme::GREEN);
+    fill_rect_in_strip(strip_y, OSD_X, OSD_Y, OSD_W, OSD_H, col_bg);
+    fill_rect_in_strip(strip_y, OSD_X, OSD_Y, OSD_W, 1, col_border);
+    fill_rect_in_strip(strip_y, OSD_X, OSD_Y + OSD_H - 1, OSD_W, 1, col_border);
+    fill_rect_in_strip(strip_y, OSD_X, OSD_Y, 1, OSD_H, col_border);
+    fill_rect_in_strip(strip_y, OSD_X + OSD_W - 1, OSD_Y, 1, OSD_H, col_border);
 
-    draw_text_in_strip(strip_y, OSD_X + 8, OSD_Y + 8, label, theme::TEXT, 9);
+    draw_text_in_strip(strip_y, OSD_X + 8, OSD_Y + 8, label, col_text, 9);
 
     int bar_x = OSD_X + 82;
     int bar_y = OSD_Y + 8;
     int bar_w = 88;
     int bar_h = 8;
     int fill_w = (static_cast<int>(volume) * bar_w) / 255;
-    fill_rect_in_strip(strip_y, bar_x, bar_y, bar_w, bar_h, theme::TRACK);
+    fill_rect_in_strip(strip_y, bar_x, bar_y, bar_w, bar_h, col_track);
     if (fill_w > 0) {
-        fill_rect_in_strip(strip_y, bar_x, bar_y, fill_w, bar_h, (volume == 0) ? COL_MUTE : theme::FILL);
+        fill_rect_in_strip(strip_y, bar_x, bar_y, fill_w, bar_h, col_fill);
     }
 }
 
-void MenuRenderer::draw_toast_in_strip(int strip_y) {
+void MenuRenderer::draw_toast_in_strip(int strip_y, bool mono_2bit) {
     if (!toast_visible_ || toast_msg_.empty()) return;
     constexpr int TOAST_Y = 188;
     constexpr int TOAST_H = 22;
@@ -250,19 +267,22 @@ void MenuRenderer::draw_toast_in_strip(int strip_y) {
     int w = chars * 8 + 20;
     int x = (WIDTH - w) / 2;
 
-    constexpr uint16_t COL_TOAST_BG = rgb888_to_argb1555(16, 24, 42);
-    fill_rect_in_strip(strip_y, x, TOAST_Y, w, TOAST_H, COL_TOAST_BG);
-    fill_rect_in_strip(strip_y, x, TOAST_Y, w, 1, theme::ACCENT);
-    fill_rect_in_strip(strip_y, x, TOAST_Y + TOAST_H - 1, w, 1, theme::ACCENT);
-    fill_rect_in_strip(strip_y, x, TOAST_Y, 1, TOAST_H, theme::ACCENT);
-    fill_rect_in_strip(strip_y, x + w - 1, TOAST_Y, 1, TOAST_H, theme::ACCENT);
-    draw_text_in_strip(strip_y, x + 10, TOAST_Y + 7, toast_msg_.c_str(), theme::TEXT, chars);
+    const uint16_t col_bg     = mono_2bit ? osd_theme::BLACK : theme::BAR_DK;
+    const uint16_t col_border = mono_2bit ? osd_theme::WHITE : theme::ACCENT;
+    const uint16_t col_text   = mono_2bit ? osd_theme::WHITE : theme::TEXT;
+
+    fill_rect_in_strip(strip_y, x, TOAST_Y, w, TOAST_H, col_bg);
+    fill_rect_in_strip(strip_y, x, TOAST_Y, w, 1, col_border);
+    fill_rect_in_strip(strip_y, x, TOAST_Y + TOAST_H - 1, w, 1, col_border);
+    fill_rect_in_strip(strip_y, x, TOAST_Y, 1, TOAST_H, col_border);
+    fill_rect_in_strip(strip_y, x + w - 1, TOAST_Y, 1, TOAST_H, col_border);
+    draw_text_in_strip(strip_y, x + 10, TOAST_Y + 7, toast_msg_.c_str(), col_text, chars);
 }
 
-void MenuRenderer::draw_overlays_in_strip(int strip_y) {
+void MenuRenderer::draw_overlays_in_strip(int strip_y, bool mono_2bit) {
     if (is_capturing_screenshot()) return;
-    if (osd_visible_) draw_volume_osd_in_strip(strip_y, osd_volume_, osd_hp_);
-    if (toast_visible_) draw_toast_in_strip(strip_y);
+    if (osd_visible_) draw_volume_osd_in_strip(strip_y, osd_volume_, osd_hp_, mono_2bit);
+    if (toast_visible_) draw_toast_in_strip(strip_y, mono_2bit);
 }
 
 void MenuRenderer::flush_strip(hal::FpgaBus& fpga, int sy) {
@@ -299,11 +319,10 @@ void MenuRenderer::flush_strip(hal::FpgaBus& fpga, int sy) {
 
 void MenuRenderer::render_volume_osd_ingame(hal::FpgaBus& fpga, uint8_t volume, bool headphones, bool clear_transparent) {
     if (!strip_) return;
-    constexpr uint16_t COL_TRANS = 0x0000;
     for (int sy = 0; sy < 32; sy += STRIP_H) {
-        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, COL_TRANS);
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
         if (!clear_transparent) {
-            draw_volume_osd_in_strip(sy, volume, headphones);
+            draw_volume_osd_in_strip(sy, volume, headphones, /*mono_2bit=*/true);
         }
         flush_strip(fpga, sy);
     }
@@ -616,6 +635,7 @@ void MenuRenderer::render_loading_progress(hal::FpgaBus& fpga,
 
     // Progress bar + percentage live entirely inside strip sy=144 (y=144..159),
     // allowing bar_only updates in ~1.2 ms without stalling ROM transfers.
+    // Runs on the newly configured game core bitstream (2-bit monochrome overlay).
     constexpr int BAR_STRIP_Y = 144;
     constexpr int BAR_X       = 24;
     constexpr int BAR_Y       = 146;
@@ -630,20 +650,20 @@ void MenuRenderer::render_loading_progress(hal::FpgaBus& fpga,
     const int y_end   = bar_only ? (BAR_STRIP_Y + STRIP_H) : HEIGHT;
 
     for (int sy = y_start; sy < y_end; sy += STRIP_H) {
-        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG);
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::BLACK);
         if (!bar_only) {
-            draw_text_in_strip(sy, 24, 96,  title.c_str(), theme::TEXT, 40);
-            draw_text_in_strip(sy, 24, 116, subtitle.c_str(), theme::DIM, 40);
+            draw_text_in_strip(sy, 24, 96,  title.c_str(), osd_theme::WHITE, 40);
+            draw_text_in_strip(sy, 24, 116, subtitle.c_str(), osd_theme::GRAY, 40);
         }
-        fill_rect_in_strip(sy, BAR_X, BAR_Y, BAR_W, BAR_H, theme::BAR);
-        fill_rect_in_strip(sy, BAR_X, BAR_Y, BAR_W, 1, theme::BORDER);
-        fill_rect_in_strip(sy, BAR_X, BAR_Y + BAR_H - 1, BAR_W, 1, theme::BORDER);
-        fill_rect_in_strip(sy, BAR_X, BAR_Y, 1, BAR_H, theme::BORDER);
-        fill_rect_in_strip(sy, BAR_X + BAR_W - 1, BAR_Y, 1, BAR_H, theme::BORDER);
+        fill_rect_in_strip(sy, BAR_X, BAR_Y, BAR_W, BAR_H, osd_theme::BLACK);
+        fill_rect_in_strip(sy, BAR_X, BAR_Y, BAR_W, 1, osd_theme::GRAY);
+        fill_rect_in_strip(sy, BAR_X, BAR_Y + BAR_H - 1, BAR_W, 1, osd_theme::GRAY);
+        fill_rect_in_strip(sy, BAR_X, BAR_Y, 1, BAR_H, osd_theme::GRAY);
+        fill_rect_in_strip(sy, BAR_X + BAR_W - 1, BAR_Y, 1, BAR_H, osd_theme::GRAY);
         if (fill_w > 0) {
-            fill_rect_in_strip(sy, BAR_X + 1, BAR_Y + 1, fill_w, BAR_H - 2, theme::ACCENT);
+            fill_rect_in_strip(sy, BAR_X + 1, BAR_Y + 1, fill_w, BAR_H - 2, osd_theme::WHITE);
         }
-        draw_text_in_strip(sy, BAR_X + BAR_W + 10, BAR_Y + 2, pct_buf, theme::TEXT, 4);
+        draw_text_in_strip(sy, BAR_X + BAR_W + 10, BAR_Y + 2, pct_buf, osd_theme::WHITE, 4);
         flush_strip(fpga, sy);
     }
 }
@@ -655,69 +675,73 @@ void MenuRenderer::render_ingame_menu(hal::FpgaBus& fpga,
                                       const std::string& notice) {
     if (!strip_) return;
 
-    constexpr uint16_t COL_TRANS = 0x0000;
-    constexpr int CARD_W = 304;
-    constexpr int CARD_X = (WIDTH - CARD_W) / 2;
+    constexpr int CARD_W   = 308;
+    constexpr int CARD_X   = (WIDTH - CARD_W) / 2;
     constexpr int HEADER_H = 22;
     constexpr int ROW_H    = 18;
     constexpr int FOOTER_H = 18;
-    const int notice_h = notice.empty() ? 0 : 16;
+    const int notice_h = notice.empty() ? 0 : 18;
     const int body_h   = static_cast<int>(rows.size()) * ROW_H + 10;
     const int card_h   = HEADER_H + body_h + notice_h + FOOTER_H;
-    const int card_y   = std::max(34, (HEIGHT - card_h) / 2);
+    const int card_y   = std::max(36, (HEIGHT - card_h) / 2);
 
-    const int rows_top   = card_y + HEADER_H + 6;
-    const int notice_y   = rows_top + static_cast<int>(rows.size()) * ROW_H + 2;
-    const int footer_y   = card_y + card_h - FOOTER_H;
+    const int rows_top = card_y + HEADER_H + 6;
+    const int notice_y = rows_top + static_cast<int>(rows.size()) * ROW_H + 4;
+    const int footer_y = card_y + card_h - FOOTER_H;
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
         // Transparent backdrop lets the darkened paused game show around the card
-        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, COL_TRANS);
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
 
-        // Centered modal card background & border
-        fill_rect_in_strip(sy, CARD_X, card_y, CARD_W, card_h, theme::BG_DARK);
-        fill_rect_in_strip(sy, CARD_X, card_y, CARD_W, HEADER_H, theme::BAR_DK);
-        fill_rect_in_strip(sy, CARD_X, card_y, CARD_W / 2, 2, theme::ACCENT);
-        fill_rect_in_strip(sy, CARD_X + CARD_W / 2, card_y, CARD_W - CARD_W / 2, 2, theme::ACCENT2);
-        fill_rect_in_strip(sy, CARD_X, card_y + HEADER_H - 1, CARD_W, 1, theme::BORDER);
-        fill_rect_in_strip(sy, CARD_X, card_y + card_h - 1, CARD_W, 1, theme::BORDER);
-        fill_rect_in_strip(sy, CARD_X, card_y, 1, card_h, theme::BORDER);
-        fill_rect_in_strip(sy, CARD_X + CARD_W - 1, card_y, 1, card_h, theme::BORDER);
+        // Centered dark modal card matching GemOS's framed layout in 2-bit monochrome
+        fill_rect_in_strip(sy, CARD_X, card_y, CARD_W, card_h, osd_theme::BLACK);
+        fill_rect_in_strip(sy, CARD_X, card_y, 1, card_h, osd_theme::GRAY);
+        fill_rect_in_strip(sy, CARD_X + CARD_W - 1, card_y, 1, card_h, osd_theme::GRAY);
+        fill_rect_in_strip(sy, CARD_X, card_y + card_h - 1, CARD_W, 1, osd_theme::GRAY);
+        fill_rect_in_strip(sy, CARD_X, card_y, CARD_W, 2, osd_theme::WHITE);
+        fill_rect_in_strip(sy, CARD_X + 1, card_y + HEADER_H - 1, CARD_W - 2, 1, osd_theme::GRAY);
 
-        draw_text_in_strip(sy, CARD_X + 10, card_y + 8, title.c_str(), theme::ACCENT, 35);
+        draw_text_in_strip(sy, CARD_X + 12, card_y + 8, title.c_str(), osd_theme::WHITE, 35);
 
         for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
             const int ry = rows_top + i * ROW_H;
             const bool sel = (i == selected_idx);
-            if (sel) {
-                fill_rect_in_strip(sy, CARD_X + 8, ry - 3, CARD_W - 16, 15, theme::SEL);
-                fill_rect_in_strip(sy, CARD_X + 8, ry - 3, 3, 15, theme::ACCENT);
-            }
             const auto& r = rows[i];
-            uint16_t lbl_col = theme::TEXT;
-            if (r.is_danger && !sel)      lbl_col = theme::WARN;
-            else if (r.is_accent && !sel) lbl_col = theme::ACCENT;
 
+            if (i > 0 && r.is_danger) {
+                fill_rect_in_strip(sy, CARD_X + 12, ry - 5, CARD_W - 24, 1, osd_theme::GRAY);
+            }
+            if (sel) {
+                fill_rect_in_strip(sy, CARD_X + 8, ry - 3, CARD_W - 16, 15, osd_theme::WHITE);
+                fill_rect_in_strip(sy, CARD_X + 8, ry - 3, 3, 15, osd_theme::GRAY);
+            }
+
+            const uint16_t fg = sel ? osd_theme::BLACK : osd_theme::WHITE;
             if (r.value.empty()) {
-                draw_text_in_strip(sy, CARD_X + 16, ry + 1, r.label.c_str(), lbl_col, 33);
+                draw_text_in_strip(sy, CARD_X + 16, ry + 1, r.label.c_str(), fg, 34);
             } else {
-                draw_text_in_strip(sy, CARD_X + 16, ry + 1, r.label.c_str(), lbl_col, 15);
+                draw_text_in_strip(sy, CARD_X + 16, ry + 1, r.label.c_str(), fg, 15);
                 const int val_chars = std::min<int>(static_cast<int>(r.value.size()), 18);
                 const int vx = CARD_X + CARD_W - 14 - val_chars * 8;
-                draw_text_in_strip(sy, vx, ry + 1, r.value.c_str(),
-                                   sel ? theme::TEXT : theme::ACCENT, val_chars);
+                if (!sel && val_chars >= 4 && r.value.front() == '<' && r.value.back() == '>') {
+                    draw_char_in_strip(sy, vx, ry + 1, '<', osd_theme::GRAY);
+                    draw_text_in_strip(sy, vx + 8, ry + 1, r.value.c_str() + 1, osd_theme::WHITE, val_chars - 2);
+                    draw_char_in_strip(sy, vx + (val_chars - 1) * 8, ry + 1, '>', osd_theme::GRAY);
+                } else {
+                    draw_text_in_strip(sy, vx, ry + 1, r.value.c_str(), fg, val_chars);
+                }
             }
         }
 
         if (!notice.empty()) {
-            draw_text_in_strip(sy, CARD_X + 12, notice_y, notice.c_str(), theme::AMBER, 35);
+            fill_rect_in_strip(sy, CARD_X + 12, notice_y - 4, CARD_W - 24, 1, osd_theme::GRAY);
+            draw_text_in_strip(sy, CARD_X + 12, notice_y, notice.c_str(), osd_theme::WHITE, 35);
         }
 
-        fill_rect_in_strip(sy, CARD_X + 1, footer_y, CARD_W - 2, FOOTER_H - 1, theme::BAR_DK);
-        fill_rect_in_strip(sy, CARD_X + 1, footer_y, CARD_W - 2, 1, theme::BORDER);
-        draw_text_in_strip(sy, CARD_X + 10, footer_y + 5, "A:Select L/R:Set B/HOME:Resume", theme::DIM, 35);
+        fill_rect_in_strip(sy, CARD_X + 1, footer_y, CARD_W - 2, 1, osd_theme::GRAY);
+        draw_text_in_strip(sy, CARD_X + 12, footer_y + 5, "A:Select L/R:Set B/HOME:Resume", osd_theme::GRAY, 35);
 
-        draw_overlays_in_strip(sy);
+        draw_overlays_in_strip(sy, /*mono_2bit=*/true);
         flush_strip(fpga, sy);
     }
 }

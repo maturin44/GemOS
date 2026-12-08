@@ -166,9 +166,9 @@ private:
     void draw_text_in_strip(int strip_y, int x, int y, const char* text, uint16_t fg, int max_chars);
     void draw_header_bar(int strip_y, const char* title, uint16_t title_col, int max_chars = 36);
     void draw_footer_bar(int strip_y, const char* hint, int max_chars = 42);
-    void draw_volume_osd_in_strip(int strip_y, uint8_t volume, bool headphones);
-    void draw_toast_in_strip(int strip_y);
-    void draw_overlays_in_strip(int strip_y);
+    void draw_volume_osd_in_strip(int strip_y, uint8_t volume, bool headphones, bool mono_2bit = false);
+    void draw_toast_in_strip(int strip_y, bool mono_2bit = false);
+    void draw_overlays_in_strip(int strip_y, bool mono_2bit = false);
     void flush_strip(hal::FpgaBus& fpga, int sy);
 };
 
