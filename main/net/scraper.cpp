@@ -9,9 +9,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <vector>
 #include <sys/stat.h>
 #include <esp_crt_bundle.h>
+#include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <freertos/task.h>
@@ -37,19 +39,6 @@ struct ScopedLock {
     ScopedLock& operator=(const ScopedLock&) = delete;
 };
 
-bool equals_ci(const char* a, const char* b) {
-    if (!a || !b) return false;
-    while (*a && *b) {
-        if (std::tolower(static_cast<unsigned char>(*a)) !=
-            std::tolower(static_cast<unsigned char>(*b))) {
-            return false;
-        }
-        ++a;
-        ++b;
-    }
-    return *a == '\0' && *b == '\0';
-}
-
 bool contains_ci_raw(const char* haystack, size_t hlen, const char* needle) {
     const size_t nlen = std::strlen(needle);
     if (nlen == 0 || hlen < nlen) return false;
@@ -71,20 +60,46 @@ bool contains_ci(const std::string& haystack, const char* needle) {
     return contains_ci_raw(haystack.data(), haystack.size(), needle);
 }
 
-// Streaming parser for GitHub git/trees/master:Named_Boxarts JSON with optional
-// on-the-fly gzip decompression (40x smaller wire transfer on ESP32-S3).
+// Raw streaming download context used while TLS is open (zero zlib / JSON memory overhead)
+struct RawFileDownloadCtx {
+    FILE*  fp{nullptr};
+    bool   write_ok{true};
+    size_t rx_bytes{0};
+};
+
+esp_err_t raw_file_http_event_handler(esp_http_client_event_t* evt) {
+    auto* ctx = static_cast<RawFileDownloadCtx*>(evt->user_data);
+    if (!ctx) return ESP_OK;
+    if (evt->event_id == HTTP_EVENT_ON_DATA && evt->data_len > 0) {
+        if (esp_http_client_get_status_code(evt->client) == 200 && ctx->fp && ctx->write_ok) {
+            size_t n = static_cast<size_t>(evt->data_len);
+            if (std::fwrite(evt->data, 1, n, ctx->fp) != n) {
+                ctx->write_ok = false;
+            } else {
+                ctx->rx_bytes += n;
+            }
+        }
+    }
+    return ESP_OK;
+}
+
+// Offline streaming parser for GitHub git/trees/master:Named_Boxarts JSON with
+// gzip decompression (runs AFTER TLS session is closed, avoiding ~100 KiB peak SRAM).
 struct TreeIndexCtx {
     FILE*  fp{nullptr};
     bool   write_ok{true};
     size_t count{0};
-    size_t rx_bytes{0};
 
     bool     is_gzip{false};
     bool     checked_magic{false};
     bool     z_init{false};
+    bool     z_done{false};
     bool     z_err{false};
     z_stream zs{};
+    uint8_t  in_buf[1024]{};
     uint8_t  inflate_buf[1024]{};
+    char     out_buf[2048]{};
+    size_t   out_pos{0};
 
     enum class State {
         ScanKey, MatchPathKey, SkipStr, SkipStrEscape,
@@ -102,9 +117,30 @@ struct TreeIndexCtx {
         }
     }
 
+    void flush_out() {
+        if (!fp || !write_ok || out_pos == 0) return;
+        if (std::fwrite(out_buf, 1, out_pos, fp) != out_pos) {
+            write_ok = false;
+        }
+        out_pos = 0;
+    }
+
+    void write_out(const char* p, size_t n) {
+        if (!write_ok || n == 0) return;
+        if (out_pos + n > sizeof(out_buf)) {
+            flush_out();
+            if (!write_ok) return;
+        }
+        if (n >= sizeof(out_buf)) {
+            if (std::fwrite(p, 1, n, fp) != n) write_ok = false;
+        } else {
+            std::memcpy(out_buf + out_pos, p, n);
+            out_pos += n;
+        }
+    }
+
     void feed_raw(const uint8_t* data, size_t len) {
-        if (len == 0 || !write_ok || z_err) return;
-        rx_bytes += len;
+        if (len == 0 || !write_ok || z_err || z_done) return;
 
         if (!checked_magic) {
             checked_magic = true;
@@ -121,7 +157,9 @@ struct TreeIndexCtx {
         if (!z_init) {
             std::memset(&zs, 0, sizeof(zs));
             if (inflateInit2(&zs, 16 + MAX_WBITS) != Z_OK) {
-                ESP_LOGW(TAG, "zlib inflateInit2 failed");
+                ESP_LOGW(TAG, "zlib inflateInit2 failed (free=%u, largest=%u)",
+                         static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                         static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
                 z_err = true;
                 return;
             }
@@ -130,7 +168,8 @@ struct TreeIndexCtx {
 
         zs.next_in  = const_cast<Bytef*>(data);
         zs.avail_in = static_cast<uInt>(len);
-        while (zs.avail_in > 0 && write_ok) {
+        while (zs.avail_in > 0 && write_ok && !z_err && !z_done) {
+            uInt prev_in = zs.avail_in;
             zs.next_out  = inflate_buf;
             zs.avail_out = sizeof(inflate_buf);
             int ret = inflate(&zs, Z_NO_FLUSH);
@@ -139,9 +178,16 @@ struct TreeIndexCtx {
                 feed_json(reinterpret_cast<const char*>(inflate_buf), produced);
             }
             if (ret == Z_STREAM_END) {
+                z_done = true;
                 break;
             }
-            if (ret != Z_OK && ret != Z_BUF_ERROR) {
+            if (ret == Z_BUF_ERROR) {
+                if (produced == 0 && zs.avail_in == prev_in) {
+                    break;
+                }
+                continue;
+            }
+            if (ret != Z_OK) {
                 ESP_LOGW(TAG, "zlib inflate error %d", ret);
                 z_err = true;
                 break;
@@ -237,29 +283,133 @@ struct TreeIndexCtx {
             std::memchr(name_start, '\n', name_len) != nullptr) {
             return;
         }
-        if (std::fwrite(name_start, 1, name_len, fp) != name_len || std::fputc('\n', fp) == EOF) {
-            write_ok = false;
-        } else {
+        write_out(name_start, name_len);
+        const char nl = '\n';
+        write_out(&nl, 1);
+        if (write_ok) {
             ++count;
         }
     }
 };
 
-esp_err_t tree_http_event_handler(esp_http_client_event_t* evt) {
-    auto* ctx = static_cast<TreeIndexCtx*>(evt->user_data);
-    if (!ctx) return ESP_OK;
-    if (evt->event_id == HTTP_EVENT_ON_HEADER) {
-        if (evt->header_key && evt->header_value &&
-            equals_ci(evt->header_key, "content-encoding") &&
-            contains_ci_raw(evt->header_value, std::strlen(evt->header_value), "gzip")) {
-            ctx->is_gzip = true;
-        }
-    } else if (evt->event_id == HTTP_EVENT_ON_DATA && evt->data_len > 0) {
-        if (esp_http_client_get_status_code(evt->client) == 200) {
-            ctx->feed_raw(static_cast<const uint8_t*>(evt->data), static_cast<size_t>(evt->data_len));
+// Plain POD state for setjmp/longjmp-safe libpng decoding (zero C++ destructors in setjmp frame)
+struct PngDecodeCtx {
+    FILE*       fp{nullptr};
+    FILE*       out{nullptr};
+    png_structp png{nullptr};
+    png_infop   info{nullptr};
+    uint8_t*    row_buf{nullptr};
+    uint16_t*   out_row{nullptr};
+};
+
+void png_decode_cleanup(PngDecodeCtx* ctx) {
+    if (ctx->row_buf) { std::free(ctx->row_buf); ctx->row_buf = nullptr; }
+    if (ctx->out_row) { std::free(ctx->out_row); ctx->out_row = nullptr; }
+    if (ctx->out)     { std::fclose(ctx->out);   ctx->out     = nullptr; }
+    if (ctx->png)     { png_destroy_read_struct(&ctx->png, ctx->info ? &ctx->info : nullptr, nullptr); }
+    if (ctx->fp)      { std::fclose(ctx->fp);    ctx->fp      = nullptr; }
+}
+
+bool decode_png_to_raw_c(const char* src_png, const char* dst_tmp_raw,
+                         uint16_t target_w, uint16_t target_h,
+                         uint16_t& out_w, uint16_t& out_h) {
+    PngDecodeCtx state{};
+    PngDecodeCtx* volatile ctx = &state;
+
+    ctx->fp = std::fopen(src_png, "rb");
+    if (!ctx->fp) return false;
+
+    ctx->png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+    if (!ctx->png) { png_decode_cleanup(ctx); return false; }
+
+    ctx->info = png_create_info_struct(ctx->png);
+    if (!ctx->info) { png_decode_cleanup(ctx); return false; }
+
+    if (setjmp(png_jmpbuf(ctx->png))) {
+        ESP_LOGW(TAG, "libpng decode error (free=%u, largest=%u)",
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+        png_decode_cleanup(ctx);
+        std::remove(dst_tmp_raw);
+        return false;
+    }
+
+    png_init_io(ctx->png, ctx->fp);
+    png_read_info(ctx->png, ctx->info);
+
+    uint32_t src_w = png_get_image_width(ctx->png, ctx->info);
+    uint32_t src_h = png_get_image_height(ctx->png, ctx->info);
+    int color_type = png_get_color_type(ctx->png, ctx->info);
+    int bit_depth  = png_get_bit_depth(ctx->png, ctx->info);
+    if (src_w == 0 || src_h == 0 || src_w > 2048 || src_h > 2048 ||
+        png_get_interlace_type(ctx->png, ctx->info) != PNG_INTERLACE_NONE) {
+        ESP_LOGW(TAG, "Unsupported PNG (%lux%lu, interlace=%d)",
+                 static_cast<unsigned long>(src_w), static_cast<unsigned long>(src_h),
+                 png_get_interlace_type(ctx->png, ctx->info));
+        png_decode_cleanup(ctx);
+        return false;
+    }
+
+    if (bit_depth == 16) png_set_strip_16(ctx->png);
+    if (color_type == PNG_COLOR_TYPE_PALETTE) png_set_palette_to_rgb(ctx->png);
+    if (color_type == PNG_COLOR_TYPE_GRAY && bit_depth < 8) png_set_expand_gray_1_2_4_to_8(ctx->png);
+    if (color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_GRAY_ALPHA) png_set_gray_to_rgb(ctx->png);
+    if (color_type & PNG_COLOR_MASK_ALPHA) png_set_strip_alpha(ctx->png);
+    png_read_update_info(ctx->png, ctx->info);
+
+    size_t rowbytes = png_get_rowbytes(ctx->png, ctx->info);
+    if (png_get_channels(ctx->png, ctx->info) != 3 || rowbytes == 0 || rowbytes > 8192) {
+        png_decode_cleanup(ctx);
+        return false;
+    }
+
+    float scale = std::min(static_cast<float>(target_w) / src_w, static_cast<float>(target_h) / src_h);
+    uint16_t dst_w = std::max<uint16_t>(1, static_cast<uint16_t>(src_w * scale));
+    uint16_t dst_h = std::max<uint16_t>(1, static_cast<uint16_t>(src_h * scale));
+
+    ctx->row_buf = static_cast<uint8_t*>(std::malloc(rowbytes));
+    ctx->out_row = static_cast<uint16_t*>(std::malloc(static_cast<size_t>(dst_w) * sizeof(uint16_t)));
+    if (!ctx->row_buf || !ctx->out_row) {
+        ESP_LOGW(TAG, "PNG row alloc failed (free=%u)",
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
+        png_decode_cleanup(ctx);
+        return false;
+    }
+
+    ctx->out = std::fopen(dst_tmp_raw, "wb");
+    if (!ctx->out) {
+        png_decode_cleanup(ctx);
+        return false;
+    }
+
+    ArtHeader hdr{ {'G','B','A','R'}, dst_w, dst_h };
+    bool write_ok = (std::fwrite(&hdr, sizeof(hdr), 1, ctx->out) == 1);
+
+    uint16_t next_dst_y = 0;
+    for (uint32_t sy = 0; sy < src_h && write_ok; ++sy) {
+        png_read_row(ctx->png, ctx->row_buf, nullptr);
+        while (next_dst_y < dst_h && ((static_cast<uint32_t>(next_dst_y) * src_h) / dst_h) == sy) {
+            for (uint16_t dx = 0; dx < dst_w; ++dx) {
+                uint32_t sx = (static_cast<uint32_t>(dx) * src_w) / dst_w;
+                const uint8_t* p = ctx->row_buf + sx * 3;
+                ctx->out_row[dx] = rev4::rgb888_to_argb1555(p[0], p[1], p[2], true);
+            }
+            if (std::fwrite(ctx->out_row, sizeof(uint16_t), dst_w, ctx->out) != dst_w) {
+                write_ok = false;
+                break;
+            }
+            ++next_dst_y;
         }
     }
-    return ESP_OK;
+
+    png_decode_cleanup(ctx);
+    if (!write_ok) {
+        std::remove(dst_tmp_raw);
+        return false;
+    }
+    out_w = dst_w;
+    out_h = dst_h;
+    return true;
 }
 
 struct TokSlice {
@@ -730,7 +880,7 @@ bool BoxArtScraper::ensure_http_client(const std::string& url) {
     cfg.user_data             = this;
     cfg.crt_bundle_attach     = esp_crt_bundle_attach;
     cfg.timeout_ms            = 6000;
-    cfg.buffer_size           = 8192;
+    cfg.buffer_size           = 4096;
     cfg.buffer_size_tx        = 1024;
     cfg.disable_auto_redirect = false;
     cfg.max_redirection_count = 3;
@@ -780,7 +930,9 @@ BoxArtScraper::DownloadStatus BoxArtScraper::download_to_file(const std::string&
                                                     : DownloadStatus::TransportError;
         }
 
-        ESP_LOGW(TAG, "Transport err (%s), resetting keep-alive client", esp_err_to_name(err));
+        ESP_LOGW(TAG, "Transport err (%s, free=%u), resetting keep-alive client",
+                 esp_err_to_name(err),
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
         reset_http_client();
     }
     return DownloadStatus::TransportError;
@@ -805,63 +957,100 @@ bool BoxArtScraper::ensure_system_index(core::SystemType sys, const std::string&
     }
 
     // Free persistent raw.githubusercontent.com TLS session first so we never hold
-    // two concurrent mbedTLS sessions (~90 KB) in 512 KB internal SRAM.
+    // two concurrent mbedTLS sessions in internal SRAM.
     reset_http_client();
 
     mkdir("/sdcard/art", 0755);
     mkdir(sys_dir.c_str(), 0755);
 
+    const std::string tmp_gz  = out_index_path + ".gz.tmp";
     const std::string tmp_idx = out_index_path + ".tmp";
     // Fetch ONLY the Named_Boxarts tree with gzip (~47 KB - 374 KB vs 6-16.5 MB recursive JSON)
     const std::string api_url = "https://api.github.com/repos/libretro-thumbnails/" + gh_repo +
                                 "/git/trees/master:Named_Boxarts";
 
-    auto ctx = std::make_unique<TreeIndexCtx>();
-    if (!ctx) return false;
-    ctx->fp = std::fopen(tmp_idx.c_str(), "wb");
-    if (!ctx->fp) return false;
-
-    std::vector<char> out_buf(2048);
-    std::setvbuf(ctx->fp, out_buf.data(), _IOFBF, out_buf.size());
+    // Phase 1: Stream compressed response directly to SD with ZERO zlib memory overhead
+    RawFileDownloadCtx dl{};
+    dl.fp = std::fopen(tmp_gz.c_str(), "wb");
+    if (!dl.fp) return false;
 
     esp_http_client_config_t cfg{};
     cfg.url                   = api_url.c_str();
-    cfg.event_handler         = &tree_http_event_handler;
-    cfg.user_data             = ctx.get();
+    cfg.event_handler         = &raw_file_http_event_handler;
+    cfg.user_data             = &dl;
     cfg.crt_bundle_attach     = esp_crt_bundle_attach;
     cfg.timeout_ms            = 20000;
-    cfg.buffer_size           = 8192;
+    cfg.buffer_size           = 4096;
     cfg.buffer_size_tx        = 1024;
     cfg.disable_auto_redirect = false;
     cfg.max_redirection_count = 3;
     cfg.user_agent            = "GemOS/" GEM_OS_VERSION;
 
-    ESP_LOGI(TAG, "Fetching gzipped Named_Boxarts index for %s...", gh_repo.c_str());
+    ESP_LOGI(TAG, "Fetching gzipped Named_Boxarts index for %s (free=%u, largest=%u)...",
+             gh_repo.c_str(),
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+
+    bool dl_ok = false;
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
-    bool ok = false;
     if (client) {
         esp_http_client_set_header(client, "Accept-Encoding", "gzip");
         esp_http_client_set_header(client, "Accept", "application/vnd.github+json");
         esp_err_t err = esp_http_client_perform(client);
         int status = esp_http_client_get_status_code(client);
         esp_http_client_cleanup(client);
-        ok = (err == ESP_OK && status == 200 && ctx->write_ok && !ctx->z_err && ctx->count > 0);
-        if (!ok) {
-            ESP_LOGW(TAG, "Index fetch failed for %s (err=%s, status=%d, rx=%u, count=%u, zerr=%d)",
+        dl_ok = (err == ESP_OK && status == 200 && dl.write_ok && dl.rx_bytes > 32);
+        if (!dl_ok) {
+            ESP_LOGW(TAG, "Index fetch failed for %s (err=%s, status=%d, rx=%u)",
                      gh_repo.c_str(), esp_err_to_name(err), status,
-                     static_cast<unsigned>(ctx->rx_bytes), static_cast<unsigned>(ctx->count),
-                     ctx->z_err ? 1 : 0);
+                     static_cast<unsigned>(dl.rx_bytes));
         }
     }
-    std::fclose(ctx->fp);
-    ctx->fp = nullptr;
+    std::fclose(dl.fp);
+    dl.fp = nullptr;
+
+    // Phase 2: Now that mbedTLS + HTTP buffers are 100% freed, inflate & parse offline
+    bool ok = false;
+    size_t parsed_count = 0;
+    bool was_gzip = false;
+    if (dl_ok) {
+        std::unique_ptr<TreeIndexCtx> ctx(new (std::nothrow) TreeIndexCtx());
+        core::ScopedFile in_fp(std::fopen(tmp_gz.c_str(), "rb"));
+        core::ScopedFile out_fp(std::fopen(tmp_idx.c_str(), "wb"));
+        if (ctx && in_fp && out_fp) {
+            ctx->fp = out_fp.get();
+            uint32_t chunks = 0;
+            while (ctx->write_ok && !ctx->z_err && !ctx->z_done) {
+                size_t n = std::fread(ctx->in_buf, 1, sizeof(ctx->in_buf), in_fp.get());
+                if (n == 0) break;
+                ctx->feed_raw(ctx->in_buf, n);
+                if ((++chunks & 15u) == 0u) {
+                    vTaskDelay(1);
+                }
+            }
+            ctx->flush_out();
+            parsed_count = ctx->count;
+            was_gzip     = ctx->is_gzip;
+            ok = (ctx->write_ok && !ctx->z_err && ctx->count > 0);
+            if (!ok) {
+                ESP_LOGW(TAG, "Index parse failed for %s (rx=%u, count=%u, zerr=%d, wok=%d)",
+                         gh_repo.c_str(), static_cast<unsigned>(dl.rx_bytes),
+                         static_cast<unsigned>(ctx->count), ctx->z_err ? 1 : 0,
+                         ctx->write_ok ? 1 : 0);
+            }
+        } else {
+            ESP_LOGW(TAG, "Index offline parse alloc/open failed (free=%u)",
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
+        }
+    }
+    std::remove(tmp_gz.c_str());
 
     if (ok) {
         std::remove(out_index_path.c_str());
         if (std::rename(tmp_idx.c_str(), out_index_path.c_str()) == 0) {
             ESP_LOGI(TAG, "Cached %u boxart entries for %s (%u B %s)",
-                     static_cast<unsigned>(ctx->count), gh_repo.c_str(),
-                     static_cast<unsigned>(ctx->rx_bytes), ctx->is_gzip ? "gzip" : "raw");
+                     static_cast<unsigned>(parsed_count), gh_repo.c_str(),
+                     static_cast<unsigned>(dl.rx_bytes), was_gzip ? "gzip" : "raw");
             ScopedLock lock(state_mtx_);
             index_retry_after_us_.erase(static_cast<uint8_t>(sys));
             return true;
@@ -880,15 +1069,11 @@ bool BoxArtScraper::find_best_index_match(const std::string& index_path, const c
     core::ScopedFile f(std::fopen(index_path.c_str(), "rb"));
     if (!f) return false;
 
-    // 4 KB stdio read buffer cuts SD card sector transactions by ~8x
-    std::vector<char> io_buf(4096);
-    std::setvbuf(f.get(), io_buf.data(), _IOFBF, io_buf.size());
-
     const std::string query_raw(rom_stem ? rom_stem : "");
     const std::string exact_sanitized = sanitize_libretro_name(query_raw);
 
-    auto q_toks = std::make_unique<StackTokens>();
-    auto c_toks = std::make_unique<StackTokens>();
+    std::unique_ptr<StackTokens> q_toks(new (std::nothrow) StackTokens());
+    std::unique_ptr<StackTokens> c_toks(new (std::nothrow) StackTokens());
     if (!q_toks || !c_toks) return false;
 
     tokenize_title_stack(query_raw.data(), query_raw.size(), *q_toks);
@@ -904,26 +1089,40 @@ bool BoxArtScraper::find_best_index_match(const std::string& index_path, const c
     int best_score = 0;
     std::string best_name;
 
-    char line[256];
+    // Self-managed 4 KiB read buffer (avoids setvbuf lifetime/picolibc issues and cuts SD I/O ~8x)
+    constexpr size_t kReadBufSize = 4096;
+    std::unique_ptr<char[]> heap_rbuf(new (std::nothrow) char[kReadBufSize]);
+    char stack_rbuf[256];
+    char*  rbuf     = heap_rbuf ? heap_rbuf.get() : stack_rbuf;
+    size_t rbuf_cap = heap_rbuf ? kReadBufSize    : sizeof(stack_rbuf);
+
+    char     line[256];
+    size_t   line_len = 0;
     uint32_t line_num = 0;
-    while (std::fgets(line, sizeof(line), f.get())) {
-        if ((++line_num & 511u) == 0) {
+    bool     exact_hit = false;
+
+    auto process_line = [&]() {
+        while (line_len > 0 && line[line_len - 1] == '\r') --line_len;
+        if (line_len == 0) return;
+        line[line_len] = '\0';
+
+        if ((++line_num & 511u) == 0u) {
             vTaskDelay(1);
         }
 
-        size_t len = std::strlen(line);
-        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
-        if (len == 0) continue;
+        const size_t len = line_len;
+        line_len = 0;
 
         // Instant exact match shortcut
         if (len == exact_sanitized.size() && std::memcmp(line, exact_sanitized.data(), len) == 0) {
             best_name.assign(line, len);
             best_score = 2000;
-            break;
+            exact_hit  = true;
+            return;
         }
 
         tokenize_title_stack(line, len, *c_toks);
-        if (c_toks->count == 0) continue;
+        if (c_toks->count == 0) return;
 
         int matched = 0;
         uint32_t q_used_mask = 0;
@@ -940,7 +1139,7 @@ bool BoxArtScraper::find_best_index_match(const std::string& index_path, const c
                 }
             }
         }
-        if (matched == 0) continue;
+        if (matched == 0) return;
 
         int score = (2000 * matched) / static_cast<int>(q_toks->count + c_toks->count);
 
@@ -976,7 +1175,7 @@ bool BoxArtScraper::find_best_index_match(const std::string& index_path, const c
             }
         }
 
-        if (score < 760) continue;
+        if (score < 760) return;
 
         // Region preference tie-breakers (honor explicit ROM region if present, else USA-first)
         if (q_wants_eu && contains_ci_raw(line, len, "(Europe)"))         score += 34;
@@ -1011,6 +1210,22 @@ bool BoxArtScraper::find_best_index_match(const std::string& index_path, const c
             best_score = score;
             best_name.assign(line, len);
         }
+    };
+
+    while (!exact_hit) {
+        size_t n = std::fread(rbuf, 1, rbuf_cap, f.get());
+        if (n == 0) break;
+        for (size_t i = 0; i < n && !exact_hit; ++i) {
+            char c = rbuf[i];
+            if (c == '\n') {
+                process_line();
+            } else if (line_len + 1 < sizeof(line)) {
+                line[line_len++] = c;
+            }
+        }
+    }
+    if (!exact_hit && line_len > 0) {
+        process_line();
     }
 
     if (best_score < 760 || best_name.empty()) return false;
@@ -1021,103 +1236,19 @@ bool BoxArtScraper::find_best_index_match(const std::string& index_path, const c
 }
 
 bool BoxArtScraper::stream_decode_resize_save(const char* tmp_png_path, const std::string& out_path) {
-    FILE* volatile fp = std::fopen(tmp_png_path, "rb");
-    if (!fp) return false;
-
-    const std::string tmp_out = out_path + ".tmp";
-    FILE* volatile out = nullptr;
-    uint8_t* volatile row_buf = nullptr;
-    uint16_t* volatile out_row = nullptr;
-
-    png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
-    if (!png) { std::fclose(fp); return false; }
-    png_infop info = png_create_info_struct(png);
-    if (!info) { png_destroy_read_struct(&png, nullptr, nullptr); std::fclose(fp); return false; }
-
-    auto cleanup = [&](bool remove_tmp) {
-        if (row_buf) { std::free(row_buf); row_buf = nullptr; }
-        if (out_row) { std::free(out_row); out_row = nullptr; }
-        if (out)     { std::fclose(out); out = nullptr; }
-        png_destroy_read_struct(&png, &info, nullptr);
-        if (fp)      { std::fclose(fp); fp = nullptr; }
-        if (remove_tmp) std::remove(tmp_out.c_str());
-    };
-
-    if (setjmp(png_jmpbuf(png))) {
-        ESP_LOGW(TAG, "libpng decode error for %s", out_path.c_str());
-        cleanup(true);
-        return false;
-    }
-
-    png_init_io(png, fp);
-    png_read_info(png, info);
-
-    uint32_t src_w = png_get_image_width(png, info);
-    uint32_t src_h = png_get_image_height(png, info);
-    int color_type = png_get_color_type(png, info);
-    int bit_depth  = png_get_bit_depth(png, info);
-    if (src_w == 0 || src_h == 0 || src_w > 2048 || png_get_interlace_type(png, info) != PNG_INTERLACE_NONE) {
-        ESP_LOGW(TAG, "Unsupported PNG (%lux%lu, interlace=%d)",
-                 static_cast<unsigned long>(src_w), static_cast<unsigned long>(src_h),
-                 png_get_interlace_type(png, info));
-        cleanup(true);
-        return false;
-    }
-
-    if (bit_depth == 16) png_set_strip_16(png);
-    if (color_type == PNG_COLOR_TYPE_PALETTE) png_set_palette_to_rgb(png);
-    if (color_type == PNG_COLOR_TYPE_GRAY && bit_depth < 8) png_set_expand_gray_1_2_4_to_8(png);
-    if (color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_GRAY_ALPHA) png_set_gray_to_rgb(png);
-    if (color_type & PNG_COLOR_MASK_ALPHA) png_set_strip_alpha(png);
-    png_read_update_info(png, info);
-
-    if (png_get_channels(png, info) != 3) {
-        cleanup(true);
-        return false;
-    }
-
-    float scale = std::min(static_cast<float>(TARGET_W) / src_w, static_cast<float>(TARGET_H) / src_h);
-    uint16_t dst_w = std::max<uint16_t>(1, static_cast<uint16_t>(src_w * scale));
-    uint16_t dst_h = std::max<uint16_t>(1, static_cast<uint16_t>(src_h * scale));
-
-    row_buf = static_cast<uint8_t*>(std::malloc(png_get_rowbytes(png, info)));
-    out_row = static_cast<uint16_t*>(std::malloc(static_cast<size_t>(dst_w) * sizeof(uint16_t)));
-    if (!row_buf || !out_row) {
-        cleanup(true);
-        return false;
+    // Ensure ample contiguous internal DRAM (~56 KiB) for libpng's 32 KiB zlib window
+    if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < 56 * 1024) {
+        reset_http_client();
     }
 
     size_t slash = out_path.find_last_of('/');
     if (slash != std::string::npos) mkdir(out_path.substr(0, slash).c_str(), 0755);
 
-    out = std::fopen(tmp_out.c_str(), "wb");
-    if (!out) {
-        cleanup(true);
+    const std::string tmp_out = out_path + ".tmp";
+    uint16_t dst_w = 0, dst_h = 0;
+    if (!decode_png_to_raw_c(tmp_png_path, tmp_out.c_str(), TARGET_W, TARGET_H, dst_w, dst_h)) {
         return false;
     }
-
-    ArtHeader hdr{ {'G','B','A','R'}, dst_w, dst_h };
-    bool write_ok = (std::fwrite(&hdr, sizeof(hdr), 1, out) == 1);
-
-    uint16_t next_dst_y = 0;
-    for (uint32_t sy = 0; sy < src_h && write_ok; ++sy) {
-        png_read_row(png, row_buf, nullptr);
-        while (next_dst_y < dst_h && ((static_cast<uint32_t>(next_dst_y) * src_h) / dst_h) == sy) {
-            for (uint16_t dx = 0; dx < dst_w; ++dx) {
-                uint32_t sx = (static_cast<uint32_t>(dx) * src_w) / dst_w;
-                const uint8_t* p = row_buf + sx * 3;
-                out_row[dx] = rev4::rgb888_to_argb1555(p[0], p[1], p[2], true);
-            }
-            if (std::fwrite(out_row, sizeof(uint16_t), dst_w, out) != dst_w) {
-                write_ok = false;
-                break;
-            }
-            ++next_dst_y;
-        }
-    }
-
-    cleanup(!write_ok);
-    if (!write_ok) return false;
 
     std::remove(out_path.c_str());
     if (std::rename(tmp_out.c_str(), out_path.c_str()) != 0) {
