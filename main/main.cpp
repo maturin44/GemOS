@@ -951,8 +951,8 @@ static void ui_task(void*) {
                         break;
                     case SI::UsbMsc:
                         if (edge(cur.a, prev.a)) {
-                            g_scraper.disconnect_now();
                             g_ui.render_message(g_fpga, "MOUNTING USB SD...", "Please wait");
+                            g_scraper.disconnect_and_wait();
                             if (g_sd.begin_usb_msc() == ESP_OK) {
                                 screen = UiScreen::UsbMsc;
                             } else {
@@ -1174,15 +1174,25 @@ static void ui_task(void*) {
         }
         else if (screen == UiScreen::UsbMsc) {
             if (edge(cur.b, prev.b)) {
-                g_ui.render_message(g_fpga, "REMOUNTING SD...", "Re-indexing ROMs");
-                g_sd.end_usb_msc();
-                g_cores.scan("/sdcard/cores");
-                gamebub::core::RomIndex::set_extra_extensions(g_cores.known_extensions());
-                g_index.open_directory(cur_dir, true);
+                g_ui.render_message(g_fpga, "REMOUNTING SD...", "Stopping USB drive...");
+                esp_err_t sd_err = g_sd.end_usb_msc();
+                if (sd_err == ESP_OK) {
+                    g_ui.render_message(g_fpga, "REMOUNTING SD...", "Scanning cores...");
+                    g_cores.scan("/sdcard/cores");
+                    gamebub::core::RomIndex::set_extra_extensions(g_cores.known_extensions());
+                    g_ui.render_message(g_fpga, "REMOUNTING SD...", "Re-indexing ROMs...");
+                    g_index.open_directory(cur_dir, true);
+                } else {
+                    g_ui.render_message(g_fpga, "SD REMOUNT FAILED", "Check SD card and retry");
+                    vTaskDelay(pdMS_TO_TICKS(1500));
+                }
                 cursor = 0;
                 window_start = 0;
                 screen = UiScreen::Settings;
                 needs_redraw = true;
+                prev = g_input.poll(g_fpga);
+                prev.b = true;
+                continue;
             }
         }
         else if (screen == UiScreen::WifiScan) {
