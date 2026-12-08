@@ -25,6 +25,7 @@ idf_component_register(
         esp_driver_i2c
         esp_driver_sdmmc
         esp_driver_ledc
+        esp_driver_usb_serial_jtag
         esp_wifi
         esp_http_client
         esp-tls

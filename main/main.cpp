@@ -593,6 +593,8 @@ static void ui_task(void*) {
             continue;
         }
 
+        gamebub::hal::usb_serial_jtag_poll_reconnect_log();
+
         if (++hp_poll_tick >= 10) {
             hp_poll_tick = 0;
             update_audio_routing(false);
