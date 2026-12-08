@@ -364,6 +364,7 @@ void MenuRenderer::render_about(hal::FpgaBus& fpga, int scroll_offset, int& out_
         { "Hardware bring-up, FPGA bus, GB/GBA cores",  theme::DIM },
         { "",                                           theme::DIM },
         { "LIBRARIES & LICENSES",                       theme::GREEN },
+        { "SameBoy Boot ROMs & Cult-of-GBA-BIOS - MIT", theme::DIM },
         { "ESP-IDF (Espressif Systems) - Apache-2.0",   theme::DIM },
         { "Heatshrink (Scott Vokes) - ISC License",     theme::DIM },
         { "GEM OS Release License: GPL-3.0-or-later",   theme::TEXT },
@@ -423,7 +424,7 @@ void MenuRenderer::render_diagnostics(hal::FpgaBus& fpga,
                                       int cpu0_pct, int cpu1_pct,
                                       int batt_pct, float batt_volts, int batt_ma, bool batt_charging,
                                       uint32_t uptime_sec, const std::string& wifi_ip,
-                                      bool dfu_confirm) {
+                                      bool dfu_confirm, bool vol_down_held) {
     if (!strip_) return;
 
     char l_sram[48], l_smin[48], l_lrg[48], l_cpu[48], l_batt[48], l_pwr[48], l_up[48], l_wifi[48];
@@ -474,16 +475,27 @@ void MenuRenderer::render_diagnostics(hal::FpgaBus& fpga,
         draw_text_in_strip(sy, 14, 146, l_up,    theme::TEXT, 40);
         draw_text_in_strip(sy, 14, 160, l_wifi,  theme::TEXT, 40);
         if (dfu_confirm) {
-            fill_rect_in_strip(sy, 10, 174, 340, 38, rgb888_to_argb1555(110, 30, 24));
-            fill_rect_in_strip(sy, 10, 174, 340, 1, theme::WARN);
-            fill_rect_in_strip(sy, 10, 211, 340, 1, theme::WARN);
-            draw_text_in_strip(sy, 18, 181, "REBOOT TO DFU? A:Confirm B:Cancel", theme::TEXT, 40);
-            draw_text_in_strip(sy, 18, 196, "Hold VOL- + A for UF2 USB drive", theme::AMBER, 40);
+            const uint16_t box_bg = vol_down_held ? rgb888_to_argb1555(20, 74, 38)
+                                                  : rgb888_to_argb1555(110, 30, 24);
+            const uint16_t box_bd = vol_down_held ? theme::GREEN : theme::WARN;
+            fill_rect_in_strip(sy, 10, 174, 340, 38, box_bg);
+            fill_rect_in_strip(sy, 10, 174, 340, 1, box_bd);
+            fill_rect_in_strip(sy, 10, 211, 340, 1, box_bd);
+            if (vol_down_held) {
+                draw_text_in_strip(sy, 18, 181, "VOL- HELD! Press A -> UF2 Drive", theme::GREEN, 40);
+                draw_text_in_strip(sy, 18, 196, "KEEP HOLDING VOL- until LED blinks!", theme::TEXT, 40);
+            } else {
+                draw_text_in_strip(sy, 18, 181, "UF2 Drive: HOLD VOL- + press A", theme::AMBER, 40);
+                draw_text_in_strip(sy, 18, 196, "A only: WebUSB DFU  |  B: Cancel", theme::TEXT, 40);
+            }
         } else {
             draw_text_in_strip(sy, 14, 184, "Build: GEM OS v" GEM_OS_VERSION " (C++20 / ESP32-S3)", theme::DIM, 40);
         }
 
-        draw_footer_bar(sy, dfu_confirm ? "A:DFU  VOL-+A:UF2 Drive  B:Cancel" : "X:Reboot to DFU  SEL:Shot  B:Back");
+        draw_footer_bar(sy, dfu_confirm
+                                ? (vol_down_held ? "A:Reboot to UF2 Drive  B:Cancel"
+                                                 : "HOLD VOL-+A:UF2 Drive  A:WebUSB  B:Back")
+                                : "X:Reboot to DFU  SEL:Shot  B:Back");
         draw_overlays_in_strip(sy);
         flush_strip(fpga, sy);
     }
