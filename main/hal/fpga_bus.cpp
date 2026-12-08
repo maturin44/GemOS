@@ -275,14 +275,19 @@ esp_err_t FpgaBus::program_from_stream(FILE* raw_f, bool is_hs, const char* path
         return ESP_ERR_TIMEOUT;
     }
 
-    auto* dma_buf = static_cast<uint8_t*>(heap_caps_malloc(DMA_CHUNK, MALLOC_CAP_DMA));
+    size_t buf_sz = DMA_CHUNK;
+    auto* dma_buf = static_cast<uint8_t*>(heap_caps_malloc(buf_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+    if (!dma_buf) {
+        buf_sz = 16 * 1024;
+        dma_buf = static_cast<uint8_t*>(heap_caps_malloc(buf_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+    }
     if (!dma_buf) return ESP_ERR_NO_MEM;
 
     int64_t prog_start = esp_timer_get_time();
     uint32_t sent = 0;
     esp_err_t tx_err = ESP_OK;
     while (sent < payload_len) {
-        size_t n = std::min<size_t>(DMA_CHUNK, payload_len - sent);
+        size_t n = std::min<size_t>(buf_sz, payload_len - sent);
         if (!read_exact(dma_buf, n)) {
             tx_err = ESP_ERR_INVALID_SIZE;
             break;

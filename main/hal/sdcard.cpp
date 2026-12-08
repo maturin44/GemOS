@@ -1,5 +1,6 @@
 #include "hal/sdcard.hpp"
 #include "hal/board_rev4.hpp"
+#include "hal/usb_console.hpp"
 
 #include <cstdlib>
 #include <driver/sdmmc_host.h>
@@ -105,6 +106,9 @@ esp_err_t SdCard::begin_usb_msc() {
         return err;
     }
 
+    // Cleanly detach USB Serial/JTAG before TinyUSB OTG claims the internal PHY
+    usb_serial_jtag_prepare_for_otg();
+
     tinyusb_config_t tusb_cfg = TINYUSB_DEFAULT_CONFIG();
     err = tinyusb_driver_install(&tusb_cfg);
     if (err != ESP_OK) {
@@ -113,6 +117,7 @@ esp_err_t SdCard::begin_usb_msc() {
         std::free(usb_card_);
         usb_card_ = nullptr;
         sdmmc_host_deinit();
+        usb_serial_jtag_restore(false);
         mount(mount_point_);
         return err;
     }
@@ -137,6 +142,9 @@ esp_err_t SdCard::end_usb_msc() {
     }
     sdmmc_host_deinit();
     usb_msc_active_ = false;
+
+    // Restore internal USB PHY back from USB OTG to USB Serial/JTAG so host COM port returns
+    usb_serial_jtag_restore(false);
 
     ESP_LOGI(TAG, "USB Mass Storage stopped, remounting SD card");
     return mount(mount_point_);

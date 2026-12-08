@@ -3,17 +3,22 @@
 #include "hal/board_rev4.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <vector>
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <driver/gpio.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <esp_rom_sys.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <freertos/task.h>
 
 namespace gamebub::core {
@@ -189,11 +194,13 @@ std::string CoreLauncher::resolve_system_file(const char* filename) {
     return std::string("/system/") + filename;
 }
 
-esp_err_t CoreLauncher::reprogram_with_lcd_guard(const std::string& bit_path, uint32_t sysclk_hz) {
+esp_err_t CoreLauncher::reprogram_with_lcd_guard(const std::string& bit_path, uint32_t sysclk_hz,
+                                                 bool defer_backlight) {
     if (lcd_awake_) {
         bl_.set_enabled(false);
         lcd_.enter_sleep();
         lcd_awake_ = false;
+        backlight_deferred_ = false;
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 
@@ -211,9 +218,49 @@ esp_err_t CoreLauncher::reprogram_with_lcd_guard(const std::string& bit_path, ui
 
     lcd_.exit_sleep();
     lcd_awake_ = true;
-    vTaskDelay(pdMS_TO_TICKS(200)); // Stock empirical LCD stabilize delay
-    bl_.set_enabled(true);
+    lcd_wake_us_ = esp_timer_get_time();
+    drew_progress_ = false;
+
+    if (defer_backlight && err == ESP_OK) {
+        // Overlap the 200 ms panel wake settle time with ROM loading; backlight turns on
+        // automatically once either loading finishes or the progress bar appears.
+        backlight_deferred_ = true;
+    } else {
+        vTaskDelay(pdMS_TO_TICKS(200)); // Stock empirical LCD stabilize delay
+        bl_.set_enabled(true);
+        backlight_deferred_ = false;
+    }
     return err;
+}
+
+void CoreLauncher::ensure_lcd_backlight_ready() {
+    if (!backlight_deferred_) return;
+    const int64_t elapsed_us = esp_timer_get_time() - lcd_wake_us_;
+    if (elapsed_us < 200'000) {
+        const int64_t rem_ms = (200'000 - elapsed_us + 999) / 1000;
+        vTaskDelay(pdMS_TO_TICKS(rem_ms));
+    }
+    bl_.set_enabled(true);
+    backlight_deferred_ = false;
+}
+
+void CoreLauncher::clear_overlay_fast() {
+    constexpr uint32_t TOTAL_BYTES = 360u * 240u * 2u; // ARGB1555 360x240 overlay
+    size_t chunk_sz = 16 * 1024;
+    auto* zeros = static_cast<uint8_t*>(heap_caps_calloc(1, chunk_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+    if (!zeros) {
+        chunk_sz = 4 * 1024;
+        zeros = static_cast<uint8_t*>(heap_caps_calloc(1, chunk_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+    }
+    if (!zeros) return;
+
+    uint32_t off = 0;
+    while (off < TOTAL_BYTES) {
+        size_t n = std::min<size_t>(chunk_sz, TOTAL_BYTES - off);
+        fpga_.write_block(10'000'000, hal::WordSize::Bits16, reg::OVERLAY_BASE | off, {zeros, n});
+        off += static_cast<uint32_t>(n);
+    }
+    heap_caps_free(zeros);
 }
 
 esp_err_t CoreLauncher::load_boot_menu() {
@@ -224,17 +271,19 @@ esp_err_t CoreLauncher::load_boot_menu() {
     active_has_rtc_ = active_has_accel_ = active_has_gyro_ = false;
     running_ = false;
     active_sys_ = SystemType::Unknown;
-    return reprogram_with_lcd_guard(resolve_system_file("boot.bit.hs"), 8 * 1024 * 1024);
+    return reprogram_with_lcd_guard(resolve_system_file("boot.bit.hs"), 8 * 1024 * 1024, false);
 }
 
 esp_err_t CoreLauncher::run_cmd(std::span<const uint32_t> req, std::span<uint32_t> resp, uint32_t timeout_ms) {
     // Wait for any previous command handshake to finish clearing
     int64_t wait_t0 = esp_timer_get_time();
     uint32_t pre_status = 0;
+    int pre_polls = 0;
     while ((esp_timer_get_time() - wait_t0) < 50'000) {
         fpga_.read_u32(reg::CTRL_CMD_HOST, pre_status);
         if ((pre_status & 0b0011) == 0) break;
-        vTaskDelay(pdMS_TO_TICKS(2));
+        if (pre_polls++ < 10) esp_rom_delay_us(100);
+        else vTaskDelay(pdMS_TO_TICKS(1));
     }
 
     for (size_t i = 0; i < req.size(); ++i) {
@@ -244,6 +293,7 @@ esp_err_t CoreLauncher::run_cmd(std::span<const uint32_t> req, std::span<uint32_
 
     int64_t t0 = esp_timer_get_time();
     uint32_t status = 0;
+    int polls = 0;
     while (true) {
         if ((esp_timer_get_time() - t0) > static_cast<int64_t>(timeout_ms) * 1000) {
             ESP_LOGE(TAG, "Core cmd 0x%04lX timed out (CTRL_CMD_HOST=0x%08lX)",
@@ -253,14 +303,20 @@ esp_err_t CoreLauncher::run_cmd(std::span<const uint32_t> req, std::span<uint32_
         }
         fpga_.read_u32(reg::CTRL_CMD_HOST, status);
         if (status & 0b0011) break;
-        vTaskDelay(pdMS_TO_TICKS(5));
+        if (polls++ < 10) esp_rom_delay_us(100);
+        else vTaskDelay(pdMS_TO_TICKS(1));
     }
 
     for (size_t i = 0; i < resp.size(); ++i) {
         fpga_.read_u32(reg::CMD_HOST_BASE + static_cast<uint32_t>(i * 4), resp[i]);
     }
     fpga_.write_u32(reg::CTRL_CMD_HOST, 0);
-    vTaskDelay(pdMS_TO_TICKS(2));
+    for (int i = 0; i < 20; ++i) {
+        uint32_t clr = 0;
+        fpga_.read_u32(reg::CTRL_CMD_HOST, clr);
+        if ((clr & 0b0011) == 0) break;
+        esp_rom_delay_us(100);
+    }
     if (status & 0b0001) {
         static int fail_logs = 0;
         if (fail_logs++ < 3) {
@@ -283,7 +339,7 @@ esp_err_t CoreLauncher::poll_status(uint32_t expected, uint32_t timeout_ms) {
             last_st = st[0];
             if (st[0] == expected) return ESP_OK;
         }
-        vTaskDelay(pdMS_TO_TICKS(5));
+        vTaskDelay(pdMS_TO_TICKS(2));
     }
     ESP_LOGW(TAG, "poll_status timeout waiting for %lu (last status=%lu)",
              static_cast<unsigned long>(expected), static_cast<unsigned long>(last_st));
@@ -296,54 +352,272 @@ esp_err_t CoreLauncher::start_core_execution(uint32_t setup_timeout_ms) {
     if (err != ESP_OK) return err;
     if ((err = poll_status(cmd::STATUS_CORE_HALT, setup_timeout_ms)) != ESP_OK) return err;
 
+    // Clear the overlay cleanly before the core begins rendering frames
+    clear_overlay_fast();
+    drew_progress_ = false;
+
     uint32_t run_req[1] = {cmd::CORE_RUN};
     run_cmd(run_req, {}, 500);
     fpga_.write_u32(reg::CTRL_FOCUS, 1);
     uint32_t focus_req[2] = {cmd::NOTIFY_FOCUS, 1};
     run_cmd(focus_req, {}, 500);
+
+    ensure_lcd_backlight_ready();
     return ESP_OK;
 }
+
+namespace {
+
+struct ScopedFd {
+    int fd{-1};
+    explicit ScopedFd(int f) : fd(f) {}
+    ~ScopedFd() { if (fd >= 0) ::close(fd); }
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+};
+
+struct AsyncReadState {
+    int               fd{-1};
+    uint8_t*          buf[2]{nullptr, nullptr};
+    size_t            chunk_sz{0};
+    uint32_t          max_bytes{0};
+    size_t            filled_len[2]{0, 0};
+    bool              eof[2]{false, false};
+    bool              io_err[2]{false, false};
+    std::atomic<bool> abort{false};
+    SemaphoreHandle_t empty_sem[2]{nullptr, nullptr};
+    SemaphoreHandle_t full_sem[2]{nullptr, nullptr};
+    SemaphoreHandle_t done_sem{nullptr};
+};
+
+void async_reader_task(void* arg) {
+    auto* st = static_cast<AsyncReadState*>(arg);
+    int slot = 0;
+    uint32_t read_total = 0;
+
+    while (!st->abort.load(std::memory_order_acquire)) {
+        xSemaphoreTake(st->empty_sem[slot], portMAX_DELAY);
+        if (st->abort.load(std::memory_order_acquire)) break;
+
+        size_t to_read = st->chunk_sz;
+        if (st->max_bytes > 0) {
+            if (read_total >= st->max_bytes) {
+                st->filled_len[slot] = 0;
+                st->eof[slot]        = true;
+                st->io_err[slot]     = false;
+                xSemaphoreGive(st->full_sem[slot]);
+                break;
+            }
+            to_read = std::min<size_t>(to_read, st->max_bytes - read_total);
+        }
+
+        size_t got = 0;
+        bool err = false;
+        while (got < to_read) {
+            ssize_t r = ::read(st->fd, st->buf[slot] + got, to_read - got);
+            if (r < 0) { err = true; break; }
+            if (r == 0) break;
+            got += static_cast<size_t>(r);
+        }
+
+        st->filled_len[slot] = got;
+        st->eof[slot]        = (got == 0 && !err);
+        st->io_err[slot]     = err;
+        read_total += static_cast<uint32_t>(got);
+        xSemaphoreGive(st->full_sem[slot]);
+
+        if (got == 0 || err) break;
+        slot ^= 1;
+    }
+
+    xSemaphoreGive(st->done_sem);
+    vTaskDelete(nullptr);
+}
+
+} // namespace
 
 esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& path,
                                           uint32_t addr, uint32_t max_hz, hal::WordSize ws,
                                           uint32_t* out_size,
                                           void (*chunk_cb)(void*, const uint8_t*, size_t),
                                           void* cb_ctx,
-                                          uint32_t max_bytes) {
-    ScopedFile f(std::fopen(path.c_str(), "rb"));
-    if (!f) return ESP_ERR_NOT_FOUND;
+                                          uint32_t max_bytes,
+                                          bool show_progress) {
+    ScopedFd fd(::open(path.c_str(), O_RDONLY));
+    if (fd.fd < 0) return ESP_ERR_NOT_FOUND;
+
+    struct stat st_buf{};
+    uint32_t file_size = 0;
+    if (::fstat(fd.fd, &st_buf) == 0 && st_buf.st_size > 0) {
+        file_size = static_cast<uint32_t>(st_buf.st_size);
+    }
+    const uint32_t expected_total = (max_bytes > 0 && (file_size == 0 || file_size > max_bytes))
+                                        ? max_bytes
+                                        : file_size;
 
     uint32_t start_req[2] = {cmd::FILE_WRITE_START, file_id};
     esp_err_t err = run_cmd(start_req, {}, 1000);
     if (err != ESP_OK) return err;
 
-    constexpr size_t CHUNK = 16 * 1024;
-    auto* buf = static_cast<uint8_t*>(heap_caps_malloc(CHUNK, MALLOC_CAP_DMA));
-    if (!buf) return ESP_ERR_NO_MEM;
+    int64_t t_start = esp_timer_get_time();
+    int64_t last_prog_us = 0;
+    uint8_t last_pct = 255;
+
+    auto maybe_progress = [&](uint32_t loaded) {
+        if (!show_progress || !progress_cb_ || expected_total == 0) return;
+        const int64_t now = esp_timer_get_time();
+        // Keep backlight off for fast ROMs (<200 ms) so they boot straight into the game;
+        // once the LCD panel is awake (>200 ms) and loading continues, show live progress.
+        if (!drew_progress_ && (now - lcd_wake_us_) < 200'000) return;
+        const uint8_t pct = static_cast<uint8_t>(std::min<uint64_t>(
+            100u, (static_cast<uint64_t>(loaded) * 100u) / expected_total));
+        if (!drew_progress_) {
+            progress_cb_(pct, false);
+            if (backlight_deferred_) {
+                bl_.set_enabled(true);
+                backlight_deferred_ = false;
+            }
+            drew_progress_ = true;
+            last_prog_us = now;
+            last_pct = pct;
+        } else if ((pct != last_pct && (now - last_prog_us) >= 100'000) ||
+                   (pct == 100 && last_pct != 100)) {
+            progress_cb_(pct, true);
+            last_prog_us = now;
+            last_pct = pct;
+        }
+    };
 
     uint32_t total = 0;
-    while (true) {
-        size_t to_read = CHUNK;
-        if (max_bytes > 0) {
-            if (total >= max_bytes) break;
-            to_read = std::min<size_t>(CHUNK, max_bytes - total);
+    uint32_t next_yield_bytes = 4 * 1024 * 1024;
+    bool used_async = false;
+
+    // For large files (>= 128 KiB), overlap Core 0 SDMMC reads with Core 1 QSPI writes
+    // via a double-buffered ping-pong DMA pipeline (matching stock background_io).
+    if (expected_total >= 128 * 1024) {
+        const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+        size_t chunk_sz = (largest >= 96 * 1024) ? (32 * 1024) : (16 * 1024);
+
+        AsyncReadState ast{};
+        ast.fd        = fd.fd;
+        ast.chunk_sz  = chunk_sz;
+        ast.max_bytes = max_bytes;
+        ast.buf[0]    = static_cast<uint8_t*>(heap_caps_malloc(chunk_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+        ast.buf[1]    = static_cast<uint8_t*>(heap_caps_malloc(chunk_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+        if (!ast.buf[0] || !ast.buf[1]) {
+            heap_caps_free(ast.buf[0]);
+            heap_caps_free(ast.buf[1]);
+            ast.buf[0] = ast.buf[1] = nullptr;
+            if (chunk_sz > 16 * 1024) {
+                chunk_sz = 16 * 1024;
+                ast.chunk_sz = chunk_sz;
+                ast.buf[0] = static_cast<uint8_t*>(heap_caps_malloc(chunk_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+                ast.buf[1] = static_cast<uint8_t*>(heap_caps_malloc(chunk_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+            }
         }
-        size_t n = std::fread(buf, 1, to_read, f.get());
-        if (n == 0) break;
-        err = fpga_.write_block(max_hz, ws, addr + total, {buf, n});
-        if (err != ESP_OK) break;
-        if (chunk_cb) chunk_cb(cb_ctx, buf, n);
-        total += static_cast<uint32_t>(n);
+
+        if (ast.buf[0] && ast.buf[1]) {
+            ast.empty_sem[0] = xSemaphoreCreateBinary();
+            ast.empty_sem[1] = xSemaphoreCreateBinary();
+            ast.full_sem[0]  = xSemaphoreCreateBinary();
+            ast.full_sem[1]  = xSemaphoreCreateBinary();
+            ast.done_sem     = xSemaphoreCreateBinary();
+
+            if (ast.empty_sem[0] && ast.empty_sem[1] &&
+                ast.full_sem[0]  && ast.full_sem[1]  && ast.done_sem) {
+                xSemaphoreGive(ast.empty_sem[0]);
+                xSemaphoreGive(ast.empty_sem[1]);
+
+                if (xTaskCreatePinnedToCore(&async_reader_task, "rom_io", 4096, &ast, 4, nullptr, 0) == pdPASS) {
+                    used_async = true;
+                    int slot = 0;
+                    while (true) {
+                        xSemaphoreTake(ast.full_sem[slot], portMAX_DELAY);
+                        if (ast.io_err[slot]) { err = ESP_FAIL; break; }
+                        size_t n = ast.filled_len[slot];
+                        if (n == 0 || ast.eof[slot]) break;
+
+                        err = fpga_.write_block(max_hz, ws, addr + total, {ast.buf[slot], n});
+                        if (err == ESP_OK && chunk_cb) chunk_cb(cb_ctx, ast.buf[slot], n);
+                        total += static_cast<uint32_t>(n);
+
+                        xSemaphoreGive(ast.empty_sem[slot]);
+                        if (err != ESP_OK) break;
+
+                        maybe_progress(total);
+                        if (total >= next_yield_bytes) {
+                            next_yield_bytes += 4 * 1024 * 1024;
+                            vTaskDelay(1); // Keep IDLE1 WDT fed on fast SD cards
+                        }
+                        slot ^= 1;
+                    }
+
+                    ast.abort.store(true, std::memory_order_release);
+                    xSemaphoreGive(ast.empty_sem[0]);
+                    xSemaphoreGive(ast.empty_sem[1]);
+                    xSemaphoreTake(ast.done_sem, portMAX_DELAY);
+                }
+            }
+
+            if (ast.empty_sem[0]) vSemaphoreDelete(ast.empty_sem[0]);
+            if (ast.empty_sem[1]) vSemaphoreDelete(ast.empty_sem[1]);
+            if (ast.full_sem[0])  vSemaphoreDelete(ast.full_sem[0]);
+            if (ast.full_sem[1])  vSemaphoreDelete(ast.full_sem[1]);
+            if (ast.done_sem)     vSemaphoreDelete(ast.done_sem);
+        }
+        heap_caps_free(ast.buf[0]);
+        heap_caps_free(ast.buf[1]);
     }
 
-    heap_caps_free(buf);
+    if (!used_async) {
+        size_t chunk_sz = (expected_total >= 32 * 1024) ? (32 * 1024) : (16 * 1024);
+        auto* buf = static_cast<uint8_t*>(heap_caps_malloc(chunk_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+        if (!buf && chunk_sz > 16 * 1024) {
+            chunk_sz = 16 * 1024;
+            buf = static_cast<uint8_t*>(heap_caps_malloc(chunk_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+        }
+        if (!buf) return ESP_ERR_NO_MEM;
+
+        while (true) {
+            size_t to_read = chunk_sz;
+            if (max_bytes > 0) {
+                if (total >= max_bytes) break;
+                to_read = std::min<size_t>(chunk_sz, max_bytes - total);
+            }
+            size_t got = 0;
+            while (got < to_read) {
+                ssize_t r = ::read(fd.fd, buf + got, to_read - got);
+                if (r < 0) { err = ESP_FAIL; break; }
+                if (r == 0) break;
+                got += static_cast<size_t>(r);
+            }
+            if (err != ESP_OK || got == 0) break;
+
+            err = fpga_.write_block(max_hz, ws, addr + total, {buf, got});
+            if (err != ESP_OK) break;
+            if (chunk_cb) chunk_cb(cb_ctx, buf, got);
+            total += static_cast<uint32_t>(got);
+            maybe_progress(total);
+            if (total >= next_yield_bytes) {
+                next_yield_bytes += 4 * 1024 * 1024;
+                vTaskDelay(1);
+            }
+        }
+        heap_caps_free(buf);
+    }
+
     if (err != ESP_OK) return err;
 
     uint32_t end_req[4] = {cmd::FILE_WRITE_END, file_id, total, 0};
     err = run_cmd(end_req, {}, 1000);
     if (err != ESP_OK) return err;
     if (out_size) *out_size = total;
-    ESP_LOGI(TAG, "Loaded file %u (%lu bytes) from %s", file_id, static_cast<unsigned long>(total), path.c_str());
+
+    const int64_t ms = std::max<int64_t>(1, (esp_timer_get_time() - t_start) / 1000);
+    const float mbps = (static_cast<float>(total) / (1024.0f * 1024.0f)) / (static_cast<float>(ms) / 1000.0f);
+    ESP_LOGI(TAG, "Loaded file %u (%lu bytes) from %s in %lld ms (%.1f MB/s%s)",
+             file_id, static_cast<unsigned long>(total), path.c_str(),
+             static_cast<long long>(ms), mbps, used_async ? ", async" : "");
     return ESP_OK;
 }
 
@@ -500,11 +774,12 @@ esp_err_t CoreLauncher::launch_gb(const std::string& rom_path, bool is_dmg) {
         }
     }
 
-    esp_err_t err = reprogram_with_lcd_guard(resolve_system_file("gameboy.bit.hs"), 8 * 1024 * 1024);
+    esp_err_t err = reprogram_with_lcd_guard(resolve_system_file("gameboy.bit.hs"), 8 * 1024 * 1024, true);
     if (err != ESP_OK) return err;
     if ((err = poll_status(cmd::STATUS_SETUP, 500)) != ESP_OK) return err;
 
-    if ((err = load_file_to_fpga(0, rom_path, 0x3000'0000, 16'000'000, hal::WordSize::Bits32)) != ESP_OK) return err;
+    if ((err = load_file_to_fpga(0, rom_path, 0x3000'0000, 20'000'000, hal::WordSize::Bits32,
+                                 nullptr, nullptr, nullptr, 0, true)) != ESP_OK) return err;
 
     active_sav_path_      = make_sav_path(rom_path);
     active_sav_size_      = ram_size;
@@ -589,13 +864,22 @@ struct GbaSaveDetect {
 static void gba_scan_chunk(void* ctx, const uint8_t* data, size_t len) {
     auto* d = static_cast<GbaSaveDetect*>(ctx);
     if (d->save_code != 0 || len < 10) return;
+    constexpr uint32_t TAG_FLAS = 0x53414C46u; // "FLAS"
+    constexpr uint32_t TAG_SRAM = 0x4D415253u; // "SRAM"
+    constexpr uint32_t TAG_EEPR = 0x52504545u; // "EEPR"
     for (size_t i = 0; i + 10 <= len; i += 4) {
-        if (std::memcmp(data + i, "FLASH1M_V", 9) == 0)  { d->save_code = 0b0110; d->save_size = 128 * 1024; return; }
-        if (std::memcmp(data + i, "FLASH512_V", 10) == 0 ||
-            std::memcmp(data + i, "FLASH_V", 7) == 0)    { d->save_code = 0b0010; d->save_size = 64 * 1024; return; }
-        if (std::memcmp(data + i, "SRAM_V", 6) == 0 ||
-            std::memcmp(data + i, "SRAM_F_V", 8) == 0)   { d->save_code = 0b0001; d->save_size = 32 * 1024; return; }
-        if (std::memcmp(data + i, "EEPROM_V", 8) == 0)   { d->save_code = 0b1011; d->save_size = 8 * 1024; return; }
+        uint32_t w = 0;
+        std::memcpy(&w, data + i, 4);
+        if (w == TAG_FLAS) {
+            if (std::memcmp(data + i + 4, "H1M_V", 5) == 0)  { d->save_code = 0b0110; d->save_size = 128 * 1024; return; }
+            if (std::memcmp(data + i + 4, "H512_V", 6) == 0 ||
+                std::memcmp(data + i + 4, "H_V", 3) == 0)    { d->save_code = 0b0010; d->save_size = 64 * 1024; return; }
+        } else if (w == TAG_SRAM) {
+            if (std::memcmp(data + i + 4, "_V", 2) == 0 ||
+                std::memcmp(data + i + 4, "_F_V", 4) == 0)   { d->save_code = 0b0001; d->save_size = 32 * 1024; return; }
+        } else if (w == TAG_EEPR) {
+            if (std::memcmp(data + i + 4, "OM_V", 4) == 0)   { d->save_code = 0b1011; d->save_size = 8 * 1024; return; }
+        }
     }
 }
 
@@ -607,14 +891,16 @@ esp_err_t CoreLauncher::launch_gba(const std::string& rom_path) {
     }
     const GbaDbEntry* db = lookup_gba_db(gba_hdr + 0xAC);
 
-    esp_err_t err = reprogram_with_lcd_guard(resolve_system_file("gba.bit.hs"), 16 * 1024 * 1024);
+    esp_err_t err = reprogram_with_lcd_guard(resolve_system_file("gba.bit.hs"), 16 * 1024 * 1024, true);
     if (err != ESP_OK) return err;
     if ((err = poll_status(cmd::STATUS_SETUP, 500)) != ESP_OK) return err;
 
     GbaSaveDetect det{};
     uint32_t rom_size = 0;
-    if ((err = load_file_to_fpga(0, rom_path, 0x3000'0000, 20'000'000, hal::WordSize::Bits32,
-                                 &rom_size, &gba_scan_chunk, &det)) != ESP_OK) return err;
+    // Stock GBA core supports 20 MB/s QSPI writes -> 40 MHz SPI clock (4 bits/clk).
+    // Skip chunk scanning when the ROM code is already in GBA_DB.
+    if ((err = load_file_to_fpga(0, rom_path, 0x3000'0000, 40'000'000, hal::WordSize::Bits32,
+                                 &rom_size, db ? nullptr : &gba_scan_chunk, &det, 0, true)) != ESP_OK) return err;
 
     const uint32_t save_code = db ? db->save_code : det.save_code;
     const uint32_t save_size = db ? db->save_size : det.save_size;
@@ -623,17 +909,17 @@ esp_err_t CoreLauncher::launch_gba(const std::string& rom_path) {
     active_sav_file_id_   = 1;
     active_sav_addr_      = 0x4000'0000;
     active_sav_word_size_ = hal::WordSize::Bits16;
-    active_sav_max_hz_    = 16'000'000;
+    active_sav_max_hz_    = 20'000'000;
     if (save_size > 0) {
         if (file_exists(active_sav_path_)) {
-            if ((err = load_file_to_fpga(1, active_sav_path_, 0x4000'0000, 16'000'000,
+            if ((err = load_file_to_fpga(1, active_sav_path_, 0x4000'0000, 20'000'000,
                                          hal::WordSize::Bits16, nullptr, nullptr, nullptr, save_size)) != ESP_OK) return err;
         } else {
-            if ((err = clear_file_slot(1, 0x4000'0000, save_size, 16'000'000, hal::WordSize::Bits16)) != ESP_OK) return err;
+            if ((err = clear_file_slot(1, 0x4000'0000, save_size, 20'000'000, hal::WordSize::Bits16)) != ESP_OK) return err;
         }
     }
 
-    if ((err = load_file_to_fpga(2, resolve_system_file("gba.bios.bin"), 0x1000'0000, 16'000'000, hal::WordSize::Bits32)) != ESP_OK) return err;
+    if ((err = load_file_to_fpga(2, resolve_system_file("gba.bios.bin"), 0x1000'0000, 40'000'000, hal::WordSize::Bits32)) != ESP_OK) return err;
 
     bool has_rtc    = db ? db->has_rtc    : (save_code == 0b0110);
     bool has_rumble = db ? db->has_rumble : false;
@@ -690,12 +976,13 @@ esp_err_t CoreLauncher::launch_nes(const std::string& rom_path) {
         ESP_LOGE(TAG, "NES core not found in /sdcard/cores/");
         return ESP_ERR_NOT_FOUND;
     }
-    err = reprogram_with_lcd_guard(bit, 10 * 1024 * 1024);
+    err = reprogram_with_lcd_guard(bit, 10 * 1024 * 1024, true);
     if (err != ESP_OK) return err;
     if ((err = poll_status(cmd::STATUS_SETUP, 2000)) != ESP_OK) return err;
 
     // File 0: ROM @ 0x30400000
-    if ((err = load_file_to_fpga(0, rom_path, 0x3040'0000, 10'000'000, hal::WordSize::Bits32)) != ESP_OK) return err;
+    if ((err = load_file_to_fpga(0, rom_path, 0x3040'0000, 20'000'000, hal::WordSize::Bits32,
+                                 nullptr, nullptr, nullptr, 0, true)) != ESP_OK) return err;
 
     // File 1: Optional FDS BIOS @ 0x303B0000
     std::string fds_bios = resolve_core_bitstream("jeremy.NES", "fds_bios.bin");
@@ -738,12 +1025,13 @@ esp_err_t CoreLauncher::launch_snes(const std::string& rom_path) {
         ESP_LOGE(TAG, "SNES core not found in /sdcard/cores/");
         return ESP_ERR_NOT_FOUND;
     }
-    err = reprogram_with_lcd_guard(bit, 10 * 1024 * 1024);
+    err = reprogram_with_lcd_guard(bit, 10 * 1024 * 1024, true);
     if (err != ESP_OK) return err;
     if ((err = poll_status(cmd::STATUS_SETUP, 2000)) != ESP_OK) return err;
 
     // File 0: ROM @ 0x30000000
-    if ((err = load_file_to_fpga(0, rom_path, 0x3000'0000, 10'000'000, hal::WordSize::Bits32)) != ESP_OK) return err;
+    if ((err = load_file_to_fpga(0, rom_path, 0x3000'0000, 20'000'000, hal::WordSize::Bits32,
+                                 nullptr, nullptr, nullptr, 0, true)) != ESP_OK) return err;
 
     // File 1: Save (.srm) @ 0x40000000 (max 256 KB)
     active_sav_path_      = make_ext_path(rom_path, ".srm");
@@ -781,7 +1069,7 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core, const
         return ESP_ERR_NOT_FOUND;
     }
 
-    esp_err_t err = reprogram_with_lcd_guard(core.bitstream_path, 10 * 1024 * 1024);
+    esp_err_t err = reprogram_with_lcd_guard(core.bitstream_path, 10 * 1024 * 1024, true);
     if (err != ESP_OK) { load_boot_menu(); return err; }
     if ((err = poll_status(cmd::STATUS_SETUP, 2000)) != ESP_OK) { load_boot_menu(); return err; }
 
@@ -793,9 +1081,11 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core, const
     active_sav_max_hz_    = 10'000'000;
 
     for (const auto& slot : core.files) {
-        uint32_t max_hz = std::max<uint32_t>(slot.max_transfer_khz * 1000u, 1'000'000u);
+        // files.json max_transfer_speed is in KB/s; QSPI transfers 4 bits/clk -> clock = KB/s * 2000 Hz
+        uint32_t max_hz = std::clamp<uint32_t>(slot.max_transfer_khz * 2000u, 1'000'000u, 40'000'000u);
         if (slot.id == 0) {
-            if ((err = load_file_to_fpga(0, rom_path, slot.address, max_hz, slot.word_size)) != ESP_OK) {
+            if ((err = load_file_to_fpga(0, rom_path, slot.address, max_hz, slot.word_size,
+                                         nullptr, nullptr, nullptr, 0, true)) != ESP_OK) {
                 load_boot_menu();
                 return err;
             }
@@ -881,7 +1171,7 @@ esp_err_t CoreLauncher::launch_physical_cart(bool is_gb_cart) {
 
     esp_err_t err = ESP_OK;
     if (is_gb_cart) {
-        err = reprogram_with_lcd_guard(resolve_system_file("gameboy.bit.hs"), 8 * 1024 * 1024);
+        err = reprogram_with_lcd_guard(resolve_system_file("gameboy.bit.hs"), 8 * 1024 * 1024, true);
         if (err == ESP_OK) {
             err = poll_status(cmd::STATUS_SETUP, 2000);
             if (err != ESP_OK) {
@@ -906,7 +1196,7 @@ esp_err_t CoreLauncher::launch_physical_cart(bool is_gb_cart) {
             write_color_correction(0x5000'0000, color_profile_);
         }
     } else {
-        err = reprogram_with_lcd_guard(resolve_system_file("gba.bit.hs"), 16 * 1024 * 1024);
+        err = reprogram_with_lcd_guard(resolve_system_file("gba.bit.hs"), 16 * 1024 * 1024, true);
         if (err == ESP_OK) {
             err = poll_status(cmd::STATUS_SETUP, 2000);
             if (err != ESP_OK) {
@@ -921,7 +1211,7 @@ esp_err_t CoreLauncher::launch_physical_cart(bool is_gb_cart) {
         if (err == ESP_OK) {
             gpio_set_level(PIN_CART_POWER, 1);
             vTaskDelay(pdMS_TO_TICKS(50));
-            err = load_file_to_fpga(2, resolve_system_file("gba.bios.bin"), 0x1000'0000, 16'000'000, hal::WordSize::Bits32);
+            err = load_file_to_fpga(2, resolve_system_file("gba.bios.bin"), 0x1000'0000, 40'000'000, hal::WordSize::Bits32);
         }
         if (err == ESP_OK) {
             fpga_.write_u32(0x0000'0000, 0u);

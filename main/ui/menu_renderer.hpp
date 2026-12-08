@@ -101,6 +101,11 @@ public:
                                   int cursor_pos,
                                   bool mismatch);
     void render_message(hal::FpgaBus& fpga, const std::string& title, const std::string& subtitle);
+    void render_loading_progress(hal::FpgaBus& fpga,
+                                 const std::string& title,
+                                 const std::string& subtitle,
+                                 uint8_t pct,
+                                 bool bar_only = false);
 
     void render_settings(hal::FpgaBus& fpga,
                          int selected_row,

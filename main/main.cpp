@@ -8,6 +8,7 @@
 #include "hal/imu.hpp"
 #include "hal/rtc.hpp"
 #include "hal/sdcard.hpp"
+#include "hal/usb_console.hpp"
 #include "core/core_launcher.hpp"
 #include "core/raii.hpp"
 #include "core/core_registry.hpp"
@@ -38,8 +39,6 @@
 #include <esp_timer.h>
 #include <nvs.h>
 #include <nvs_flash.h>
-#include <soc/usb_serial_jtag_reg.h>
-#include <esp_private/usb_phy.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
@@ -404,17 +403,6 @@ static void exit_sleep(bool& needs_redraw) {
     g_sleeping = false;
 }
 
-static void clear_overlay_transparent() {
-    constexpr uint16_t W = gamebub::ui::MenuRenderer::WIDTH;
-    constexpr uint16_t H = gamebub::ui::MenuRenderer::HEIGHT;
-    auto* line = static_cast<uint16_t*>(heap_caps_calloc(W, sizeof(uint16_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
-    if (!line) return;
-    for (uint16_t y = 0; y < H; ++y) {
-        g_fpga.write_overlay(static_cast<uint32_t>(y) * W * sizeof(uint16_t), {line, W});
-    }
-    heap_caps_free(line);
-}
-
 static void poll_battery_if_due(int64_t& last_batt_us, UiScreen screen, bool& needs_redraw) {
     int64_t now_us = esp_timer_get_time();
     if (now_us - last_batt_us < 60'000'000) return;
@@ -649,6 +637,10 @@ static void ui_task(void*) {
                 g_launcher->exit_game();
                 screen = UiScreen::Browser;
                 needs_redraw = true;
+                prev = g_input.poll(g_fpga);
+                prev.home = true;
+                vTaskDelay(pdMS_TO_TICKS(16));
+                continue;
             }
             prev.home     = home_now;
             prev.vol_up   = vup_now;
@@ -745,14 +737,19 @@ static void ui_task(void*) {
                             if (sys == gamebub::core::SystemType::GB ||
                                 sys == gamebub::core::SystemType::GBC ||
                                 sys == gamebub::core::SystemType::GBA) {
-                                g_ui.render_message(g_fpga, "LOADING GAME...", sel[0].display_name);
+                                std::string rom_title = sel[0].display_name;
+                                g_ui.render_message(g_fpga, "LOADING GAME...", rom_title);
                                 g_scraper.disconnect_now();
-                                if (g_launcher->launch_rom(sys, full_path) == ESP_OK) {
+                                g_launcher->set_progress_callback([rom_title](uint8_t pct, bool bar_only) {
+                                    g_ui.render_loading_progress(g_fpga, "LOADING GAME...", rom_title, pct, bar_only);
+                                });
+                                esp_err_t lerr = g_launcher->launch_rom(sys, full_path);
+                                g_launcher->set_progress_callback(nullptr);
+                                if (lerr == ESP_OK) {
                                     g_vol_osd_visible = false;
                                     g_toast_visible   = false;
                                     g_ui.set_volume_osd(false, g_dac.get_volume(), g_hp_plugged);
                                     g_ui.set_toast(false);
-                                    clear_overlay_transparent();
                                     g_dac.set_power_down(0, false);
                                     prev = cur;
                                     continue;
@@ -775,14 +772,19 @@ static void ui_task(void*) {
                                         }
                                     }
                                     if (chosen) {
-                                        g_ui.render_message(g_fpga, "LOADING GAME...", sel[0].display_name);
+                                        std::string rom_title = sel[0].display_name;
+                                        g_ui.render_message(g_fpga, "LOADING GAME...", rom_title);
                                         g_scraper.disconnect_now();
-                                        if (g_launcher->launch_external_core(*chosen, full_path) == ESP_OK) {
+                                        g_launcher->set_progress_callback([rom_title](uint8_t pct, bool bar_only) {
+                                            g_ui.render_loading_progress(g_fpga, "LOADING GAME...", rom_title, pct, bar_only);
+                                        });
+                                        esp_err_t lerr = g_launcher->launch_external_core(*chosen, full_path);
+                                        g_launcher->set_progress_callback(nullptr);
+                                        if (lerr == ESP_OK) {
                                             g_vol_osd_visible = false;
                                             g_toast_visible   = false;
                                             g_ui.set_volume_osd(false, g_dac.get_volume(), g_hp_plugged);
                                             g_ui.set_toast(false);
-                                            clear_overlay_transparent();
                                             g_dac.set_power_down(0, false);
                                             prev = cur;
                                             continue;
@@ -919,7 +921,6 @@ static void ui_task(void*) {
                                 g_toast_visible   = false;
                                 g_ui.set_volume_osd(false, g_dac.get_volume(), g_hp_plugged);
                                 g_ui.set_toast(false);
-                                clear_overlay_transparent();
                                 g_dac.set_power_down(0, false);
                                 prev = cur;
                                 continue;
@@ -1116,12 +1117,16 @@ static void ui_task(void*) {
                 g_ui.render_message(g_fpga, "LOADING GAME...", cs_rom_name);
                 g_scraper.disconnect_now();
                 screen = UiScreen::Browser;
-                if (g_launcher->launch_external_core(*chosen, cs_rom_path) == ESP_OK) {
+                g_launcher->set_progress_callback([title = cs_rom_name](uint8_t pct, bool bar_only) {
+                    g_ui.render_loading_progress(g_fpga, "LOADING GAME...", title, pct, bar_only);
+                });
+                esp_err_t lerr = g_launcher->launch_external_core(*chosen, cs_rom_path);
+                g_launcher->set_progress_callback(nullptr);
+                if (lerr == ESP_OK) {
                     g_vol_osd_visible = false;
                     g_toast_visible   = false;
                     g_ui.set_volume_osd(false, g_dac.get_volume(), g_hp_plugged);
                     g_ui.set_toast(false);
-                    clear_overlay_transparent();
                     g_dac.set_power_down(0, false);
                     prev = cur;
                     continue;
@@ -1303,27 +1308,9 @@ static void ui_task(void*) {
 }
 
 extern "C" void app_main(void) {
-    // Re-route ESP32-S3 internal USB PHY from TinyUF2 (USB OTG) back to USB Serial/JTAG,
-    // then immediately release the driver handle so TinyUSB (USB MSC) can acquire the PHY later.
-    {
-        usb_phy_config_t phy_conf = {};
-        phy_conf.controller = USB_PHY_CTRL_SERIAL_JTAG;
-        phy_conf.target     = USB_PHY_TARGET_INT;
-        usb_phy_handle_t jtag_phy = nullptr;
-        if (usb_new_phy(&phy_conf, &jtag_phy) == ESP_OK && jtag_phy) {
-            usb_del_phy(jtag_phy);
-        }
-    }
-
-    // Force a true electrical USB D+ disconnect/reconnect so host re-enumerates COM port after UF2 flash
-    REG_SET_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_USB_PAD_ENABLE);
-    REG_SET_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_PAD_PULL_OVERRIDE);
-    REG_CLR_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_DP_PULLUP);
-    REG_SET_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_DP_PULLDOWN);
-    vTaskDelay(pdMS_TO_TICKS(150));
-    REG_CLR_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_DP_PULLDOWN);
-    REG_SET_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_DP_PULLUP);
-    REG_CLR_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_PAD_PULL_OVERRIDE);
+    // Only re-route the internal USB PHY and pulse D+ when booting out of a USB OTG session
+    // (e.g. TinyUF2 / handheld-dfu). On normal boots, leave an active COM monitor untouched.
+    gamebub::hal::usb_serial_jtag_restore(/*only_if_needed=*/true);
 
     ESP_LOGI(TAG, "Booting GEM OS v" GEM_OS_VERSION " (Rev 4, C++20 / ESP-IDF 6.1)");
 
