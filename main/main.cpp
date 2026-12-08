@@ -34,7 +34,6 @@
 #include <esp_log.h>
 #include <esp_sleep.h>
 #include <esp_system.h>
-#include <esp_private/system_internal.h>
 #include <esp_random.h>
 #include <esp_timer.h>
 #include <nvs.h>
@@ -354,42 +353,6 @@ static void clean_reboot() {
     esp_restart();
 }
 
-static void clean_reboot_dfu() {
-    constexpr uint32_t DFU_HINT = 0x1B01u;
-    ESP_LOGI(TAG, "Preparing USB PHY handoff and rebooting to DFU (hint 0x%04lX)",
-             static_cast<unsigned long>(DFU_HINT));
-    prepare_peripherals_for_reboot();
-
-    // 1. Force a clean electrical USB disconnect on USB Serial/JTAG D+ so the host OS
-    //    tears down the COM port before handheld-dfu enumerates on USB OTG (1209:B010).
-    REG_SET_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_PAD_PULL_OVERRIDE);
-    REG_CLR_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_DP_PULLUP);
-    REG_SET_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_DP_PULLDOWN);
-    vTaskDelay(pdMS_TO_TICKS(120));
-
-    // 2. Disable the Serial/JTAG USB pad, detach USJ from the internal PHY (PHY_SEL=1),
-    //    and hand the internal FSLS PHY to USB OTG (matching stock firmware state before
-    //    esp_restart()). Intentionally skip usb_del_phy() so USB_WRAP clock, GPIO19/20
-    //    40mA drive strength, and RTCCNTL.usb_conf stay armed for handheld-dfu.
-    REG_CLR_BIT(USB_SERIAL_JTAG_CONF0_REG,
-                USB_SERIAL_JTAG_USB_PAD_ENABLE |
-                USB_SERIAL_JTAG_DP_PULLUP |
-                USB_SERIAL_JTAG_DP_PULLDOWN |
-                USB_SERIAL_JTAG_PAD_PULL_OVERRIDE);
-    REG_SET_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_PHY_SEL);
-
-    usb_phy_config_t otg_phy_conf = {};
-    otg_phy_conf.controller = USB_PHY_CTRL_OTG;
-    otg_phy_conf.target     = USB_PHY_TARGET_INT;
-    otg_phy_conf.otg_mode   = USB_OTG_MODE_DEVICE;
-    usb_phy_handle_t otg_phy = nullptr;
-    (void)usb_new_phy(&otg_phy_conf, &otg_phy);
-
-    // 3. Set stock bootloader DFU hint right before esp_restart()
-    esp_reset_reason_set_hint(static_cast<esp_reset_reason_t>(DFU_HINT));
-    esp_restart();
-}
-
 static void clean_power_off() {
     ESP_LOGI(TAG, "Powering off cleanly (stock mod.rs sequence)");
     g_scraper.disconnect_now();
@@ -496,7 +459,6 @@ static void ui_task(void*) {
     int about_scroll      = 0;
     int about_max_scroll  = 0;
     int64_t last_diag_us  = 0;
-    bool dfu_confirm      = false;
     std::string cs_rom_path;
     std::string cs_rom_name;
     std::vector<const gamebub::core::ExternalCoreInfo*> cs_matches;
@@ -610,7 +572,6 @@ static void ui_task(void*) {
             float bv = 0.0f; bool bc = false;
             g_fuel_gauge.read_status(bp, bv, bc, &bma);
             read_cpu_usage(cpu0, cpu1);
-            bool vol_down_held = (gpio_get_level(gamebub::rev4::PIN_BTN_VOL_DOWN) == 0);
             g_ui.render_diagnostics(g_fpga,
                                     heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                                     heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
@@ -619,8 +580,7 @@ static void ui_task(void*) {
                                     cpu0, cpu1,
                                     bp, bv, bma, bc,
                                     static_cast<uint32_t>(esp_timer_get_time() / 1'000'000),
-                                    g_wifi.ip_address(),
-                                    dfu_confirm, vol_down_held);
+                                    g_wifi.ip_address());
         } else if (screen == UiScreen::CoreSelect) {
             std::vector<std::string> names;
             names.reserve(cs_matches.size());
@@ -703,14 +663,10 @@ static void ui_task(void*) {
                             (cur.vol_up != prev.vol_up) ||
                             (cur.vol_down != prev.vol_down);
 
-        // Suppress volume adjustment during DFU confirmation so holding VOL- + A for UF2 drive is seamless
-        const bool suppress_vol = (screen == UiScreen::Diagnostics && dfu_confirm);
-        if (!suppress_vol) {
-            if (edge(cur.vol_up, prev.vol_up)) {
-                adjust_volume(+16, needs_redraw);
-            } else if (edge(cur.vol_down, prev.vol_down)) {
-                adjust_volume(-16, needs_redraw);
-            }
+        if (edge(cur.vol_up, prev.vol_up)) {
+            adjust_volume(+16, needs_redraw);
+        } else if (edge(cur.vol_down, prev.vol_down)) {
+            adjust_volume(-16, needs_redraw);
         }
 
         // Global OS menu screenshot via SELECT (excluded during USB MSC / BatchScrape)
@@ -1050,7 +1006,6 @@ static void ui_task(void*) {
             } else if (edge(cur.a, prev.a)) {
                 screen = UiScreen::Diagnostics;
                 last_diag_us = 0;
-                dfu_confirm = false;
                 needs_redraw = true;
             }
         }
@@ -1135,29 +1090,12 @@ static void ui_task(void*) {
             }
         }
         else if (screen == UiScreen::Diagnostics) {
-            if (dfu_confirm) {
-                if (cur.vol_down != prev.vol_down) {
-                    needs_redraw = true;
-                }
-                if (edge(cur.a, prev.a) && cur.vol_down) {
-                    g_ui.render_message(g_fpga, "REBOOTING TO DFU...", "KEEP HOLDING VOL- until LED blinks!");
-                    vTaskDelay(pdMS_TO_TICKS(50));
-                    clean_reboot_dfu();
-                } else if (edge(cur.b, prev.b)) {
-                    dfu_confirm = false;
-                    needs_redraw = true;
-                }
-            } else {
-                if (edge(cur.b, prev.b)) {
-                    screen = UiScreen::Settings;
-                    needs_redraw = true;
-                } else if (edge(cur.x, prev.x)) {
-                    dfu_confirm = true;
-                    needs_redraw = true;
-                } else if (esp_timer_get_time() - last_diag_us >= 1'000'000) {
-                    last_diag_us = esp_timer_get_time();
-                    needs_redraw = true;
-                }
+            if (edge(cur.b, prev.b)) {
+                screen = UiScreen::Settings;
+                needs_redraw = true;
+            } else if (esp_timer_get_time() - last_diag_us >= 1'000'000) {
+                last_diag_us = esp_timer_get_time();
+                needs_redraw = true;
             }
         }
         else if (screen == UiScreen::CoreSelect) {

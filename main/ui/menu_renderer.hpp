@@ -88,8 +88,7 @@ public:
                             size_t sram_largest,
                             int cpu0_pct, int cpu1_pct,
                             int batt_pct, float batt_volts, int batt_ma, bool batt_charging,
-                            uint32_t uptime_sec, const std::string& wifi_ip,
-                            bool dfu_confirm, bool vol_down_held = false);
+                            uint32_t uptime_sec, const std::string& wifi_ip);
     void render_core_select(hal::FpgaBus& fpga,
                             const std::string& rom_name,
                             const std::vector<std::string>& core_names,
