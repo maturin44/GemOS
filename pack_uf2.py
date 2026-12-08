@@ -41,7 +41,7 @@ def get_version() -> str:
         ver = ver_path.read_text(encoding="utf-8").strip()
         if ver:
             return ver
-    return "1.1.3"
+    return "1.1.4"
 
 
 def build_system_data_image(sys_dir: Path, part_size: int, out_fat_path: Path) -> bytes:

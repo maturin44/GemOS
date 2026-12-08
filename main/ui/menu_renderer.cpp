@@ -603,6 +603,48 @@ void MenuRenderer::render_message(hal::FpgaBus& fpga, const std::string& title, 
     }
 }
 
+void MenuRenderer::render_loading_progress(hal::FpgaBus& fpga,
+                                           const std::string& title,
+                                           const std::string& subtitle,
+                                           uint8_t pct,
+                                           bool bar_only) {
+    if (!strip_) return;
+    if (pct > 100) pct = 100;
+
+    // Progress bar + percentage live entirely inside strip sy=144 (y=144..159),
+    // allowing bar_only updates in ~1.2 ms without stalling ROM transfers.
+    constexpr int BAR_STRIP_Y = 144;
+    constexpr int BAR_X       = 24;
+    constexpr int BAR_Y       = 146;
+    constexpr int BAR_W       = 264;
+    constexpr int BAR_H       = 12;
+    const int fill_w = (static_cast<int>(pct) * (BAR_W - 2)) / 100;
+
+    char pct_buf[8];
+    std::snprintf(pct_buf, sizeof(pct_buf), "%3u%%", static_cast<unsigned>(pct));
+
+    const int y_start = bar_only ? BAR_STRIP_Y : 0;
+    const int y_end   = bar_only ? (BAR_STRIP_Y + STRIP_H) : HEIGHT;
+
+    for (int sy = y_start; sy < y_end; sy += STRIP_H) {
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG);
+        if (!bar_only) {
+            draw_text_in_strip(sy, 24, 96,  title.c_str(), theme::TEXT, 40);
+            draw_text_in_strip(sy, 24, 116, subtitle.c_str(), theme::DIM, 40);
+        }
+        fill_rect_in_strip(sy, BAR_X, BAR_Y, BAR_W, BAR_H, theme::BAR);
+        fill_rect_in_strip(sy, BAR_X, BAR_Y, BAR_W, 1, theme::BORDER);
+        fill_rect_in_strip(sy, BAR_X, BAR_Y + BAR_H - 1, BAR_W, 1, theme::BORDER);
+        fill_rect_in_strip(sy, BAR_X, BAR_Y, 1, BAR_H, theme::BORDER);
+        fill_rect_in_strip(sy, BAR_X + BAR_W - 1, BAR_Y, 1, BAR_H, theme::BORDER);
+        if (fill_w > 0) {
+            fill_rect_in_strip(sy, BAR_X + 1, BAR_Y + 1, fill_w, BAR_H - 2, theme::ACCENT);
+        }
+        draw_text_in_strip(sy, BAR_X + BAR_W + 10, BAR_Y + 2, pct_buf, theme::TEXT, 4);
+        flush_strip(fpga, sy);
+    }
+}
+
 static std::string clean_display_name(const char* raw) {
     std::string s(raw ? raw : "");
     // Strip trailing (...) or [...] region/revision tags

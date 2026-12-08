@@ -8,6 +8,7 @@
 #include "hal/lcd_ili9806e.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <esp_err.h>
@@ -17,6 +18,8 @@ namespace gamebub::core {
 // Launches GB/GBC/GBA ROMs on the FPGA, manages .sav load/persist, and returns to boot.bit.hs.
 class CoreLauncher {
 public:
+    using LoadProgressCallback = std::function<void(uint8_t pct, bool bar_only)>;
+
     CoreLauncher(hal::FpgaBus& fpga, hal::LcdIli9806e& lcd, hal::Backlight& bl);
 
     // Resolves /sdcard/system/<name> first, then internal flash /system/<name>
@@ -38,6 +41,7 @@ public:
     void set_imu(hal::ImuLsm6ds3trc* imu) { imu_ = imu; }
     void set_dmg_palette(int idx)   { dmg_palette_ = idx; }
     void set_color_profile(int idx) { color_profile_ = idx; }
+    void set_progress_callback(LoadProgressCallback cb) { progress_cb_ = std::move(cb); }
     void poll_imu();
     bool is_running() const { return running_; }
 
@@ -48,6 +52,9 @@ private:
 
     bool        running_{false};
     bool        lcd_awake_{false};
+    bool        backlight_deferred_{false};
+    bool        drew_progress_{false};
+    int64_t     lcd_wake_us_{0};
     SystemType  active_sys_{SystemType::Unknown};
     std::string   active_sav_path_;
     uint32_t      active_sav_size_{0};
@@ -58,11 +65,15 @@ private:
     bool          active_has_rtc_{false};
     bool          active_has_accel_{false};
     bool          active_has_gyro_{false};
-    hal::ImuLsm6ds3trc* imu_{nullptr};
+    hal::ImuLsm6ds3trc*  imu_{nullptr};
+    LoadProgressCallback progress_cb_;
     int           dmg_palette_{0};
     int           color_profile_{1};
 
-    esp_err_t reprogram_with_lcd_guard(const std::string& bit_path, uint32_t sysclk_hz);
+    esp_err_t reprogram_with_lcd_guard(const std::string& bit_path, uint32_t sysclk_hz,
+                                       bool defer_backlight = false);
+    void ensure_lcd_backlight_ready();
+    void clear_overlay_fast();
     esp_err_t run_cmd(std::span<const uint32_t> req, std::span<uint32_t> resp = {}, uint32_t timeout_ms = 100);
     esp_err_t poll_status(uint32_t expected, uint32_t timeout_ms = 200);
     esp_err_t start_core_execution(uint32_t setup_timeout_ms = 500);
@@ -71,7 +82,8 @@ private:
                                 uint32_t* out_size = nullptr,
                                 void (*chunk_cb)(void*, const uint8_t*, size_t) = nullptr,
                                 void* cb_ctx = nullptr,
-                                uint32_t max_bytes = 0);
+                                uint32_t max_bytes = 0,
+                                bool show_progress = false);
     esp_err_t clear_file_slot(uint16_t file_id, uint32_t addr, uint32_t len,
                               uint32_t max_hz, hal::WordSize ws);
     esp_err_t write_dmg_palette(int palette_idx);

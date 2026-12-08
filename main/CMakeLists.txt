@@ -10,6 +10,7 @@ idf_component_register(
         "hal/rtc.cpp"
         "hal/fuel_gauge.cpp"
         "hal/imu.cpp"
+        "hal/usb_console.cpp"
         "core/heatshrink.cpp"
         "core/rom_index.cpp"
         "core/core_registry.cpp"
