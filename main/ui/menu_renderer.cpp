@@ -403,12 +403,12 @@ void MenuRenderer::render_diagnostics_warning(hal::FpgaBus& fpga) {
         fill_rect_in_strip(sy, 16, 40, 1, 126, theme::WARN);
         fill_rect_in_strip(sy, 343, 40, 1, 126, theme::WARN);
 
-        draw_text_in_strip(sy, 28,  52, "ADVANCED HARDWARE & FIRMWARE MENU", theme::AMBER, 38);
-        draw_text_in_strip(sy, 28,  72, "Displays live SRAM, CPU, battery,", theme::TEXT, 38);
-        draw_text_in_strip(sy, 28,  86, "and power telemetry, and includes", theme::TEXT, 38);
-        draw_text_in_strip(sy, 28, 100, "Reboot to DFU for USB flashing.", theme::TEXT, 38);
-        draw_text_in_strip(sy, 28, 124, "Only use DFU mode when updating", theme::DIM, 38);
-        draw_text_in_strip(sy, 28, 138, "firmware over USB.", theme::DIM, 38);
+        draw_text_in_strip(sy, 28,  52, "ADVANCED HARDWARE TELEMETRY MENU", theme::AMBER, 38);
+        draw_text_in_strip(sy, 28,  72, "Displays live SRAM, CPU load,", theme::TEXT, 38);
+        draw_text_in_strip(sy, 28,  86, "battery voltage, power draw,", theme::TEXT, 38);
+        draw_text_in_strip(sy, 28, 100, "uptime, and Wi-Fi IP address.", theme::TEXT, 38);
+        draw_text_in_strip(sy, 28, 124, "Intended for troubleshooting and", theme::DIM, 38);
+        draw_text_in_strip(sy, 28, 138, "hardware performance monitoring.", theme::DIM, 38);
 
         draw_text_in_strip(sy, 56, 180, "Proceed to System Diagnostics?", theme::ACCENT, 34);
 
@@ -423,8 +423,7 @@ void MenuRenderer::render_diagnostics(hal::FpgaBus& fpga,
                                       size_t sram_largest,
                                       int cpu0_pct, int cpu1_pct,
                                       int batt_pct, float batt_volts, int batt_ma, bool batt_charging,
-                                      uint32_t uptime_sec, const std::string& wifi_ip,
-                                      bool dfu_confirm, bool vol_down_held) {
+                                      uint32_t uptime_sec, const std::string& wifi_ip) {
     if (!strip_) return;
 
     char l_sram[48], l_smin[48], l_lrg[48], l_cpu[48], l_batt[48], l_pwr[48], l_up[48], l_wifi[48];
@@ -474,28 +473,9 @@ void MenuRenderer::render_diagnostics(hal::FpgaBus& fpga,
         draw_text_in_strip(sy, 14, 132, l_pwr,   theme::TEXT, 40);
         draw_text_in_strip(sy, 14, 146, l_up,    theme::TEXT, 40);
         draw_text_in_strip(sy, 14, 160, l_wifi,  theme::TEXT, 40);
-        if (dfu_confirm) {
-            const uint16_t box_bg = vol_down_held ? rgb888_to_argb1555(20, 74, 38)
-                                                  : rgb888_to_argb1555(110, 30, 24);
-            const uint16_t box_bd = vol_down_held ? theme::GREEN : theme::WARN;
-            fill_rect_in_strip(sy, 10, 174, 340, 38, box_bg);
-            fill_rect_in_strip(sy, 10, 174, 340, 1, box_bd);
-            fill_rect_in_strip(sy, 10, 211, 340, 1, box_bd);
-            if (vol_down_held) {
-                draw_text_in_strip(sy, 18, 181, "VOL- HELD! Press A to Reboot", theme::GREEN, 40);
-                draw_text_in_strip(sy, 18, 196, "KEEP HOLDING VOL- until LED blinks!", theme::TEXT, 40);
-            } else {
-                draw_text_in_strip(sy, 18, 181, "HOLD VOL- TO REBOOT TO DFU", theme::AMBER, 40);
-                draw_text_in_strip(sy, 18, 196, "Then press A (keep holding VOL-)", theme::TEXT, 40);
-            }
-        } else {
-            draw_text_in_strip(sy, 14, 184, "Build: GEM OS v" GEM_OS_VERSION " (C++20 / ESP32-S3)", theme::DIM, 40);
-        }
+        draw_text_in_strip(sy, 14, 184, "Build: GEM OS v" GEM_OS_VERSION " (C++20 / ESP32-S3)", theme::DIM, 40);
 
-        draw_footer_bar(sy, dfu_confirm
-                                ? (vol_down_held ? "A:Reboot to DFU  B:Cancel"
-                                                 : "HOLD VOL-+A:Reboot to DFU  B:Cancel")
-                                : "X:Reboot to DFU  SEL:Shot  B:Back");
+        draw_footer_bar(sy, "SEL:Shot  B:Back");
         draw_overlays_in_strip(sy);
         flush_strip(fpga, sy);
     }
