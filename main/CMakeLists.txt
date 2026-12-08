@@ -10,7 +10,6 @@ idf_component_register(
         "hal/rtc.cpp"
         "hal/fuel_gauge.cpp"
         "hal/imu.cpp"
-        "hal/uf2_flasher.cpp"
         "core/heatshrink.cpp"
         "core/rom_index.cpp"
         "core/core_registry.cpp"
@@ -38,8 +37,6 @@ idf_component_register(
         lwip
         wear_levelling
         esp_tinyusb
-        esp_blockdev
-        spi_flash
 )
 
 target_compile_options(${COMPONENT_LIB} PRIVATE -std=gnu++20 -Wall -Wextra -Wno-missing-field-initializers)

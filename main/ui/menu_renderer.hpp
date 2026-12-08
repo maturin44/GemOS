@@ -89,12 +89,7 @@ public:
                             int cpu0_pct, int cpu1_pct,
                             int batt_pct, float batt_volts, int batt_ma, bool batt_charging,
                             uint32_t uptime_sec, const std::string& wifi_ip,
-                            bool dfu_confirm);
-    void render_uf2_flash(hal::FpgaBus& fpga,
-                          int phase,
-                          uint32_t blocks_rx,
-                          uint32_t blocks_total,
-                          const std::string& error_msg);
+                            bool dfu_confirm, bool vol_down_held = false);
     void render_core_select(hal::FpgaBus& fpga,
                             const std::string& rom_name,
                             const std::vector<std::string>& core_names,
