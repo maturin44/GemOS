@@ -482,19 +482,19 @@ void MenuRenderer::render_diagnostics(hal::FpgaBus& fpga,
             fill_rect_in_strip(sy, 10, 174, 340, 1, box_bd);
             fill_rect_in_strip(sy, 10, 211, 340, 1, box_bd);
             if (vol_down_held) {
-                draw_text_in_strip(sy, 18, 181, "VOL- HELD! Press A -> UF2 Drive", theme::GREEN, 40);
+                draw_text_in_strip(sy, 18, 181, "VOL- HELD! Press A to Reboot", theme::GREEN, 40);
                 draw_text_in_strip(sy, 18, 196, "KEEP HOLDING VOL- until LED blinks!", theme::TEXT, 40);
             } else {
-                draw_text_in_strip(sy, 18, 181, "UF2 Drive: HOLD VOL- + press A", theme::AMBER, 40);
-                draw_text_in_strip(sy, 18, 196, "A only: WebUSB DFU  |  B: Cancel", theme::TEXT, 40);
+                draw_text_in_strip(sy, 18, 181, "HOLD VOL- TO REBOOT TO DFU", theme::AMBER, 40);
+                draw_text_in_strip(sy, 18, 196, "Then press A (keep holding VOL-)", theme::TEXT, 40);
             }
         } else {
             draw_text_in_strip(sy, 14, 184, "Build: GEM OS v" GEM_OS_VERSION " (C++20 / ESP32-S3)", theme::DIM, 40);
         }
 
         draw_footer_bar(sy, dfu_confirm
-                                ? (vol_down_held ? "A:Reboot to UF2 Drive  B:Cancel"
-                                                 : "HOLD VOL-+A:UF2 Drive  A:WebUSB  B:Back")
+                                ? (vol_down_held ? "A:Reboot to DFU  B:Cancel"
+                                                 : "HOLD VOL-+A:Reboot to DFU  B:Cancel")
                                 : "X:Reboot to DFU  SEL:Shot  B:Back");
         draw_overlays_in_strip(sy);
         flush_strip(fpga, sy);

@@ -1139,12 +1139,9 @@ static void ui_task(void*) {
                 if (cur.vol_down != prev.vol_down) {
                     needs_redraw = true;
                 }
-                if (edge(cur.a, prev.a)) {
-                    g_ui.render_message(g_fpga,
-                                        cur.vol_down ? "REBOOTING TO UF2 DRIVE..." : "REBOOTING TO WEBUSB DFU...",
-                                        cur.vol_down ? "KEEP HOLDING VOL- until LED blinks!"
-                                                     : "Connect to update.gamebub.net");
-                    vTaskDelay(pdMS_TO_TICKS(cur.vol_down ? 50 : 200));
+                if (edge(cur.a, prev.a) && cur.vol_down) {
+                    g_ui.render_message(g_fpga, "REBOOTING TO DFU...", "KEEP HOLDING VOL- until LED blinks!");
+                    vTaskDelay(pdMS_TO_TICKS(50));
                     clean_reboot_dfu();
                 } else if (edge(cur.b, prev.b)) {
                     dfu_confirm = false;
