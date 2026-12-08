@@ -2,6 +2,12 @@
 
 Custom C++20 / ESP-IDF firmware for the **Game Bub (Rev 4)** open-source FPGA handheld (ESP32-S3 + Xilinx XC7A35T).
 
+## Screenshots
+<img width="360" height="240" alt="gemos_20261207_211747" src="https://github.com/user-attachments/assets/dd170b4c-5c66-43ec-81bc-35bc3c95b6ea" />
+<img width="360" height="240" alt="gemos_20261207_211757" src="https://github.com/user-attachments/assets/0e504f0f-0eab-42ff-b6f3-4e588aec0aae" />
+<img width="360" height="240" alt="gemos_20261207_211811" src="https://github.com/user-attachments/assets/4fb9168b-5172-4ceb-acc4-6eafa38b110d" />
+
+
 ## Highlights
 - **Standalone Distribution:** `gem_os.uf2` bundles both the GEM OS firmware (`factory` partition) and the complete `system_data` FAT partition (`boot.bit.hs`, `gameboy.bit.hs`, `gba.bit.hs`, and open-source DMG/CGB/GBA replacement BIOSes)—no stock firmware flash required beforehand.
 - **Embedded 8-Bit Splash Logo:** Zero-heap streaming Heatshrink + RLE boot splash.
