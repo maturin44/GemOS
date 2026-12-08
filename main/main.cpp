@@ -64,8 +64,9 @@ static gamebub::ui::MenuRenderer       g_ui;
 static gamebub::core::CoreLauncher*    g_launcher = nullptr;
 static std::atomic<bool>               g_art_dirty{false};
 static std::atomic<bool>               g_batch_scraping{false};
-static bool                            g_hp_plugged = false;
-static bool                            g_sleeping   = false;
+static bool                            g_hp_plugged  = false;
+static bool                            g_sleeping    = false;
+static bool                            g_ingame_menu = false;
 
 static bool                            g_tz_auto          = true;
 static int                             g_tz_offset_min    = 0;
@@ -307,10 +308,10 @@ static void adjust_volume(int delta, bool& needs_redraw) {
     g_vol_osd_until_us = esp_timer_get_time() + 1'600'000;
     g_ui.set_volume_osd(true, static_cast<uint8_t>(v), g_hp_plugged);
 
-    if (g_launcher && g_launcher->is_running()) {
+    if (g_launcher && g_launcher->is_running() && !g_ingame_menu) {
         g_ui.render_volume_osd_ingame(g_fpga, static_cast<uint8_t>(v), g_hp_plugged, false);
     } else {
-        needs_redraw = true; // Composited cleanly into the menu strip with zero flicker
+        needs_redraw = true; // Composited cleanly into the menu / Home overlay with zero flicker
     }
 }
 
@@ -405,7 +406,7 @@ static void enter_sleep() {
     ESP_LOGI(TAG, "Entering sleep mode");
     g_sleeping = true;
     g_scraper.disconnect_now();
-    if (g_launcher && g_launcher->is_running()) {
+    if (g_launcher && g_launcher->is_running() && !g_ingame_menu) {
         g_launcher->pause_game();
         g_dac.set_power_down(0, true);
     }
@@ -418,7 +419,7 @@ static void exit_sleep(bool& needs_redraw) {
     g_lcd.exit_sleep();
     vTaskDelay(pdMS_TO_TICKS(150));
     g_backlight.set_enabled(true);
-    if (g_launcher && g_launcher->is_running()) {
+    if (g_launcher && g_launcher->is_running() && !g_ingame_menu) {
         g_launcher->resume_game();
         g_dac.set_power_down(0, false);
     } else {
@@ -445,6 +446,7 @@ static void poll_battery_if_due(int64_t& last_batt_us, UiScreen screen, bool& ne
         }
         if (nv > 1.0f && nv <= 3.3f && !nc) {
             ESP_LOGW(TAG, "Battery critically low (%.2fV), saving and powering off", nv);
+            g_ingame_menu = false;
             if (g_launcher && g_launcher->is_running()) g_launcher->exit_game();
             clean_power_off();
         }
@@ -494,6 +496,10 @@ static void ui_task(void*) {
     int osk_row           = 0;
     int osk_col           = 0;
     bool osk_shift        = false;
+
+    int  ingame_sel          = 0;
+    bool ingame_boot_rtc     = false;
+    bool ingame_needs_redraw = false;
 
     bool needs_redraw     = true;
     bool last_wifi        = false;
@@ -633,7 +639,7 @@ static void ui_task(void*) {
         if (g_vol_osd_visible && esp_timer_get_time() >= g_vol_osd_until_us) {
             g_vol_osd_visible = false;
             g_ui.set_volume_osd(false, g_dac.get_volume(), g_hp_plugged);
-            if (g_launcher && g_launcher->is_running()) {
+            if (g_launcher && g_launcher->is_running() && !g_ingame_menu) {
                 g_ui.render_volume_osd_ingame(g_fpga, 0, false, true);
             } else {
                 needs_redraw = true;
@@ -649,34 +655,204 @@ static void ui_task(void*) {
             }
         }
 
-        // When a game is running on the FPGA, watch HOME (exit & save), Vol+/Vol-, IMU, and battery
+        // When a game is running on the FPGA, handle active gameplay and the in-game Home menu overlay
         if (g_launcher && g_launcher->is_running()) {
-            g_launcher->poll_imu();
             poll_battery_if_due(last_batt_us, screen, needs_redraw);
 
-            bool home_now = g_input.is_home_pressed();
-            bool vup_now  = (gpio_get_level(gamebub::rev4::PIN_BTN_VOL_UP) == 0);
-            bool vdn_now  = (gpio_get_level(gamebub::rev4::PIN_BTN_VOL_DOWN) == 0);
+            if (!g_ingame_menu) {
+                g_launcher->poll_imu();
 
-            if (vup_now && !prev.vol_up)   adjust_volume(+16, needs_redraw);
-            if (vdn_now && !prev.vol_down) adjust_volume(-16, needs_redraw);
+                bool home_now = g_input.is_home_pressed();
+                bool vup_now  = (gpio_get_level(gamebub::rev4::PIN_BTN_VOL_UP) == 0);
+                bool vdn_now  = (gpio_get_level(gamebub::rev4::PIN_BTN_VOL_DOWN) == 0);
 
-            if (home_now && !prev.home) {
-                g_vol_osd_visible = false;
-                g_ui.set_volume_osd(false, g_dac.get_volume(), g_hp_plugged);
-                g_dac.set_power_down(0, true);
-                g_launcher->exit_game();
-                screen = UiScreen::Browser;
-                needs_redraw = true;
-                prev = g_input.poll(g_fpga);
-                prev.home = true;
+                if (vup_now && !prev.vol_up)   adjust_volume(+16, needs_redraw);
+                if (vdn_now && !prev.vol_down) adjust_volume(-16, needs_redraw);
+
+                if (home_now && !prev.home) {
+                    g_vol_osd_visible = false;
+                    g_ui.set_volume_osd(false, g_dac.get_volume(), g_hp_plugged);
+                    g_dac.set_power_down(0, true);
+                    g_launcher->pause_game(/*darken_video=*/true);
+                    g_ingame_menu       = true;
+                    ingame_sel          = 0;
+                    ingame_needs_redraw = true;
+                    needs_redraw        = false;
+                    prev = g_input.poll(g_fpga);
+                    prev.home = true;
+                    vTaskDelay(pdMS_TO_TICKS(20));
+                    continue;
+                }
+                prev.home     = home_now;
+                prev.vol_up   = vup_now;
+                prev.vol_down = vdn_now;
                 vTaskDelay(pdMS_TO_TICKS(16));
                 continue;
             }
-            prev.home     = home_now;
-            prev.vol_up   = vup_now;
-            prev.vol_down = vdn_now;
-            vTaskDelay(pdMS_TO_TICKS(16));
+
+            // In-game Home menu overlay (core paused, game darkened behind transparent backdrop)
+            enum class InGameAction { Resume, Restart, DmgPalette, ColorProfile, RtcOverride, Exit };
+            std::vector<InGameAction> actions;
+            std::vector<gamebub::ui::MenuRenderer::InGameMenuRow> rows;
+            actions.reserve(6);
+            rows.reserve(6);
+
+            auto rebuild_ingame_rows = [&]() {
+                actions.clear();
+                rows.clear();
+                actions.push_back(InGameAction::Resume);
+                rows.push_back({"Resume Game", "", false, true});
+
+                actions.push_back(InGameAction::Restart);
+                rows.push_back({"Restart Core", "", false, false});
+
+                if (g_launcher->supports_dmg_palette()) {
+                    actions.push_back(InGameAction::DmgPalette);
+                    rows.push_back({"DMG Palette", std::string("< ") + dmg_palette_label(g_launcher->dmg_palette()) + " >", false, false});
+                }
+                if (g_launcher->supports_color_correction()) {
+                    actions.push_back(InGameAction::ColorProfile);
+                    rows.push_back({"Color Profile", std::string("< ") + color_profile_label(g_launcher->active_color_profile()) + " >", false, false});
+                }
+                if (g_launcher->supports_rtc_override()) {
+                    actions.push_back(InGameAction::RtcOverride);
+                    const char* lbl = gamebub::core::RomOverrides::rtc_label(
+                        g_launcher->active_rtc_override(), g_launcher->active_default_rtc());
+                    rows.push_back({"RTC Override", std::string("< ") + lbl + " >", false, false});
+                }
+
+                actions.push_back(InGameAction::Exit);
+                rows.push_back({g_launcher->has_save_file() ? "Save & Exit" : "Exit to Menu", "", true, false});
+            };
+            rebuild_ingame_rows();
+
+            if (ingame_sel < 0 || ingame_sel >= static_cast<int>(actions.size())) {
+                ingame_sel = 0;
+            }
+
+            if (needs_redraw) {
+                ingame_needs_redraw = true;
+                needs_redraw        = false;
+            }
+
+            auto cur  = g_input.poll(g_fpga);
+            auto edge = [](bool now, bool was) { return now && !was; };
+
+            auto wait_close_released = [&]() {
+                const int64_t deadline = esp_timer_get_time() + 250'000;
+                while (esp_timer_get_time() < deadline) {
+                    auto s = g_input.poll(g_fpga);
+                    if (!s.a && !s.b && !s.home) break;
+                    vTaskDelay(pdMS_TO_TICKS(10));
+                }
+            };
+
+            auto resume_from_menu = [&]() {
+                wait_close_released();
+                g_vol_osd_visible = false;
+                g_ui.set_volume_osd(false, g_dac.get_volume(), g_hp_plugged);
+                g_launcher->resume_game();
+                g_dac.set_power_down(0, false);
+                g_ingame_menu       = false;
+                ingame_needs_redraw = false;
+                prev = g_input.poll(g_fpga);
+            };
+
+            if (edge(cur.vol_up, prev.vol_up)) {
+                adjust_volume(+16, ingame_needs_redraw);
+            } else if (edge(cur.vol_down, prev.vol_down)) {
+                adjust_volume(-16, ingame_needs_redraw);
+            }
+
+            if (edge(cur.b, prev.b) || edge(cur.home, prev.home)) {
+                resume_from_menu();
+                vTaskDelay(pdMS_TO_TICKS(16));
+                continue;
+            } else if (edge(cur.down, prev.down)) {
+                ingame_sel = (ingame_sel + 1) % static_cast<int>(actions.size());
+                ingame_needs_redraw = true;
+            } else if (edge(cur.up, prev.up)) {
+                ingame_sel = (ingame_sel + static_cast<int>(actions.size()) - 1) % static_cast<int>(actions.size());
+                ingame_needs_redraw = true;
+            } else {
+                const InGameAction act = actions[ingame_sel];
+                if (act == InGameAction::Resume && edge(cur.a, prev.a)) {
+                    resume_from_menu();
+                    vTaskDelay(pdMS_TO_TICKS(16));
+                    continue;
+                } else if (act == InGameAction::Restart && edge(cur.a, prev.a)) {
+                    wait_close_released();
+                    g_vol_osd_visible = false;
+                    g_ui.set_volume_osd(false, g_dac.get_volume(), g_hp_plugged);
+                    g_launcher->restart_core();
+                    ingame_boot_rtc     = g_launcher->active_has_rtc();
+                    g_dac.set_power_down(0, false);
+                    g_ingame_menu       = false;
+                    ingame_needs_redraw = false;
+                    prev = g_input.poll(g_fpga);
+                    vTaskDelay(pdMS_TO_TICKS(16));
+                    continue;
+                } else if (act == InGameAction::DmgPalette &&
+                           (edge(cur.right, prev.right) || edge(cur.a, prev.a) || edge(cur.left, prev.left))) {
+                    const int delta = edge(cur.left, prev.left) ? 2 : 1;
+                    g_dmg_palette = (g_launcher->dmg_palette() + delta) % 3;
+                    g_launcher->apply_dmg_palette_live(g_dmg_palette);
+                    save_sys_settings(g_dac.get_volume(), g_backlight.brightness());
+                    rebuild_ingame_rows();
+                    ingame_needs_redraw = true;
+                } else if (act == InGameAction::ColorProfile &&
+                           (edge(cur.right, prev.right) || edge(cur.a, prev.a) || edge(cur.left, prev.left))) {
+                    const int delta = edge(cur.left, prev.left) ? 5 : 1;
+                    const int next_prof = (g_launcher->active_color_profile() + delta) % 6;
+                    g_launcher->apply_color_profile_live(next_prof);
+                    // Persist global Color Profile for GBC/GBA (keep DMG experiments from overwriting it)
+                    if (g_launcher->active_system() != gamebub::core::SystemType::GB) {
+                        g_color_profile = next_prof;
+                        g_launcher->set_color_profile(g_color_profile);
+                        save_sys_settings(g_dac.get_volume(), g_backlight.brightness());
+                    }
+                    rebuild_ingame_rows();
+                    ingame_needs_redraw = true;
+                } else if (act == InGameAction::RtcOverride &&
+                           (edge(cur.right, prev.right) || edge(cur.a, prev.a) || edge(cur.left, prev.left))) {
+                    const int cur_ov = static_cast<int>(g_launcher->active_rtc_override());
+                    const int delta  = edge(cur.left, prev.left) ? 2 : 1;
+                    const auto next_ov = static_cast<gamebub::core::RtcOverride>((cur_ov + delta) % 3);
+                    g_launcher->set_active_rtc_override(next_ov);
+                    rebuild_ingame_rows();
+                    ingame_needs_redraw = true;
+                } else if (act == InGameAction::Exit && edge(cur.a, prev.a)) {
+                    const std::string& title = g_launcher->active_rom_title();
+                    g_ui.render_message(g_fpga,
+                                        g_launcher->has_save_file() ? "SAVING & EXITING..." : "RETURNING TO MENU...",
+                                        title.empty() ? "Please wait" : title);
+                    g_ingame_menu       = false;
+                    ingame_needs_redraw = false;
+                    g_vol_osd_visible   = false;
+                    g_ui.set_volume_osd(false, g_dac.get_volume(), g_hp_plugged);
+                    g_launcher->exit_game();
+                    screen       = UiScreen::Browser;
+                    needs_redraw = true;
+                    prev = g_input.poll(g_fpga);
+                    prev.a = true;
+                    vTaskDelay(pdMS_TO_TICKS(16));
+                    continue;
+                }
+            }
+
+            if (ingame_needs_redraw) {
+                ingame_needs_redraw = false;
+                const bool rtc_dirty = g_launcher->supports_rtc_override() &&
+                                       (g_launcher->active_has_rtc() != ingame_boot_rtc);
+                const std::string title = g_launcher->active_rom_title().empty()
+                                              ? std::string("GAME MENU")
+                                              : g_launcher->active_rom_title();
+                g_ui.render_ingame_menu(g_fpga, title, rows, ingame_sel,
+                                        rtc_dirty ? "RTC changed - Restart Core to apply" : "");
+            }
+
+            prev = cur;
+            vTaskDelay(pdMS_TO_TICKS(30));
             continue;
         }
 
@@ -777,6 +953,8 @@ static void ui_task(void*) {
                                 esp_err_t lerr = g_launcher->launch_rom(sys, full_path);
                                 g_launcher->set_progress_callback(nullptr);
                                 if (lerr == ESP_OK) {
+                                    g_ingame_menu     = false;
+                                    ingame_boot_rtc   = g_launcher->active_has_rtc();
                                     g_vol_osd_visible = false;
                                     g_toast_visible   = false;
                                     g_ui.set_volume_osd(false, g_dac.get_volume(), g_hp_plugged);
@@ -812,6 +990,8 @@ static void ui_task(void*) {
                                         esp_err_t lerr = g_launcher->launch_external_core(*chosen, full_path);
                                         g_launcher->set_progress_callback(nullptr);
                                         if (lerr == ESP_OK) {
+                                            g_ingame_menu     = false;
+                                            ingame_boot_rtc   = g_launcher->active_has_rtc();
                                             g_vol_osd_visible = false;
                                             g_toast_visible   = false;
                                             g_ui.set_volume_osd(false, g_dac.get_volume(), g_hp_plugged);
@@ -948,6 +1128,8 @@ static void ui_task(void*) {
                             g_ui.render_message(g_fpga, "BOOTING CARTRIDGE...",
                                                 is_gb ? "Detected: GB / GBC Slot" : "Detected: GBA Slot");
                             if (g_launcher->launch_physical_cart(is_gb) == ESP_OK) {
+                                g_ingame_menu     = false;
+                                ingame_boot_rtc   = g_launcher->active_has_rtc();
                                 g_vol_osd_visible = false;
                                 g_toast_visible   = false;
                                 g_ui.set_volume_osd(false, g_dac.get_volume(), g_hp_plugged);
@@ -1154,6 +1336,8 @@ static void ui_task(void*) {
                 esp_err_t lerr = g_launcher->launch_external_core(*chosen, cs_rom_path);
                 g_launcher->set_progress_callback(nullptr);
                 if (lerr == ESP_OK) {
+                    g_ingame_menu     = false;
+                    ingame_boot_rtc   = g_launcher->active_has_rtc();
                     g_vol_osd_visible = false;
                     g_toast_visible   = false;
                     g_ui.set_volume_osd(false, g_dac.get_volume(), g_hp_plugged);
@@ -1220,6 +1404,7 @@ static void ui_task(void*) {
                     g_cores.scan("/sdcard/cores");
                     gamebub::core::RomIndex::set_extra_extensions(g_cores.known_extensions());
                     g_index.reload_hidden_list();
+                    if (g_launcher) g_launcher->reload_overrides();
                     g_scraper.clear_attempted_cache();
                     if (!dir_exists(cur_dir.c_str())) {
                         dir_stack.clear();

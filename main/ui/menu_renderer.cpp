@@ -648,6 +648,80 @@ void MenuRenderer::render_loading_progress(hal::FpgaBus& fpga,
     }
 }
 
+void MenuRenderer::render_ingame_menu(hal::FpgaBus& fpga,
+                                      const std::string& title,
+                                      const std::vector<InGameMenuRow>& rows,
+                                      int selected_idx,
+                                      const std::string& notice) {
+    if (!strip_) return;
+
+    constexpr uint16_t COL_TRANS = 0x0000;
+    constexpr int CARD_W = 304;
+    constexpr int CARD_X = (WIDTH - CARD_W) / 2;
+    constexpr int HEADER_H = 22;
+    constexpr int ROW_H    = 18;
+    constexpr int FOOTER_H = 18;
+    const int notice_h = notice.empty() ? 0 : 16;
+    const int body_h   = static_cast<int>(rows.size()) * ROW_H + 10;
+    const int card_h   = HEADER_H + body_h + notice_h + FOOTER_H;
+    const int card_y   = std::max(34, (HEIGHT - card_h) / 2);
+
+    const int rows_top   = card_y + HEADER_H + 6;
+    const int notice_y   = rows_top + static_cast<int>(rows.size()) * ROW_H + 2;
+    const int footer_y   = card_y + card_h - FOOTER_H;
+
+    for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
+        // Transparent backdrop lets the darkened paused game show around the card
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, COL_TRANS);
+
+        // Centered modal card background & border
+        fill_rect_in_strip(sy, CARD_X, card_y, CARD_W, card_h, theme::BG_DARK);
+        fill_rect_in_strip(sy, CARD_X, card_y, CARD_W, HEADER_H, theme::BAR_DK);
+        fill_rect_in_strip(sy, CARD_X, card_y, CARD_W / 2, 2, theme::ACCENT);
+        fill_rect_in_strip(sy, CARD_X + CARD_W / 2, card_y, CARD_W - CARD_W / 2, 2, theme::ACCENT2);
+        fill_rect_in_strip(sy, CARD_X, card_y + HEADER_H - 1, CARD_W, 1, theme::BORDER);
+        fill_rect_in_strip(sy, CARD_X, card_y + card_h - 1, CARD_W, 1, theme::BORDER);
+        fill_rect_in_strip(sy, CARD_X, card_y, 1, card_h, theme::BORDER);
+        fill_rect_in_strip(sy, CARD_X + CARD_W - 1, card_y, 1, card_h, theme::BORDER);
+
+        draw_text_in_strip(sy, CARD_X + 10, card_y + 8, title.c_str(), theme::ACCENT, 35);
+
+        for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
+            const int ry = rows_top + i * ROW_H;
+            const bool sel = (i == selected_idx);
+            if (sel) {
+                fill_rect_in_strip(sy, CARD_X + 8, ry - 3, CARD_W - 16, 15, theme::SEL);
+                fill_rect_in_strip(sy, CARD_X + 8, ry - 3, 3, 15, theme::ACCENT);
+            }
+            const auto& r = rows[i];
+            uint16_t lbl_col = theme::TEXT;
+            if (r.is_danger && !sel)      lbl_col = theme::WARN;
+            else if (r.is_accent && !sel) lbl_col = theme::ACCENT;
+
+            if (r.value.empty()) {
+                draw_text_in_strip(sy, CARD_X + 16, ry + 1, r.label.c_str(), lbl_col, 33);
+            } else {
+                draw_text_in_strip(sy, CARD_X + 16, ry + 1, r.label.c_str(), lbl_col, 15);
+                const int val_chars = std::min<int>(static_cast<int>(r.value.size()), 18);
+                const int vx = CARD_X + CARD_W - 14 - val_chars * 8;
+                draw_text_in_strip(sy, vx, ry + 1, r.value.c_str(),
+                                   sel ? theme::TEXT : theme::ACCENT, val_chars);
+            }
+        }
+
+        if (!notice.empty()) {
+            draw_text_in_strip(sy, CARD_X + 12, notice_y, notice.c_str(), theme::AMBER, 35);
+        }
+
+        fill_rect_in_strip(sy, CARD_X + 1, footer_y, CARD_W - 2, FOOTER_H - 1, theme::BAR_DK);
+        fill_rect_in_strip(sy, CARD_X + 1, footer_y, CARD_W - 2, 1, theme::BORDER);
+        draw_text_in_strip(sy, CARD_X + 10, footer_y + 5, "A:Select L/R:Set B/HOME:Resume", theme::DIM, 35);
+
+        draw_overlays_in_strip(sy);
+        flush_strip(fpga, sy);
+    }
+}
+
 static std::string clean_display_name(const char* raw) {
     std::string s(raw ? raw : "");
     // Strip trailing (...) or [...] region/revision tags

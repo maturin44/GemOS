@@ -13,6 +13,7 @@ idf_component_register(
         "hal/usb_console.cpp"
         "core/heatshrink.cpp"
         "core/rom_index.cpp"
+        "core/rom_overrides.cpp"
         "core/core_registry.cpp"
         "core/core_launcher.cpp"
         "net/wifi_mgr.cpp"

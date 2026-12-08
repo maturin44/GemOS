@@ -35,12 +35,11 @@ public:
     uint32_t system_clock_hz() const { return sysclk_hz_; }
 
 private:
-    static constexpr uint32_t MAX_READ_HZ    = 16'000'000;
+    static constexpr uint32_t MAX_READ_HZ    = 10'000'000;
     static constexpr size_t   PROG_DMA_CHUNK = 32 * 1024;
-    static constexpr size_t   QSPI_DMA_CHUNK = 8 * 1024;
+    static constexpr size_t   QSPI_DMA_CHUNK = 16 * 1024;
 
     spi_device_handle_t spi_prog_{nullptr};
-    spi_device_handle_t spi_40m_{nullptr};
     spi_device_handle_t spi_20m_{nullptr};
     spi_device_handle_t spi_16m_{nullptr};
     spi_device_handle_t spi_10m_{nullptr};
