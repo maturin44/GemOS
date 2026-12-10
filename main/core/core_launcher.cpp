@@ -471,6 +471,11 @@ esp_err_t CoreLauncher::load_boot_menu() {
     active_is_physical_cart_ = false;
     active_rom_path_.clear();
     active_rom_title_.clear();
+    active_rom_size_ = 0;
+    active_rom_sdram_base_ = 0x3000'0000;
+    vblank_irq_enabled_ = false;
+    has_prev_stats_ = false;
+    cheats_.clear();
     running_ = false;
     active_sys_ = SystemType::Unknown;
     esp_err_t err = reprogram_with_lcd_guard(resolve_system_file("boot.bit.hs"), 8 * 1024 * 1024, false);
@@ -550,9 +555,12 @@ esp_err_t CoreLauncher::poll_status(uint32_t expected, uint32_t timeout_ms) {
 }
 
 esp_err_t CoreLauncher::start_core_execution(uint32_t setup_timeout_ms) {
-    // Clear stale IRQ latches and enable on-demand core file request IRQ before completing setup
-    fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::BUTTON | reg::irq::CORE_REQUEST);
-    fpga_.write_u32(reg::CTRL_IRQ_ENABLE, reg::irq::BUTTON | reg::irq::CORE_REQUEST);
+    // Clear stale IRQ latches and enable core IRQs before completing setup
+    const uint32_t irq_mask = reg::irq::BUTTON | reg::irq::CORE_REQUEST
+                            | (vblank_irq_enabled_ ? reg::irq::CORE_VBLANK : 0u);
+    fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::BUTTON | reg::irq::CORE_REQUEST | reg::irq::CORE_VBLANK);
+    fpga_.write_u32(reg::CTRL_IRQ_ENABLE, irq_mask);
+    has_prev_stats_ = false;
 
     uint32_t setup_done[1] = {cmd::SETUP_COMPLETE};
     esp_err_t err = run_cmd(setup_done, {}, setup_timeout_ms);
@@ -1241,6 +1249,8 @@ esp_err_t CoreLauncher::launch_gb(const std::string& rom_path, bool is_dmg) {
     active_sys_              = is_dmg ? SystemType::GB : SystemType::GBC;
     active_rom_path_         = rom_path;
     active_rom_title_        = make_rom_title(rom_path);
+    active_rom_sdram_base_   = 0x3000'0000u;
+    active_rom_size_         = loaded_rom_size;
     active_is_physical_cart_ = false;
     active_has_rumble_       = has_rumble;
     active_default_rtc_      = default_rtc;
@@ -1264,6 +1274,8 @@ esp_err_t CoreLauncher::launch_gb(const std::string& rom_path, bool is_dmg) {
     // users can still adjust color correction live via the in-game Home menu.
     active_color_profile_ = is_dmg ? 0 : color_profile_;
     write_color_correction(0x5000'0000, active_color_profile_);
+
+    cheats_.load_for_rom(active_sys_, rom_path, active_rom_sdram_base_, active_rom_size_, ram_size);
 
     if ((err = start_core_execution(500)) != ESP_OK) return err;
 
@@ -1390,6 +1402,8 @@ esp_err_t CoreLauncher::launch_gba(const std::string& rom_path) {
     active_sys_              = SystemType::GBA;
     active_rom_path_         = rom_path;
     active_rom_title_        = make_rom_title(rom_path);
+    active_rom_sdram_base_   = 0x3000'0000u;
+    active_rom_size_         = rom_size;
     active_is_physical_cart_ = false;
     active_has_rumble_       = has_rumble;
     active_default_rtc_      = default_rtc;
@@ -1441,6 +1455,8 @@ esp_err_t CoreLauncher::launch_gba(const std::string& rom_path) {
         if (has_gyro)  imu_->enable_gyro(true);
     }
 
+    cheats_.load_for_rom(SystemType::GBA, rom_path, active_rom_sdram_base_, active_rom_size_, save_size);
+
     if ((err = start_core_execution(500)) != ESP_OK) return err;
 
     running_ = true;
@@ -1477,8 +1493,9 @@ esp_err_t CoreLauncher::launch_nes(const std::string& rom_path) {
     sync_hw_sysclk_and_runtime_info();
 
     // File 0: ROM @ 0x30400000
+    uint32_t loaded_rom_size = 0;
     if ((err = load_file_to_fpga(0, rom_path, 0x3040'0000, 20'000'000, hal::WordSize::Bits32,
-                                 nullptr, nullptr, nullptr, 0, true)) != ESP_OK) return err;
+                                 &loaded_rom_size, nullptr, nullptr, 0, true)) != ESP_OK) return err;
 
     // File 1: Optional FDS BIOS @ 0x303B0000
     std::string fds_bios = resolve_core_bitstream("jeremy.NES", "fds_bios.bin");
@@ -1505,6 +1522,10 @@ esp_err_t CoreLauncher::launch_nes(const std::string& rom_path) {
     fpga_.write_u32(0x0000'0018, 0u);
     fpga_.write_u32(0x0000'0028, 0x0000'0026u);
     fpga_.write_u32(0x0000'002C, 0u);
+
+    active_rom_sdram_base_ = 0x3040'0000u;
+    active_rom_size_       = loaded_rom_size;
+    cheats_.load_for_rom(SystemType::NES, rom_path, active_rom_sdram_base_, active_rom_size_, 0);
 
     if ((err = start_core_execution(1000)) != ESP_OK) return err;
 
@@ -1534,8 +1555,9 @@ esp_err_t CoreLauncher::launch_snes(const std::string& rom_path) {
     sync_hw_sysclk_and_runtime_info();
 
     // File 0: ROM @ 0x30000000
+    uint32_t loaded_rom_size = 0;
     if ((err = load_file_to_fpga(0, rom_path, 0x3000'0000, 20'000'000, hal::WordSize::Bits32,
-                                 nullptr, nullptr, nullptr, 0, true)) != ESP_OK) return err;
+                                 &loaded_rom_size, nullptr, nullptr, 0, true)) != ESP_OK) return err;
 
     // File 1: Save (.srm) @ 0x40000000 (max 256 KB)
     active_sav_path_      = make_ext_path(rom_path, ".srm");
@@ -1556,6 +1578,10 @@ esp_err_t CoreLauncher::launch_snes(const std::string& rom_path) {
     fpga_.write_u32(0x0000'0018, 0u);
     fpga_.write_u32(0x0000'0028, 0x0000'0026u);
     fpga_.write_u32(0x0000'002C, 0u);
+
+    active_rom_sdram_base_ = 0x3000'0000u;
+    active_rom_size_       = loaded_rom_size;
+    cheats_.load_for_rom(SystemType::SNES, rom_path, active_rom_sdram_base_, active_rom_size_, 0);
 
     if ((err = start_core_execution(1000)) != ESP_OK) return err;
 
@@ -1598,6 +1624,8 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core, const
     active_sav_addr_      = 0;
     active_sav_word_size_ = hal::WordSize::Bits32;
     active_sav_max_hz_    = 10'000'000;
+    active_rom_sdram_base_ = 0x3000'0000u;
+    active_rom_size_       = 0;
 
     for (const auto& slot : core.files) {
         // files.json max_transfer_speed is in KB/s; QSPI transfers 4 bits/clk -> clock = KB/s * 2000 Hz
@@ -1638,11 +1666,14 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core, const
         }
 
         if (slot.id == 0) {
+            uint32_t loaded_sz = 0;
             if ((err = load_file_to_fpga(0, rom_path, slot.address, max_hz, slot.word_size,
-                                         nullptr, nullptr, nullptr, 0, true)) != ESP_OK) {
+                                         &loaded_sz, nullptr, nullptr, 0, true)) != ESP_OK) {
                 load_boot_menu();
                 return err;
             }
+            active_rom_sdram_base_ = slot.address;
+            active_rom_size_       = loaded_sz;
         } else if (!slot.filename.empty()) {
             if (file_exists(resolved_path)) {
                 uint32_t slot_len = slot.max_size ? slot.max_size : slot.exact_size;
@@ -1708,6 +1739,12 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core, const
         fpga_.write_u32(0x0000'0018, 0u);
         fpga_.write_u32(0x0000'0028, 0x0000'0026u);
         fpga_.write_u32(0x0000'002C, 0u);
+    }
+
+    if (active_rom_size_ > 0) {
+        cheats_.load_for_rom(SystemType::External, rom_path, active_rom_sdram_base_, active_rom_size_, active_sav_size_);
+    } else {
+        cheats_.clear();
     }
 
     if ((err = start_core_execution(1000)) != ESP_OK) { load_boot_menu(); return err; }
@@ -1814,6 +1851,8 @@ esp_err_t CoreLauncher::launch_physical_cart(bool is_gb_cart) {
     if (err == ESP_OK) {
         active_rom_path_.clear();
         active_rom_title_        = is_gb_cart ? "GB / GBC Cartridge" : "GBA Cartridge";
+        active_rom_size_         = 0;
+        cheats_.clear();
         active_is_physical_cart_ = true;
         active_cart_cfg_base_    = 0;
         active_has_rumble_       = false;
@@ -2185,8 +2224,59 @@ void CoreLauncher::handle_single_core_request() {
     fpga_.write_u32(reg::CTRL_CMD_CORE, ok ? 0b1010u : 0b1011u);
 }
 
-void CoreLauncher::poll_core_requests(bool* out_button_activity) {
+void CoreLauncher::set_vblank_irq_enabled(bool enabled) {
+    if (vblank_irq_enabled_ == enabled && !running_) return;
+    vblank_irq_enabled_ = enabled;
+    if (!running_) return;
+    const uint32_t mask = reg::irq::BUTTON | reg::irq::CORE_REQUEST
+                        | (enabled ? reg::irq::CORE_VBLANK : 0u);
+    fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::CORE_VBLANK);
+    fpga_.write_u32(reg::CTRL_IRQ_ENABLE, mask);
+}
+
+int CoreLauncher::read_core_stall_pct_x10() {
+    if (!running_) return -1;
+    if (active_sys_ != SystemType::GB && active_sys_ != SystemType::GBC && active_sys_ != SystemType::GBA) {
+        return -1;
+    }
+    uint32_t stalls = 0, cycles = 0;
+    if (fpga_.read_u32(0x0000'1000, stalls) != ESP_OK ||
+        fpga_.read_u32(0x0000'1004, cycles) != ESP_OK) {
+        return -1;
+    }
+    if (!has_prev_stats_) {
+        prev_stat_stalls_ = stalls;
+        prev_stat_cycles_ = cycles;
+        has_prev_stats_   = true;
+        return 0;
+    }
+    const uint32_t d_stalls = stalls - prev_stat_stalls_;
+    const uint32_t d_cycles = cycles - prev_stat_cycles_;
+    prev_stat_stalls_ = stalls;
+    prev_stat_cycles_ = cycles;
+    const uint64_t total = static_cast<uint64_t>(d_stalls) + static_cast<uint64_t>(d_cycles);
+    if (total == 0) return 0;
+    return static_cast<int>((static_cast<uint64_t>(d_stalls) * 1000ULL) / total);
+}
+
+bool CoreLauncher::toggle_cheat(size_t idx) {
+    if (!running_) return false;
+    return cheats_.toggle(fpga_, idx);
+}
+
+void CoreLauncher::disable_all_cheats() {
+    if (!running_) return;
+    cheats_.disable_all(fpga_);
+}
+
+void CoreLauncher::tick_live_cheats() {
+    if (!running_ || !cheats_.has_active_live_ram()) return;
+    cheats_.tick_live_ram(fpga_);
+}
+
+void CoreLauncher::poll_core_requests(bool* out_button_activity, uint32_t* out_vblank_count) {
     if (out_button_activity) *out_button_activity = false;
+    if (out_vblank_count)    *out_vblank_count    = 0;
     if (!running_) return;
 
     // Fast path: PIN_IRQ is active-low; skip SPI reads entirely when deasserted
@@ -2196,12 +2286,15 @@ void CoreLauncher::poll_core_requests(bool* out_button_activity) {
         uint32_t pending = 0;
         if (fpga_.read_u32(reg::CTRL_IRQ_PENDING, pending) != ESP_OK || pending == 0) break;
 
-        const uint32_t ack = pending & (reg::irq::BUTTON | reg::irq::CORE_REQUEST);
+        const uint32_t ack = pending & (reg::irq::BUTTON | reg::irq::CORE_REQUEST | reg::irq::CORE_VBLANK);
         if (ack != 0) {
             fpga_.write_u32(reg::CTRL_IRQ_PENDING, ack);
         }
         if ((pending & reg::irq::BUTTON) && out_button_activity) {
             *out_button_activity = true;
+        }
+        if ((pending & reg::irq::CORE_VBLANK) && out_vblank_count) {
+            (*out_vblank_count)++;
         }
         if (pending & reg::irq::CORE_REQUEST) {
             handle_single_core_request();
@@ -2315,8 +2408,10 @@ esp_err_t CoreLauncher::restart_core() {
     if (err != ESP_OK) return err;
     vTaskDelay(pdMS_TO_TICKS(5));
 
-    // Re-apply cartridge config & RTC while core is held in reset (takes effect from cycle 0)
+    // Re-apply cartridge config, RTC, and any active session ROM cheats while core is held in reset
     apply_active_cart_cfg_and_rtc(/*init_rtc=*/active_sys_ == SystemType::GBA);
+    cheats_.reapply_enabled_rom_patches(fpga_);
+    has_prev_stats_ = false;
 
     uint32_t run_req[1] = {cmd::CORE_RUN};
     err = run_cmd(run_req, {}, 500);

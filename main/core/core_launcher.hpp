@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/cheats.hpp"
 #include "core/core_registry.hpp"
 #include "core/rom_index.hpp"
 #include "core/rom_overrides.hpp"
@@ -82,8 +83,20 @@ public:
     void set_progress_callback(LoadProgressCallback cb) { progress_cb_ = std::move(cb); }
     void poll_imu();
 
-    // Fast-path poll (checks PIN_IRQ GPIO first) for on-demand core file requests & button IRQ
-    void poll_core_requests(bool* out_button_activity = nullptr);
+    // Enable/disable FPGA CORE_VBLANK IRQ for real hardware FPS measurement in the minimal HUD
+    void set_vblank_irq_enabled(bool enabled);
+    // Read hardware FPGA bus stall % (x10, e.g. 12 => "1.2%") for GB/GBC/GBA, or -1 if unsupported
+    int  read_core_stall_pct_x10();
+
+    // Fast-path poll (checks PIN_IRQ GPIO first) for on-demand core file requests, button IRQ & VBlank IRQ
+    void poll_core_requests(bool* out_button_activity = nullptr, uint32_t* out_vblank_count = nullptr);
+
+    // Session cheats (loaded automatically when a matching .cht exists; start OFF each session)
+    bool               has_cheats() const { return cheats_.has_cheats(); }
+    const CheatEngine& cheats() const { return cheats_; }
+    bool               toggle_cheat(size_t idx);
+    void               disable_all_cheats();
+    void               tick_live_cheats();
 
     bool is_running() const { return running_; }
     SystemType active_system() const { return active_sys_; }
@@ -108,6 +121,7 @@ public:
     RtcOverride active_rtc_override() const { return active_rtc_override_; }
     bool active_default_rtc() const { return active_default_rtc_; }
     bool active_has_rtc() const { return active_has_rtc_; }
+    const std::string& active_rom_path() const { return active_rom_path_; }
     const std::string& active_rom_title() const { return active_rom_title_; }
 
 private:
@@ -160,6 +174,15 @@ private:
     int           color_profile_{1};
     int           active_color_profile_{1};
     bool          gba_gbp_{true};
+
+    // Active ROM SDRAM geometry, VBlank IRQ telemetry, FPGA stall delta, and session cheats
+    uint32_t      active_rom_sdram_base_{0x3000'0000};
+    uint32_t      active_rom_size_{0};
+    bool          vblank_irq_enabled_{false};
+    uint32_t      prev_stat_stalls_{0};
+    uint32_t      prev_stat_cycles_{0};
+    bool          has_prev_stats_{false};
+    CheatEngine   cheats_;
 
     // External community core active settings & on-demand file I/O state
     std::string                                active_ext_core_id_;

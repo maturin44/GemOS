@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <driver/gpio.h>
 #include <esp_efuse.h>
@@ -76,12 +77,24 @@ void write_le32(uint8_t* p, uint32_t v) {
     p[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
 }
 
-void parse_semver(const char* s, uint8_t& major, uint8_t& minor, uint8_t& patch) {
-    unsigned maj = 0, min = 0, pat = 0;
-    if (s) std::sscanf(s, "%u.%u.%u", &maj, &min, &pat);
+void parse_semver(const char* s, uint8_t& major, uint8_t& minor, uint8_t& patch, uint8_t& pre) {
+    unsigned maj = 0, min = 0, pat = 0, pre_num = 0;
+    if (s) {
+        std::sscanf(s, "%u.%u.%u", &maj, &min, &pat);
+        const char* dash = std::strchr(s, '-');
+        if (dash) {
+            for (const char* p = dash + 1; *p; ++p) {
+                if (*p >= '0' && *p <= '9') {
+                    pre_num = static_cast<unsigned>(std::strtoul(p, nullptr, 10));
+                    break;
+                }
+            }
+        }
+    }
     major = static_cast<uint8_t>(std::min(maj, 255u));
     minor = static_cast<uint8_t>(std::min(min, 255u));
     patch = static_cast<uint8_t>(std::min(pat, 255u));
+    pre   = static_cast<uint8_t>(std::min(pre_num, 255u));
 }
 
 void IRAM_ATTR vbus_pgood_isr(void* arg) {
@@ -472,13 +485,13 @@ PendingUsbActions UsbDock::consume_pending_actions() {
 bool UsbDock::handle_control_in(uint8_t req, uint8_t* buf, uint16_t max_len, uint16_t& out_len) {
     if (req == REQ_GET_INFO) {
         if (max_len < 24) return false;
-        uint8_t maj = 1, min = 0, pat = 0;
-        parse_semver(GEM_OS_VERSION, maj, min, pat);
+        uint8_t maj = 1, min = 0, pat = 0, pre = 0;
+        parse_semver(GEM_OS_VERSION, maj, min, pat, pre);
 
         write_le32(buf + 0, 0u);
         write_le32(buf + 4, efuse_serial_);
         write_le32(buf + 8, efuse_hw_ver_);
-        buf[12] = 0;   // pre
+        buf[12] = pre; // pre
         buf[13] = pat; // patch
         buf[14] = min; // minor
         buf[15] = maj; // major

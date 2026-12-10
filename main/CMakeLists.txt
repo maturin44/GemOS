@@ -18,6 +18,7 @@ idf_component_register(
         "core/rom_overrides.cpp"
         "core/core_registry.cpp"
         "core/core_launcher.cpp"
+        "core/cheats.cpp"
         "net/wifi_mgr.cpp"
         "net/scraper.cpp"
         "ui/menu_renderer.cpp"
