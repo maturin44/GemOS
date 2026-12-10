@@ -67,10 +67,12 @@ static gamebub::hal::ImuLsm6ds3trc     g_imu;
 static gamebub::hal::UsbDock           g_usb;
 static gamebub::hal::FlashGbxBridge    g_flashgbx;
 static TaskHandle_t                    g_ui_task_hdl = nullptr;
-static int   g_batt_pct      = -1;
-static float g_batt_volts    = 0.0f;
-static int   g_batt_ma       = 0;
-static bool  g_batt_charging = false;
+static int      g_batt_pct      = -1;
+static float    g_batt_volts    = 0.0f;
+static int      g_batt_ma       = 0;
+static bool     g_batt_charging = false;
+static float    g_batt_temp_c   = -999.0f;
+static uint16_t g_batt_flags    = 0;
 static gamebub::core::RomIndex         g_index;
 static gamebub::core::CoreRegistry     g_cores;
 static gamebub::core::RomOverrides     g_overrides;
@@ -818,7 +820,11 @@ static void show_toast(const std::string& msg, bool& needs_redraw, int64_t durat
     g_toast_visible  = true;
     g_toast_until_us = esp_timer_get_time() + duration_us;
     g_ui.set_toast(true, msg);
-    needs_redraw = true;
+    if (g_launcher && g_launcher->is_running() && !g_ingame_menu) {
+        g_ui.render_toast_ingame(g_fpga, false);
+    } else {
+        needs_redraw = true;
+    }
 }
 
 static void read_cpu_usage(int& out_cpu0, int& out_cpu1) {
@@ -867,11 +873,16 @@ static void prepare_peripherals_for_reboot() {
         g_launcher->exit_game();
     }
     g_scraper.disconnect_and_wait();
+    g_wifi.park_now();
+    g_imu.enable_accel(false);
+    g_imu.enable_gyro(false);
     g_usb.set_mode(gamebub::hal::UsbMode::Off);
     g_backlight.set_enabled(false);
     g_lcd.enter_sleep();
+    gpio_set_level(gamebub::rev4::PIN_LED, 0);
     // Hold DAC in reset so it doesn't interfere with I2C on reboot (matches stock mod.rs)
     g_dac.reset_hold();
+    gpio_set_level(gamebub::rev4::PIN_CART_POWER, 0);
     gpio_set_level(gamebub::rev4::PIN_FPGA_POWER, 0);
     g_sd.unmount();
     vTaskDelay(pdMS_TO_TICKS(50));
@@ -895,16 +906,20 @@ static void clean_power_off() {
         g_launcher->exit_game();
     }
     g_scraper.disconnect_and_wait();
+    g_wifi.park_now();
+    g_imu.enable_accel(false);
+    g_imu.enable_gyro(false);
     g_usb.set_mode(gamebub::hal::UsbMode::Off);
     g_dac.deinit();
     g_backlight.set_enabled(false);
     g_lcd.enter_sleep();
+    gpio_set_level(gamebub::rev4::PIN_LED, 0);
+    gpio_set_level(gamebub::rev4::PIN_CART_POWER, 0);
     g_sd.unmount();
 
     if (g_power_on_hold) {
         // Official v1.1.0 deep-sleep 1s power-on hold mode
         gpio_set_level(gamebub::rev4::PIN_FPGA_POWER, 0);
-        gpio_set_level(gamebub::rev4::PIN_CART_POWER, 0);
         gamebub::hal::DeepSleep::enter();
     }
 
@@ -925,12 +940,34 @@ static void clean_power_off() {
     esp_deep_sleep_start();
 }
 
+static void __attribute__((noinline)) emergency_safety_shutdown(const char* title, const char* subtitle) {
+    g_ingame_menu = false;
+    if (g_launcher && g_launcher->is_running()) {
+        g_launcher->exit_game();
+    }
+    if (!g_sleeping) {
+        restore_if_dimmed();
+        g_ui.render_message(g_fpga, title, subtitle);
+    }
+    // Blink status LED 3x (matching stock LedBehavior::BATTERY_CRITICAL) while user reads notice
+    for (int i = 0; i < 3; ++i) {
+        gpio_set_level(gamebub::rev4::PIN_LED, 1);
+        vTaskDelay(pdMS_TO_TICKS(400));
+        gpio_set_level(gamebub::rev4::PIN_LED, 0);
+        vTaskDelay(pdMS_TO_TICKS(400));
+    }
+    clean_power_off();
+}
+
 static void enter_sleep() {
     ESP_LOGI(TAG, "Entering sleep mode");
     g_sleeping = true;
     g_screen_dimmed = false;
     g_scraper.disconnect_now();
     g_wifi.park_now();
+    g_imu.enable_accel(false);
+    g_imu.enable_gyro(false);
+    gpio_set_level(gamebub::rev4::PIN_LED, 0);
     if (g_launcher && g_launcher->is_running() && !g_ingame_menu) {
         g_launcher->pause_game();
         g_dac.set_power_down(0, true);
@@ -963,6 +1000,14 @@ static void poll_battery_if_due(int64_t& last_batt_us, UiScreen screen, bool& ne
     if (now_us - last_batt_us < 30'000'000) return;
     last_batt_us = now_us;
 
+    static constexpr int kAlertLevels[3] = {20, 10, 5};
+    static constexpr int kAlertHyst      = 3;
+    static bool s_low_alerts[3]          = {true, true, true};
+    static int  s_crit_v_strikes         = 0;
+    static int  s_hot_strikes            = 0;
+    static bool s_hot_alert_armed        = true;
+    static bool s_cold_alert_armed       = true;
+
     const bool vbus_good = gamebub::hal::UsbDock::is_vbus_present();
     const bool pin_chg   = gamebub::hal::UsbDock::is_battery_charging();
     int np = g_batt_pct;
@@ -981,11 +1026,79 @@ static void poll_battery_if_due(int64_t& last_batt_us, UiScreen screen, bool& ne
                 needs_redraw = true;
             }
         }
-        if (nv > 1.0f && nv <= 3.3f && !vbus_good && !nc) {
-            ESP_LOGW(TAG, "Battery critically low (%.2fV), saving and powering off", nv);
-            g_ingame_menu = false;
-            if (g_launcher && g_launcher->is_running()) g_launcher->exit_game();
-            clean_power_off();
+
+        // Low-battery alerts at 20%, 10%, 5% with 3% hysteresis (matches stock power.rs)
+        bool fire_low = false;
+        for (int i = 0; i < 3; ++i) {
+            if (s_low_alerts[i] && np <= kAlertLevels[i] && !vbus_good && !nc) {
+                s_low_alerts[i] = false;
+                fire_low = true;
+            }
+            if (np >= kAlertLevels[i] + kAlertHyst) {
+                s_low_alerts[i] = true;
+            }
+        }
+        if (fire_low && !g_sleeping) {
+            char msg[36];
+            std::snprintf(msg, sizeof(msg), "Low battery (%d%%)", std::clamp(np, 0, 100));
+            show_toast(msg, needs_redraw, 3'200'000);
+        }
+
+        // Debounced critical-voltage cutoff (<= 3.30V non-VBUS; immediate if <= 3.15V)
+        if (nv > 1.0f && nv <= 3.30f && !vbus_good && !nc) {
+            ++s_crit_v_strikes;
+            if (nv <= 3.15f || s_crit_v_strikes >= 2) {
+                ESP_LOGW(TAG, "Battery critically low (%.2fV, %d%%), saving and powering off", nv, np);
+                emergency_safety_shutdown("CRITICALLY LOW BATTERY", "Saving & shutting down...");
+            } else {
+                // Re-verify in 2 seconds without blocking gameplay
+                last_batt_us = now_us - 28'000'000;
+            }
+        } else {
+            s_crit_v_strikes = 0;
+        }
+    }
+
+    // Battery thermal protection (BQ27427 TEMPERATURE + OT/UT flags)
+    float nt = -999.0f;
+    uint16_t nflags = 0;
+    if (g_fuel_gauge.read_temp_and_flags(nt, nflags) == ESP_OK) {
+        g_batt_temp_c = nt;
+        g_batt_flags  = nflags;
+        const bool temp_valid = (nt >= -30.0f && nt <= 110.0f);
+        const bool flag_ot    = (nflags & gamebub::hal::FuelGaugeBq27427::FLAG_OT) != 0;
+        const bool flag_ut    = (nflags & gamebub::hal::FuelGaugeBq27427::FLAG_UT) != 0;
+
+        if (flag_ot || (temp_valid && nt >= 55.0f)) {
+            if (s_hot_alert_armed && !g_sleeping) {
+                s_hot_alert_armed = false;
+                ESP_LOGW(TAG, "Battery high temperature warning (%.1fC, flags=0x%04X)", nt, nflags);
+                show_toast("BATTERY HOT! Unplug & cool", needs_redraw, 4'000'000);
+            }
+        } else if (!flag_ot && (!temp_valid || nt <= 52.0f)) {
+            s_hot_alert_armed = true;
+        }
+
+        if (temp_valid && nt >= 60.0f && nt <= 105.0f) {
+            ++s_hot_strikes;
+            if (s_hot_strikes >= 2) {
+                ESP_LOGE(TAG, "Battery overheating (%.1fC), saving and powering off!", nt);
+                emergency_safety_shutdown("BATTERY OVERHEATING!", "Saving & shutting down...");
+            } else {
+                last_batt_us = now_us - 28'000'000;
+            }
+        } else {
+            s_hot_strikes = 0;
+        }
+
+        if (vbus_good && (flag_ut || (temp_valid && nt <= 0.0f))) {
+            if (s_cold_alert_armed && !g_sleeping) {
+                s_cold_alert_armed = false;
+                ESP_LOGW(TAG, "Battery too cold to charge (%.1fC, flags=0x%04X)", nt, nflags);
+                show_toast("BATTERY TOO COLD TO CHARGE", needs_redraw, 3'500'000);
+            }
+        } else if (!flag_ut && (!temp_valid || nt >= 3.0f)) {
+            s_cold_alert_armed = true;
         }
     }
 }
@@ -2031,6 +2144,12 @@ static void ui_task(void*) {
             on_game_launched(cur_in, ret_scr);
             return true;
         }
+        if (cerr == ESP_ERR_NOT_FOUND) {
+            g_ui.render_message(g_fpga, "CARTRIDGE NOT DETECTED", "Check seating, switch & clean pins");
+        } else {
+            g_ui.render_message(g_fpga, "CARTRIDGE LAUNCH FAILED", esp_err_to_name(cerr));
+        }
+        vTaskDelay(pdMS_TO_TICKS(1800));
         needs_redraw = true;
         return false;
     };
@@ -2254,6 +2373,12 @@ static void ui_task(void*) {
             int bp = -1, bma = 0, cpu0 = -1, cpu1 = -1;
             float bv = 0.0f; bool fg_chg = false;
             g_fuel_gauge.read_status(bp, bv, fg_chg, &bma);
+            float bt = g_batt_temp_c;
+            uint16_t bfl = g_batt_flags;
+            if (g_fuel_gauge.read_temp_and_flags(bt, bfl) == ESP_OK) {
+                g_batt_temp_c = bt;
+                g_batt_flags  = bfl;
+            }
             const bool vbus_good = gamebub::hal::UsbDock::is_vbus_present();
             const bool bc = gamebub::hal::UsbDock::is_battery_charging() || (vbus_good && fg_chg);
             read_cpu_usage(cpu0, cpu1);
@@ -2286,7 +2411,9 @@ static void ui_task(void*) {
                                     static_cast<uint32_t>(esp_timer_get_time() / 1'000'000),
                                     wifi_diag,
                                     dock_status,
-                                    g_usb.serial_string());
+                                    g_usb.serial_string(),
+                                    bt,
+                                    bfl);
         } else if (screen == UiScreen::CoreSelect) {
             std::vector<std::string> names;
             names.reserve(cs_matches.size());
@@ -2495,7 +2622,10 @@ static void ui_task(void*) {
         if (g_toast_visible && now_us >= g_toast_until_us) {
             g_toast_visible = false;
             g_ui.set_toast(false);
-            if (!(g_launcher && g_launcher->is_running())) {
+            if (g_launcher && g_launcher->is_running() && !g_ingame_menu) {
+                g_ui.render_toast_ingame(g_fpga, true);
+                if (g_perf_osd.enabled) hud_force_redraw = true;
+            } else {
                 needs_redraw = true;
             }
         }
@@ -4971,6 +5101,13 @@ extern "C" void app_main(void) {
     ESP_ERROR_CHECK(gpio_config(&cart_pwr_cfg));
     gpio_set_level(gamebub::rev4::PIN_CART_POWER, 0);
 
+    // Configure Status LED (GPIO 42 output OFF, active-HIGH; blinked on critical power/thermal alerts)
+    gpio_config_t led_cfg{};
+    led_cfg.pin_bit_mask = (1ULL << gamebub::rev4::PIN_LED);
+    led_cfg.mode         = GPIO_MODE_OUTPUT;
+    ESP_ERROR_CHECK(gpio_config(&led_cfg));
+    gpio_set_level(gamebub::rev4::PIN_LED, 0);
+
     // Configure shared active-low FPGA/MCU IRQ line (GPIO 6, falling-edge wakeup)
     gpio_config_t irq_cfg{};
     irq_cfg.pin_bit_mask = (1ULL << gamebub::rev4::PIN_IRQ);
@@ -5018,6 +5155,7 @@ extern "C" void app_main(void) {
         g_fuel_gauge.read_status(g_batt_pct, g_batt_volts, fg_chg, &g_batt_ma);
         g_batt_charging = gamebub::hal::UsbDock::is_battery_charging() ||
                           (gamebub::hal::UsbDock::is_vbus_present() && fg_chg);
+        g_fuel_gauge.read_temp_and_flags(g_batt_temp_c, g_batt_flags);
     }
     g_imu.init(i2c_bus);
     load_tz_settings();

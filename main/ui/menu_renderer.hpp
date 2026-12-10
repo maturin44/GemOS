@@ -137,6 +137,7 @@ public:
     // Standalone OSDs for in-game transparent overlay only
     void render_volume_osd_ingame(hal::FpgaBus& fpga, uint8_t volume, bool headphones, bool clear_transparent);
     void render_brightness_osd_ingame(hal::FpgaBus& fpga, float brightness, bool clear_transparent);
+    void render_toast_ingame(hal::FpgaBus& fpga, bool clear_transparent);
 
     // Configurable minimal in-game performance / diagnostic HUD (2-bit monochrome overlay)
     void render_perf_osd_ingame(hal::FpgaBus& fpga, const PerfOsdConfig& cfg, const PerfOsdSnapshot& snap);
@@ -193,7 +194,9 @@ public:
                             int batt_pct, float batt_volts, int batt_ma, bool batt_charging,
                             uint32_t uptime_sec, const std::string& wifi_ip,
                             const std::string& dock_status = "Not docked",
-                            const std::string& hw_serial = "");
+                            const std::string& hw_serial = "",
+                            float batt_temp_c = -999.0f,
+                            uint16_t batt_flags = 0);
     void render_flashgbx(hal::FpgaBus& fpga,
                          bool is_gb_slot,
                          bool cart_powered,

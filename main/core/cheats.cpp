@@ -3326,7 +3326,8 @@ bool select_gb_hook_vector(const uint8_t* rom, size_t rom_len,
 
 } // namespace
 
-GbPhysicalHookInfo CheatEngine::inspect_gb_physical_hook(const uint8_t cart_low[0x900], bool is_cgb) {
+GbPhysicalHookInfo CheatEngine::inspect_gb_physical_hook(const uint8_t cart_low[0x900], bool is_cgb,
+                                                         bool allow_shadow) {
     GbPhysicalHookInfo info{};
     if (!cart_low) return info;
 
@@ -3345,7 +3346,45 @@ GbPhysicalHookInfo CheatEngine::inspect_gb_physical_hook(const uint8_t cart_low[
     uint8_t  epi[16]{};
     uint8_t  epi_len       = 0;
     uint8_t  vec_patch_len = 3;
-    if (!select_gb_hook_vector(cart_low, 0x900u, vec_addr, epi, epi_len, &vec_patch_len)) {
+    const bool vec_ok = select_gb_hook_vector(cart_low, 0x900u, vec_addr, epi, epi_len, &vec_patch_len);
+
+    // For physical GB/GBC cartridges, always prefer Verified SDRAM Shadow Mode for all standard non-RTC MBCs
+    // (runs unmodified stock BIOS, powers cart OFF during play, supports both GameShark & Game Genie cheats,
+    // and writes modified SRAM back with header-CRC & 3x byte verification). RTC/special MBCs run in pure
+    // unmodified stock physical cartridge mode without any BIOS-BRAM trampoline.
+    if (allow_shadow) {
+        const uint8_t ct = cart_low[0x0147u];
+        const bool shadow_mbc_ok =
+            (ct == 0x00u || ct == 0x08u || ct == 0x09u || // ROM-only (+RAM/Bat)
+             (ct >= 0x01u && ct <= 0x03u) ||              // MBC1 (+RAM/Bat)
+             ct == 0x05u || ct == 0x06u ||                // MBC2 (+Bat)
+             (ct >= 0x11u && ct <= 0x13u) ||              // MBC3 non-RTC (+RAM/Bat)
+             (ct >= 0x19u && ct <= 0x1Eu));               // MBC5 (+Rumble/RAM/Bat)
+        if (shadow_mbc_ok) {
+            info.available        = true;
+            info.use_sdram_shadow = true;
+            info.is_cgb           = is_cgb;
+            info.bios_fpga_base   = is_cgb ? 0x1000'0100u : 0x1000'0000u;
+            if (vec_ok) {
+                info.vector_addr       = vec_addr;
+                info.vec_patch_len     = vec_patch_len;
+                info.orig_vec_bytes[0] = cart_low[vec_addr];
+                info.orig_vec_bytes[1] = cart_low[vec_addr + 1u];
+                info.orig_vec_bytes[2] = cart_low[vec_addr + 2u];
+                std::memcpy(info.epilogue, epi, epi_len);
+                info.epilogue_len      = epi_len;
+            }
+            ESP_LOGI(TAG, "GB phys cart (mbc=0x%02X, %s): verified SDRAM shadow mode ready (GG+GS cheats)",
+                     static_cast<unsigned>(ct), is_cgb ? "CGB" : "DMG");
+            return info;
+        }
+        std::snprintf(info.fail_reason, sizeof(info.fail_reason),
+                      "Direct cart mode (RTC/MBC 0x%02X)", static_cast<unsigned>(ct));
+        ESP_LOGI(TAG, "GB phys cart: %s (running unmodified stock physical mode)", info.fail_reason);
+        return info;
+    }
+
+    if (!vec_ok) {
         std::snprintf(info.fail_reason, sizeof(info.fail_reason),
                       "No IRQ vec (40:%02X%02X%02X 48:%02X%02X%02X)",
                       cart_low[0x40], cart_low[0x41], cart_low[0x42],
@@ -3655,41 +3694,13 @@ GbPhysicalHookInfo CheatEngine::inspect_gb_physical_hook(const uint8_t cart_low[
     }
 
     if (chosen.empty()) {
-        // Check if this physical cartridge uses a standard non-RTC MBC supported by gameboy.bit.hs EmuCartridge.
-        // If so (e.g. Rare's Donkey Kong Land III, MBC5 0x1B, where 0x0000..0x00FF is 100% packed),
-        // seamlessly run via verified SDRAM shadow mode with live physical cartridge SRAM sync!
-        const uint8_t ct = cart_low[0x0147u];
-        const bool shadow_mbc_ok =
-            (ct == 0x00u || ct == 0x08u || ct == 0x09u || // ROM-only (+RAM/Bat)
-             (ct >= 0x01u && ct <= 0x03u) ||              // MBC1 (+RAM/Bat)
-             ct == 0x05u || ct == 0x06u ||                // MBC2 (+Bat)
-             (ct >= 0x11u && ct <= 0x13u) ||              // MBC3 non-RTC (+RAM/Bat)
-             (ct >= 0x19u && ct <= 0x1Eu));               // MBC5 (+Rumble/RAM/Bat)
-        if (shadow_mbc_ok) {
-            info.available        = true;
-            info.use_sdram_shadow = true;
-            info.is_cgb           = is_cgb;
-            info.vector_addr      = vec_addr;
-            info.vec_patch_len    = vec_patch_len;
-            info.orig_vec_bytes[0] = cart_low[vec_addr];
-            info.orig_vec_bytes[1] = cart_low[vec_addr + 1u];
-            info.orig_vec_bytes[2] = cart_low[vec_addr + 2u];
-            std::memcpy(info.epilogue, epi, epi_len);
-            info.epilogue_len     = epi_len;
-            info.bios_fpga_base   = is_cgb ? 0x1000'0100u : 0x1000'0000u;
-            ESP_LOGI(TAG, "GB phys cart 00-FF packed (40:%02X%02X%02X, mbc=0x%02X): enabling verified SDRAM shadow cheat mode",
-                     cart_low[0x40], cart_low[0x41], cart_low[0x42], static_cast<unsigned>(ct));
-            return info;
-        }
-
         std::snprintf(info.fail_reason, sizeof(info.fail_reason),
                       "00-FF packed (best:%uB 40:%02X%02X%02X)",
                       static_cast<unsigned>(best_single.size),
                       cart_low[0x40], cart_low[0x41], cart_low[0x42]);
-        ESP_LOGW(TAG, "GB phys hook: %s (vec=0x%04X, epi=%uB, patch=%uB)",
+        ESP_LOGW(TAG, "GB low hook: %s (vec=0x%04X, epi=%uB, patch=%uB)",
                  info.fail_reason, static_cast<unsigned>(vec_addr),
                  static_cast<unsigned>(epi_len), static_cast<unsigned>(vec_patch_len));
-        log_low_dump();
         return info;
     }
 
@@ -4549,7 +4560,7 @@ bool CheatEngine::load_for_rom(SystemType sys,
                 // Fallback: if Bank 0 has no single cave (or vec requires 2-byte JR), reuse low-page scanner (0x0000..0x00FF)
                 std::vector<uint8_t> tmp_low(0x900u, 0);
                 std::memcpy(tmp_low.data(), rom0_low.data(), rom0_low.size());
-                const GbPhysicalHookInfo low_hook = inspect_gb_physical_hook(tmp_low.data(), false);
+                const GbPhysicalHookInfo low_hook = inspect_gb_physical_hook(tmp_low.data(), false, /*allow_shadow=*/false);
                 if (low_hook.available && !low_hook.use_sdram_shadow && low_hook.chunk_count > 0) {
                     gb_hook_avail_         = true;
                     gb_hook_in_bios_       = false;

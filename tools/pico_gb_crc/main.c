@@ -13,6 +13,7 @@
 #define GPIO_CART_OUT_CLR  (*(volatile uint32_t *)(MMIO_BASE + 0x0318u))
 #define GPIO_CART_IN       (*(volatile uint32_t *)(MMIO_BASE + 0x0320u))
 #define GPIO_CART_EN       (*(volatile uint32_t *)(MMIO_BASE + 0x0380u))
+#define GPIO_CART_SWITCH   (*(volatile uint32_t *)(MMIO_BASE + 0x0384u))
 
 #define PIN_CS             (1u << 24)
 #define PIN_RD             (1u << 25)
@@ -31,7 +32,7 @@
 #define CMD_WRITE_SRAM     3u
 
 struct PicoCartResult {
-    uint32_t magic;            // 0x5A5AA501 busy, 0x5A5AA5A5 ok, 0xDEAD0001 bad hdr, 0xDEAD0002 verify err
+    uint32_t magic;            // 0x5A5AA501 busy, 0x5A5AA5A5 ok, 0xDEAD0001 bad hdr, 0xDEAD0002 verify err, 0xDEAD0003 switch err
     uint32_t crc32;            // Full-ROM IEEE 802.3 CRC32 (cmd 0/1) or SRAM CRC32 (cmd 2/3)
     uint32_t rom_size;         // Total ROM bytes
     uint32_t banks_done;       // Progress: completed banks/chunks
@@ -52,6 +53,15 @@ static void delay_us(uint32_t us) {
     for (uint32_t i = 0; i < us; ++i) {
         asm volatile("nop; nop; nop");
     }
+}
+
+static void safe_cart_bus_off(void) {
+    // Match FlashGBX LK.c lk_cart_power_off: quiet clock first, then tri-state level shifters
+    GPIO_CART_OUT_CLR = PIN_CLK;
+    delay_us(2000);
+    GPIO_CART_EN  = 0;
+    GPIO_CART_DIR = 0;
+    delay_us(2000);
 }
 
 static inline uint8_t dmg_read_byte(uint16_t addr, uint32_t ctrl_base) {
@@ -76,15 +86,16 @@ static inline uint8_t dmg_read_sram_byte(uint16_t addr, uint32_t ctrl_base) {
 }
 
 static void dmg_write_reg(uint16_t addr, uint8_t val, uint32_t ctrl_base) {
-    GPIO_CART_OUT = ctrl_base | ((uint32_t)val << 16) | (uint32_t)addr;
+    // Match FlashGBX LK.c lk_dmg_cart_write_byte (non-CS-pulse path) for MBC register writes
+    GPIO_CART_OUT = ctrl_base | PIN_CLK;
+    asm volatile("nop; nop; nop; nop");
+    GPIO_CART_OUT = ctrl_base | PIN_CLK | ((uint32_t)val << 16) | (uint32_t)addr;
     GPIO_CART_DIR_SET = 0x07u; // A0..A15 + D0..D7 out
-    asm volatile("nop; nop");
-    GPIO_CART_OUT_CLR = PIN_WR;
     asm volatile("nop; nop; nop");
-    GPIO_CART_OUT_SET = PIN_WR;
-    GPIO_CART_OUT_SET = PIN_CLK;
+    GPIO_CART_OUT_CLR = PIN_WR | PIN_CLK;
+    asm volatile("nop; nop; nop; nop; nop; nop");
+    GPIO_CART_OUT_SET = PIN_CLK | PIN_WR;
     asm volatile("nop; nop");
-    GPIO_CART_OUT_CLR = PIN_CLK;
     GPIO_CART_OUT = ctrl_base;
     GPIO_CART_DIR_CLR = 0x04u; // D0..D7 back to input
 }
@@ -205,6 +216,15 @@ void main(void) {
         tbl[i] = c;
     }
 
+    // Hardware safety interlock: NEVER enable GB/GBC 5V bus drivers unless mechanical switch reports GB/GBC seated
+    if ((GPIO_CART_SWITCH & 1u) == 0u) {
+        GPIO_CART_EN  = 0;
+        GPIO_CART_DIR = 0;
+        res->header_ok = 0;
+        res->magic     = 0xDEAD0003u;
+        return;
+    }
+
     // Power-on level-shifter & control pin sequencing (matching FlashGBX LK_Game_Bub.h)
     GPIO_CART_DIR = 0x1Fu; // A0..A7, A8..A15, D0..D7, ctrl, nRST output
     GPIO_CART_OUT = PIN_WR; // WR=H, RD=L, CS=L, CS2=L, CLK=L
@@ -216,15 +236,32 @@ void main(void) {
     GPIO_CART_OUT_CLR = PIN_CLK;          // PHI=L
     delay_us(60000);                      // 60 ms settle for mask ROM / flash carts
 
+    // Re-check mechanical switch after settle
+    if ((GPIO_CART_SWITCH & 1u) == 0u) {
+        safe_cart_bus_off();
+        res->header_ok = 0;
+        res->magic     = 0xDEAD0003u;
+        return;
+    }
+
     // Switch to DMG read mode: A0..A15 out, D0..D7 in, idle ctrl = nCS|nRD|nWR|nRST HIGH
     const uint32_t ctrl_base = PIN_CS | PIN_RD | PIN_WR | PIN_CS2;
     GPIO_CART_OUT = ctrl_base;
     GPIO_CART_DIR_CLR = 0x04u; // D0..D7 input
     GPIO_CART_DIR_SET = 0x03u; // A0..A15 output
 
-    // 1. Read Bank 0 low (0x0000..0x08FF = 2304 bytes) for header + VBlank shadow hook
+    // 1. Read Bank 0 low (0x0000..0x08FF = 2304 bytes) for header + metadata
     for (uint32_t a = 0; a < 0x0900u; ++a) {
         cart_low[a] = dmg_read_byte((uint16_t)a, ctrl_base);
+    }
+
+    // Re-read header (0x0104..0x014F) a second time to detect dirty/intermittent cart contacts
+    uint32_t hdr_stable = 1u;
+    for (uint32_t a = 0x0104u; a <= 0x014Fu; ++a) {
+        if (dmg_read_byte((uint16_t)a, ctrl_base) != cart_low[a]) {
+            hdr_stable = 0u;
+            break;
+        }
     }
 
     // Validate GB/GBC header complement checksum at 0x014D + non-constant logo region
@@ -253,9 +290,8 @@ void main(void) {
         banks = 96u;
     }
 
-    if (chk != cart_low[0x014Du] || logo_diff == 0 || banks < 2u || banks > 512u) {
-        GPIO_CART_EN  = 0;
-        GPIO_CART_DIR = 0;
+    if (!hdr_stable || chk != cart_low[0x014Du] || logo_diff == 0 || banks < 2u || banks > 512u) {
+        safe_cart_bus_off();
         res->header_ok = 0;
         res->magic     = 0xDEAD0001u;
         return;
@@ -285,6 +321,12 @@ void main(void) {
         res->banks_done = 1u;
 
         for (uint32_t b = 1u; b < banks; ++b) {
+            if ((GPIO_CART_SWITCH & 1u) == 0u) {
+                safe_cart_bus_off();
+                res->header_ok = 0;
+                res->magic     = 0xDEAD0003u;
+                return;
+            }
             if (mbc == 0u) {
                 crc = hash_range(crc, tbl, 0x4000u, 0x8000u, ctrl_base);
             } else if (mbc == 1u) {
@@ -317,8 +359,7 @@ void main(void) {
         }
 
         restore_default_mbc(mbc, ctrl_base);
-        GPIO_CART_EN  = 0;
-        GPIO_CART_DIR = 0;
+        safe_cart_bus_off();
         res->crc32 = ~crc;
         res->magic = 0x5A5AA5A5u;
         return;
@@ -344,6 +385,11 @@ void main(void) {
 
         // Banks 1 .. banks-1
         for (uint32_t b = 1u; b < banks; ++b) {
+            if ((GPIO_CART_SWITCH & 1u) == 0u) {
+                safe_cart_bus_off();
+                res->magic = 0xDEAD0003u;
+                return;
+            }
             if (mbc == 0u) {
                 crc = dump_range(crc, tbl, bank_buf, 0x4000u, 0x8000u, ctrl_base);
             } else if (mbc == 1u) {
@@ -382,8 +428,7 @@ void main(void) {
         }
 
         restore_default_mbc(mbc, ctrl_base);
-        GPIO_CART_EN  = 0;
-        GPIO_CART_DIR = 0;
+        safe_cart_bus_off();
         res->crc32 = ~crc;
         res->magic = 0x5A5AA5A5u;
         return;
@@ -392,8 +437,7 @@ void main(void) {
     if (cmd == CMD_READ_SRAM || cmd == CMD_WRITE_SRAM) {
         if (sram_size == 0u) {
             restore_default_mbc(mbc, ctrl_base);
-            GPIO_CART_EN  = 0;
-            GPIO_CART_DIR = 0;
+            safe_cart_bus_off();
             res->magic = 0x5A5AA5A5u;
             return;
         }
@@ -404,10 +448,9 @@ void main(void) {
             for (uint32_t a = 0x0104u; a <= 0x014Fu; ++a) {
                 hcrc = (hcrc >> 8) ^ tbl[(hcrc ^ cart_low[a]) & 0xFFu];
             }
-            if ((~hcrc) != expected_hdr_crc) {
+            if ((~hcrc) != expected_hdr_crc || (GPIO_CART_SWITCH & 1u) == 0u) {
                 restore_default_mbc(mbc, ctrl_base);
-                GPIO_CART_EN  = 0;
-                GPIO_CART_DIR = 0;
+                safe_cart_bus_off();
                 res->magic = 0xDEAD0002u;
                 return;
             }
@@ -432,6 +475,10 @@ void main(void) {
         uint32_t verify_ok = 1u;
 
         for (uint32_t rb = 0; rb < num_chunks; ++rb) {
+            if ((GPIO_CART_SWITCH & 1u) == 0u) {
+                verify_ok = 0u;
+                break;
+            }
             if (mbc == 1u || mbc == 3u || mbc == 5u) {
                 dmg_write_reg(0x4000u, (uint8_t)rb, ctrl_base);
                 delay_us(20);
@@ -457,6 +504,11 @@ void main(void) {
                 res->xfer_ready = seq;
                 while (res->xfer_ack != seq) {
                     asm volatile("nop");
+                }
+                // Re-check mechanical switch after ESP32 handoff before writing
+                if ((GPIO_CART_SWITCH & 1u) == 0u) {
+                    verify_ok = 0u;
+                    break;
                 }
                 // Write and verify every byte (with up to 3 retries per byte)
                 for (uint32_t i = 0; i < chunk_len; ++i) {
@@ -486,15 +538,13 @@ void main(void) {
 
         restore_default_mbc(mbc, ctrl_base);
         delay_us(100);
-        GPIO_CART_EN  = 0;
-        GPIO_CART_DIR = 0;
+        safe_cart_bus_off();
         res->crc32 = ~crc;
         res->magic = verify_ok ? 0x5A5AA5A5u : 0xDEAD0002u;
         return;
     }
 
     restore_default_mbc(mbc, ctrl_base);
-    GPIO_CART_EN  = 0;
-    GPIO_CART_DIR = 0;
+    safe_cart_bus_off();
     res->magic = 0xDEAD0001u;
 }

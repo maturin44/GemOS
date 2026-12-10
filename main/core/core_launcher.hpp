@@ -184,7 +184,6 @@ private:
     uint32_t      active_gb_shadow_sram_size_{0};
     PhysicalCartInfo     active_phys_cart_{};
     GbPhysicalHookInfo   active_gb_phys_hook_{};
-    std::vector<uint8_t> active_gb_phys_low_;
     std::string   active_sav_path_;
     uint32_t      active_sav_size_{0};
     uint16_t      active_sav_file_id_{1};
@@ -265,7 +264,6 @@ private:
     bool      write_physical_gb_cart_sram(const std::string& src_path, uint32_t expected_hdr_crc,
                                           uint32_t expected_sram_size);
     bool      read_physical_gba_cart(uint8_t out_hdr[192], PhysicalCartInfo& out_cart);
-    bool      boot_physical_gb_with_bios_hook(const uint8_t cart_low[0x900], bool is_cgb);
     esp_err_t write_dmg_palette(int palette_idx);
     esp_err_t write_color_correction(uint32_t base_addr, int profile_idx);
     void      write_gb_rtc_from_save_or_localtime();

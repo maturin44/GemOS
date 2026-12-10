@@ -152,8 +152,9 @@ public:
 
     // Inspect a 16 KiB GBA BIOS file (read-only) to locate trailing zero space for IWRAM VBlank cheats
     static GbaBiosHookInfo    inspect_gba_bios(const std::string& bios_path);
-    // Inspect a physical GB/GBC cartridge's 0x0000..0x08FF region for BIOS-BRAM VBlank/IRQ WRAM+HRAM hook geometry
-    static GbPhysicalHookInfo inspect_gb_physical_hook(const uint8_t cart_low[0x900], bool is_cgb);
+    // Inspect a physical GB/GBC cartridge's 0x0000..0x08FF region (standard non-RTC MBCs use verified SDRAM shadow mode)
+    static GbPhysicalHookInfo inspect_gb_physical_hook(const uint8_t cart_low[0x900], bool is_cgb,
+                                                       bool allow_shadow = true);
 
     // Canonical path (/sdcard/cheats/<sys>/<stem>.cht) and lookup (also checks sidecar <rom_dir>/<stem>.cht)
     static std::string canonical_cheat_path(SystemType sys, const std::string& rom_path);

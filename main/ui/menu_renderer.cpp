@@ -352,6 +352,17 @@ void MenuRenderer::render_brightness_osd_ingame(hal::FpgaBus& fpga, float bright
     }
 }
 
+void MenuRenderer::render_toast_ingame(hal::FpgaBus& fpga, bool clear_transparent) {
+    if (!strip_) return;
+    for (int sy = 176; sy < 224; sy += STRIP_H) {
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
+        if (!clear_transparent) {
+            draw_toast_in_strip(sy, /*mono_2bit=*/true);
+        }
+        flush_strip(fpga, sy);
+    }
+}
+
 void MenuRenderer::clear_perf_osd_ingame(hal::FpgaBus& fpga) {
     if (!strip_ || last_hud_y0_ < 0 || last_hud_y1_ <= last_hud_y0_) return;
     for (int sy = last_hud_y0_; sy < last_hud_y1_; sy += STRIP_H) {
@@ -665,7 +676,9 @@ void MenuRenderer::render_diagnostics(hal::FpgaBus& fpga,
                                       int batt_pct, float batt_volts, int batt_ma, bool batt_charging,
                                       uint32_t uptime_sec, const std::string& wifi_ip,
                                       const std::string& dock_status,
-                                      const std::string& hw_serial) {
+                                      const std::string& hw_serial,
+                                      float batt_temp_c,
+                                      uint16_t batt_flags) {
     if (!strip_) return;
 
     char l_sram[48], l_smin[48], l_lrg[48], l_cpu[48], l_batt[48], l_pwr[48], l_up[48], l_wifi[48], l_dock[48], l_bld[48];
@@ -683,9 +696,23 @@ void MenuRenderer::render_diagnostics(hal::FpgaBus& fpga,
         std::snprintf(l_cpu, sizeof(l_cpu), "CPU Load  : Sampling...");
     }
 
+    const bool temp_valid = (batt_temp_c >= -30.0f && batt_temp_c <= 110.0f);
+    const bool batt_hot   = ((batt_flags & (1u << 15)) != 0) || (temp_valid && batt_temp_c >= 55.0f);
+    const bool batt_full  = ((batt_flags & (1u << 9)) != 0);
+    const uint16_t batt_col = batt_hot ? theme::WARN : theme::TEXT;
+
     if (batt_pct >= 0) {
-        std::snprintf(l_batt, sizeof(l_batt), "Battery   : %d%% (%.2fV) %s",
-                      std::clamp(batt_pct, 0, 100), batt_volts, batt_charging ? "CHG" : "DIS");
+        const char* st_tag = batt_hot      ? "HOT!"
+                           : batt_charging ? "CHG"
+                           : batt_full     ? "FULL"
+                                           : "DIS";
+        if (temp_valid) {
+            std::snprintf(l_batt, sizeof(l_batt), "Battery   : %d%% %.2fV %.1fC %s",
+                          std::clamp(batt_pct, 0, 100), batt_volts, batt_temp_c, st_tag);
+        } else {
+            std::snprintf(l_batt, sizeof(l_batt), "Battery   : %d%% (%.2fV) %s",
+                          std::clamp(batt_pct, 0, 100), batt_volts, st_tag);
+        }
         int mw = static_cast<int>(batt_volts * static_cast<float>(batt_ma));
         std::snprintf(l_pwr, sizeof(l_pwr), "Power Draw: %+d mA (%+d mW)", batt_ma, mw);
     } else {
@@ -715,7 +742,7 @@ void MenuRenderer::render_diagnostics(hal::FpgaBus& fpga,
 
         draw_text_in_strip(sy, 14,  88, "CPU, POWER & DOCK", theme::ACCENT, 24);
         draw_text_in_strip(sy, 14, 102, l_cpu,   theme::TEXT, 40);
-        draw_text_in_strip(sy, 14, 116, l_batt,  theme::TEXT, 40);
+        draw_text_in_strip(sy, 14, 116, l_batt,  batt_col,    40);
         draw_text_in_strip(sy, 14, 130, l_pwr,   theme::TEXT, 40);
         draw_text_in_strip(sy, 14, 144, l_up,    theme::TEXT, 40);
         draw_text_in_strip(sy, 14, 158, l_wifi,  theme::TEXT, 40);
