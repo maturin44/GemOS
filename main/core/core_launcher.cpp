@@ -1275,7 +1275,8 @@ esp_err_t CoreLauncher::launch_gb(const std::string& rom_path, bool is_dmg) {
     active_color_profile_ = is_dmg ? 0 : color_profile_;
     write_color_correction(0x5000'0000, active_color_profile_);
 
-    cheats_.load_for_rom(active_sys_, rom_path, active_rom_sdram_base_, active_rom_size_, ram_size);
+    cheats_.load_for_rom(active_sys_, rom_path, active_rom_sdram_base_, active_rom_size_, ram_size, !is_dmg, nullptr);
+    apply_pending_cheats_before_start(rom_path);
 
     if ((err = start_core_execution(500)) != ESP_OK) return err;
 
@@ -1388,7 +1389,8 @@ esp_err_t CoreLauncher::launch_gba(const std::string& rom_path) {
     }
 
     // 16 KiB BIOS at 10 MHz takes ~3 ms with huge timing margin
-    if ((err = load_file_to_fpga(2, resolve_system_file("gba.bios.bin"), 0x1000'0000, 10'000'000, hal::WordSize::Bits32)) != ESP_OK) return err;
+    const std::string gba_bios_path = resolve_system_file("gba.bios.bin");
+    if ((err = load_file_to_fpga(2, gba_bios_path, 0x1000'0000, 10'000'000, hal::WordSize::Bits32)) != ESP_OK) return err;
 
     const bool default_rtc   = has_json ? json_cfg.has_rtc    : (db ? db->has_rtc    : false);
     const RtcOverride rtc_ov = overrides_.get_rtc(rom_path);
@@ -1455,7 +1457,9 @@ esp_err_t CoreLauncher::launch_gba(const std::string& rom_path) {
         if (has_gyro)  imu_->enable_gyro(true);
     }
 
-    cheats_.load_for_rom(SystemType::GBA, rom_path, active_rom_sdram_base_, active_rom_size_, save_size);
+    const GbaBiosHookInfo gba_bios_info = CheatEngine::inspect_gba_bios(gba_bios_path);
+    cheats_.load_for_rom(SystemType::GBA, rom_path, active_rom_sdram_base_, active_rom_size_, save_size, false, &gba_bios_info);
+    apply_pending_cheats_before_start(rom_path);
 
     if ((err = start_core_execution(500)) != ESP_OK) return err;
 
@@ -1526,6 +1530,7 @@ esp_err_t CoreLauncher::launch_nes(const std::string& rom_path) {
     active_rom_sdram_base_ = 0x3040'0000u;
     active_rom_size_       = loaded_rom_size;
     cheats_.load_for_rom(SystemType::NES, rom_path, active_rom_sdram_base_, active_rom_size_, 0);
+    apply_pending_cheats_before_start(rom_path);
 
     if ((err = start_core_execution(1000)) != ESP_OK) return err;
 
@@ -1582,6 +1587,7 @@ esp_err_t CoreLauncher::launch_snes(const std::string& rom_path) {
     active_rom_sdram_base_ = 0x3000'0000u;
     active_rom_size_       = loaded_rom_size;
     cheats_.load_for_rom(SystemType::SNES, rom_path, active_rom_sdram_base_, active_rom_size_, 0);
+    apply_pending_cheats_before_start(rom_path);
 
     if ((err = start_core_execution(1000)) != ESP_OK) return err;
 
@@ -1743,6 +1749,7 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core, const
 
     if (active_rom_size_ > 0) {
         cheats_.load_for_rom(SystemType::External, rom_path, active_rom_sdram_base_, active_rom_size_, active_sav_size_);
+        apply_pending_cheats_before_start(rom_path);
     } else {
         cheats_.clear();
     }
@@ -2259,19 +2266,35 @@ int CoreLauncher::read_core_stall_pct_x10() {
     return static_cast<int>((static_cast<uint64_t>(d_stalls) * 1000ULL) / total);
 }
 
+void CoreLauncher::set_pending_cheats(const std::string& rom_path, std::vector<uint16_t> indices) {
+    pending_cheat_rom_     = rom_path;
+    pending_cheat_indices_ = std::move(indices);
+}
+
+void CoreLauncher::apply_pending_cheats_before_start(const std::string& rom_path) {
+    if (pending_cheat_rom_ == rom_path && !pending_cheat_indices_.empty() && cheats_.has_cheats()) {
+        size_t applied = cheats_.apply_enabled_indices(&fpga_, pending_cheat_indices_);
+        if (applied > 0) {
+            ESP_LOGI(TAG, "Applied %u pre-enabled session cheats before boot", static_cast<unsigned>(applied));
+        }
+    }
+    pending_cheat_rom_.clear();
+    pending_cheat_indices_.clear();
+}
+
 bool CoreLauncher::toggle_cheat(size_t idx) {
     if (!running_) return false;
-    return cheats_.toggle(fpga_, idx);
+    return cheats_.toggle(&fpga_, idx);
 }
 
 void CoreLauncher::disable_all_cheats() {
     if (!running_) return;
-    cheats_.disable_all(fpga_);
+    cheats_.disable_all(&fpga_);
 }
 
-void CoreLauncher::tick_live_cheats() {
+void CoreLauncher::tick_live_cheats(int32_t merged_gba_keyinput) {
     if (!running_ || !cheats_.has_active_live_ram()) return;
-    cheats_.tick_live_ram(fpga_);
+    cheats_.tick_live_ram(fpga_, merged_gba_keyinput);
 }
 
 void CoreLauncher::poll_core_requests(bool* out_button_activity, uint32_t* out_vblank_count) {
@@ -2408,9 +2431,9 @@ esp_err_t CoreLauncher::restart_core() {
     if (err != ESP_OK) return err;
     vTaskDelay(pdMS_TO_TICKS(5));
 
-    // Re-apply cartridge config, RTC, and any active session ROM cheats while core is held in reset
+    // Re-apply cartridge config, RTC, and any active session cheats while core is held in reset
     apply_active_cart_cfg_and_rtc(/*init_rtc=*/active_sys_ == SystemType::GBA);
-    cheats_.reapply_enabled_rom_patches(fpga_);
+    cheats_.reapply_hardware_cheats(fpga_);
     has_prev_stats_ = false;
 
     uint32_t run_req[1] = {cmd::CORE_RUN};

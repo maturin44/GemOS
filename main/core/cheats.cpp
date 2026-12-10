@@ -4,6 +4,7 @@
 #include "version.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -112,6 +113,32 @@ bool contains_ci_raw(const char* hay, size_t hlen, const char* needle) {
 
 bool contains_ci(const std::string& hay, const char* needle) {
     return contains_ci_raw(hay.data(), hay.size(), needle);
+}
+
+std::string unescape_html_entities(const std::string& s) {
+    if (s.find('&') == std::string::npos) return s;
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '&') {
+            auto match = [&](const char* ent, char rep) -> bool {
+                const size_t elen = std::strlen(ent);
+                if (i + elen <= s.size() && std::memcmp(s.data() + i, ent, elen) == 0) {
+                    out.push_back(rep);
+                    i += elen - 1;
+                    return true;
+                }
+                return false;
+            };
+            if (match("&amp;", '&') || match("&quot;", '"') || match("&#39;", '\'') ||
+                match("&apos;", '\'') || match("&lt;", '<') || match("&gt;", '>') ||
+                match("&eacute;", 'e') || match("&Eacute;", 'E') || match("&nbsp;", ' ')) {
+                continue;
+            }
+        }
+        out.push_back(s[i]);
+    }
+    return out;
 }
 
 // --- Zero-allocation fuzzy title tokenizer (mirrors BoxArtScraper) ---
@@ -608,13 +635,18 @@ bool find_best_cheat_match(SystemType sys, const std::string& index_path,
         else if (contains_ci_raw(line, len, "(Europe)"))                  score += 16;
         else if (contains_ci_raw(line, len, "(Japan)"))                   score += 8;
 
-        // Hardware-native cheat format preference:
-        // - GB/GBC/NES/SNES: Game Genie patches SDRAM ROM cleanly; GameShark often targets FPGA-internal WRAM
-        // - GBA: Code Breaker uses raw 82/32 EWRAM addresses that map directly to FPGA SRAM @ 0x4004_0000
+        // Format preference tie-breakers within libretro-database:
+        // - GBA: Code Breaker (489/516 files), GameShark, and Action Replay all supported natively
+        // - GB/GBC: Both GameShark (WRAM/SRAM) and Game Genie (Cart bus) supported natively
+        // - NES/SNES: Game Genie preferred (external cores keep WRAM internal)
         if (sys == SystemType::GBA) {
-            if (contains_ci_raw(line, len, "(Code Breaker)"))             score += 95;
-            else if (contains_ci_raw(line, len, "(GameShark)"))           score += 15;
-            else if (contains_ci_raw(line, len, "(Action Replay)"))       score += 10;
+            if (contains_ci_raw(line, len, "(Code Breaker)"))             score += 60;
+            else if (contains_ci_raw(line, len, "(GameShark)"))           score += 35;
+            else if (contains_ci_raw(line, len, "(Action Replay)"))       score += 30;
+        } else if (sys == SystemType::GB || sys == SystemType::GBC) {
+            if (contains_ci_raw(line, len, "(GameShark)"))                score += 40;
+            else if (contains_ci_raw(line, len, "(Game Genie)"))          score += 36;
+            else if (contains_ci_raw(line, len, "(Action Replay)"))       score += 25;
         } else {
             if (contains_ci_raw(line, len, "(Game Genie)"))               score += 95;
             else if (contains_ci_raw(line, len, "(Pro Action Replay)"))   score += 20;
@@ -679,6 +711,14 @@ bool is_all_hex(const std::string& s) {
     return true;
 }
 
+bool has_placeholder_chars(const std::string& s) {
+    for (size_t i = 0; i < s.size(); ++i) {
+        char c = static_cast<char>(std::toupper(static_cast<unsigned char>(s[i])));
+        if (c == '?' || c == 'X' || c == 'Y' || c == 'Z') return true;
+    }
+    return false;
+}
+
 std::vector<std::string> split_delim(const std::string& s, const char* delims) {
     std::vector<std::string> out;
     size_t i = 0;
@@ -691,7 +731,7 @@ std::vector<std::string> split_delim(const std::string& s, const char* delims) {
     return out;
 }
 
-// --- GB / GBC Game Genie & Cart-SRAM GameShark ---
+// --- GB / GBC Game Genie & GameShark (WRAM VBlank Hook + Cart SRAM) ---
 bool decode_gb_gg(const std::string& raw, uint16_t& addr, uint8_t& val, bool& has_cmp, uint8_t& cmp) {
     std::string h;
     h.reserve(9);
@@ -719,10 +759,12 @@ bool decode_gb_gg(const std::string& raw, uint16_t& addr, uint8_t& val, bool& ha
 }
 
 void resolve_gb_cheat(CheatItem& item, const std::string& code_str,
-                      FILE* rom_fp, uint32_t rom_sdram_base, uint32_t rom_size, uint32_t sram_size) {
+                      FILE* rom_fp, uint32_t rom_sdram_base, uint32_t rom_size,
+                      uint32_t sram_size, bool is_cgb_mode, bool gb_hook_avail) {
     // Libretro GB/GBC .cht uses either "00A-17B-C49+..." OR "208+60A+E6E+..." (3-hex chunks separated by '+')
     std::vector<std::string> raw_toks = split_delim(code_str, "+;, \t\r\n");
     std::vector<std::string> codes;
+    bool saw_var = false;
     for (size_t i = 0; i < raw_toks.size(); ) {
         if (raw_toks[i].size() == 3 && is_all_hex(raw_toks[i])) {
             if (i + 2 < raw_toks.size() && raw_toks[i + 1].size() == 3 && is_all_hex(raw_toks[i + 1]) &&
@@ -741,10 +783,14 @@ void resolve_gb_cheat(CheatItem& item, const std::string& code_str,
         ++i;
     }
 
-    bool saw_wram_gs = false;
-    bool saw_unmatched = false;
+    bool saw_wram_unavail = false;
+    bool saw_unmatched    = false;
 
     for (const auto& c : codes) {
+        if (c.size() >= 6 && !is_all_hex(c) && c.find('(') == std::string::npos && has_placeholder_chars(c)) {
+            saw_var = true;
+            continue;
+        }
         uint16_t addr = 0;
         uint8_t  val = 0, cmp = 0;
         bool     has_cmp = false;
@@ -764,7 +810,7 @@ void resolve_gb_cheat(CheatItem& item, const std::string& code_str,
                     }
                 }
             } else {
-                const uint32_t bank_off = static_cast<uint32_t>(addr - 0x4000u);
+                const uint32_t bank_off  = static_cast<uint32_t>(addr - 0x4000u);
                 const uint32_t num_banks = rom_size / 0x4000u;
                 size_t hits = 0;
                 for (uint32_t bank = 1; bank < num_banks && hits < 16; ++bank) {
@@ -779,7 +825,6 @@ void resolve_gb_cheat(CheatItem& item, const std::string& code_str,
                             ++hits;
                         }
                     } else if (num_banks <= 2) {
-                        // 32 KiB ROM has only a single switchable bank (bank 1)
                         item.rom_patches.push_back({rom_sdram_base + off, static_cast<uint8_t>(b), val});
                         ++hits;
                     }
@@ -790,8 +835,8 @@ void resolve_gb_cheat(CheatItem& item, const std::string& code_str,
             // GameShark: BBVVLLHH (bank, val, addr_lo, addr_hi)
             uint32_t w = 0;
             if (parse_hex_u32(c, w)) {
-                const uint8_t  bank = static_cast<uint8_t>((w >> 24) & 0xFFu);
-                const uint8_t  gs_val = static_cast<uint8_t>((w >> 16) & 0xFFu);
+                const uint8_t  bank    = static_cast<uint8_t>((w >> 24) & 0xFFu);
+                const uint8_t  gs_val  = static_cast<uint8_t>((w >> 16) & 0xFFu);
                 const uint16_t gs_addr = static_cast<uint16_t>(((w & 0xFFu) << 8) | ((w >> 8) & 0xFFu));
                 if (gs_addr >= 0xA000u && gs_addr < 0xC000u && sram_size > 0) {
                     const uint32_t sram_off = static_cast<uint32_t>(bank & 0x0Fu) * 0x2000u + (gs_addr - 0xA000u);
@@ -799,16 +844,34 @@ void resolve_gb_cheat(CheatItem& item, const std::string& code_str,
                         item.live_ops.push_back({LiveCheatOpKind::Write8, 0x4000'0000u + sram_off, gs_val});
                     }
                 } else if (gs_addr >= 0xC000u && gs_addr < 0xE000u) {
-                    saw_wram_gs = true;
+                    if (gb_hook_avail) {
+                        uint8_t wb = 0;
+                        if (is_cgb_mode && gs_addr >= 0xD000u) {
+                            // GBC WRAM bank: 01 or 90..97 or 02..07
+                            uint8_t hi = bank & 0xF0u;
+                            if (hi == 0x00u || hi == 0x90u) {
+                                wb = static_cast<uint8_t>(bank & 0x07u);
+                                if (wb == 0) wb = 1;
+                            } else {
+                                wb = 1;
+                            }
+                        }
+                        item.gb_wram_ops.push_back({gs_addr, gs_val, wb});
+                    } else {
+                        saw_wram_unavail = true;
+                    }
                 }
             }
         }
     }
 
-    if (!item.rom_patches.empty() || !item.live_ops.empty()) {
+    if (!item.live_ops.empty() || !item.gb_wram_ops.empty() || !item.rom_patches.empty()) {
         item.supported = true;
-        std::snprintf(item.tag, sizeof(item.tag), "%s", !item.rom_patches.empty() ? "ROM" : "SRAM");
-    } else if (saw_wram_gs) {
+        const bool has_ram = !item.live_ops.empty() || !item.gb_wram_ops.empty();
+        std::snprintf(item.tag, sizeof(item.tag), "%s", has_ram ? "RAM" : "GENIE");
+    } else if (saw_var) {
+        std::snprintf(item.tag, sizeof(item.tag), "VAR N/A");
+    } else if (saw_wram_unavail) {
         std::snprintf(item.tag, sizeof(item.tag), "WRAM N/A");
     } else if (saw_unmatched) {
         std::snprintf(item.tag, sizeof(item.tag), "REV N/A");
@@ -817,137 +880,425 @@ void resolve_gb_cheat(CheatItem& item, const std::string& code_str,
     }
 }
 
-// --- GBA CodeBreaker / Raw (Live EWRAM @ 0x4004_0000, Cart SRAM @ 0x4000_0000, ROM @ 0x3000_0000) ---
+// --- GBA TEA decryption for Action Replay v3 / GameShark v1/v2 ---
+constexpr uint32_t kArv3Seeds[4] = {0x7AA9648Fu, 0x7FAE6994u, 0xC0EFAAD5u, 0x42712C57u};
+constexpr uint32_t kGsv1Seeds[4] = {0x09F4FBBDu, 0x9681884Au, 0x352027E9u, 0xF3DEE5A7u};
+
+void gba_tea_decrypt(uint32_t& v0, uint32_t& v1, const uint32_t seeds[4]) {
+    uint32_t sum = 0xC6EF3720u; // 0x9E3779B9 * 32
+    for (int i = 0; i < 32; ++i) {
+        v1 -= ((v0 << 4) + seeds[2]) ^ (v0 + sum) ^ ((v0 >> 5) + seeds[3]);
+        v0 -= ((v1 << 4) + seeds[0]) ^ (v1 + sum) ^ ((v1 >> 5) + seeds[1]);
+        sum -= 0x9E3779B9u;
+    }
+}
+
+bool is_valid_raw_gsv1_pair(uint32_t a, uint32_t v) {
+    if (a == 0x00000000u || a == 0xDEADFACEu || a == 0xD0000020u) return true;
+    const uint8_t  cmd = static_cast<uint8_t>((a >> 28) & 0x0Fu);
+    const uint8_t  reg = static_cast<uint8_t>((a >> 24) & 0x0Fu);
+    const uint32_t off = a & 0x00FF'FFFFu;
+    if (cmd == 0xFu && (reg == 0x8u || reg == 0x0u)) return true; // GSv1 master
+    if (cmd == 0x0u || cmd == 0x1u || cmd == 0x2u || cmd == 0xDu) {
+        if (reg == 0x2u && off < 0x40000u) {
+            if (cmd == 0x0u && v > 0xFFu) return false;
+            if ((cmd == 0x1u || cmd == 0xDu) && v > 0xFFFFu) return false;
+            return true;
+        }
+        if (reg == 0x3u && off < 0x8000u) {
+            if (cmd == 0x0u && v > 0xFFu) return false;
+            if ((cmd == 0x1u || cmd == 0xDu) && v > 0xFFFFu) return false;
+            return true;
+        }
+        if (reg == 0xEu && off < 0x20000u && v <= 0xFFFFu) return true;
+    }
+    return false;
+}
+
+bool is_valid_raw_arv3_pair(uint32_t a, uint32_t v) {
+    if (a == 0x00000000u) {
+        const uint8_t sub = static_cast<uint8_t>((v >> 24) & 0xFFu);
+        if (sub == 0x80u || sub == 0x82u || sub == 0x84u || sub == 0x18u || sub == 0x1Cu || sub == 0x14u) {
+            return true;
+        }
+        return (v == 0x00000000u || v == 0x001DC0DEu);
+    }
+    if (a == 0xDEADFACEu || v == 0x001DC0DEu) return true;
+    const uint8_t  type = static_cast<uint8_t>((a >> 24) & 0xFFu);
+    const uint8_t  reg  = static_cast<uint8_t>((a >> 20) & 0x0Fu);
+    const uint32_t off  = a & 0x000F'FFFFu;
+    if (type == 0xC4u || type == 0xC6u || type == 0x42u) return true; // ARv3 master / special
+    if (type == 0x00u || type == 0x02u || type == 0x04u ||
+        type == 0x08u || type == 0x0Au || type == 0x0Cu ||
+        type == 0x10u || type == 0x12u || type == 0x14u ||
+        type == 0x40u || type == 0x42u || type == 0x44u) {
+        if (reg == 0x2u && off < 0x40000u) return true;
+        if (reg == 0x3u && off < 0x8000u)  return true;
+        if (reg == 0x4u && off == 0x00130u) return true; // KEYINPUT
+    }
+    return false;
+}
+
+// --- GBA CodeBreaker + Raw + GameShark v1/v2 + Action Replay v3 ---
 void resolve_gba_cheat(CheatItem& item, const std::string& code_str,
-                       FILE* rom_fp, uint32_t rom_sdram_base, uint32_t rom_size, uint32_t sram_size) {
+                       FILE* rom_fp, uint32_t rom_sdram_base, uint32_t rom_size,
+                       uint32_t sram_size, bool gba_bios_avail) {
     std::vector<std::string> toks = split_delim(code_str, "+;, :\t\r\n");
-    bool saw_iwram = false;
-    bool saw_master_only = false;
+    bool saw_iwram_unavail = false;
+    bool saw_master_only   = false;
+    bool saw_var           = false;
 
-    for (size_t i = 0; i + 1 < toks.size(); ) {
-        const std::string& t0 = toks[i];
-        const std::string& t1 = toks[i + 1];
-        uint32_t a = 0, v = 0;
-        if (t0.size() != 8 || !parse_hex_u32(t0, a) ||
-            (t1.size() != 4 && t1.size() != 8) || !parse_hex_u32(t1, v)) {
-            ++i;
-            continue;
-        }
-        i += 2;
-
-        // Skip CodeBreaker / GameShark master enable lines
-        if (a == 0x00000000u || a == 0xDEADFACEu || (a >> 24) == 0x00u || (a >> 24) == 0x10u ||
-            (a >> 24) == 0x90u) {
-            saw_master_only = true;
-            continue;
-        }
-
-        const uint8_t  type   = static_cast<uint8_t>((a >> 28) & 0x0Fu);
-        const uint8_t  region = static_cast<uint8_t>((a >> 24) & 0x0Fu);
-        const uint32_t off24  = a & 0x00FF'FFFFu;
-
-        // Keypad conditional: 74000130 YYYY (CodeBreaker, active-low) or D0000020 YYYY (GameShark, active-high)
-        if (type == 0x7u && region == 0x4u && off24 == 0x000130u) {
-            item.live_ops.push_back({LiveCheatOpKind::CondKeypad, 0, v & 0x03FFu});
-            continue;
-        }
-        if (a == 0xD0000020u) {
-            item.live_ops.push_back({LiveCheatOpKind::CondKeypad, 0, (~v) & 0x03FFu});
-            continue;
-        }
-
-        // EWRAM (0x0200_0000..0x0203_FFFF -> FPGA sramHost 0x4004_0000..0x4007_FFFF)
-        if (region == 0x2u && off24 < 0x40000u) {
-            const uint32_t fpga_addr = 0x4004'0000u + off24;
-            if (type == 0x3u || (type == 0x0u && t1.size() == 4 && v <= 0xFFu)) {
-                item.live_ops.push_back({LiveCheatOpKind::Write8, fpga_addr, v & 0xFFu});
-            } else if (type == 0x8u || type == 0x1u) {
-                item.live_ops.push_back({LiveCheatOpKind::Write16, fpga_addr & ~1u, v & 0xFFFFu});
-            } else if (type == 0x0u && t1.size() == 8) {
-                item.live_ops.push_back({LiveCheatOpKind::Write32, fpga_addr & ~3u, v});
-            } else if (type == 0x2u) {
-                item.live_ops.push_back({LiveCheatOpKind::Or16, fpga_addr & ~1u, v & 0xFFFFu});
-            } else if (type == 0x6u) {
-                item.live_ops.push_back({LiveCheatOpKind::And16, fpga_addr & ~1u, v & 0xFFFFu});
-            } else if (type == 0x5u) {
-                item.live_ops.push_back({LiveCheatOpKind::Add16, fpga_addr & ~1u, v & 0xFFFFu});
-            } else if (type == 0x7u) {
-                item.live_ops.push_back({LiveCheatOpKind::CondEq16, fpga_addr & ~1u, v & 0xFFFFu});
-            } else if (type == 0xDu) {
-                item.live_ops.push_back({LiveCheatOpKind::CondNe16, fpga_addr & ~1u, v & 0xFFFFu});
-            } else if (type == 0x4u && i + 1 < toks.size()) {
-                // CodeBreaker 16-bit slide: 42XXXXXX YYYY + TTTTCCCC SSSS
-                uint32_t p0 = 0, p1 = 0;
-                if (toks[i].size() == 8 && parse_hex_u32(toks[i], p0) &&
-                    toks[i + 1].size() == 4 && parse_hex_u32(toks[i + 1], p1)) {
-                    i += 2;
-                    const uint32_t val_inc  = (p0 >> 16) & 0xFFFFu;
-                    const uint32_t cnt      = std::min<uint32_t>(p0 & 0xFFFFu, 64u);
-                    const uint32_t addr_inc = p1 & 0xFFFFu;
-                    for (uint32_t k = 0; k < cnt; ++k) {
-                        const uint32_t e_off = off24 + k * addr_inc;
-                        if (e_off + 1 >= 0x40000u) break;
-                        item.live_ops.push_back({
-                            LiveCheatOpKind::Write16,
-                            0x4004'0000u + (e_off & ~1u),
-                            (v + k * val_inc) & 0xFFFFu
-                        });
-                    }
-                }
-            }
-            continue;
-        }
-
-        // Cart SRAM (0x0E00_0000 -> FPGA 0x4000_0000)
-        if (region == 0xEu && sram_size > 0 && off24 < sram_size) {
-            const uint32_t fpga_addr = 0x4000'0000u + off24;
-            if (type == 0x3u || type == 0x0u) {
-                item.live_ops.push_back({LiveCheatOpKind::Write8, fpga_addr, v & 0xFFu});
-            } else if (type == 0x8u || type == 0x1u) {
-                item.live_ops.push_back({LiveCheatOpKind::Write16, fpga_addr & ~1u, v & 0xFFFFu});
-            }
-            continue;
-        }
-
-        // GBA ROM patch (0x0800_0000..0x09FF_FFFF -> FPGA SDRAM 0x3000_0000+)
-        if ((region == 0x8u || region == 0x9u) && rom_fp && rom_size > 0) {
-            const uint32_t rom_off = ((region - 0x8u) << 24) | off24;
-            if (type == 0x3u && rom_off < rom_size) {
-                if (std::fseek(rom_fp, static_cast<long>(rom_off), SEEK_SET) == 0) {
-                    int b = std::fgetc(rom_fp);
-                    if (b >= 0) {
-                        item.rom_patches.push_back({rom_sdram_base + rom_off, static_cast<uint8_t>(b),
-                                                    static_cast<uint8_t>(v & 0xFFu)});
-                    }
-                }
-            } else if ((type == 0x8u || type == 0x1u) && (rom_off + 1u) < rom_size) {
-                if (std::fseek(rom_fp, static_cast<long>(rom_off & ~1u), SEEK_SET) == 0) {
-                    uint8_t orig[2]{};
-                    if (std::fread(orig, 1, 2, rom_fp) == 2) {
-                        item.rom_patches.push_back({rom_sdram_base + (rom_off & ~1u), orig[0],
-                                                    static_cast<uint8_t>(v & 0xFFu)});
-                        item.rom_patches.push_back({rom_sdram_base + (rom_off & ~1u) + 1u, orig[1],
-                                                    static_cast<uint8_t>((v >> 8) & 0xFFu)});
-                    }
-                }
-            }
-            continue;
-        }
-
-        if (region == 0x3u) {
-            saw_iwram = true;
+    for (const auto& t : toks) {
+        if (t.size() >= 4 && !is_all_hex(t) && has_placeholder_chars(t)) {
+            saw_var = true;
         }
     }
 
-    if (!item.live_ops.empty() || !item.rom_patches.empty()) {
+    // Pending single-op conditionals (routed cleanly to either live_ops or iwram_ops based on the next target!)
+    struct PendingCond {
+        LiveCheatOpKind kind;
+        uint32_t        addr; // 0 for keypad, EWRAM FPGA addr or IWRAM offset for mem cond
+        uint32_t        val;
+        bool            is_iwram{false};
+        bool            is_keypad{false};
+    };
+    std::vector<PendingCond> pending_conds;
+
+    auto emit_ram_op = [&](uint8_t region, uint32_t off24, LiveCheatOpKind kind, uint32_t val) {
+        if (region == 0x2u && off24 < 0x40000u) {
+            const uint32_t fpga_addr = 0x4004'0000u + off24;
+            for (const auto& pc : pending_conds) {
+                if (pc.is_keypad) {
+                    item.live_ops.push_back({LiveCheatOpKind::CondKeypad, 0, pc.val});
+                } else if (!pc.is_iwram) {
+                    item.live_ops.push_back({pc.kind, pc.addr, pc.val});
+                }
+            }
+            pending_conds.clear();
+            uint32_t aligned = fpga_addr;
+            if (kind == LiveCheatOpKind::Write32) aligned &= ~3u;
+            else if (kind != LiveCheatOpKind::Write8) aligned &= ~1u;
+            item.live_ops.push_back({kind, aligned, val});
+        } else if (region == 0x3u && off24 < 0x8000u) {
+            if (!gba_bios_avail) {
+                saw_iwram_unavail = true;
+                pending_conds.clear();
+                return;
+            }
+            for (const auto& pc : pending_conds) {
+                if (pc.is_keypad) {
+                    item.iwram_ops.push_back({LiveCheatOpKind::CondKeypad, 0, pc.val});
+                } else if (pc.is_iwram) {
+                    item.iwram_ops.push_back({pc.kind, pc.addr, pc.val});
+                }
+            }
+            pending_conds.clear();
+            uint32_t aligned = off24;
+            if (kind == LiveCheatOpKind::Write32) aligned &= ~3u;
+            else if (kind != LiveCheatOpKind::Write8) aligned &= ~1u;
+            item.iwram_ops.push_back({kind, aligned, val});
+        } else if (region == 0xEu && sram_size > 0 && off24 < sram_size) {
+            const uint32_t fpga_addr = 0x4000'0000u + off24;
+            for (const auto& pc : pending_conds) {
+                if (pc.is_keypad) {
+                    item.live_ops.push_back({LiveCheatOpKind::CondKeypad, 0, pc.val});
+                } else if (!pc.is_iwram) {
+                    item.live_ops.push_back({pc.kind, pc.addr, pc.val});
+                }
+            }
+            pending_conds.clear();
+            uint32_t aligned = (kind == LiveCheatOpKind::Write8) ? fpga_addr : (fpga_addr & ~1u);
+            item.live_ops.push_back({kind, aligned, val});
+        } else {
+            pending_conds.clear();
+        }
+    };
+
+    // Check if the entire cheat consists of 8+8 hex pairs (ARv3 / GSv1 encrypted or raw)
+    std::vector<std::pair<uint32_t, uint32_t>> pairs88;
+    bool all_pairs88 = !toks.empty() && ((toks.size() & 1u) == 0u);
+    if (all_pairs88) {
+        pairs88.reserve(toks.size() / 2);
+        for (size_t i = 0; i < toks.size(); i += 2) {
+            uint32_t a = 0, v = 0;
+            if (toks[i].size() == 8 && toks[i + 1].size() == 8 &&
+                parse_hex_u32(toks[i], a) && parse_hex_u32(toks[i + 1], v)) {
+                pairs88.push_back({a, v});
+            } else {
+                all_pairs88 = false;
+                break;
+            }
+        }
+    }
+
+    if (all_pairs88 && !pairs88.empty()) {
+        // Score Raw ARv3, Raw GSv1, Decrypted ARv3, Decrypted GSv1
+        auto score_list = [](const std::vector<std::pair<uint32_t, uint32_t>>& ps, bool arv3) -> int {
+            int s = 0;
+            for (size_t i = 0; i < ps.size(); ++i) {
+                const auto [a, v] = ps[i];
+                if (arv3) {
+                    if (is_valid_raw_arv3_pair(a, v)) {
+                        s += 2;
+                        // Slide / ROM patch consumes next pair as payload data
+                        if (a == 0x00000000u && ((v >> 24) == 0x80u || (v >> 24) == 0x82u || (v >> 24) == 0x84u ||
+                                                 (v >> 24) == 0x18u || (v >> 24) == 0x1Cu || (v >> 24) == 0x14u)) {
+                            if (i + 1 < ps.size()) { s += 2; ++i; }
+                        }
+                    } else {
+                        s -= 2;
+                    }
+                } else {
+                    if (is_valid_raw_gsv1_pair(a, v)) s += 2;
+                    else s -= 2;
+                }
+            }
+            return s;
+        };
+
+        std::vector<std::pair<uint32_t, uint32_t>> dec_arv3 = pairs88;
+        std::vector<std::pair<uint32_t, uint32_t>> dec_gsv1 = pairs88;
+        for (auto& p : dec_arv3) gba_tea_decrypt(p.first, p.second, kArv3Seeds);
+        for (auto& p : dec_gsv1) gba_tea_decrypt(p.first, p.second, kGsv1Seeds);
+
+        const int sc_raw_ar = score_list(pairs88, true);
+        const int sc_raw_gs = score_list(pairs88, false);
+        const int sc_dec_ar = score_list(dec_arv3, true);
+        const int sc_dec_gs = score_list(dec_gsv1, false);
+
+        enum class Mode88 { None, RawAr3, RawGs1, DecAr3, DecGs1 };
+        Mode88 mode = Mode88::None;
+        int best = 0;
+        if (sc_raw_ar > best) { best = sc_raw_ar; mode = Mode88::RawAr3; }
+        if (sc_raw_gs > best) { best = sc_raw_gs; mode = Mode88::RawGs1; }
+        if (sc_dec_ar > best) { best = sc_dec_ar; mode = Mode88::DecAr3; }
+        if (sc_dec_gs > best) { best = sc_dec_gs; mode = Mode88::DecGs1; }
+
+        if (mode == Mode88::RawAr3 || mode == Mode88::DecAr3) {
+            const auto& ps = (mode == Mode88::RawAr3) ? pairs88 : dec_arv3;
+            for (size_t i = 0; i < ps.size(); ++i) {
+                const uint32_t a = ps[i].first;
+                const uint32_t v = ps[i].second;
+
+                if (a == 0xDEADFACEu || v == 0x001DC0DEu || (a >> 24) == 0xC4u || (a >> 24) == 0xC6u) {
+                    saw_master_only = true;
+                    continue;
+                }
+
+                // ARv3 Slide code: 00000000 8{0,2,4}RXXXXX + VVVVVVVV AACCIIII
+                if (a == 0x00000000u) {
+                    const uint8_t sub = static_cast<uint8_t>((v >> 24) & 0xFFu);
+                    if ((sub == 0x80u || sub == 0x82u || sub == 0x84u) && i + 1 < ps.size()) {
+                        const uint8_t  reg   = static_cast<uint8_t>((v >> 20) & 0x0Fu);
+                        const uint32_t off   = v & 0x000F'FFFFu;
+                        const uint32_t val0  = ps[i + 1].first;
+                        const uint32_t meta  = ps[i + 1].second;
+                        ++i;
+                        const uint32_t width    = (sub == 0x80u) ? 1u : ((sub == 0x82u) ? 2u : 4u);
+                        const uint32_t step_b   = ((meta >> 24) & 0xFFu) * width;
+                        const uint32_t max_cnt  = (reg == 0x3u) ? 10u : 64u;
+                        const uint32_t cnt      = std::min<uint32_t>((meta >> 16) & 0xFFu, max_cnt);
+                        const uint32_t val_inc  = meta & 0xFFFFu;
+                        const LiveCheatOpKind opk = (sub == 0x80u) ? LiveCheatOpKind::Write8
+                                                  : ((sub == 0x82u) ? LiveCheatOpKind::Write16
+                                                                    : LiveCheatOpKind::Write32);
+                        for (uint32_t k = 0; k < cnt; ++k) {
+                            emit_ram_op(reg, off + k * step_b, opk, val0 + k * val_inc);
+                        }
+                    } else if (sub == 0x18u || sub == 0x1Cu || sub == 0x14u) {
+                        saw_master_only = true;
+                        if (i + 1 < ps.size()) ++i;
+                    } else {
+                        saw_master_only = true;
+                    }
+                    continue;
+                }
+
+                const uint8_t  type = static_cast<uint8_t>((a >> 24) & 0xFFu);
+                const uint8_t  reg  = static_cast<uint8_t>((a >> 20) & 0x0Fu);
+                const uint32_t off  = a & 0x000F'FFFFu;
+
+                if (type == 0x00u) {
+                    const uint32_t rep = std::min<uint32_t>((v >> 8) & 0xFFFFu, (reg == 0x3u) ? 8u : 64u);
+                    for (uint32_t k = 0; k <= rep; ++k) {
+                        emit_ram_op(reg, off + k, LiveCheatOpKind::Write8, v & 0xFFu);
+                    }
+                } else if (type == 0x02u) {
+                    const uint32_t rep = std::min<uint32_t>((v >> 16) & 0xFFFFu, (reg == 0x3u) ? 8u : 64u);
+                    for (uint32_t k = 0; k <= rep; ++k) {
+                        emit_ram_op(reg, off + k * 2u, LiveCheatOpKind::Write16, v & 0xFFFFu);
+                    }
+                } else if (type == 0x04u) {
+                    emit_ram_op(reg, off, LiveCheatOpKind::Write32, v);
+                } else if (type == 0x42u) {
+                    emit_ram_op(reg, off, LiveCheatOpKind::Add16, v & 0xFFFFu);
+                } else if (type == 0x0Au || type == 0x12u) {
+                    const auto ck = (type == 0x0Au) ? LiveCheatOpKind::CondEq16 : LiveCheatOpKind::CondNe16;
+                    if (reg == 0x4u && off == 0x00130u && type == 0x0Au) {
+                        pending_conds.push_back({LiveCheatOpKind::CondKeypad, 0, v & 0x03FFu, false, true});
+                    } else if (reg == 0x2u && off < 0x40000u) {
+                        pending_conds.push_back({ck, (0x4004'0000u + off) & ~1u, v & 0xFFFFu, false, false});
+                    } else if (reg == 0x3u && off < 0x8000u) {
+                        pending_conds.push_back({ck, off & ~1u, v & 0xFFFFu, true, false});
+                    }
+                }
+            }
+        } else if (mode == Mode88::RawGs1 || mode == Mode88::DecGs1) {
+            const auto& ps = (mode == Mode88::RawGs1) ? pairs88 : dec_gsv1;
+            for (const auto& [a, v] : ps) {
+                if (a == 0x00000000u || a == 0xDEADFACEu || (a >> 28) == 0xFu) {
+                    saw_master_only = true;
+                    continue;
+                }
+                if (a == 0xD0000020u) {
+                    pending_conds.push_back({LiveCheatOpKind::CondKeypad, 0, (~v) & 0x03FFu, false, true});
+                    continue;
+                }
+                const uint8_t  cmd = static_cast<uint8_t>((a >> 28) & 0x0Fu);
+                const uint8_t  reg = static_cast<uint8_t>((a >> 24) & 0x0Fu);
+                const uint32_t off = a & 0x00FF'FFFFu;
+                if (cmd == 0x0u) {
+                    emit_ram_op(reg, off, LiveCheatOpKind::Write8, v & 0xFFu);
+                } else if (cmd == 0x1u) {
+                    emit_ram_op(reg, off, LiveCheatOpKind::Write16, v & 0xFFFFu);
+                } else if (cmd == 0x2u) {
+                    emit_ram_op(reg, off, LiveCheatOpKind::Write32, v);
+                } else if (cmd == 0xDu) {
+                    // GSv1 0xD is 16-bit equality conditional (if mem16 == v)
+                    if (reg == 0x2u && off < 0x40000u) {
+                        pending_conds.push_back({LiveCheatOpKind::CondEq16, (0x4004'0000u + off) & ~1u, v & 0xFFFFu, false, false});
+                    } else if (reg == 0x3u && off < 0x8000u) {
+                        pending_conds.push_back({LiveCheatOpKind::CondEq16, off & ~1u, v & 0xFFFFu, true, false});
+                    }
+                }
+            }
+        }
+    } else {
+        // CodeBreaker (8+4) & mixed raw syntax
+        for (size_t i = 0; i + 1 < toks.size(); ) {
+            const std::string& t0 = toks[i];
+            const std::string& t1 = toks[i + 1];
+            uint32_t a = 0, v = 0;
+            if (t0.size() != 8 || !parse_hex_u32(t0, a) ||
+                (t1.size() != 4 && t1.size() != 8) || !parse_hex_u32(t1, v)) {
+                ++i;
+                continue;
+            }
+            i += 2;
+
+            // Skip CodeBreaker / GameShark master enable lines
+            if (a == 0x00000000u || a == 0xDEADFACEu || (a >> 24) == 0x00u ||
+                (a >> 24) == 0x10u || (a >> 24) == 0x90u) {
+                saw_master_only = true;
+                continue;
+            }
+
+            const uint8_t  type   = static_cast<uint8_t>((a >> 28) & 0x0Fu);
+            const uint8_t  region = static_cast<uint8_t>((a >> 24) & 0x0Fu);
+            const uint32_t off24  = a & 0x00FF'FFFFu;
+
+            // Keypad conditional: 74000130 YYYY (CodeBreaker, active-low) or D0000020 YYYY (GameShark, active-high)
+            if (type == 0x7u && region == 0x4u && off24 == 0x000130u) {
+                pending_conds.push_back({LiveCheatOpKind::CondKeypad, 0, v & 0x03FFu, false, true});
+                continue;
+            }
+            if (a == 0xD0000020u) {
+                pending_conds.push_back({LiveCheatOpKind::CondKeypad, 0, (~v) & 0x03FFu, false, true});
+                continue;
+            }
+
+            // EWRAM (0x02) or IWRAM (0x03)
+            if ((region == 0x2u && off24 < 0x40000u) || (region == 0x3u && off24 < 0x8000u)) {
+                if (type == 0x3u || (type == 0x0u && t1.size() == 4 && v <= 0xFFu)) {
+                    emit_ram_op(region, off24, LiveCheatOpKind::Write8, v & 0xFFu);
+                } else if (type == 0x8u || type == 0x1u) {
+                    emit_ram_op(region, off24, LiveCheatOpKind::Write16, v & 0xFFFFu);
+                } else if (type == 0x0u && t1.size() == 8) {
+                    emit_ram_op(region, off24, LiveCheatOpKind::Write32, v);
+                } else if (type == 0x2u) {
+                    emit_ram_op(region, off24, LiveCheatOpKind::Or16, v & 0xFFFFu);
+                } else if (type == 0x6u) {
+                    emit_ram_op(region, off24, LiveCheatOpKind::And16, v & 0xFFFFu);
+                } else if (type == 0x5u) {
+                    emit_ram_op(region, off24, LiveCheatOpKind::Add16, v & 0xFFFFu);
+                } else if (type == 0x7u) {
+                    const bool is_iw = (region == 0x3u);
+                    const uint32_t caddr = is_iw ? (off24 & ~1u) : ((0x4004'0000u + off24) & ~1u);
+                    pending_conds.push_back({LiveCheatOpKind::CondEq16, caddr, v & 0xFFFFu, is_iw, false});
+                } else if (type == 0xDu) {
+                    const bool is_iw = (region == 0x3u);
+                    const uint32_t caddr = is_iw ? (off24 & ~1u) : ((0x4004'0000u + off24) & ~1u);
+                    pending_conds.push_back({LiveCheatOpKind::CondNe16, caddr, v & 0xFFFFu, is_iw, false});
+                } else if (type == 0x4u && i + 1 < toks.size()) {
+                    // CodeBreaker 16-bit slide: 42/43XXXXXX YYYY + TTTTCCCC SSSS
+                    uint32_t p0 = 0, p1 = 0;
+                    if (toks[i].size() == 8 && parse_hex_u32(toks[i], p0) &&
+                        toks[i + 1].size() == 4 && parse_hex_u32(toks[i + 1], p1)) {
+                        i += 2;
+                        const uint32_t val_inc  = (p0 >> 16) & 0xFFFFu;
+                        const uint32_t max_cnt  = (region == 0x3u) ? 10u : 64u;
+                        const uint32_t cnt      = std::min<uint32_t>(p0 & 0xFFFFu, max_cnt);
+                        const uint32_t addr_inc = p1 & 0xFFFFu;
+                        const uint32_t limit    = (region == 0x3u) ? 0x8000u : 0x40000u;
+                        for (uint32_t k = 0; k < cnt; ++k) {
+                            const uint32_t e_off = off24 + k * addr_inc;
+                            if (e_off + 1 >= limit) break;
+                            emit_ram_op(region, e_off, LiveCheatOpKind::Write16, (v + k * val_inc) & 0xFFFFu);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Cart SRAM (0x0E00_0000 -> FPGA 0x4000_0000)
+            if (region == 0xEu && sram_size > 0 && off24 < sram_size) {
+                if (type == 0x3u || type == 0x0u) {
+                    emit_ram_op(0xEu, off24, LiveCheatOpKind::Write8, v & 0xFFu);
+                } else if (type == 0x8u || type == 0x1u) {
+                    emit_ram_op(0xEu, off24, LiveCheatOpKind::Write16, v & 0xFFFFu);
+                }
+                continue;
+            }
+
+            // GBA volatile SDRAM ROM-bus code (0x0800_0000..0x09FF_FFFF -> FPGA SDRAM 0x3000_0000+)
+            if ((region == 0x8u || region == 0x9u) && rom_fp && rom_size > 0) {
+                const uint32_t rom_off = ((region - 0x8u) << 24) | off24;
+                if (type == 0x3u && rom_off < rom_size) {
+                    if (std::fseek(rom_fp, static_cast<long>(rom_off), SEEK_SET) == 0) {
+                        int b = std::fgetc(rom_fp);
+                        if (b >= 0) {
+                            item.rom_patches.push_back({rom_sdram_base + rom_off, static_cast<uint8_t>(b),
+                                                        static_cast<uint8_t>(v & 0xFFu)});
+                        }
+                    }
+                } else if ((type == 0x8u || type == 0x1u) && (rom_off + 1u) < rom_size) {
+                    if (std::fseek(rom_fp, static_cast<long>(rom_off & ~1u), SEEK_SET) == 0) {
+                        uint8_t orig[2]{};
+                        if (std::fread(orig, 1, 2, rom_fp) == 2) {
+                            item.rom_patches.push_back({rom_sdram_base + (rom_off & ~1u), orig[0],
+                                                        static_cast<uint8_t>(v & 0xFFu)});
+                            item.rom_patches.push_back({rom_sdram_base + (rom_off & ~1u) + 1u, orig[1],
+                                                        static_cast<uint8_t>((v >> 8) & 0xFFu)});
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+    }
+
+    if (!item.live_ops.empty() || !item.iwram_ops.empty() || !item.rom_patches.empty()) {
         item.supported = true;
-        std::snprintf(item.tag, sizeof(item.tag), "%s", !item.live_ops.empty() ? "EWRAM" : "ROM");
-    } else if (saw_iwram) {
+        const bool has_ram = !item.live_ops.empty() || !item.iwram_ops.empty();
+        std::snprintf(item.tag, sizeof(item.tag), "%s", has_ram ? "RAM" : "GENIE");
+    } else if (saw_var) {
+        std::snprintf(item.tag, sizeof(item.tag), "VAR N/A");
+    } else if (saw_iwram_unavail) {
         std::snprintf(item.tag, sizeof(item.tag), "IWRAM N/A");
     } else if (saw_master_only) {
         std::snprintf(item.tag, sizeof(item.tag), "MASTER");
     } else {
-        std::snprintf(item.tag, sizeof(item.tag), "ENC N/A");
+        std::snprintf(item.tag, sizeof(item.tag), "N/A");
     }
 }
 
@@ -1017,7 +1368,6 @@ void resolve_nes_cheat(CheatItem& item, const std::string& code_str,
                 }
             }
         } else if (has_cmp) {
-            // Scan all 8 KiB PRG banks for matching compare byte
             const uint32_t bank_off = addr & 0x1FFFu;
             size_t hits = 0;
             for (uint32_t base = 0; base + bank_off < prg_size && hits < 16; base += 0x2000u) {
@@ -1034,7 +1384,7 @@ void resolve_nes_cheat(CheatItem& item, const std::string& code_str,
 
     if (!item.rom_patches.empty()) {
         item.supported = true;
-        std::snprintf(item.tag, sizeof(item.tag), "ROM");
+        std::snprintf(item.tag, sizeof(item.tag), "GENIE");
     } else {
         std::snprintf(item.tag, sizeof(item.tag), "RAM N/A");
     }
@@ -1100,7 +1450,6 @@ bool snes_cpu_to_rom_offset(uint32_t cpu_addr, bool is_hirom, uint32_t payload_s
             return false;
         }
     } else {
-        // LoROM
         if (off < 0x8000u) return false;
         rom_off = ((static_cast<uint32_t>(bank & 0x7Fu) << 15) | (off & 0x7FFFu));
     }
@@ -1120,9 +1469,14 @@ void resolve_snes_cheat(CheatItem& item, const std::string& code_str,
     const uint32_t payload = rom_size - smc_off;
     const bool     hirom   = detect_snes_hirom(rom_fp, smc_off, rom_size);
     bool saw_wram = false;
+    bool saw_var  = false;
 
     auto toks = split_delim(code_str, "+;, \t\r\n");
     for (const auto& t : toks) {
+        if (t.size() >= 6 && !is_all_hex(t) && t.find('-') == std::string::npos && has_placeholder_chars(t)) {
+            saw_var = true;
+            continue;
+        }
         uint32_t addr = 0;
         uint8_t  val = 0;
         bool decoded = false;
@@ -1155,7 +1509,9 @@ void resolve_snes_cheat(CheatItem& item, const std::string& code_str,
 
     if (!item.rom_patches.empty()) {
         item.supported = true;
-        std::snprintf(item.tag, sizeof(item.tag), "ROM");
+        std::snprintf(item.tag, sizeof(item.tag), "GENIE");
+    } else if (saw_var) {
+        std::snprintf(item.tag, sizeof(item.tag), "VAR N/A");
     } else if (saw_wram) {
         std::snprintf(item.tag, sizeof(item.tag), "WRAM N/A");
     } else {
@@ -1168,31 +1524,32 @@ struct ParsedChtEntry {
     std::string code;
 };
 
-// Lightweight RetroArch .cht parser (caps at MAX_CHEATS to keep SRAM lean)
+// Full-line RetroArch .cht parser (handles long multi-part codes up to 4 KiB & HTML entities)
 std::vector<ParsedChtEntry> parse_cht_file(const std::string& path, size_t max_entries) {
     std::vector<ParsedChtEntry> out;
     ScopedFile f(std::fopen(path.c_str(), "rb"));
     if (!f) return out;
 
-    char line[384];
-    while (std::fgets(line, sizeof(line), f.get())) {
-        char* p = line;
+    std::string line_str;
+    char chunk[256];
+    auto process_line = [&](const std::string& ln) {
+        const char* p = ln.c_str();
         while (*p == ' ' || *p == '\t') ++p;
-        if (*p == '\0' || *p == '#' || *p == '\r' || *p == '\n') continue;
+        if (*p == '\0' || *p == '#' || *p == '\r' || *p == '\n') return;
 
         if (std::strncmp(p, "cheat", 5) != 0 || !std::isdigit(static_cast<unsigned char>(p[5]))) {
-            continue;
+            return;
         }
         char* end_idx = nullptr;
         unsigned long idx = std::strtoul(p + 5, &end_idx, 10);
-        if (!end_idx || idx >= max_entries) continue;
+        if (!end_idx || idx >= max_entries) return;
 
         bool is_desc = (std::strncmp(end_idx, "_desc", 5) == 0);
         bool is_code = (std::strncmp(end_idx, "_code", 5) == 0);
-        if (!is_desc && !is_code) continue;
+        if (!is_desc && !is_code) return;
 
-        char* eq = std::strchr(end_idx, '=');
-        if (!eq) continue;
+        const char* eq = std::strchr(end_idx, '=');
+        if (!eq) return;
         ++eq;
         while (*eq == ' ' || *eq == '\t') ++eq;
 
@@ -1204,21 +1561,85 @@ std::vector<ParsedChtEntry> parse_cht_file(const std::string& path, size_t max_e
                 val.push_back(*eq++);
             }
         } else {
-            char* e = eq + std::strlen(eq);
+            const char* e = eq + std::strlen(eq);
             while (e > eq && (e[-1] == '\r' || e[-1] == '\n' || e[-1] == ' ' || e[-1] == '\t')) --e;
             val.assign(eq, static_cast<size_t>(e - eq));
         }
 
         if (out.size() <= idx) out.resize(idx + 1);
-        if (is_desc) out[idx].desc = std::move(val);
-        else         out[idx].code = std::move(val);
-    }
+        if (is_desc) {
+            val = unescape_html_entities(val);
+            while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.pop_back();
+            out[idx].desc = std::move(val);
+        } else {
+            out[idx].code = std::move(val);
+        }
+    };
 
-    // Remove empty slots
+    while (std::fgets(chunk, sizeof(chunk), f.get())) {
+        const size_t n = std::strlen(chunk);
+        if (line_str.size() < 4096) {
+            line_str.append(chunk, std::min<size_t>(n, 4096 - line_str.size()));
+        }
+        if (n > 0 && chunk[n - 1] == '\n') {
+            process_line(line_str);
+            line_str.clear();
+        }
+    }
+    if (!line_str.empty()) process_line(line_str);
+
     out.erase(std::remove_if(out.begin(), out.end(), [](const ParsedChtEntry& e) {
         return e.code.empty();
     }), out.end());
     return out;
+}
+
+// --- ARMv4T instruction encoding helpers for GBA BIOS VBlank IRQ IWRAM stub ---
+uint32_t ror32(uint32_t v, uint32_t r) {
+    r &= 31u;
+    return r ? ((v >> r) | (v << (32u - r))) : v;
+}
+
+bool encode_arm_imm12(uint32_t val, uint32_t& out_imm12) {
+    for (uint32_t rot = 0; rot < 16u; ++rot) {
+        uint32_t cand = ror32(val, (32u - rot * 2u) & 31u);
+        if (cand <= 0xFFu) {
+            out_imm12 = (rot << 8) | cand;
+            return true;
+        }
+    }
+    return false;
+}
+
+uint32_t arm_branch(uint32_t cond, uint32_t pc_addr, uint32_t target_addr) {
+    int32_t diff = static_cast<int32_t>(target_addr) - static_cast<int32_t>(pc_addr + 8u);
+    return (cond << 28) | 0x0A00'0000u | (static_cast<uint32_t>(diff >> 2) & 0x00FF'FFFFu);
+}
+
+uint32_t arm_strb(uint32_t rd, uint32_t rn, uint32_t imm12) {
+    return 0xE5C0'0000u | (rn << 16) | (rd << 12) | (imm12 & 0xFFFu);
+}
+
+uint32_t arm_strh(uint32_t rd, uint32_t rn, uint32_t imm8) {
+    return 0xE1C0'00B0u | (rn << 16) | (rd << 12) | ((imm8 & 0xF0u) << 4) | (imm8 & 0x0Fu);
+}
+
+uint32_t arm_ldrh(uint32_t rd, uint32_t rn, uint32_t imm8) {
+    return 0xE1D0'00B0u | (rn << 16) | (rd << 12) | ((imm8 & 0xF0u) << 4) | (imm8 & 0x0Fu);
+}
+
+void emit_load_u16(std::vector<uint32_t>& code, uint32_t rd, uint16_t val, bool allow_mvn) {
+    uint32_t imm12 = 0;
+    if (encode_arm_imm12(val, imm12)) {
+        code.push_back(0xE3A0'0000u | (rd << 12) | imm12); // MOV rd, #val
+        return;
+    }
+    if (allow_mvn && encode_arm_imm12(~static_cast<uint32_t>(val), imm12)) {
+        code.push_back(0xE3E0'0000u | (rd << 12) | imm12); // MVN rd, #~val (low 16 bits exact)
+        return;
+    }
+    code.push_back(0xE3A0'0000u | (rd << 12) | (val & 0xFFu));                          // MOV rd, #lo8
+    code.push_back(0xE380'0C00u | (rd << 16) | (rd << 12) | ((val >> 8) & 0xFFu));      // ORR rd, rd, #hi8<<8
 }
 
 } // namespace
@@ -1244,6 +1665,40 @@ SystemType CheatEngine::infer_system(SystemType sys, const std::string& rom_path
 
 bool CheatEngine::is_system_supported(SystemType sys, const std::string& rom_path) {
     return short_sys_dir(infer_system(sys, rom_path)) != nullptr;
+}
+
+GbaBiosHookInfo CheatEngine::inspect_gba_bios(const std::string& bios_path) {
+    GbaBiosHookInfo info{};
+    if (bios_path.empty()) return info;
+    ScopedFile f(std::fopen(bios_path.c_str(), "rb"));
+    if (!f) return info;
+
+    std::unique_ptr<uint32_t[]> words(new (std::nothrow) uint32_t[4096]);
+    if (!words) return info;
+    if (std::fread(words.get(), 4, 4096, f.get()) != 4096) return info;
+
+    const uint32_t vec6 = words[6]; // Offset 0x0018 (ARM IRQ vector)
+    if ((vec6 & 0xFF00'0000u) != 0xEA00'0000u) return info;
+
+    int32_t off24 = static_cast<int32_t>(vec6 & 0x00FF'FFFFu);
+    if (off24 & 0x0080'0000) off24 |= static_cast<int32_t>(0xFF00'0000u);
+    const uint32_t target = static_cast<uint32_t>(0x18 + 8 + off24 * 4);
+    if (target >= 0x3E00u || (target & 3u) != 0u) return info;
+
+    // Scan backwards from 0x4000 for trailing all-zero padding words (leave 1 guard word)
+    uint32_t last_nz = 4096;
+    while (last_nz > 0 && words[last_nz - 1] == 0u) {
+        --last_nz;
+    }
+    const uint32_t cave_word_idx = last_nz + 1u; // 4-byte guard after last used word
+    if (cave_word_idx + 20u > 4096u) return info; // Need at least 20 words (80 bytes)
+
+    info.available       = true;
+    info.orig_vec6       = vec6;
+    info.orig_irq_target = target;
+    info.cave_start      = cave_word_idx * 4u;
+    info.cave_words      = 4096u - cave_word_idx;
+    return info;
 }
 
 std::string CheatEngine::canonical_cheat_path(SystemType sys, const std::string& rom_path) {
@@ -1306,7 +1761,8 @@ size_t CheatEngine::count_cheats_in_file(const std::string& cht_path) {
 CheatDownloadResult CheatEngine::download_for_rom(
     SystemType sys,
     const std::string& rom_path,
-    const std::function<void(const char*)>& progress_cb) {
+    const std::function<void(const char*)>& progress_cb,
+    const GbaBiosHookInfo* gba_bios) {
     CheatDownloadResult res{};
     const SystemType eff = infer_system(sys, rom_path);
     const char* sdir = short_sys_dir(eff);
@@ -1385,20 +1841,21 @@ CheatDownloadResult CheatEngine::download_for_rom(
         return res;
     }
 
-    // Quick dry-run decode against the ROM so we can show exact supported cheat count immediately
+    // Dry-run decode against the ROM (read-only) to show accurate supported cheat count immediately
     CheatEngine probe;
     struct stat rst{};
     uint32_t rom_sz = (stat(rom_path.c_str(), &rst) == 0 && rst.st_size > 0)
                           ? static_cast<uint32_t>(rst.st_size)
                           : 0;
-    probe.load_for_rom(eff, rom_path, 0x3000'0000u, rom_sz, 32 * 1024);
+    const bool is_cgb = (eff == SystemType::GBC);
+    probe.load_for_rom(eff, rom_path, 0x3000'0000u, rom_sz, 32 * 1024, is_cgb, gba_bios);
 
     res.ok               = true;
     res.matched_name     = matched;
     res.saved_path       = final_path;
     res.total_cheats     = probe.count();
     res.supported_cheats = probe.supported_count();
-    ESP_LOGI(TAG, "Saved cheats: %s (%u/%u supported)",
+    ESP_LOGI(TAG, "Saved cheats: %s (%u/%u ready)",
              final_path.c_str(),
              static_cast<unsigned>(res.supported_cheats),
              static_cast<unsigned>(res.total_cheats));
@@ -1409,9 +1866,13 @@ bool CheatEngine::load_for_rom(SystemType sys,
                                const std::string& rom_path,
                                uint32_t rom_sdram_base,
                                uint32_t rom_size,
-                               uint32_t cart_sram_size) {
+                               uint32_t cart_sram_size,
+                               bool is_cgb_mode,
+                               const GbaBiosHookInfo* gba_bios) {
     clear();
-    sys_ = infer_system(sys, rom_path);
+    sys_            = infer_system(sys, rom_path);
+    is_cgb_mode_    = is_cgb_mode || (sys_ == SystemType::GBC);
+    rom_sdram_base_ = rom_sdram_base;
     if (!is_system_supported(sys_, rom_path)) return false;
 
     cht_path_ = resolve_cheat_file(sys_, rom_path);
@@ -1423,22 +1884,59 @@ bool CheatEngine::load_for_rom(SystemType sys,
         return false;
     }
 
+    // Always open ROM strictly read-only — original ROM files on SD are NEVER modified
     ScopedFile rom_fp(std::fopen(rom_path.c_str(), "rb"));
+
+    // Setup GBA BIOS VBlank IRQ IWRAM hook geometry
+    if (sys_ == SystemType::GBA && gba_bios && gba_bios->available) {
+        gba_bios_ = *gba_bios;
+    }
+
+    // Detect safe GB / GBC volatile SDRAM Bank 0 VBlank WRAM hook cave (read-only scan)
+    if ((sys_ == SystemType::GB || sys_ == SystemType::GBC) && rom_fp && rom_size >= 0x4000u) {
+        uint8_t vvec[3]{};
+        if (std::fseek(rom_fp.get(), 0x0040, SEEK_SET) == 0 && std::fread(vvec, 1, 3, rom_fp.get()) == 3 &&
+            vvec[0] == 0xC3u) {
+            uint8_t tail[1024]{};
+            if (std::fseek(rom_fp.get(), 0x3C00, SEEK_SET) == 0 &&
+                std::fread(tail, 1, sizeof(tail), rom_fp.get()) == sizeof(tail)) {
+                const uint8_t fill = tail[sizeof(tail) - 1];
+                if (fill == 0x00u || fill == 0xFFu) {
+                    size_t run = 0;
+                    while (run < sizeof(tail) && tail[sizeof(tail) - 1 - run] == fill) {
+                        ++run;
+                    }
+                    // Require >= 96 bytes of uniform trailing padding (keep 32-byte guard -> >= 64B usable)
+                    if (run >= 96u) {
+                        const uint16_t usable = static_cast<uint16_t>(run - 32u);
+                        gb_hook_avail_       = true;
+                        gb_hook_orig_vblank_ = static_cast<uint16_t>(vvec[1] | (static_cast<uint16_t>(vvec[2]) << 8));
+                        gb_hook_cave_start_  = static_cast<uint16_t>(0x4000u - usable);
+                        gb_hook_cave_size_   = usable;
+                        gb_hook_fill_        = fill;
+                    }
+                }
+            }
+        }
+    }
+
     cheats_.reserve(parsed.size());
     for (size_t i = 0; i < parsed.size(); ++i) {
         CheatItem item{};
         item.desc = parsed[i].desc.empty()
                         ? ("Cheat #" + std::to_string(i + 1))
                         : std::move(parsed[i].desc);
-        item.enabled = false; // Always start OFF for a fresh gaming session
+        item.enabled = false;
 
         switch (sys_) {
             case SystemType::GB:
             case SystemType::GBC:
-                resolve_gb_cheat(item, parsed[i].code, rom_fp.get(), rom_sdram_base, rom_size, cart_sram_size);
+                resolve_gb_cheat(item, parsed[i].code, rom_fp.get(), rom_sdram_base, rom_size,
+                                 cart_sram_size, is_cgb_mode_, gb_hook_avail_);
                 break;
             case SystemType::GBA:
-                resolve_gba_cheat(item, parsed[i].code, rom_fp.get(), rom_sdram_base, rom_size, cart_sram_size);
+                resolve_gba_cheat(item, parsed[i].code, rom_fp.get(), rom_sdram_base, rom_size,
+                                  cart_sram_size, gba_bios_.available);
                 break;
             case SystemType::NES:
                 resolve_nes_cheat(item, parsed[i].code, rom_fp.get(), rom_sdram_base, rom_size);
@@ -1452,18 +1950,33 @@ bool CheatEngine::load_for_rom(SystemType sys,
         cheats_.push_back(std::move(item));
     }
 
-    ESP_LOGI(TAG, "Loaded %u cheats (%u hardware-supported) from %s",
+    ESP_LOGI(TAG, "Loaded %u cheats (%u ready, gba_bios_words=%lu, gb_cave=%uB) from %s",
              static_cast<unsigned>(cheats_.size()),
              static_cast<unsigned>(supported_count()),
+             static_cast<unsigned long>(gba_bios_.available ? gba_bios_.cave_words : 0u),
+             static_cast<unsigned>(gb_hook_avail_ ? gb_hook_cave_size_ : 0u),
              cht_path_.c_str());
     return !cheats_.empty();
 }
 
 void CheatEngine::clear() {
-    sys_ = SystemType::Unknown;
+    sys_                 = SystemType::Unknown;
+    is_cgb_mode_         = false;
+    rom_sdram_base_      = 0x3000'0000u;
     cht_path_.clear();
+    last_error_.clear();
     cheats_.clear();
-    active_live_count_ = 0;
+    active_live_count_   = 0;
+    active_live_keypad_  = false;
+    gba_bios_            = {};
+    gba_bios_hook_active_= false;
+    gb_hook_avail_       = false;
+    gb_hook_orig_vblank_ = 0;
+    gb_hook_cave_start_  = 0;
+    gb_hook_cave_size_   = 0;
+    gb_hook_fill_        = 0xFF;
+    gb_hook_active_      = false;
+    gb_hook_slot_        = 0;
 }
 
 size_t CheatEngine::enabled_count() const {
@@ -1482,12 +1995,30 @@ size_t CheatEngine::supported_count() const {
     return n;
 }
 
+std::vector<uint16_t> CheatEngine::enabled_indices() const {
+    std::vector<uint16_t> out;
+    for (size_t i = 0; i < cheats_.size(); ++i) {
+        if (cheats_[i].enabled) out.push_back(static_cast<uint16_t>(i));
+    }
+    return out;
+}
+
 void CheatEngine::recompute_active_live_count() {
     size_t n = 0;
+    bool need_key = false;
     for (const auto& c : cheats_) {
-        if (c.enabled && !c.live_ops.empty()) ++n;
+        if (c.enabled && !c.live_ops.empty()) {
+            ++n;
+            for (const auto& op : c.live_ops) {
+                if (op.kind == LiveCheatOpKind::CondKeypad) {
+                    need_key = true;
+                    break;
+                }
+            }
+        }
     }
-    active_live_count_ = n;
+    active_live_count_  = n;
+    active_live_keypad_ = need_key;
 }
 
 bool CheatEngine::patch_sdram_byte(hal::FpgaBus& fpga, uint32_t sdram_addr, uint8_t value) {
@@ -1529,63 +2060,464 @@ bool CheatEngine::write_sram8(hal::FpgaBus& fpga, uint32_t fpga_addr, uint8_t va
     return write_sram16(fpga, fpga_addr, cur);
 }
 
-bool CheatEngine::set_enabled(hal::FpgaBus& fpga, size_t idx, bool enable) {
-    if (idx >= cheats_.size()) return false;
+// --- GBA BIOS VBlank IRQ IWRAM Stub (Direct ARM7TDMI Machine Codegen) ---
+bool CheatEngine::build_gba_iwram_stub(std::vector<uint32_t>& out_words) const {
+    out_words.clear();
+    if (!gba_bios_.available) return false;
+
+    bool any_iwram = false;
+    for (const auto& c : cheats_) {
+        if (c.enabled && !c.iwram_ops.empty()) { any_iwram = true; break; }
+    }
+    if (!any_iwram) return true; // Empty stub = disable hook
+
+    // Prologue (7 words): save {r0-r4}, check REG_IF (0x04000202) bit 0 (VBlank IRQ only)
+    out_words.reserve(gba_bios_.cave_words);
+    out_words.push_back(0xE92D'001Fu); // 0: STMFD sp!, {r0-r4}
+    out_words.push_back(0xE3A0'4301u); // 1: MOV   r4, #0x04000000 (IO base)
+    out_words.push_back(0xE284'0C02u); // 2: ADD   r0, r4, #0x200
+    out_words.push_back(0xE1D0'00B2u); // 3: LDRH  r0, [r0, #2]    (REG_IF)
+    out_words.push_back(0xE310'0001u); // 4: TST   r0, #1          (VBlank?)
+    const size_t beq_done_idx = out_words.size();
+    out_words.push_back(0x0A00'0000u); // 5: BEQ   .done (patched below)
+    out_words.push_back(0xE3A0'2403u); // 6: MOV   r2, #0x03000000 (IWRAM base)
+
+    uint32_t cur_hi = 0xFFFF'FFFFu; // Cached base offset in r1 (0x0300_0000 + cur_hi)
+
+    auto get_base_for_byte = [&](uint32_t off, uint32_t& out_imm12) -> uint32_t {
+        if (off < 0x1000u) {
+            out_imm12 = off;
+            return 2u; // r2 directly
+        }
+        if (cur_hi != 0xFFFF'FFFFu && off >= cur_hi && (off - cur_hi) < 0x1000u) {
+            out_imm12 = off - cur_hi;
+            return 1u; // reuse r1
+        }
+        const uint32_t page = off & 0x7000u;
+        out_words.push_back(0xE282'1C00u | ((page >> 8) & 0xFFu)); // ADD r1, r2, #page
+        cur_hi = page;
+        out_imm12 = off - page;
+        return 1u;
+    };
+
+    auto get_base_for_half = [&](uint32_t off, uint32_t& out_imm8) -> uint32_t {
+        if (off < 0x100u) {
+            out_imm8 = off;
+            return 2u; // r2 directly
+        }
+        if (cur_hi != 0xFFFF'FFFFu && off >= cur_hi && (off - cur_hi) < 0x100u) {
+            out_imm8 = off - cur_hi;
+            return 1u; // reuse r1
+        }
+        const uint32_t blk = off & 0x7F00u;
+        out_words.push_back(0xE282'1C00u | ((blk >> 8) & 0xFFu)); // ADD r1, r2, #blk
+        cur_hi = blk;
+        out_imm8 = off - blk;
+        return 1u;
+    };
+
+    auto emit_write16 = [&](uint32_t off, uint16_t val) {
+        uint32_t imm8 = 0;
+        const uint32_t rb = get_base_for_half(off & ~1u, imm8);
+        emit_load_u16(out_words, 0u, val, /*allow_mvn=*/true);
+        out_words.push_back(arm_strh(0u, rb, imm8));
+    };
+
+    for (const auto& c : cheats_) {
+        if (!c.enabled || c.iwram_ops.empty()) continue;
+
+        struct BranchPatch { size_t idx; uint32_t cond; };
+        std::vector<BranchPatch> pending_branches;
+
+        for (size_t i = 0; i < c.iwram_ops.size(); ++i) {
+            const auto& op = c.iwram_ops[i];
+            const bool is_cond = (op.kind == LiveCheatOpKind::CondKeypad ||
+                                  op.kind == LiveCheatOpKind::CondEq16 ||
+                                  op.kind == LiveCheatOpKind::CondNe16);
+            if (is_cond) {
+                // Only emit conditional if a non-conditional action follows it
+                bool has_action_ahead = false;
+                for (size_t j = i + 1; j < c.iwram_ops.size(); ++j) {
+                    auto k = c.iwram_ops[j].kind;
+                    if (k != LiveCheatOpKind::CondKeypad && k != LiveCheatOpKind::CondEq16 &&
+                        k != LiveCheatOpKind::CondNe16) {
+                        has_action_ahead = true;
+                        break;
+                    }
+                }
+                if (!has_action_ahead) break;
+
+                if (op.kind == LiveCheatOpKind::CondKeypad) {
+                    out_words.push_back(0xE284'0E13u); // ADD r0, r4, #0x130 (REG_KEYINPUT)
+                    out_words.push_back(arm_ldrh(3u, 0u, 0u)); // LDRH r3, [r0, #0]
+                    out_words.push_back(0xE3C3'3B3Fu); // BIC r3, r3, #0xFC00 (keep low 10 bits)
+                    emit_load_u16(out_words, 0u, static_cast<uint16_t>(op.value & 0x03FFu), /*allow_mvn=*/false);
+                    out_words.push_back(0xE153'0000u); // CMP r3, r0
+                    pending_branches.push_back({out_words.size(), 0x1u}); // BNE .skip
+                    out_words.push_back(0x1A00'0000u);
+                } else {
+                    uint32_t imm8 = 0;
+                    const uint32_t rb = get_base_for_half(op.fpga_addr & 0x7FFEu, imm8);
+                    out_words.push_back(arm_ldrh(3u, rb, imm8)); // LDRH r3, [rb, #imm8]
+                    emit_load_u16(out_words, 0u, static_cast<uint16_t>(op.value & 0xFFFFu), /*allow_mvn=*/false);
+                    out_words.push_back(0xE153'0000u); // CMP r3, r0
+                    const uint32_t br_cond = (op.kind == LiveCheatOpKind::CondEq16) ? 0x1u : 0x0u; // BNE / BEQ
+                    pending_branches.push_back({out_words.size(), br_cond});
+                    out_words.push_back(br_cond << 28);
+                }
+                continue;
+            }
+
+            const uint32_t saved_hi_before_cond = cur_hi;
+            switch (op.kind) {
+                case LiveCheatOpKind::Write8: {
+                    uint32_t imm12 = 0;
+                    const uint32_t rb = get_base_for_byte(op.fpga_addr & 0x7FFFu, imm12);
+                    out_words.push_back(0xE3A0'0000u | (op.value & 0xFFu)); // MOV r0, #val8
+                    out_words.push_back(arm_strb(0u, rb, imm12));
+                    break;
+                }
+                case LiveCheatOpKind::Write16:
+                    emit_write16(op.fpga_addr & 0x7FFEu, static_cast<uint16_t>(op.value & 0xFFFFu));
+                    break;
+                case LiveCheatOpKind::Write32:
+                    emit_write16(op.fpga_addr & 0x7FFCu, static_cast<uint16_t>(op.value & 0xFFFFu));
+                    emit_write16((op.fpga_addr & 0x7FFCu) + 2u, static_cast<uint16_t>((op.value >> 16) & 0xFFFFu));
+                    break;
+                case LiveCheatOpKind::Or16:
+                case LiveCheatOpKind::And16:
+                case LiveCheatOpKind::Add16: {
+                    uint32_t imm8 = 0;
+                    const uint32_t rb = get_base_for_half(op.fpga_addr & 0x7FFEu, imm8);
+                    out_words.push_back(arm_ldrh(3u, rb, imm8));
+                    emit_load_u16(out_words, 0u, static_cast<uint16_t>(op.value & 0xFFFFu), /*allow_mvn=*/false);
+                    if (op.kind == LiveCheatOpKind::Or16)       out_words.push_back(0xE183'0000u); // ORR r0, r3, r0
+                    else if (op.kind == LiveCheatOpKind::And16) out_words.push_back(0xE003'0000u); // AND r0, r3, r0
+                    else                                        out_words.push_back(0xE083'0000u); // ADD r0, r3, r0
+                    out_words.push_back(arm_strh(0u, rb, imm8));
+                    break;
+                }
+                default:
+                    break;
+            }
+
+            if (!pending_branches.empty()) {
+                const uint32_t target_addr = gba_bios_.cave_start + static_cast<uint32_t>(out_words.size()) * 4u;
+                for (const auto& bp : pending_branches) {
+                    const uint32_t pc_addr = gba_bios_.cave_start + static_cast<uint32_t>(bp.idx) * 4u;
+                    out_words[bp.idx] = arm_branch(bp.cond, pc_addr, target_addr);
+                }
+                pending_branches.clear();
+                // Always invalidate cached r1 base at a conditional merge point
+                cur_hi = 0xFFFF'FFFFu;
+            }
+            (void)saved_hi_before_cond;
+
+            if (out_words.size() + 2u > gba_bios_.cave_words) {
+                return false; // Exceeds BIOS cave capacity
+            }
+        }
+    }
+
+    // Epilogue (2 words): restore {r0-r4}, branch to original BIOS IRQ handler (e.g., 0x0128)
+    const size_t done_idx      = out_words.size();
+    const uint32_t done_addr   = gba_bios_.cave_start + static_cast<uint32_t>(done_idx) * 4u;
+    const uint32_t beq_pc_addr = gba_bios_.cave_start + static_cast<uint32_t>(beq_done_idx) * 4u;
+    out_words[beq_done_idx]    = arm_branch(0x0u, beq_pc_addr, done_addr); // BEQ .done
+
+    out_words.push_back(0xE8BD'001Fu); // LDMFD sp!, {r0-r4}
+    const uint32_t b_pc_addr = gba_bios_.cave_start + static_cast<uint32_t>(out_words.size()) * 4u;
+    out_words.push_back(arm_branch(0xEu, b_pc_addr, gba_bios_.orig_irq_target)); // B orig_irq_target
+
+    return out_words.size() <= gba_bios_.cave_words;
+}
+
+bool CheatEngine::flush_gba_iwram_hook(hal::FpgaBus& fpga) {
+    if (sys_ != SystemType::GBA || !gba_bios_.available) return true;
+
+    std::vector<uint32_t> stub;
+    if (!build_gba_iwram_stub(stub)) return false;
+
+    if (stub.empty()) {
+        if (gba_bios_hook_active_) {
+            alignas(4) uint32_t vec6 = gba_bios_.orig_vec6;
+            fpga.write_block(10'000'000, hal::WordSize::Bits32, 0x1000'0018u,
+                             {reinterpret_cast<const uint8_t*>(&vec6), 4});
+            gba_bios_hook_active_ = false;
+            ESP_LOGI(TAG, "GBA BIOS IWRAM VBlank hook disabled (restored vec6=0x%08lX)",
+                     static_cast<unsigned long>(vec6));
+        }
+        return true;
+    }
+
+    // Write ARM7TDMI stub into unused BIOS tail first, then redirect IRQ vector 0x0018 -> cave_start
+    const size_t byte_len = stub.size() * 4u;
+    if (fpga.write_block(10'000'000, hal::WordSize::Bits32, 0x1000'0000u + gba_bios_.cave_start,
+                         {reinterpret_cast<const uint8_t*>(stub.data()), byte_len}) != ESP_OK) {
+        return false;
+    }
+    alignas(4) uint32_t jump_vec6 = arm_branch(0xEu, 0x0018u, gba_bios_.cave_start);
+    if (fpga.write_block(10'000'000, hal::WordSize::Bits32, 0x1000'0018u,
+                         {reinterpret_cast<const uint8_t*>(&jump_vec6), 4}) != ESP_OK) {
+        return false;
+    }
+    gba_bios_hook_active_ = true;
+    ESP_LOGI(TAG, "GBA BIOS IWRAM VBlank hook active (%u/%lu words @ 0x%04lX)",
+             static_cast<unsigned>(stub.size()),
+             static_cast<unsigned long>(gba_bios_.cave_words),
+             static_cast<unsigned long>(gba_bios_.cave_start));
+    return true;
+}
+
+// --- GB / GBC Volatile SDRAM Bank 0 VBlank WRAM Hook (SM83 Codegen) ---
+bool CheatEngine::build_gb_wram_stub(std::vector<uint8_t>& out_bytes) const {
+    out_bytes.clear();
+    if (!gb_hook_avail_) return false;
+
+    std::vector<GbWramOp> fixed_ops;
+    std::array<std::vector<GbWramOp>, 8> banked_ops;
+    bool any_banked = false;
+
+    for (const auto& c : cheats_) {
+        if (!c.enabled || c.gb_wram_ops.empty()) continue;
+        for (const auto& op : c.gb_wram_ops) {
+            if (!is_cgb_mode_ || op.addr < 0xD000u || op.wram_bank == 0) {
+                fixed_ops.push_back(op);
+            } else {
+                banked_ops[op.wram_bank & 7u].push_back(op);
+                any_banked = true;
+            }
+        }
+    }
+
+    if (fixed_ops.empty() && !any_banked) return true; // Empty stub = disable hook
+
+    out_bytes.reserve(gb_hook_cave_size_);
+    out_bytes.push_back(0xF5u); // PUSH AF
+
+    auto emit_write = [&](const GbWramOp& op) {
+        out_bytes.push_back(0x3Eu); // LD A, imm8
+        out_bytes.push_back(op.value);
+        out_bytes.push_back(0xEAu); // LD (nn), A
+        out_bytes.push_back(static_cast<uint8_t>(op.addr & 0xFFu));
+        out_bytes.push_back(static_cast<uint8_t>((op.addr >> 8) & 0xFFu));
+    };
+
+    for (const auto& op : fixed_ops) {
+        emit_write(op);
+        if (out_bytes.size() + 4u > gb_hook_cave_size_) return false;
+    }
+
+    if (any_banked) {
+        out_bytes.push_back(0xF0u); out_bytes.push_back(0x70u); // LDH A, (0x70) [SVBK]
+        out_bytes.push_back(0xF5u);                             // PUSH AF
+        for (uint8_t b = 1; b <= 7; ++b) {
+            if (banked_ops[b].empty()) continue;
+            out_bytes.push_back(0x3Eu); out_bytes.push_back(b);     // LD A, bank
+            out_bytes.push_back(0xE0u); out_bytes.push_back(0x70u); // LDH (0x70), A
+            for (const auto& op : banked_ops[b]) {
+                emit_write(op);
+                if (out_bytes.size() + 7u > gb_hook_cave_size_) return false;
+            }
+        }
+        out_bytes.push_back(0xF1u);                             // POP AF
+        out_bytes.push_back(0xE0u); out_bytes.push_back(0x70u); // LDH (0x70), A (restore SVBK)
+    }
+
+    out_bytes.push_back(0xF1u); // POP AF
+    out_bytes.push_back(0xC3u); // JP orig_vblank
+    out_bytes.push_back(static_cast<uint8_t>(gb_hook_orig_vblank_ & 0xFFu));
+    out_bytes.push_back(static_cast<uint8_t>((gb_hook_orig_vblank_ >> 8) & 0xFFu));
+
+    return out_bytes.size() <= gb_hook_cave_size_;
+}
+
+bool CheatEngine::flush_gb_wram_hook(hal::FpgaBus& fpga) {
+    if ((sys_ != SystemType::GB && sys_ != SystemType::GBC) || !gb_hook_avail_) return true;
+
+    std::vector<uint8_t> stub;
+    if (!build_gb_wram_stub(stub)) return false;
+
+    if (stub.empty()) {
+        if (gb_hook_active_) {
+            // Restore original JP orig_vblank at 0x0040..0x0042 in volatile SDRAM
+            patch_sdram_byte(fpga, rom_sdram_base_ + 0x0040u, 0xC3u);
+            patch_sdram_byte(fpga, rom_sdram_base_ + 0x0041u, static_cast<uint8_t>(gb_hook_orig_vblank_ & 0xFFu));
+            patch_sdram_byte(fpga, rom_sdram_base_ + 0x0042u, static_cast<uint8_t>((gb_hook_orig_vblank_ >> 8) & 0xFFu));
+            gb_hook_active_ = false;
+            ESP_LOGI(TAG, "GB/GBC VBlank WRAM hook disabled (restored 0x0040 -> 0x%04X)", gb_hook_orig_vblank_);
+        }
+        return true;
+    }
+
+    // Ping-pong between two halves of the cave when room permits so live updates are 100% atomic
+    uint16_t dest_addr = gb_hook_cave_start_;
+    if (static_cast<size_t>(gb_hook_cave_size_) >= stub.size() * 2u) {
+        gb_hook_slot_ ^= 1u;
+        const uint16_t half = static_cast<uint16_t>(gb_hook_cave_size_ / 2u);
+        dest_addr = (gb_hook_slot_ == 0) ? gb_hook_cave_start_ : static_cast<uint16_t>(gb_hook_cave_start_ + half);
+    }
+
+    for (size_t i = 0; i < stub.size(); ++i) {
+        if (!patch_sdram_byte(fpga, rom_sdram_base_ + dest_addr + static_cast<uint32_t>(i), stub[i])) {
+            return false;
+        }
+    }
+    patch_sdram_byte(fpga, rom_sdram_base_ + 0x0040u, 0xC3u);
+    patch_sdram_byte(fpga, rom_sdram_base_ + 0x0041u, static_cast<uint8_t>(dest_addr & 0xFFu));
+    patch_sdram_byte(fpga, rom_sdram_base_ + 0x0042u, static_cast<uint8_t>((dest_addr >> 8) & 0xFFu));
+
+    gb_hook_active_ = true;
+    ESP_LOGI(TAG, "GB/GBC VBlank WRAM hook active (%u/%u B @ 0x%04X)",
+             static_cast<unsigned>(stub.size()),
+             static_cast<unsigned>(gb_hook_cave_size_),
+             static_cast<unsigned>(dest_addr));
+    return true;
+}
+
+bool CheatEngine::set_enabled(hal::FpgaBus* fpga, size_t idx, bool enable) {
+    last_error_.clear();
+    if (idx >= cheats_.size()) {
+        last_error_ = "Invalid cheat";
+        return false;
+    }
     auto& c = cheats_[idx];
-    if (!c.supported) return false;
+    if (!c.supported) {
+        last_error_ = std::string("Unavailable (") + (c.tag[0] ? c.tag : "N/A") + ")";
+        return false;
+    }
     if (c.enabled == enable) return true;
 
     c.enabled = enable;
 
-    // Apply or restore SDRAM ROM patches cleanly
-    if (!c.rom_patches.empty()) {
-        if (enable) {
-            for (const auto& p : c.rom_patches) {
-                patch_sdram_byte(fpga, p.sdram_addr, p.new_byte);
-            }
-            c.applied_rom = true;
-        } else {
-            for (const auto& p : c.rom_patches) {
-                // Only restore original byte if no other currently-enabled cheat targets this same address
-                bool still_patched = false;
-                for (size_t j = 0; j < cheats_.size(); ++j) {
-                    if (j == idx || !cheats_[j].enabled) continue;
-                    for (const auto& op : cheats_[j].rom_patches) {
-                        if (op.sdram_addr == p.sdram_addr) {
-                            patch_sdram_byte(fpga, op.sdram_addr, op.new_byte);
-                            still_patched = true;
-                            break;
-                        }
-                    }
-                    if (still_patched) break;
-                }
-                if (!still_patched) {
-                    patch_sdram_byte(fpga, p.sdram_addr, p.orig_byte);
-                }
-            }
-            c.applied_rom = false;
+    // Validate VBlank hook capacity (both pre-game dry-run and live in-game!)
+    if (enable && !c.iwram_ops.empty()) {
+        std::vector<uint32_t> test_stub;
+        if (!build_gba_iwram_stub(test_stub)) {
+            c.enabled   = false;
+            last_error_ = "IWRAM cheat slot limit reached";
+            return false;
         }
+    }
+    if (enable && !c.gb_wram_ops.empty()) {
+        std::vector<uint8_t> test_stub;
+        if (!build_gb_wram_stub(test_stub)) {
+            c.enabled   = false;
+            last_error_ = "WRAM cheat slot limit reached";
+            return false;
+        }
+    }
+
+    if (fpga) {
+        // Apply or restore volatile SDRAM cart-bus overrides (SD ROM file is never modified)
+        if (!c.rom_patches.empty()) {
+            if (enable) {
+                for (const auto& p : c.rom_patches) {
+                    patch_sdram_byte(*fpga, p.sdram_addr, p.new_byte);
+                }
+                c.applied_rom = true;
+            } else {
+                for (const auto& p : c.rom_patches) {
+                    bool still_active = false;
+                    for (size_t j = 0; j < cheats_.size(); ++j) {
+                        if (j == idx || !cheats_[j].enabled) continue;
+                        for (const auto& op : cheats_[j].rom_patches) {
+                            if (op.sdram_addr == p.sdram_addr) {
+                                patch_sdram_byte(*fpga, op.sdram_addr, op.new_byte);
+                                still_active = true;
+                                break;
+                            }
+                        }
+                        if (still_active) break;
+                    }
+                    if (!still_active) {
+                        patch_sdram_byte(*fpga, p.sdram_addr, p.orig_byte);
+                    }
+                }
+                c.applied_rom = false;
+            }
+        }
+        if (!c.iwram_ops.empty())   flush_gba_iwram_hook(*fpga);
+        if (!c.gb_wram_ops.empty()) flush_gb_wram_hook(*fpga);
     }
 
     recompute_active_live_count();
     return true;
 }
 
-bool CheatEngine::toggle(hal::FpgaBus& fpga, size_t idx) {
-    if (idx >= cheats_.size() || !cheats_[idx].supported) return false;
+bool CheatEngine::toggle(hal::FpgaBus* fpga, size_t idx) {
+    if (idx >= cheats_.size()) return false;
     return set_enabled(fpga, idx, !cheats_[idx].enabled);
 }
 
-void CheatEngine::disable_all(hal::FpgaBus& fpga) {
+void CheatEngine::disable_all(hal::FpgaBus* fpga) {
+    bool had_iwram = false;
+    bool had_wram  = false;
     for (size_t i = 0; i < cheats_.size(); ++i) {
-        if (cheats_[i].enabled) {
-            set_enabled(fpga, i, false);
+        if (!cheats_[i].enabled) continue;
+        if (!cheats_[i].iwram_ops.empty())   had_iwram = true;
+        if (!cheats_[i].gb_wram_ops.empty()) had_wram  = true;
+        cheats_[i].enabled = false;
+        if (fpga && !cheats_[i].rom_patches.empty()) {
+            for (const auto& p : cheats_[i].rom_patches) {
+                patch_sdram_byte(*fpga, p.sdram_addr, p.orig_byte);
+            }
+            cheats_[i].applied_rom = false;
         }
     }
-    active_live_count_ = 0;
+    if (fpga) {
+        if (had_iwram || gba_bios_hook_active_) flush_gba_iwram_hook(*fpga);
+        if (had_wram  || gb_hook_active_)       flush_gb_wram_hook(*fpga);
+    }
+    active_live_count_  = 0;
+    active_live_keypad_ = false;
+    last_error_.clear();
 }
 
-void CheatEngine::reapply_enabled_rom_patches(hal::FpgaBus& fpga) {
+size_t CheatEngine::apply_enabled_indices(hal::FpgaBus* fpga, const std::vector<uint16_t>& indices) {
+    size_t applied = 0;
+    bool need_gba_flush = false;
+    bool need_gb_flush  = false;
+
+    for (uint16_t raw_idx : indices) {
+        const size_t idx = raw_idx;
+        if (idx >= cheats_.size() || !cheats_[idx].supported || cheats_[idx].enabled) continue;
+
+        cheats_[idx].enabled = true;
+        if (!cheats_[idx].iwram_ops.empty()) {
+            std::vector<uint32_t> test_stub;
+            if (!build_gba_iwram_stub(test_stub)) {
+                cheats_[idx].enabled = false;
+                continue;
+            }
+            need_gba_flush = true;
+        }
+        if (!cheats_[idx].gb_wram_ops.empty()) {
+            std::vector<uint8_t> test_stub;
+            if (!build_gb_wram_stub(test_stub)) {
+                cheats_[idx].enabled = false;
+                continue;
+            }
+            need_gb_flush = true;
+        }
+        if (fpga && !cheats_[idx].rom_patches.empty()) {
+            for (const auto& p : cheats_[idx].rom_patches) {
+                patch_sdram_byte(*fpga, p.sdram_addr, p.new_byte);
+            }
+            cheats_[idx].applied_rom = true;
+        }
+        ++applied;
+    }
+
+    if (fpga) {
+        if (need_gba_flush) flush_gba_iwram_hook(*fpga);
+        if (need_gb_flush)  flush_gb_wram_hook(*fpga);
+    }
+    recompute_active_live_count();
+    return applied;
+}
+
+void CheatEngine::reapply_hardware_cheats(hal::FpgaBus& fpga) {
     for (auto& c : cheats_) {
         if (c.enabled && !c.rom_patches.empty()) {
             for (const auto& p : c.rom_patches) {
@@ -1594,13 +2526,21 @@ void CheatEngine::reapply_enabled_rom_patches(hal::FpgaBus& fpga) {
             c.applied_rom = true;
         }
     }
+    if (sys_ == SystemType::GBA && gba_bios_.available) {
+        flush_gba_iwram_hook(fpga);
+    }
+    if ((sys_ == SystemType::GB || sys_ == SystemType::GBC) && gb_hook_avail_) {
+        flush_gb_wram_hook(fpga);
+    }
 }
 
-void CheatEngine::tick_live_ram(hal::FpgaBus& fpga) {
+void CheatEngine::tick_live_ram(hal::FpgaBus& fpga, int32_t merged_gba_keyinput) {
     if (active_live_count_ == 0) return;
 
-    bool have_keypad = false;
-    uint16_t gba_keyinput = 0x03FFu; // Active-low (1 = released)
+    bool have_keypad = (merged_gba_keyinput >= 0);
+    uint16_t gba_keyinput = have_keypad
+                                ? static_cast<uint16_t>(merged_gba_keyinput & 0x03FF)
+                                : 0x03FFu; // Active-low (1 = released)
 
     auto get_gba_keyinput = [&]() -> uint16_t {
         if (have_keypad) return gba_keyinput;
@@ -1679,7 +2619,6 @@ void CheatEngine::tick_live_ram(hal::FpgaBus& fpga) {
                     break;
                 }
                 case LiveCheatOpKind::CondKeypad: {
-                    // CodeBreaker 74000130 YYYY compares directly against GBA KEYINPUT (active-low)
                     if (get_gba_keyinput() != static_cast<uint16_t>(op.value & 0x03FFu)) {
                         skip_next = true;
                     }

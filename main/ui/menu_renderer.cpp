@@ -1905,6 +1905,12 @@ void MenuRenderer::render_rom_options(hal::FpgaBus& fpga,
                                       int selected_idx) {
     if (!strip_) return;
 
+    constexpr int kVis = 7;
+    const int total = static_cast<int>(rows.size());
+    int scroll_top = 0;
+    if (selected_idx >= kVis) scroll_top = selected_idx - kVis + 1;
+    if (scroll_top > std::max(0, total - kVis)) scroll_top = std::max(0, total - kVis);
+
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
         fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG_DARK);
         fill_rect_in_strip(sy, 0, 0, WIDTH, 21, theme::BAR_DK);
@@ -1921,10 +1927,11 @@ void MenuRenderer::render_rom_options(hal::FpgaBus& fpga,
         draw_text_in_strip(sy, 22, 34, rom_title.c_str(), theme::TEXT, 38);
         draw_text_in_strip(sy, 22, 49, cheat_status.c_str(), cheat_ready ? theme::WIFI_ON : theme::DIM, 38);
 
-        for (size_t i = 0; i < rows.size() && i < 7; ++i) {
-            const int ry = 74 + static_cast<int>(i) * 19;
-            const bool sel = (static_cast<int>(i) == selected_idx);
-            const auto& r = rows[i];
+        for (int vis = 0; vis < kVis && (scroll_top + vis) < total; ++vis) {
+            const int idx = scroll_top + vis;
+            const int ry = 74 + vis * 19;
+            const bool sel = (idx == selected_idx);
+            const auto& r = rows[static_cast<size_t>(idx)];
 
             if (sel) {
                 fill_rect_in_strip(sy, 12, ry - 2, 336, 15, theme::SEL_DK);
@@ -1934,14 +1941,93 @@ void MenuRenderer::render_rom_options(hal::FpgaBus& fpga,
             if (r.value.empty()) {
                 draw_text_in_strip(sy, 22, ry + 1, r.label.c_str(), lcol, 38);
             } else {
-                draw_text_in_strip(sy, 22, ry + 1, r.label.c_str(), lcol, 20);
-                int vlen = std::min<int>(static_cast<int>(r.value.size()), 18);
+                draw_text_in_strip(sy, 22, ry + 1, r.label.c_str(), lcol, 22);
+                int vlen = std::min<int>(static_cast<int>(r.value.size()), 16);
                 int vx = 340 - vlen * 8;
                 draw_text_in_strip(sy, vx, ry + 1, r.value.c_str(), sel ? theme::TEXT : theme::ACCENT, vlen);
             }
         }
 
         draw_footer_bar(sy, "A:Select   L/R:Change   B:Back");
+        draw_overlays_in_strip(sy);
+        flush_strip(fpga, sy);
+    }
+}
+
+void MenuRenderer::render_rom_cheats(hal::FpgaBus& fpga,
+                                     const std::string& rom_title,
+                                     size_t enabled_cnt,
+                                     size_t ready_cnt,
+                                     const std::vector<InGameMenuRow>& rows,
+                                     int selected_idx) {
+    if (!strip_) return;
+
+    char badge_buf[32];
+    std::snprintf(badge_buf, sizeof(badge_buf), "%u/%u ON",
+                  static_cast<unsigned>(enabled_cnt),
+                  static_cast<unsigned>(ready_cnt));
+    const int blen = static_cast<int>(std::strlen(badge_buf));
+
+    constexpr int kVis = 10;
+    const int total = static_cast<int>(rows.size());
+    int scroll_top = 0;
+    if (selected_idx >= kVis) scroll_top = selected_idx - kVis + 1;
+    if (scroll_top > std::max(0, total - kVis)) scroll_top = std::max(0, total - kVis);
+
+    for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG_DARK);
+        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, theme::BAR_DK);
+        fill_rect_in_strip(sy, 0, 21, WIDTH / 2, 1, theme::ACCENT);
+        fill_rect_in_strip(sy, WIDTH / 2, 21, WIDTH - WIDTH / 2, 1, theme::ACCENT2);
+        draw_text_in_strip(sy, 8, 7, "CHEATS", theme::ACCENT, 10);
+        draw_text_in_strip(sy, WIDTH - 10 - blen * 8, 7, badge_buf,
+                           enabled_cnt > 0 ? theme::WIFI_ON : theme::DIM, blen);
+
+        // ROM Title bar
+        fill_rect_in_strip(sy, 10, 25, 340, 17, theme::PANEL);
+        fill_rect_in_strip(sy, 10, 25, 3, 17, theme::ACCENT2);
+        draw_text_in_strip(sy, 18, 29, rom_title.c_str(), theme::TEXT, 40);
+
+        if (rows.empty()) {
+            draw_text_in_strip(sy, 24, 96, "No cheats found in file.", theme::DIM, 36);
+        } else {
+            for (int vis = 0; vis < kVis && (scroll_top + vis) < total; ++vis) {
+                const int idx = scroll_top + vis;
+                const int ry  = 48 + vis * 16;
+                const bool sel = (idx == selected_idx);
+                const auto& r  = rows[static_cast<size_t>(idx)];
+
+                if (sel) {
+                    fill_rect_in_strip(sy, 10, ry - 1, 336, 14, theme::SEL_DK);
+                    fill_rect_in_strip(sy, 10, ry - 1, 3, 14, r.is_accent ? theme::WIFI_ON : theme::ACCENT);
+                }
+
+                const int vlen = std::min<int>(static_cast<int>(r.value.size()), 12);
+                const int vx   = 342 - vlen * 8;
+                const int max_lchars = std::max(8, (vx - 24) / 8);
+
+                const uint16_t lcol = sel ? theme::TEXT : (r.is_accent ? theme::WIFI_ON : theme::DIM);
+                const uint16_t vcol = r.is_accent ? theme::WIFI_ON : (sel ? theme::ACCENT : theme::DIM);
+
+                draw_text_in_strip(sy, 18, ry + 2, r.label.c_str(), lcol, max_lchars);
+                if (vlen > 0) {
+                    draw_text_in_strip(sy, vx, ry + 2, r.value.c_str(), vcol, vlen);
+                }
+            }
+
+            // Minimal right-edge scrollbar when list exceeds one page
+            if (total > kVis) {
+                const int track_y = 48;
+                const int track_h = kVis * 16 - 2;
+                fill_rect_in_strip(sy, 350, track_y, 3, track_h, theme::PANEL);
+                const int thumb_h = std::max(14, (track_h * kVis) / total);
+                const int max_top = std::max(1, total - kVis);
+                const int thumb_y = track_y + ((track_h - thumb_h) * scroll_top) / max_top;
+                fill_rect_in_strip(sy, 350, thumb_y, 3, thumb_h, theme::ACCENT);
+            }
+        }
+
+        draw_footer_bar(sy, "A:Toggle  X:AllOff  START:Play  B:Back");
         draw_overlays_in_strip(sy);
         flush_strip(fpga, sy);
     }

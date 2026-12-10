@@ -223,7 +223,7 @@ public:
                             const std::string& notice = "",
                             const std::string& footer_hint = "");
 
-    // Per-ROM Options screen (Launch, Download/Delete Cheats, RTC Override, Core, Hide)
+    // Per-ROM Options screen (Launch, Manage/Download/Delete Cheats, RTC Override, Core, Hide)
     void render_rom_options(hal::FpgaBus& fpga,
                             const std::string& rom_title,
                             const std::string& sys_tag,
@@ -231,6 +231,14 @@ public:
                             bool cheat_ready,
                             const std::vector<InGameMenuRow>& rows,
                             int selected_idx);
+
+    // Pre-game Cheat Manager screen (same toggles & badges as In-Game Home Menu Cheats)
+    void render_rom_cheats(hal::FpgaBus& fpga,
+                           const std::string& rom_title,
+                           size_t enabled_cnt,
+                           size_t ready_cnt,
+                           const std::vector<InGameMenuRow>& rows,
+                           int selected_idx);
 
     // Categorized Settings Hub + Category Sub-Menu + In-Game HUD Configurator
     void render_settings_hub(hal::FpgaBus& fpga,

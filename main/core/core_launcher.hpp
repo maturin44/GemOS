@@ -91,12 +91,13 @@ public:
     // Fast-path poll (checks PIN_IRQ GPIO first) for on-demand core file requests, button IRQ & VBlank IRQ
     void poll_core_requests(bool* out_button_activity = nullptr, uint32_t* out_vblank_count = nullptr);
 
-    // Session cheats (loaded automatically when a matching .cht exists; start OFF each session)
+    // Session cheats (unified pre-launch and in-game toggle support)
+    void               set_pending_cheats(const std::string& rom_path, std::vector<uint16_t> indices);
     bool               has_cheats() const { return cheats_.has_cheats(); }
     const CheatEngine& cheats() const { return cheats_; }
     bool               toggle_cheat(size_t idx);
     void               disable_all_cheats();
-    void               tick_live_cheats();
+    void               tick_live_cheats(int32_t merged_gba_keyinput = -1);
 
     bool is_running() const { return running_; }
     SystemType active_system() const { return active_sys_; }
@@ -182,7 +183,10 @@ private:
     uint32_t      prev_stat_stalls_{0};
     uint32_t      prev_stat_cycles_{0};
     bool          has_prev_stats_{false};
-    CheatEngine   cheats_;
+    CheatEngine           cheats_;
+    std::string           pending_cheat_rom_;
+    std::vector<uint16_t> pending_cheat_indices_;
+    void                  apply_pending_cheats_before_start(const std::string& rom_path);
 
     // External community core active settings & on-demand file I/O state
     std::string                                active_ext_core_id_;
