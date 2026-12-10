@@ -91,10 +91,15 @@ public:
     // Fast-path poll (checks PIN_IRQ GPIO first) for on-demand core file requests, button IRQ & VBlank IRQ
     void poll_core_requests(bool* out_button_activity = nullptr, uint32_t* out_vblank_count = nullptr);
 
-    // Session cheats (unified pre-launch and in-game toggle support)
+    // Session cheats (unified pre-launch, in-game live download/toggle, and physical GBA cart support)
     void               set_pending_cheats(const std::string& rom_path, std::vector<uint16_t> indices);
+    bool               supports_cheats() const;
+    bool               active_snes_wram_direct() const;
+    bool               active_rom_writes_supported_live() const;
     bool               has_cheats() const { return cheats_.has_cheats(); }
     const CheatEngine& cheats() const { return cheats_; }
+    const PhysicalCartInfo& active_physical_cart() const { return active_phys_cart_; }
+    bool               reload_cheats_live();
     bool               toggle_cheat(size_t idx);
     void               disable_all_cheats();
     void               tick_live_cheats(int32_t merged_gba_keyinput = -1);
@@ -156,6 +161,7 @@ private:
     std::string   active_rom_path_;
     std::string   active_rom_title_;
     bool          active_is_physical_cart_{false};
+    PhysicalCartInfo active_phys_cart_{};
     std::string   active_sav_path_;
     uint32_t      active_sav_size_{0};
     uint16_t      active_sav_file_id_{1};
@@ -187,6 +193,13 @@ private:
     std::string           pending_cheat_rom_;
     std::vector<uint16_t> pending_cheat_indices_;
     void                  apply_pending_cheats_before_start(const std::string& rom_path);
+    void                  prepare_stream_rom_cheats(SystemType eff_sys,
+                                                    const std::string& rom_path,
+                                                    uint32_t rom_sdram_base,
+                                                    uint32_t rom_size,
+                                                    uint32_t sav_size,
+                                                    bool snes_wram_direct,
+                                                    std::vector<std::pair<uint32_t, uint8_t>>& out_overrides);
 
     // External community core active settings & on-demand file I/O state
     std::string                                active_ext_core_id_;
@@ -215,11 +228,13 @@ private:
                                 void (*chunk_cb)(void*, const uint8_t*, size_t) = nullptr,
                                 void* cb_ctx = nullptr,
                                 uint32_t max_bytes = 0,
-                                bool show_progress = false);
+                                bool show_progress = false,
+                                const std::vector<std::pair<uint32_t, uint8_t>>* rom_overrides = nullptr);
     esp_err_t clear_file_slot(uint16_t file_id, uint32_t addr, uint32_t len,
                               uint32_t max_hz, hal::WordSize ws);
     void      sync_hw_sysclk_and_runtime_info();
     esp_err_t verify_rom_in_sdram(const std::string& rom_path, uint32_t rom_size);
+    bool      read_physical_gba_header(uint8_t out_hdr[192]);
     esp_err_t write_dmg_palette(int palette_idx);
     esp_err_t write_color_correction(uint32_t base_addr, int profile_idx);
     void      write_gb_rtc_from_save_or_localtime();

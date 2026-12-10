@@ -16,6 +16,8 @@
 #include <esp_heap_caps.h>
 #include <esp_http_client.h>
 #include <esp_log.h>
+#include <esp_rom_crc.h>
+#include <esp_rom_sys.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <zlib.h>
@@ -113,6 +115,16 @@ bool contains_ci_raw(const char* hay, size_t hlen, const char* needle) {
 
 bool contains_ci(const std::string& hay, const char* needle) {
     return contains_ci_raw(hay.data(), hay.size(), needle);
+}
+
+bool equals_ci_raw(const char* a, const char* b, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
 }
 
 std::string unescape_html_entities(const std::string& s) {
@@ -535,8 +547,558 @@ bool ensure_cheat_index(SystemType sys, std::string& out_index_path,
     return false;
 }
 
+// Offline streaming gzip + No-Intro .dat parser emitting compact "<CRC8>|<SERIAL>|<Name>\n" lines
+struct DatIndexCtx {
+    FILE*  fp{nullptr};
+    bool   write_ok{true};
+    size_t count{0};
+
+    bool     is_gzip{false};
+    bool     checked_magic{false};
+    bool     z_init{false};
+    bool     z_done{false};
+    bool     z_err{false};
+    z_stream zs{};
+    uint8_t  in_buf[1024]{};
+    uint8_t  inflate_buf[1024]{};
+    char     out_buf[2048]{};
+    size_t   out_pos{0};
+
+    char     line_buf[512]{};
+    size_t   line_len{0};
+    bool     in_game{false};
+    char     cur_name[240]{};
+    size_t   cur_name_len{0};
+    char     cur_serial[16]{};
+    size_t   cur_serial_len{0};
+
+    ~DatIndexCtx() {
+        if (z_init) {
+            inflateEnd(&zs);
+            z_init = false;
+        }
+    }
+
+    void flush_out() {
+        if (!fp || !write_ok || out_pos == 0) return;
+        if (std::fwrite(out_buf, 1, out_pos, fp) != out_pos) write_ok = false;
+        out_pos = 0;
+    }
+
+    void write_out(const char* p, size_t n) {
+        if (!write_ok || n == 0) return;
+        if (out_pos + n > sizeof(out_buf)) {
+            flush_out();
+            if (!write_ok) return;
+        }
+        if (n >= sizeof(out_buf)) {
+            if (std::fwrite(p, 1, n, fp) != n) write_ok = false;
+        } else {
+            std::memcpy(out_buf + out_pos, p, n);
+            out_pos += n;
+        }
+    }
+
+    static bool is_hex8(const char* p) {
+        for (int i = 0; i < 8; ++i) {
+            unsigned char c = static_cast<unsigned char>(p[i]);
+            if (!std::isxdigit(c)) return false;
+        }
+        return true;
+    }
+
+    static size_t extract_quoted(const char* start, char* dst, size_t cap, bool to_upper = false) {
+        const char* q1 = std::strchr(start, '"');
+        if (!q1) return 0;
+        ++q1;
+        size_t n = 0;
+        while (*q1 && *q1 != '"' && *q1 != '\r' && *q1 != '\n') {
+            char c = *q1++;
+            if (c == '|') c = '-';
+            if (to_upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            if (n + 1 < cap) dst[n++] = c;
+        }
+        dst[n] = '\0';
+        return n;
+    }
+
+    void process_line() {
+        while (line_len > 0 && (line_buf[line_len - 1] == '\r' || line_buf[line_len - 1] == ' ' || line_buf[line_len - 1] == '\t')) {
+            --line_len;
+        }
+        line_buf[line_len] = '\0';
+        const char* p = line_buf;
+        while (*p == ' ' || *p == '\t') ++p;
+        const size_t rem = line_len - static_cast<size_t>(p - line_buf);
+        line_len = 0;
+        if (rem == 0) return;
+
+        if (std::strncmp(p, "game (", 6) == 0 || std::strcmp(p, "game(") == 0) {
+            in_game        = true;
+            cur_name_len   = 0;
+            cur_serial_len = 0;
+            return;
+        }
+        if (p[0] == ')' && p[1] == '\0') {
+            in_game = false;
+            return;
+        }
+        if (!in_game) return;
+
+        if (std::strncmp(p, "name ", 5) == 0 || std::strncmp(p, "name\t", 5) == 0) {
+            cur_name_len = extract_quoted(p + 5, cur_name, sizeof(cur_name));
+            return;
+        }
+        if (std::strncmp(p, "serial ", 7) == 0 || std::strncmp(p, "serial\t", 7) == 0) {
+            cur_serial_len = extract_quoted(p + 7, cur_serial, sizeof(cur_serial), true);
+            return;
+        }
+        if (std::strncmp(p, "rom (", 5) == 0 && cur_name_len > 0) {
+            // Skip past quoted ROM filename so words inside titles can never confuse field parsing
+            const char* scan = p + 5;
+            if (const char* q1 = std::strchr(scan, '"')) {
+                if (const char* q2 = std::strchr(q1 + 1, '"')) {
+                    scan = q2 + 1;
+                }
+            }
+            const char* crc_pos = std::strstr(scan, " crc ");
+            if (!crc_pos) return;
+            crc_pos += 5;
+            if (std::strlen(crc_pos) < 8 || !is_hex8(crc_pos)) return;
+
+            char crc8[8];
+            for (int i = 0; i < 8; ++i) {
+                crc8[i] = static_cast<char>(std::toupper(static_cast<unsigned char>(crc_pos[i])));
+            }
+
+            char rom_serial[16]{};
+            size_t ser_len = cur_serial_len;
+            const char* ser_ptr = cur_serial;
+            if (ser_len == 0) {
+                if (const char* sp = std::strstr(scan, " serial ")) {
+                    ser_len = extract_quoted(sp + 8, rom_serial, sizeof(rom_serial), true);
+                    ser_ptr = rom_serial;
+                }
+            }
+
+            const char bar = '|';
+            const char nl  = '\n';
+            write_out(crc8, 8);
+            write_out(&bar, 1);
+            if (ser_len > 0) write_out(ser_ptr, ser_len);
+            write_out(&bar, 1);
+            write_out(cur_name, cur_name_len);
+            write_out(&nl, 1);
+            if (write_ok) ++count;
+        }
+    }
+
+    void feed_text(const char* data, size_t len) {
+        for (size_t i = 0; i < len; ++i) {
+            char c = data[i];
+            if (c == '\n') {
+                process_line();
+            } else if (line_len + 1 < sizeof(line_buf)) {
+                line_buf[line_len++] = c;
+            }
+        }
+    }
+
+    void feed_raw(const uint8_t* data, size_t len) {
+        if (len == 0 || !write_ok || z_err || z_done) return;
+        if (!checked_magic) {
+            checked_magic = true;
+            if (len >= 2 && data[0] == 0x1F && data[1] == 0x8B) is_gzip = true;
+        }
+        if (!is_gzip) {
+            feed_text(reinterpret_cast<const char*>(data), len);
+            return;
+        }
+        if (!z_init) {
+            std::memset(&zs, 0, sizeof(zs));
+            if (inflateInit2(&zs, 16 + MAX_WBITS) != Z_OK) {
+                z_err = true;
+                return;
+            }
+            z_init = true;
+        }
+        zs.next_in  = const_cast<Bytef*>(data);
+        zs.avail_in = static_cast<uInt>(len);
+        while (zs.avail_in > 0 && write_ok && !z_err && !z_done) {
+            uInt prev_in = zs.avail_in;
+            zs.next_out  = inflate_buf;
+            zs.avail_out = sizeof(inflate_buf);
+            int ret = inflate(&zs, Z_NO_FLUSH);
+            size_t produced = sizeof(inflate_buf) - zs.avail_out;
+            if (produced > 0) feed_text(reinterpret_cast<const char*>(inflate_buf), produced);
+            if (ret == Z_STREAM_END) { z_done = true; break; }
+            if (ret == Z_BUF_ERROR) {
+                if (produced == 0 && zs.avail_in == prev_in) break;
+                continue;
+            }
+            if (ret != Z_OK) { z_err = true; break; }
+        }
+    }
+
+    void finish() {
+        if (line_len > 0) process_line();
+        flush_out();
+    }
+};
+
+bool ensure_dat_index(SystemType sys, std::string& out_dat_path,
+                      const std::function<void(const char*)>& progress_cb) {
+    const char* sdir = short_sys_dir(sys);
+    const char* ldir = libretro_cht_dir(sys);
+    if (!sdir || !ldir) return false;
+
+    mkdir("/sdcard/cheats", 0755);
+    out_dat_path = std::string("/sdcard/cheats/.dat_") + sdir + ".txt";
+    struct stat st{};
+    if (stat(out_dat_path.c_str(), &st) == 0 && st.st_size > 128) {
+        return true;
+    }
+
+    if (progress_cb) progress_cb("Downloading ROM database...");
+
+    const std::string tmp_gz  = out_dat_path + ".gz.tmp";
+    const std::string tmp_idx = out_dat_path + ".tmp";
+    const std::string dat_url = std::string("https://raw.githubusercontent.com/libretro/libretro-database/master/metadat/no-intro/") +
+                                url_encode(ldir) + ".dat";
+
+    RawDlCtx dl{};
+    dl.fp = std::fopen(tmp_gz.c_str(), "wb");
+    if (!dl.fp) return false;
+
+    esp_http_client_config_t cfg{};
+    cfg.url                   = dat_url.c_str();
+    cfg.event_handler         = &raw_dl_event_handler;
+    cfg.user_data             = &dl;
+    cfg.crt_bundle_attach     = esp_crt_bundle_attach;
+    cfg.timeout_ms            = 25000;
+    cfg.buffer_size           = 4096;
+    cfg.buffer_size_tx        = 1024;
+    cfg.disable_auto_redirect = false;
+    cfg.max_redirection_count = 3;
+    cfg.user_agent            = "GemOS/" GEM_OS_VERSION;
+
+    bool dl_ok = false;
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (client) {
+        esp_http_client_set_header(client, "Accept-Encoding", "gzip");
+        esp_err_t err = esp_http_client_perform(client);
+        int status    = esp_http_client_get_status_code(client);
+        esp_http_client_cleanup(client);
+        dl_ok = (err == ESP_OK && status == 200 && dl.write_ok && dl.rx_bytes > 128);
+        if (!dl_ok) {
+            ESP_LOGW(TAG, "No-Intro DAT fetch failed for %s (err=%s, status=%d, rx=%u)",
+                     sdir, esp_err_to_name(err), status, static_cast<unsigned>(dl.rx_bytes));
+        }
+    }
+    std::fclose(dl.fp);
+    dl.fp = nullptr;
+
+    // Phase 2: Offline inflate + line parse after TLS buffers are freed
+    bool ok = false;
+    size_t parsed_count = 0;
+    if (dl_ok) {
+        if (progress_cb) progress_cb("Indexing ROM database...");
+        std::unique_ptr<DatIndexCtx> ctx(new (std::nothrow) DatIndexCtx());
+        ScopedFile in_fp(std::fopen(tmp_gz.c_str(), "rb"));
+        ScopedFile out_fp(std::fopen(tmp_idx.c_str(), "wb"));
+        if (ctx && in_fp && out_fp) {
+            ctx->fp = out_fp.get();
+            uint32_t chunks = 0;
+            while (ctx->write_ok && !ctx->z_err && !ctx->z_done) {
+                size_t n = std::fread(ctx->in_buf, 1, sizeof(ctx->in_buf), in_fp.get());
+                if (n == 0) break;
+                ctx->feed_raw(ctx->in_buf, n);
+                if ((++chunks & 15u) == 0u) vTaskDelay(1);
+            }
+            ctx->finish();
+            parsed_count = ctx->count;
+            ok = (ctx->write_ok && !ctx->z_err && ctx->count > 0);
+        }
+    }
+    std::remove(tmp_gz.c_str());
+
+    if (ok) {
+        std::remove(out_dat_path.c_str());
+        if (std::rename(tmp_idx.c_str(), out_dat_path.c_str()) == 0) {
+            ESP_LOGI(TAG, "Cached %u No-Intro DAT entries for %s",
+                     static_cast<unsigned>(parsed_count), sdir);
+            return true;
+        }
+    }
+    std::remove(tmp_idx.c_str());
+    return false;
+}
+
+// Compute IEEE 802.3 CRC32(s) matching No-Intro DAT entries in a single read-only pass over the SD ROM
+bool compute_rom_crcs(SystemType sys, const std::string& rom_path,
+                      uint32_t& out_primary, bool& out_has_fallback, uint32_t& out_fallback) {
+    out_primary      = 0;
+    out_has_fallback = false;
+    out_fallback     = 0;
+
+    struct stat st{};
+    if (stat(rom_path.c_str(), &st) != 0 || st.st_size <= 0) return false;
+    const uint64_t file_sz = static_cast<uint64_t>(st.st_size);
+
+    ScopedFile f(std::fopen(rom_path.c_str(), "rb"));
+    if (!f) return false;
+
+    constexpr size_t kBufSz = 4096;
+    std::unique_ptr<uint8_t[]> heap_buf(new (std::nothrow) uint8_t[kBufSz]);
+    uint8_t stack_buf[512];
+    uint8_t* buf = heap_buf ? heap_buf.get() : stack_buf;
+    size_t   cap = heap_buf ? kBufSz         : sizeof(stack_buf);
+
+    if (sys == SystemType::SNES && (file_sz % 1024ULL) == 512ULL) {
+        // No-Intro SNES DAT CRCs are headerless (strip 512-byte SMC copier header)
+        if (std::fseek(f.get(), 512, SEEK_SET) != 0) return false;
+    }
+
+    uint32_t crc_full  = 0;
+    uint32_t crc_nohdr = 0;
+    bool     track_nes_nohdr = false;
+    bool     first_chunk     = true;
+    uint32_t chunks          = 0;
+
+    while (true) {
+        size_t n = std::fread(buf, 1, cap, f.get());
+        if (n == 0) break;
+        crc_full = esp_rom_crc32_le(crc_full, buf, static_cast<uint32_t>(n));
+        if (first_chunk) {
+            first_chunk = false;
+            if (sys == SystemType::NES && n >= 16 && std::memcmp(buf, "NES\x1A", 4) == 0) {
+                track_nes_nohdr = true;
+                if (n > 16) {
+                    crc_nohdr = esp_rom_crc32_le(0, buf + 16, static_cast<uint32_t>(n - 16));
+                }
+            }
+        } else if (track_nes_nohdr) {
+            crc_nohdr = esp_rom_crc32_le(crc_nohdr, buf, static_cast<uint32_t>(n));
+        }
+        if ((++chunks & 31u) == 0u) vTaskDelay(1);
+    }
+
+    out_primary = crc_full;
+    if (track_nes_nohdr) {
+        out_has_fallback = true;
+        out_fallback     = crc_nohdr;
+    }
+    return true;
+}
+
+// Parse revision number from No-Intro / GoodTools tags: (Rev 1), (Rev 2), (Rev A), (v1.1), (V1.2), etc.
+int extract_revision_tag(const char* s, size_t len, bool* out_explicit = nullptr) {
+    if (out_explicit) *out_explicit = false;
+    for (size_t i = 0; i < len; ++i) {
+        if (s[i] != '(') continue;
+        size_t j = i + 1;
+        while (j < len && s[j] != ')') ++j;
+        if (j >= len) break;
+
+        size_t a = i + 1, b = j;
+        while (a < b && s[a] == ' ') ++a;
+        while (b > a && s[b - 1] == ' ') --b;
+        const size_t tlen = b - a;
+        const char*  tok  = s + a;
+
+        // "(Rev 1)", "(Rev 2)", "(Rev A)", "(Rev B)"
+        if (tlen >= 5 &&
+            std::tolower(static_cast<unsigned char>(tok[0])) == 'r' &&
+            std::tolower(static_cast<unsigned char>(tok[1])) == 'e' &&
+            std::tolower(static_cast<unsigned char>(tok[2])) == 'v' &&
+            (tok[3] == ' ' || tok[3] == '.')) {
+            size_t k = 4;
+            while (k < tlen && tok[k] == ' ') ++k;
+            if (k < tlen) {
+                unsigned char rc = static_cast<unsigned char>(tok[k]);
+                if (std::isdigit(rc) && (k + 1 == tlen || tok[k + 1] == ' ')) {
+                    if (out_explicit) *out_explicit = true;
+                    return rc - '0';
+                }
+                char rl = static_cast<char>(std::tolower(rc));
+                if (rl >= 'a' && rl <= 'e' && (k + 1 == tlen || tok[k + 1] == ' ')) {
+                    if (out_explicit) *out_explicit = true;
+                    return (rl - 'a') + 1;
+                }
+            }
+        }
+        // "(v1.1)", "(V1.2)", "(v1.0)", "(v11)"
+        if (tlen >= 3 && std::tolower(static_cast<unsigned char>(tok[0])) == 'v' && tok[1] == '1') {
+            if (tlen >= 4 && tok[2] == '.' && std::isdigit(static_cast<unsigned char>(tok[3]))) {
+                if (out_explicit) *out_explicit = true;
+                return tok[3] - '0';
+            }
+            if (tlen == 3 && std::isdigit(static_cast<unsigned char>(tok[2]))) {
+                if (out_explicit) *out_explicit = true;
+                return tok[2] - '0';
+            }
+        }
+        i = j;
+    }
+    return 0;
+}
+
+bool lookup_dat_by_crc(const std::string& dat_path,
+                       uint32_t crc_primary, bool has_fallback, uint32_t crc_fallback,
+                       std::string& out_name) {
+    ScopedFile f(std::fopen(dat_path.c_str(), "rb"));
+    if (!f) return false;
+
+    char hex_pri[12]{};
+    char hex_fb[12]{};
+    std::snprintf(hex_pri, sizeof(hex_pri), "%08lX", static_cast<unsigned long>(crc_primary));
+    if (has_fallback) {
+        std::snprintf(hex_fb, sizeof(hex_fb), "%08lX", static_cast<unsigned long>(crc_fallback));
+    }
+
+    constexpr size_t kReadBufSize = 4096;
+    std::unique_ptr<char[]> heap_rbuf(new (std::nothrow) char[kReadBufSize]);
+    char stack_rbuf[256];
+    char*  rbuf     = heap_rbuf ? heap_rbuf.get() : stack_rbuf;
+    size_t rbuf_cap = heap_rbuf ? kReadBufSize    : sizeof(stack_rbuf);
+
+    char line[300];
+    size_t line_len = 0;
+    uint32_t line_num = 0;
+    bool found_primary = false;
+    std::string fallback_name;
+
+    auto process_line = [&]() {
+        while (line_len > 0 && line[line_len - 1] == '\r') --line_len;
+        if (line_len <= 10) { line_len = 0; return; }
+        line[line_len] = '\0';
+        const size_t len = line_len;
+        line_len = 0;
+        if ((++line_num & 511u) == 0u) vTaskDelay(1);
+        if (line[8] != '|') return;
+
+        const bool hit_pri = (std::memcmp(line, hex_pri, 8) == 0);
+        const bool hit_fb  = (!hit_pri && has_fallback && fallback_name.empty() &&
+                              std::memcmp(line, hex_fb, 8) == 0);
+        if (!hit_pri && !hit_fb) return;
+
+        const char* bar2 = std::strchr(line + 9, '|');
+        if (!bar2 || bar2[1] == '\0') return;
+        const size_t name_off = static_cast<size_t>((bar2 + 1) - line);
+        if (name_off >= len) return;
+
+        if (hit_pri) {
+            out_name.assign(bar2 + 1, len - name_off);
+            found_primary = true;
+        } else {
+            fallback_name.assign(bar2 + 1, len - name_off);
+        }
+    };
+
+    while (!found_primary) {
+        size_t n = std::fread(rbuf, 1, rbuf_cap, f.get());
+        if (n == 0) break;
+        for (size_t i = 0; i < n && !found_primary; ++i) {
+            char c = rbuf[i];
+            if (c == '\n') process_line();
+            else if (line_len + 1 < sizeof(line)) line[line_len++] = c;
+        }
+    }
+    if (!found_primary && line_len > 0) process_line();
+
+    if (found_primary) return true;
+    if (!fallback_name.empty()) {
+        out_name = std::move(fallback_name);
+        return true;
+    }
+    return false;
+}
+
+bool lookup_dat_by_serial(const std::string& dat_path, const std::string& serial4,
+                          uint8_t target_rev, std::string& out_name) {
+    if (serial4.size() != 4) return false;
+    ScopedFile f(std::fopen(dat_path.c_str(), "rb"));
+    if (!f) return false;
+
+    char want[5]{};
+    for (int i = 0; i < 4; ++i) want[i] = static_cast<char>(std::toupper(static_cast<unsigned char>(serial4[i])));
+
+    constexpr size_t kReadBufSize = 4096;
+    std::unique_ptr<char[]> heap_rbuf(new (std::nothrow) char[kReadBufSize]);
+    char stack_rbuf[256];
+    char*  rbuf     = heap_rbuf ? heap_rbuf.get() : stack_rbuf;
+    size_t rbuf_cap = heap_rbuf ? kReadBufSize    : sizeof(stack_rbuf);
+
+    char line[300];
+    size_t line_len = 0;
+    uint32_t line_num = 0;
+    int best_score = -10000;
+    std::string best_name;
+
+    auto process_line = [&]() {
+        while (line_len > 0 && line[line_len - 1] == '\r') --line_len;
+        if (line_len <= 14) { line_len = 0; return; }
+        line[line_len] = '\0';
+        const size_t len = line_len;
+        line_len = 0;
+        if ((++line_num & 511u) == 0u) vTaskDelay(1);
+        if (line[8] != '|') return;
+
+        const char* bar2 = std::strchr(line + 9, '|');
+        if (!bar2 || (bar2 - (line + 9)) != 4) return;
+        if (std::memcmp(line + 9, want, 4) != 0) return;
+
+        const char* name_p = bar2 + 1;
+        const size_t nlen  = len - static_cast<size_t>(name_p - line);
+        if (nlen == 0) return;
+
+        int score = 1000;
+        const int c_rev = extract_revision_tag(name_p, nlen);
+        if (c_rev == static_cast<int>(target_rev)) score += 200;
+        else                                       score -= 120;
+
+        // Prefer retail cartridge release over Virtual Console / Switch Online / Collection / Beta re-releases
+        if (contains_ci_raw(name_p, nlen, "(Virtual Console)")) score -= 180;
+        if (contains_ci_raw(name_p, nlen, "(Switch Online)"))   score -= 180;
+        if (contains_ci_raw(name_p, nlen, "(Wii U"))            score -= 180;
+        if (contains_ci_raw(name_p, nlen, "Collection)"))       score -= 150;
+        if (contains_ci_raw(name_p, nlen, "(Beta"))             score -= 150;
+        if (contains_ci_raw(name_p, nlen, "(Proto"))            score -= 150;
+        if (contains_ci_raw(name_p, nlen, "(Demo"))             score -= 150;
+        if (contains_ci_raw(name_p, nlen, "(Sample"))           score -= 150;
+        if (contains_ci_raw(name_p, nlen, "(Kiosk"))            score -= 150;
+        if (contains_ci_raw(name_p, nlen, "(Debug"))            score -= 150;
+        if (contains_ci_raw(name_p, nlen, "(Promo"))            score -= 150;
+        score -= static_cast<int>(std::min<size_t>(nlen, 120)) / 4;
+
+        if (score > best_score) {
+            best_score = score;
+            best_name.assign(name_p, nlen);
+        }
+    };
+
+    while (true) {
+        size_t n = std::fread(rbuf, 1, rbuf_cap, f.get());
+        if (n == 0) break;
+        for (size_t i = 0; i < n; ++i) {
+            char c = rbuf[i];
+            if (c == '\n') process_line();
+            else if (line_len + 1 < sizeof(line)) line[line_len++] = c;
+        }
+    }
+    if (line_len > 0) process_line();
+
+    if (best_name.empty()) return false;
+    out_name = std::move(best_name);
+    ESP_LOGI(TAG, "DAT serial '%s' (rev %u) -> '%s'", want, static_cast<unsigned>(target_rev), out_name.c_str());
+    return true;
+}
+
 bool find_best_cheat_match(SystemType sys, const std::string& index_path,
-                           const std::string& rom_stem, std::string& out_name) {
+                           const std::string& query_title,
+                           int target_rev, char region_hint,
+                           bool prefer_snes_wram,
+                           std::string& out_name) {
     ScopedFile f(std::fopen(index_path.c_str(), "rb"));
     if (!f) return false;
 
@@ -544,15 +1106,19 @@ bool find_best_cheat_match(SystemType sys, const std::string& index_path,
     std::unique_ptr<StackTokens> c_toks(new (std::nothrow) StackTokens());
     if (!q_toks || !c_toks) return false;
 
-    tokenize_title_stack(rom_stem.data(), rom_stem.size(), *q_toks);
+    tokenize_title_stack(query_title.data(), query_title.size(), *q_toks);
     if (q_toks->count == 0) return false;
 
-    const bool q_wants_beta  = contains_ci(rom_stem, "beta");
-    const bool q_wants_proto = contains_ci(rom_stem, "proto");
-    const bool q_wants_demo  = contains_ci(rom_stem, "demo");
-    const bool q_wants_unl   = contains_ci(rom_stem, "unl") || contains_ci(rom_stem, "pirate");
-    const bool q_wants_eu    = contains_ci(rom_stem, "(Europe)") || contains_ci(rom_stem, "(E)");
-    const bool q_wants_jp    = contains_ci(rom_stem, "(Japan)")  || contains_ci(rom_stem, "(J)");
+    const bool q_wants_beta  = contains_ci(query_title, "beta");
+    const bool q_wants_proto = contains_ci(query_title, "proto");
+    const bool q_wants_demo  = contains_ci(query_title, "demo");
+    const bool q_wants_unl   = contains_ci(query_title, "unl") || contains_ci(query_title, "pirate");
+    const bool q_tag_eu      = contains_ci(query_title, "(Europe)") || contains_ci(query_title, "(E)");
+    const bool q_tag_jp      = contains_ci(query_title, "(Japan)")  || contains_ci(query_title, "(J)");
+    const bool q_tag_us      = contains_ci(query_title, "(USA)")    || contains_ci(query_title, "(U)");
+    const bool q_wants_eu    = q_tag_eu || (!q_tag_us && !q_tag_jp && region_hint == 'E');
+    const bool q_wants_jp    = q_tag_jp || (!q_tag_us && !q_tag_eu && region_hint == 'J');
+    const bool q_wants_us    = q_tag_us || (!q_tag_eu && !q_tag_jp && region_hint == 'U');
 
     int best_score = 0;
     std::string best_name;
@@ -625,33 +1191,79 @@ bool find_best_cheat_match(SystemType sys, const std::string& index_path,
 
         if (score < 760) return;
 
+        // Exact canonical No-Intro name match bonus (when CRC/serial DAT matched)
+        if (len == query_title.size() && equals_ci_raw(line, query_title.data(), len)) {
+            score += 120;
+        }
+
         // Region preference tie-breakers
-        if (q_wants_eu && contains_ci_raw(line, len, "(Europe)"))         score += 34;
-        else if (q_wants_jp && contains_ci_raw(line, len, "(Japan)"))     score += 34;
-        else if (contains_ci_raw(line, len, "(USA)"))                     score += 30;
-        else if (contains_ci_raw(line, len, "(USA, Europe)"))             score += 28;
-        else if (contains_ci_raw(line, len, "(World)"))                   score += 24;
-        else if (contains_ci_raw(line, len, "(Japan, USA)"))              score += 18;
-        else if (contains_ci_raw(line, len, "(Europe)"))                  score += 16;
-        else if (contains_ci_raw(line, len, "(Japan)"))                   score += 8;
+        if (q_wants_eu && (contains_ci_raw(line, len, "(Europe)") || contains_ci_raw(line, len, "(USA, Europe)"))) {
+            score += 38;
+        } else if (q_wants_jp && (contains_ci_raw(line, len, "(Japan)") || contains_ci_raw(line, len, "(Japan, USA)"))) {
+            score += 38;
+        } else if (q_wants_us && (contains_ci_raw(line, len, "(USA)") || contains_ci_raw(line, len, "(USA, Europe)") ||
+                                  contains_ci_raw(line, len, "(Japan, USA)"))) {
+            score += 38;
+        } else if (contains_ci_raw(line, len, "(USA)"))          score += 30;
+        else if (contains_ci_raw(line, len, "(USA, Europe)"))    score += 28;
+        else if (contains_ci_raw(line, len, "(World)"))          score += 24;
+        else if (contains_ci_raw(line, len, "(Japan, USA)"))     score += 18;
+        else if (contains_ci_raw(line, len, "(Europe)"))         score += 16;
+        else if (contains_ci_raw(line, len, "(Japan)"))          score += 8;
+
+        // ROM revision tie-breaker: critical for SNES/NES/GB/GBA where GG/PAR offsets shift across Rev 1/Rev 2
+        if (target_rev >= 0) {
+            const int c_rev = extract_revision_tag(line, len);
+            if (target_rev > 0) {
+                if (c_rev == target_rev) score += 180;
+                else                     score -= 90;
+            } else {
+                if (c_rev == 0)          score += 30;
+                else                     score -= 120;
+            }
+        }
 
         // Format preference tie-breakers within libretro-database:
         // - GBA: Code Breaker (489/516 files), GameShark, and Action Replay all supported natively
         // - GB/GBC: Both GameShark (WRAM/SRAM) and Game Genie (Cart bus) supported natively
-        // - NES/SNES: Game Genie preferred (external cores keep WRAM internal)
+        // - SNES (jeremy.SNES): Plain No-Intro master files contain BOTH full GG and live 7E/7F WRAM AR codes
+        //   plus (Rev 1)/(Rev 2) variants; non-WRAM SNES cores prefer (Game Genie) while still respecting rev.
+        // - NES: Game Genie preferred (external cores keep WRAM internal)
+        const bool is_gg  = contains_ci_raw(line, len, "(Game Genie)");
+        const bool is_par = contains_ci_raw(line, len, "(Pro Action Replay)");
+        const bool is_ar  = !is_par && contains_ci_raw(line, len, "(Action Replay)");
+        const bool is_gs  = contains_ci_raw(line, len, "(GameShark)");
+        const bool is_cb  = contains_ci_raw(line, len, "(Code Breaker)");
+        const bool is_plain_master = !is_gg && !is_par && !is_ar && !is_gs && !is_cb;
+
         if (sys == SystemType::GBA) {
-            if (contains_ci_raw(line, len, "(Code Breaker)"))             score += 60;
-            else if (contains_ci_raw(line, len, "(GameShark)"))           score += 35;
-            else if (contains_ci_raw(line, len, "(Action Replay)"))       score += 30;
+            if (is_cb)      score += 60;
+            else if (is_gs) score += 35;
+            else if (is_ar) score += 30;
         } else if (sys == SystemType::GB || sys == SystemType::GBC) {
-            if (contains_ci_raw(line, len, "(GameShark)"))                score += 40;
-            else if (contains_ci_raw(line, len, "(Game Genie)"))          score += 36;
-            else if (contains_ci_raw(line, len, "(Action Replay)"))       score += 25;
+            if (is_gs)      score += 40;
+            else if (is_gg) score += 36;
+            else if (is_ar) score += 25;
+        } else if (sys == SystemType::SNES) {
+            if (prefer_snes_wram) {
+                if (is_plain_master) score += 115;
+                else if (is_gg)      score += 90;
+                else if (is_par)     score += 85;
+                else if (is_ar)      score += 80;
+                else if (is_gs)      score += 70;
+            } else {
+                if (is_gg)           score += 95;
+                else if (is_plain_master) score += 55;
+                else if (is_par)     score += 20;
+                else if (is_ar)      score -= 10;
+                else if (is_gs)      score -= 20;
+            }
         } else {
-            if (contains_ci_raw(line, len, "(Game Genie)"))               score += 95;
-            else if (contains_ci_raw(line, len, "(Pro Action Replay)"))   score += 20;
-            else if (contains_ci_raw(line, len, "(GameShark)"))           score -= 20;
-            else if (contains_ci_raw(line, len, "(Action Replay)"))       score -= 10;
+            if (is_gg)               score += 95;
+            else if (is_plain_master) score += 40;
+            else if (is_par)         score += 20;
+            else if (is_gs)          score -= 20;
+            else if (is_ar)          score -= 10;
         }
 
         if (!q_wants_beta  && contains_ci_raw(line, len, "(Beta"))  score -= 60;
@@ -679,7 +1291,9 @@ bool find_best_cheat_match(SystemType sys, const std::string& index_path,
 
     if (best_score < 760 || best_name.empty()) return false;
     out_name = std::move(best_name);
-    ESP_LOGI(TAG, "Cheat fuzzy match '%s' -> '%s' (score=%d)", rom_stem.c_str(), out_name.c_str(), best_score);
+    ESP_LOGI(TAG, "Cheat match '%s' (rev=%d, reg=%c) -> '%s' (score=%d)",
+             query_title.c_str(), target_rev, region_hint ? region_hint : '-',
+             out_name.c_str(), best_score);
     return true;
 }
 
@@ -736,6 +1350,7 @@ CheatRomPatch make_rom_patch(FILE* rom_fp, uint32_t rom_size,
                              uint32_t file_off, uint32_t sdram_addr,
                              uint8_t orig_byte, uint8_t new_byte) {
     CheatRomPatch p{};
+    p.file_off   = file_off;
     p.sdram_addr = sdram_addr;
     p.orig_byte  = orig_byte;
     p.new_byte   = new_byte;
@@ -1656,15 +2271,64 @@ bool snes_cpu_to_rom_offset(uint32_t cpu_addr, SnesMap map, uint32_t payload_siz
     return out_off < payload_size;
 }
 
+// Read ROM mask revision & region code directly from cartridge header (strictly read-only).
+void inspect_rom_header_meta(SystemType sys, const std::string& rom_path, int& out_rev, char& out_region) {
+    out_rev    = -1;
+    out_region = 0;
+    if (rom_path.empty()) return;
+
+    struct stat st{};
+    if (stat(rom_path.c_str(), &st) != 0 || st.st_size <= 0) return;
+    const uint32_t rom_sz = static_cast<uint32_t>(st.st_size);
+    ScopedFile f(std::fopen(rom_path.c_str(), "rb"));
+    if (!f) return;
+
+    if (sys == SystemType::SNES && rom_sz >= 0x8000u) {
+        static constexpr uint32_t kCandOff[3] = {0x007FC0u, 0x00FFC0u, 0x40FFC0u};
+        const uint32_t smc_off = ((rom_sz % 1024u) == 512u) ? 512u : 0u;
+        const uint32_t payload = rom_sz - smc_off;
+        const SnesMap  map     = detect_snes_mapping(f.get(), smc_off, payload);
+        const uint32_t hdr_off = smc_off + kCandOff[static_cast<int>(map)];
+        uint8_t h[64]{};
+        if (hdr_off + 64u <= rom_sz &&
+            std::fseek(f.get(), static_cast<long>(hdr_off), SEEK_SET) == 0 &&
+            std::fread(h, 1, 64, f.get()) == 64) {
+            if (h[0x1B] <= 9u) out_rev = static_cast<int>(h[0x1B]);
+            const uint8_t country = h[0x19];
+            if (country == 0x00u)                         out_region = 'J';
+            else if (country == 0x01u)                    out_region = 'U';
+            else if (country >= 0x02u && country <= 0x0Cu) out_region = 'E';
+        }
+    } else if ((sys == SystemType::GB || sys == SystemType::GBC) && rom_sz >= 0x150u) {
+        uint8_t hdr[0x150]{};
+        if (std::fread(hdr, 1, sizeof(hdr), f.get()) == sizeof(hdr)) {
+            if (hdr[0x14C] <= 9u) out_rev = static_cast<int>(hdr[0x14C]);
+            if (hdr[0x14A] == 0x00u) out_region = 'J';
+        }
+    } else if (sys == SystemType::GBA && rom_sz >= 0xC0u) {
+        uint8_t hdr[0xC0]{};
+        if (std::fread(hdr, 1, sizeof(hdr), f.get()) == sizeof(hdr) && hdr[0xB2] == 0x96u) {
+            if (hdr[0xBC] <= 9u) out_rev = static_cast<int>(hdr[0xBC]);
+            const char rc = static_cast<char>(std::toupper(static_cast<unsigned char>(hdr[0xAF])));
+            if (rc == 'E')                                         out_region = 'U';
+            else if (rc == 'J')                                    out_region = 'J';
+            else if (rc == 'P' || rc == 'D' || rc == 'F' ||
+                     rc == 'I' || rc == 'S' || rc == 'X' || rc == 'Y') out_region = 'E';
+        }
+    }
+}
+
 void resolve_snes_cheat(CheatItem& item, const std::string& code_str,
-                        FILE* rom_fp, uint32_t rom_sdram_base, uint32_t rom_size) {
-    if (!rom_fp || rom_size < 0x8000u) {
+                        FILE* rom_fp, uint32_t rom_sdram_base, uint32_t rom_size,
+                        bool snes_wram_direct) {
+    const bool has_rom = (rom_fp != nullptr && rom_size >= 0x8000u);
+    if (!has_rom && !snes_wram_direct) {
         std::snprintf(item.tag, sizeof(item.tag), "N/A");
         return;
     }
-    const uint32_t smc_off = ((rom_size % 1024u) == 512u) ? 512u : 0u;
-    const uint32_t payload = rom_size - smc_off;
-    const SnesMap  map     = detect_snes_mapping(rom_fp, smc_off, payload);
+    const uint32_t smc_off = (has_rom && (rom_size % 1024u) == 512u) ? 512u : 0u;
+    const uint32_t payload = has_rom ? (rom_size - smc_off) : 0u;
+    const SnesMap  map     = has_rom ? detect_snes_mapping(rom_fp, smc_off, payload) : SnesMap::LoRom;
     bool saw_wram = false;
     bool saw_var  = false;
     bool all_ok   = true;
@@ -1672,7 +2336,8 @@ void resolve_snes_cheat(CheatItem& item, const std::string& code_str,
     auto toks = split_delim(code_str, "+;, \t\r\n");
     if (toks.empty()) all_ok = false;
 
-    for (const auto& t : toks) {
+    for (size_t ti = 0; ti < toks.size(); ++ti) {
+        const auto& t = toks[ti];
         if (has_placeholder_chars(t) || t.find('*') != std::string::npos ||
             t == "N/A" || t == "n/a") {
             saw_var = true;
@@ -1699,19 +2364,40 @@ void resolve_snes_cheat(CheatItem& item, const std::string& code_str,
                 val     = static_cast<uint8_t>(w & 0xFFu);
                 decoded = true;
             }
+        } else if (t.size() == 6 && is_all_hex(t) &&
+                   ti + 1 < toks.size() && toks[ti + 1].size() == 2 && is_all_hex(toks[ti + 1])) {
+            uint32_t a24 = 0, v8 = 0;
+            if (parse_hex_u32(t, a24) && parse_hex_u32(toks[ti + 1], v8)) {
+                addr    = a24 & 0x00FF'FFFFu;
+                val     = static_cast<uint8_t>(v8 & 0xFFu);
+                decoded = true;
+                ++ti;
+            }
         }
         if (!decoded) {
             all_ok = false;
             break;
         }
 
-        uint32_t mapped = 0;
-        if (!snes_cpu_to_rom_offset(addr, map, payload, mapped)) {
-            const uint8_t  bank = static_cast<uint8_t>((addr >> 16) & 0xFFu);
-            const uint16_t off  = static_cast<uint16_t>(addr & 0xFFFFu);
-            if (((bank & 0xFEu) == 0x7Eu) || (((bank & 0x40u) == 0u) && off < 0x2000u)) {
-                saw_wram = true;
+        // SNES 128 KiB WRAM ($7E:0000..$7F:FFFF and low-RAM mirror $00..$3F/$80..$BF:$0000..$1FFF)
+        // maps directly to jeremy.SNES external SRAM byte window 0x4004_0000..0x4005_FFFF (uncached).
+        const uint8_t  bank           = static_cast<uint8_t>((addr >> 16) & 0xFFu);
+        const uint16_t off            = static_cast<uint16_t>(addr & 0xFFFFu);
+        const bool     is_wram_bank   = (bank == 0x7Eu || bank == 0x7Fu);
+        const bool     is_wram_mirror = ((bank & 0x40u) == 0u) && (off < 0x2000u);
+        if (is_wram_bank || is_wram_mirror) {
+            if (snes_wram_direct) {
+                const uint32_t wram_off = (bank == 0x7Fu) ? (0x10000u + off) : static_cast<uint32_t>(off);
+                item.live_ops.push_back({LiveCheatOpKind::Write8, 0x4004'0000u + wram_off, val});
+                continue;
             }
+            saw_wram = true;
+            all_ok   = false;
+            break;
+        }
+
+        uint32_t mapped = 0;
+        if (!has_rom || !snes_cpu_to_rom_offset(addr, map, payload, mapped)) {
             all_ok = false;
             break;
         }
@@ -1728,11 +2414,18 @@ void resolve_snes_cheat(CheatItem& item, const std::string& code_str,
         break;
     }
 
-    if (all_ok && !item.rom_patches.empty()) {
+    if (all_ok && (!item.rom_patches.empty() || !item.live_ops.empty())) {
         item.supported = true;
-        std::snprintf(item.tag, sizeof(item.tag), "GENIE");
+        if (!item.live_ops.empty() && !item.rom_patches.empty()) {
+            std::snprintf(item.tag, sizeof(item.tag), "RAM+GG");
+        } else if (!item.live_ops.empty()) {
+            std::snprintf(item.tag, sizeof(item.tag), "RAM");
+        } else {
+            std::snprintf(item.tag, sizeof(item.tag), "GENIE");
+        }
     } else {
         item.rom_patches.clear();
+        item.live_ops.clear();
         if (saw_var)       std::snprintf(item.tag, sizeof(item.tag), "VAR N/A");
         else if (saw_wram) std::snprintf(item.tag, sizeof(item.tag), "WRAM N/A");
         else               std::snprintf(item.tag, sizeof(item.tag), "N/A");
@@ -1928,6 +2621,24 @@ std::string CheatEngine::canonical_cheat_path(SystemType sys, const std::string&
     return std::string("/sdcard/cheats/") + sdir + "/" + rom_stem_from_path(rom_path) + ".cht";
 }
 
+std::string CheatEngine::physical_cart_cheat_path(const PhysicalCartInfo& cart) {
+    const char* sdir = short_sys_dir(cart.sys);
+    if (!sdir || !cart.valid()) return {};
+    std::string key;
+    const std::string& src = !cart.code.empty() ? cart.code : cart.title;
+    key.reserve(src.size());
+    for (char c : src) {
+        unsigned char uc = static_cast<unsigned char>(c);
+        if (std::isalnum(uc)) {
+            key.push_back(static_cast<char>(std::toupper(uc)));
+        } else if (c == ' ' || c == '-' || c == '_') {
+            key.push_back('_');
+        }
+    }
+    if (key.empty()) return {};
+    return std::string("/sdcard/cheats/") + sdir + "/_cart_" + key + "_v" + std::to_string(cart.rev) + ".cht";
+}
+
 std::string CheatEngine::resolve_cheat_file(SystemType sys, const std::string& rom_path) {
     const std::string primary = canonical_cheat_path(sys, rom_path);
     if (!primary.empty() && file_exists_reg(primary)) return primary;
@@ -1978,50 +2689,26 @@ size_t CheatEngine::count_cheats_in_file(const std::string& cht_path) {
     return std::min(count, MAX_CHEATS);
 }
 
-CheatDownloadResult CheatEngine::download_for_rom(
-    SystemType sys,
-    const std::string& rom_path,
-    const std::function<void(const char*)>& progress_cb,
-    const GbaBiosHookInfo* gba_bios) {
-    CheatDownloadResult res{};
-    const SystemType eff = infer_system(sys, rom_path);
-    const char* sdir = short_sys_dir(eff);
-    const char* ldir = libretro_cht_dir(eff);
-    if (!sdir || !ldir) {
-        res.error_msg = "Cheats unsupported for system";
-        return res;
-    }
+namespace {
 
-    std::string index_path;
-    if (!ensure_cheat_index(eff, index_path, progress_cb)) {
-        res.error_msg = "Catalog fetch failed";
-        return res;
-    }
-
-    if (progress_cb) progress_cb("Matching ROM title...");
-    const std::string stem = rom_stem_from_path(rom_path);
-    std::string matched;
-    if (!find_best_cheat_match(eff, index_path, stem, matched)) {
-        res.not_found = true;
-        res.error_msg = "No matching cheat file found";
-        return res;
-    }
-
+bool fetch_cht_file_to_path(const char* sdir, const char* ldir,
+                            const std::string& matched, const std::string& final_path,
+                            const std::function<void(const char*)>& progress_cb,
+                            std::string& out_err) {
     if (progress_cb) progress_cb("Downloading cheat file...");
     mkdir("/sdcard/cheats", 0755);
     const std::string sys_out_dir = std::string("/sdcard/cheats/") + sdir;
     mkdir(sys_out_dir.c_str(), 0755);
 
-    const std::string final_path = canonical_cheat_path(eff, rom_path);
-    const std::string tmp_path   = final_path + ".tmp";
-    const std::string raw_url    = std::string("https://raw.githubusercontent.com/libretro/libretro-database/master/cht/") +
-                                   url_encode(ldir) + "/" + url_encode(matched) + ".cht";
+    const std::string tmp_path = final_path + ".tmp";
+    const std::string raw_url  = std::string("https://raw.githubusercontent.com/libretro/libretro-database/master/cht/") +
+                                 url_encode(ldir) + "/" + url_encode(matched) + ".cht";
 
     RawDlCtx dl{};
     dl.fp = std::fopen(tmp_path.c_str(), "wb");
     if (!dl.fp) {
-        res.error_msg = "SD card write failed";
-        return res;
+        out_err = "SD card write failed";
+        return false;
     }
 
     esp_http_client_config_t cfg{};
@@ -2050,14 +2737,100 @@ CheatDownloadResult CheatEngine::download_for_rom(
 
     if (!dl_ok) {
         std::remove(tmp_path.c_str());
-        res.error_msg = (status == 404) ? "Cheat file missing upstream" : "Network download error";
-        return res;
+        out_err = (status == 404) ? "Cheat file missing upstream" : "Network download error";
+        return false;
     }
 
     std::remove(final_path.c_str());
     if (std::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
         std::remove(tmp_path.c_str());
-        res.error_msg = "Failed to save .cht file";
+        out_err = "Failed to save .cht file";
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+CheatDownloadResult CheatEngine::download_for_rom(
+    SystemType sys,
+    const std::string& rom_path,
+    const std::function<void(const char*)>& progress_cb,
+    const GbaBiosHookInfo* gba_bios,
+    bool prefer_snes_wram) {
+    CheatDownloadResult res{};
+    const SystemType eff = infer_system(sys, rom_path);
+    const char* sdir = short_sys_dir(eff);
+    const char* ldir = libretro_cht_dir(eff);
+    if (!sdir || !ldir) {
+        res.error_msg = "Cheats unsupported for system";
+        return res;
+    }
+
+    // Step 1: Inspect cartridge header revision/region + compute CRC32 to identify exact ROM version
+    int  hdr_rev    = -1;
+    char hdr_region = 0;
+    inspect_rom_header_meta(eff, rom_path, hdr_rev, hdr_region);
+
+    std::string query_title = rom_stem_from_path(rom_path);
+    int         target_rev  = hdr_rev;
+    bool        crc_matched = false;
+
+    if (progress_cb) progress_cb("Checking ROM CRC32...");
+    uint32_t crc_pri = 0, crc_fb = 0;
+    bool     has_fb  = false;
+    if (compute_rom_crcs(eff, rom_path, crc_pri, has_fb, crc_fb)) {
+        std::string dat_path;
+        if (ensure_dat_index(eff, dat_path, progress_cb)) {
+            std::string dat_name;
+            if (lookup_dat_by_crc(dat_path, crc_pri, has_fb, crc_fb, dat_name)) {
+                crc_matched = true;
+                query_title = dat_name;
+                bool explicit_rev = false;
+                const int dat_rev = extract_revision_tag(dat_name.data(), dat_name.size(), &explicit_rev);
+                if (explicit_rev) {
+                    target_rev = dat_rev;
+                } else if (hdr_rev >= 0 && (contains_ci(dat_name, "Collection") ||
+                                            contains_ci(dat_name, "Virtual Console") ||
+                                            contains_ci(dat_name, "Switch Online") ||
+                                            contains_ci(dat_name, "Town"))) {
+                    target_rev = hdr_rev;
+                } else {
+                    target_rev = 0;
+                }
+                ESP_LOGI(TAG, "CRC32 %08lX matched No-Intro '%s' (rev=%d, hdr_rev=%d)",
+                         static_cast<unsigned long>(crc_pri), dat_name.c_str(), target_rev, hdr_rev);
+            }
+        }
+    }
+    if (!crc_matched) {
+        bool explicit_rev = false;
+        const int stem_rev = extract_revision_tag(query_title.data(), query_title.size(), &explicit_rev);
+        if (explicit_rev) target_rev = stem_rev;
+    }
+
+    // Step 2: Fetch & match against libretro-database cheat catalog
+    std::string index_path;
+    if (!ensure_cheat_index(eff, index_path, progress_cb)) {
+        res.error_msg = "Catalog fetch failed";
+        return res;
+    }
+
+    if (progress_cb) progress_cb("Matching ROM version...");
+    std::string matched;
+    if (!find_best_cheat_match(eff, index_path, query_title, target_rev, hdr_region, prefer_snes_wram, matched)) {
+        // Fallback to filename stem if a CRC-matched special edition title didn't exist in cht/
+        const std::string stem = rom_stem_from_path(rom_path);
+        if (!crc_matched || stem == query_title ||
+            !find_best_cheat_match(eff, index_path, stem, target_rev, hdr_region, prefer_snes_wram, matched)) {
+            res.not_found = true;
+            res.error_msg = "No matching cheat file found";
+            return res;
+        }
+    }
+
+    const std::string final_path = canonical_cheat_path(eff, rom_path);
+    if (!fetch_cht_file_to_path(sdir, ldir, matched, final_path, progress_cb, res.error_msg)) {
         return res;
     }
 
@@ -2068,17 +2841,103 @@ CheatDownloadResult CheatEngine::download_for_rom(
                           ? static_cast<uint32_t>(rst.st_size)
                           : 0;
     const bool is_cgb = (eff == SystemType::GBC);
-    probe.load_for_rom(eff, rom_path, 0x3000'0000u, rom_sz, 32 * 1024, is_cgb, gba_bios);
+    probe.load_for_rom(eff, rom_path, 0x3000'0000u, rom_sz, 32 * 1024, is_cgb, gba_bios, prefer_snes_wram);
 
     res.ok               = true;
     res.matched_name     = matched;
     res.saved_path       = final_path;
     res.total_cheats     = probe.count();
     res.supported_cheats = probe.supported_count();
-    ESP_LOGI(TAG, "Saved cheats: %s (%u/%u ready)",
+    ESP_LOGI(TAG, "Saved cheats: %s (%u/%u ready, matched='%s')",
              final_path.c_str(),
              static_cast<unsigned>(res.supported_cheats),
-             static_cast<unsigned>(res.total_cheats));
+             static_cast<unsigned>(res.total_cheats),
+             matched.c_str());
+    return res;
+}
+
+CheatDownloadResult CheatEngine::download_for_physical_cart(
+    const PhysicalCartInfo& cart,
+    const std::function<void(const char*)>& progress_cb,
+    const GbaBiosHookInfo* gba_bios) {
+    CheatDownloadResult res{};
+    if (cart.sys != SystemType::GBA || !cart.valid()) {
+        res.error_msg = "Cartridge cheats require GBA cart";
+        return res;
+    }
+
+    const char* sdir = short_sys_dir(SystemType::GBA);
+    const char* ldir = libretro_cht_dir(SystemType::GBA);
+    const std::string final_path = physical_cart_cheat_path(cart);
+    if (!sdir || !ldir || final_path.empty()) {
+        res.error_msg = "Invalid cartridge header";
+        return res;
+    }
+
+    char region_hint = 0;
+    if (cart.code.size() == 4) {
+        const char rc = static_cast<char>(std::toupper(static_cast<unsigned char>(cart.code[3])));
+        if (rc == 'E')                                         region_hint = 'U';
+        else if (rc == 'J')                                    region_hint = 'J';
+        else if (rc == 'P' || rc == 'D' || rc == 'F' ||
+                 rc == 'I' || rc == 'S' || rc == 'X' || rc == 'Y') region_hint = 'E';
+    }
+
+    std::string query_title = cart.title;
+    bool dat_hit = false;
+    if (cart.code.size() == 4) {
+        std::string dat_path;
+        if (ensure_dat_index(SystemType::GBA, dat_path, progress_cb)) {
+            std::string dat_name;
+            if (lookup_dat_by_serial(dat_path, cart.code, cart.rev, dat_name)) {
+                query_title = std::move(dat_name);
+                dat_hit     = true;
+            }
+        }
+    }
+    if (query_title.empty()) {
+        res.not_found = true;
+        res.error_msg = "Unrecognized cartridge header";
+        return res;
+    }
+
+    std::string index_path;
+    if (!ensure_cheat_index(SystemType::GBA, index_path, progress_cb)) {
+        res.error_msg = "Catalog fetch failed";
+        return res;
+    }
+
+    if (progress_cb) progress_cb("Matching cartridge title...");
+    std::string matched;
+    if (!find_best_cheat_match(SystemType::GBA, index_path, query_title,
+                               static_cast<int>(cart.rev), region_hint, false, matched)) {
+        if (!dat_hit || cart.title.empty() || cart.title == query_title ||
+            !find_best_cheat_match(SystemType::GBA, index_path, cart.title,
+                                   static_cast<int>(cart.rev), region_hint, false, matched)) {
+            res.not_found = true;
+            res.error_msg = "No matching cheat file found";
+            return res;
+        }
+    }
+
+    if (!fetch_cht_file_to_path(sdir, ldir, matched, final_path, progress_cb, res.error_msg)) {
+        return res;
+    }
+
+    // Dry-run decode in physical-cart mode (EWRAM + BIOS IWRAM VBlank hook; no SDRAM ROM/Cart SRAM writes)
+    CheatEngine probe;
+    probe.load_for_rom(SystemType::GBA, "", 0x3000'0000u, 0, 0, false, gba_bios, false, final_path);
+
+    res.ok               = true;
+    res.matched_name     = matched;
+    res.saved_path       = final_path;
+    res.total_cheats     = probe.count();
+    res.supported_cheats = probe.supported_count();
+    ESP_LOGI(TAG, "Saved physical GBA cart cheats: %s (%u/%u ready, matched='%s')",
+             final_path.c_str(),
+             static_cast<unsigned>(res.supported_cheats),
+             static_cast<unsigned>(res.total_cheats),
+             matched.c_str());
     return res;
 }
 
@@ -2088,15 +2947,23 @@ bool CheatEngine::load_for_rom(SystemType sys,
                                uint32_t rom_size,
                                uint32_t cart_sram_size,
                                bool is_cgb_mode,
-                               const GbaBiosHookInfo* gba_bios) {
+                               const GbaBiosHookInfo* gba_bios,
+                               bool snes_wram_direct,
+                               const std::string& explicit_cht_path) {
     clear();
-    sys_            = infer_system(sys, rom_path);
-    is_cgb_mode_    = is_cgb_mode || (sys_ == SystemType::GBC);
-    rom_sdram_base_ = rom_sdram_base;
+    sys_              = infer_system(sys, rom_path);
+    is_cgb_mode_      = is_cgb_mode || (sys_ == SystemType::GBC);
+    snes_wram_direct_ = snes_wram_direct;
+    rom_sdram_base_   = rom_sdram_base;
     if (!is_system_supported(sys_, rom_path)) return false;
 
-    cht_path_ = resolve_cheat_file(sys_, rom_path);
-    if (cht_path_.empty()) return false;
+    if (!explicit_cht_path.empty()) {
+        if (!file_exists_reg(explicit_cht_path)) return false;
+        cht_path_ = explicit_cht_path;
+    } else {
+        cht_path_ = resolve_cheat_file(sys_, rom_path);
+        if (cht_path_.empty()) return false;
+    }
 
     auto parsed = parse_cht_file(cht_path_, MAX_CHEATS);
     if (parsed.empty()) {
@@ -2105,7 +2972,7 @@ bool CheatEngine::load_for_rom(SystemType sys,
     }
 
     // Always open ROM strictly read-only — original ROM files on SD are NEVER modified
-    ScopedFile rom_fp(std::fopen(rom_path.c_str(), "rb"));
+    ScopedFile rom_fp(rom_path.empty() ? nullptr : std::fopen(rom_path.c_str(), "rb"));
 
     // Setup GBA BIOS VBlank IRQ IWRAM hook geometry
     if (sys_ == SystemType::GBA && gba_bios && gba_bios->available) {
@@ -2162,7 +3029,7 @@ bool CheatEngine::load_for_rom(SystemType sys,
                 resolve_nes_cheat(item, parsed[i].code, rom_fp.get(), rom_sdram_base, rom_size);
                 break;
             case SystemType::SNES:
-                resolve_snes_cheat(item, parsed[i].code, rom_fp.get(), rom_sdram_base, rom_size);
+                resolve_snes_cheat(item, parsed[i].code, rom_fp.get(), rom_sdram_base, rom_size, snes_wram_direct_);
                 break;
             default:
                 break;
@@ -2170,9 +3037,10 @@ bool CheatEngine::load_for_rom(SystemType sys,
         cheats_.push_back(std::move(item));
     }
 
-    ESP_LOGI(TAG, "Loaded %u cheats (%u ready, gba_bios_words=%lu, gb_cave=%uB) from %s",
+    ESP_LOGI(TAG, "Loaded %u cheats (%u ready, snes_wram=%d, gba_bios_words=%lu, gb_cave=%uB) from %s",
              static_cast<unsigned>(cheats_.size()),
              static_cast<unsigned>(supported_count()),
+             snes_wram_direct_ ? 1 : 0,
              static_cast<unsigned long>(gba_bios_.available ? gba_bios_.cave_words : 0u),
              static_cast<unsigned>(gb_hook_avail_ ? gb_hook_cave_size_ : 0u),
              cht_path_.c_str());
@@ -2182,6 +3050,7 @@ bool CheatEngine::load_for_rom(SystemType sys,
 void CheatEngine::clear() {
     sys_                 = SystemType::Unknown;
     is_cgb_mode_         = false;
+    snes_wram_direct_    = false;
     rom_sdram_base_      = 0x3000'0000u;
     cht_path_.clear();
     last_error_.clear();
@@ -2221,6 +3090,37 @@ std::vector<uint16_t> CheatEngine::enabled_indices() const {
         if (cheats_[i].enabled) out.push_back(static_cast<uint16_t>(i));
     }
     return out;
+}
+
+void CheatEngine::collect_enabled_file_patches(std::vector<std::pair<uint32_t, uint8_t>>& out) const {
+    out.clear();
+    for (const auto& c : cheats_) {
+        if (!c.enabled || c.rom_patches.empty()) continue;
+        for (const auto& p : c.rom_patches) {
+            out.push_back({p.file_off, p.new_byte});
+        }
+    }
+    if (out.size() <= 1) return;
+    std::stable_sort(out.begin(), out.end(),
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
+    // Keep the last patch when multiple enabled cheats target the same ROM file offset
+    size_t w = 0;
+    for (size_t i = 0; i < out.size(); ++i) {
+        if (w > 0 && out[w - 1].first == out[i].first) {
+            out[w - 1].second = out[i].second;
+        } else {
+            out[w++] = out[i];
+        }
+    }
+    out.resize(w);
+}
+
+void CheatEngine::mark_enabled_rom_patches_applied() {
+    for (auto& c : cheats_) {
+        if (c.enabled && !c.rom_patches.empty()) {
+            c.applied_rom = true;
+        }
+    }
 }
 
 void CheatEngine::recompute_active_live_count() {
@@ -2319,6 +3219,28 @@ bool CheatEngine::write_sram8(hal::FpgaBus& fpga, uint32_t fpga_addr, uint8_t va
         cur = static_cast<uint16_t>((cur & 0xFF00u) | val);
     }
     return write_sram16(fpga, fpga_addr, cur);
+}
+
+bool CheatEngine::read_sram32(hal::FpgaBus& fpga, uint32_t fpga_addr, uint32_t& out_val) {
+    alignas(4) uint8_t buf[4]{};
+    fpga.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_RESP_UNDERFLOW);
+    if (fpga.read_block(4'000'000, hal::WordSize::Bits32, fpga_addr & ~3u, {buf, 4}) != ESP_OK) {
+        return false;
+    }
+    uint32_t irq_p = 0;
+    if (fpga.read_u32(reg::CTRL_IRQ_PENDING, irq_p) == ESP_OK &&
+        (irq_p & reg::irq::SPI_RESP_UNDERFLOW)) {
+        fpga.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_RESP_UNDERFLOW);
+        return false;
+    }
+    std::memcpy(&out_val, buf, 4);
+    return true;
+}
+
+bool CheatEngine::write_sram32(hal::FpgaBus& fpga, uint32_t fpga_addr, uint32_t val) {
+    alignas(4) uint8_t buf[4]{};
+    std::memcpy(buf, &val, 4);
+    return fpga.write_block(10'000'000, hal::WordSize::Bits32, fpga_addr & ~3u, {buf, 4}) == ESP_OK;
 }
 
 // --- GBA BIOS VBlank IRQ IWRAM Stub (Direct ARM7TDMI Machine Codegen) ---
@@ -2806,8 +3728,78 @@ void CheatEngine::reapply_hardware_cheats(hal::FpgaBus& fpga) {
     }
 }
 
-void CheatEngine::tick_live_ram(hal::FpgaBus& fpga, int32_t merged_gba_keyinput) {
+void CheatEngine::tick_live_ram(hal::FpgaBus& fpga,
+                                int32_t merged_gba_keyinput,
+                                const std::function<void(bool)>& pause_core_cb) {
     if (active_live_count_ == 0) return;
+
+    // jeremy.SNES exposes 128 KiB uncached WRAM at 0x4004_0000..0x4005_FFFF via a 32-bit-only
+    // SramHostAdapter (writeStrobe = 0b1111). Group enabled byte writes by 4-byte aligned word,
+    // verify unpaused first (0 us overhead when already matching), and only briefly pause the
+    // 65816/APU (NOTIFY_FOCUS=0) for an atomic RMW on frames where at least one byte changed.
+    if (sys_ == SystemType::SNES) {
+        struct WordPatch {
+            uint32_t aligned{0};
+            uint8_t  mask{0};
+            uint8_t  val[4]{};
+            bool     dirty{false};
+        };
+        std::vector<WordPatch> words;
+        for (const auto& c : cheats_) {
+            if (!c.enabled || c.live_ops.empty()) continue;
+            for (const auto& op : c.live_ops) {
+                if (op.kind != LiveCheatOpKind::Write8) continue;
+                const uint32_t aligned = op.fpga_addr & ~3u;
+                const uint32_t lane    = op.fpga_addr & 3u;
+                const uint8_t  byte_v  = static_cast<uint8_t>(op.value & 0xFFu);
+                WordPatch* wp = nullptr;
+                for (auto& existing : words) {
+                    if (existing.aligned == aligned) { wp = &existing; break; }
+                }
+                if (!wp) {
+                    words.push_back({aligned, 0, {}, false});
+                    wp = &words.back();
+                }
+                wp->mask |= static_cast<uint8_t>(1u << lane);
+                wp->val[lane] = byte_v;
+            }
+        }
+        if (words.empty()) return;
+
+        bool any_dirty = false;
+        for (auto& wp : words) {
+            uint32_t cur = 0;
+            if (!read_sram32(fpga, wp.aligned, cur)) continue;
+            for (uint32_t b = 0; b < 4; ++b) {
+                if ((wp.mask & (1u << b)) && (((cur >> (b * 8u)) & 0xFFu) != wp.val[b])) {
+                    wp.dirty  = true;
+                    any_dirty = true;
+                    break;
+                }
+            }
+        }
+        if (!any_dirty) return;
+
+        if (pause_core_cb) {
+            pause_core_cb(true);
+            esp_rom_delay_us(4); // Drain BytePortBridge posted WRAM queue
+        }
+        for (const auto& wp : words) {
+            if (!wp.dirty) continue;
+            uint32_t cur = 0;
+            if (!read_sram32(fpga, wp.aligned, cur)) continue;
+            for (uint32_t b = 0; b < 4; ++b) {
+                if (wp.mask & (1u << b)) {
+                    cur = (cur & ~(0xFFu << (b * 8u))) | (static_cast<uint32_t>(wp.val[b]) << (b * 8u));
+                }
+            }
+            write_sram32(fpga, wp.aligned, cur);
+        }
+        if (pause_core_cb) {
+            pause_core_cb(false);
+        }
+        return;
+    }
 
     bool have_keypad = (merged_gba_keyinput >= 0);
     uint16_t gba_keyinput = have_keypad

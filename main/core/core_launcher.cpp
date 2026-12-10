@@ -469,6 +469,7 @@ esp_err_t CoreLauncher::load_boot_menu() {
     active_rtc_override_ = RtcOverride::Auto;
     active_cart_cfg_base_ = 0;
     active_is_physical_cart_ = false;
+    active_phys_cart_ = {};
     active_rom_path_.clear();
     active_rom_title_.clear();
     active_rom_size_ = 0;
@@ -570,7 +571,8 @@ esp_err_t CoreLauncher::start_core_execution(uint32_t setup_timeout_ms) {
     // Cores with async post-upload ROM unpackers (e.g. jeremy.NES NesRomLoader) finish unpacking
     // into live SDRAM (0x3000_0000) before STATUS_CORE_HALT is reported. Re-apply pre-enabled
     // NES ROM patches now while the core is still held in reset so they are never overwritten.
-    if (cheats_.enabled_count() > 0 && cheats_.system() == SystemType::NES) {
+    if (cheats_.enabled_count() > 0 && cheats_.system() == SystemType::NES &&
+        active_rom_writes_supported_live()) {
         cheats_.reapply_hardware_cheats(fpga_);
     }
 
@@ -667,7 +669,8 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
                                           void (*chunk_cb)(void*, const uint8_t*, size_t),
                                           void* cb_ctx,
                                           uint32_t max_bytes,
-                                          bool show_progress) {
+                                          bool show_progress,
+                                          const std::vector<std::pair<uint32_t, uint8_t>>* rom_overrides) {
     ScopedFd fd(::open(path.c_str(), O_RDONLY));
     if (fd.fd < 0) return ESP_ERR_NOT_FOUND;
 
@@ -679,6 +682,18 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
     const uint32_t expected_total = (max_bytes > 0 && (file_size == 0 || file_size > max_bytes))
                                         ? max_bytes
                                         : file_size;
+
+    // Apply pre-enabled ROM cheat overrides strictly in volatile RAM before QSPI upload (SD untouched)
+    auto apply_overrides = [&](uint8_t* chunk_buf, uint32_t chunk_off, size_t chunk_len) {
+        if (!rom_overrides || rom_overrides->empty() || chunk_len == 0) return;
+        const uint32_t chunk_end = chunk_off + static_cast<uint32_t>(chunk_len);
+        auto it = std::lower_bound(
+            rom_overrides->begin(), rom_overrides->end(), chunk_off,
+            [](const std::pair<uint32_t, uint8_t>& p, uint32_t off) { return p.first < off; });
+        for (; it != rom_overrides->end() && it->first < chunk_end; ++it) {
+            chunk_buf[it->first - chunk_off] = it->second;
+        }
+    };
 
     uint32_t cur_hz = max_hz;
     for (int attempt = 0; attempt < 2; ++attempt) {
@@ -774,6 +789,7 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
                             size_t n = ast.filled_len[slot];
                             if (n == 0 || ast.eof[slot]) break;
 
+                            apply_overrides(ast.buf[slot], total, n);
                             err = fpga_.write_block(cur_hz, ws, addr + total, {ast.buf[slot], n});
                             if (err == ESP_OK && active_cb) active_cb(cb_ctx, ast.buf[slot], n);
                             total += static_cast<uint32_t>(n);
@@ -830,6 +846,7 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
                 }
                 if (err != ESP_OK || got == 0) break;
 
+                apply_overrides(buf, total, got);
                 err = fpga_.write_block(cur_hz, ws, addr + total, {buf, got});
                 if (err != ESP_OK) break;
                 if (active_cb) active_cb(cb_ctx, buf, got);
@@ -989,6 +1006,107 @@ esp_err_t CoreLauncher::verify_rom_in_sdram(const std::string& rom_path, uint32_
     }
     heap_caps_free(actual);
     return res;
+}
+
+bool CoreLauncher::read_physical_gba_header(uint8_t out_hdr[192]) {
+    // Minimal 11-word ARMv4T BIOS stub: copies physical cart ROM header 0x0800_0000..0x0800_00BF
+    // into external EWRAM 0x0200_0000..0x0200_00BF (FPGA 0x4004_0000), writes 0x5A5AA5A5 sentinel
+    // at 0x0200_00C0, and halts in place. Runs in ~25 us before real gba.bios.bin is loaded.
+    static constexpr uint32_t kGbaHdrProbe[11] = {
+        0xE3A00408u, // MOV  r0, #0x08000000
+        0xE3A01402u, // MOV  r1, #0x02000000
+        0xE3A02030u, // MOV  r2, #48
+        0xE4903004u, // LDR  r3, [r0], #4
+        0xE4813004u, // STR  r3, [r1], #4
+        0xE2522001u, // SUBS r2, r2, #1
+        0x1AFFFFFBu, // BNE  -20 (back to LDR)
+        0xE59F3004u, // LDR  r3, [pc, #4]  (loads 0x5A5AA5A5 at +0x28)
+        0xE5813000u, // STR  r3, [r1]      (writes sentinel at 0x0200_00C0)
+        0xEAFFFFFEu, // B    .
+        0x5A5AA5A5u, // Completion magic
+    };
+
+    auto* dma = static_cast<uint8_t*>(
+        heap_caps_calloc(196, 1, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+    if (!dma) return false;
+
+    // 1. Clear sentinel at EWRAM +0xC0 (FPGA 0x4004_00C0, 16-bit SRAM window)
+    fpga_.write_block(10'000'000, hal::WordSize::Bits16, 0x4004'00C0u, {dma, 4});
+
+    // 2. Upload 44-byte probe stub into GBA BIOS BRAM (FPGA 0x1000_0000, 32-bit window)
+    std::memcpy(dma, kGbaHdrProbe, sizeof(kGbaHdrProbe));
+    if (fpga_.write_block(10'000'000, hal::WordSize::Bits32, 0x1000'0000u,
+                          {dma, sizeof(kGbaHdrProbe)}) != ESP_OK) {
+        heap_caps_free(dma);
+        return false;
+    }
+
+    // 3. Briefly run ARM7TDMI without taking display focus (CTRL_FOCUS stays 0)
+    uint32_t setup_req[1]   = {cmd::SETUP_COMPLETE};
+    uint32_t run_req[1]     = {cmd::CORE_RUN};
+    uint32_t focus_on[2]    = {cmd::NOTIFY_FOCUS, 1};
+    uint32_t focus_off[2]   = {cmd::NOTIFY_FOCUS, 0};
+    uint32_t halt_req[1]    = {cmd::CORE_HALT};
+
+    bool completed = false;
+    if (run_cmd(setup_req, {}, 500) == ESP_OK &&
+        run_cmd(run_req, {}, 500) == ESP_OK &&
+        run_cmd(focus_on, {}, 500) == ESP_OK) {
+        const int64_t deadline = esp_timer_get_time() + 20'000;
+        int polls = 0;
+        while (esp_timer_get_time() < deadline) {
+            if (fpga_.read_block(4'000'000, hal::WordSize::Bits16, 0x4004'00C0u, {dma, 4}) == ESP_OK) {
+                uint32_t magic = 0;
+                std::memcpy(&magic, dma, 4);
+                if (magic == 0x5A5AA5A5u) {
+                    completed = true;
+                    break;
+                }
+            }
+            if (polls++ < 20) esp_rom_delay_us(100);
+            else vTaskDelay(pdMS_TO_TICKS(1));
+        }
+    }
+
+    // 4. Always halt & reset GBA core cleanly before reading EWRAM and loading real BIOS
+    run_cmd(focus_off, {}, 500);
+    run_cmd(halt_req, {}, 500);
+    vTaskDelay(pdMS_TO_TICKS(2));
+
+    bool valid = false;
+    if (completed) {
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_RESP_UNDERFLOW);
+            if (fpga_.read_block(4'000'000, hal::WordSize::Bits16, 0x4004'0000u, {dma, 192}) != ESP_OK) {
+                continue;
+            }
+            uint32_t irq_p = 0;
+            if (fpga_.read_u32(reg::CTRL_IRQ_PENDING, irq_p) == ESP_OK &&
+                (irq_p & reg::irq::SPI_RESP_UNDERFLOW)) {
+                fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_RESP_UNDERFLOW);
+                continue;
+            }
+            std::memcpy(out_hdr, dma, 192);
+            // Validate GBA fixed value (0x96 at 0xB2) and official header complement checksum (0xBD)
+            if (out_hdr[0xB2] == 0x96u) {
+                uint8_t chk = 0;
+                for (int i = 0xA0; i <= 0xBC; ++i) {
+                    chk = static_cast<uint8_t>(chk - out_hdr[i]);
+                }
+                chk = static_cast<uint8_t>(chk - 0x19u);
+                if (chk == out_hdr[0xBD]) {
+                    valid = true;
+                }
+            }
+            break;
+        }
+    }
+
+    // 5. Restore EWRAM 0x0200_0000..0x0200_00C3 to zero before real boot
+    std::memset(dma, 0, 196);
+    fpga_.write_block(10'000'000, hal::WordSize::Bits16, 0x4004'0000u, {dma, 196});
+    heap_caps_free(dma);
+    return valid;
 }
 
 void CoreLauncher::write_gb_rtc_from_save_or_localtime() {
@@ -1503,10 +1621,19 @@ esp_err_t CoreLauncher::launch_nes(const std::string& rom_path) {
     if ((err = poll_status(cmd::STATUS_SETUP, 2000)) != ESP_OK) return err;
     sync_hw_sysclk_and_runtime_info();
 
-    // File 0: ROM @ 0x30400000
+    // Pre-load cheats and collect pre-enabled ROM patches for volatile in-RAM stream patching
+    struct stat rst{};
+    const uint32_t rom_file_sz = (stat(rom_path.c_str(), &rst) == 0 && rst.st_size > 0)
+                                     ? static_cast<uint32_t>(rst.st_size)
+                                     : 0;
+    std::vector<std::pair<uint32_t, uint8_t>> rom_overrides;
+    prepare_stream_rom_cheats(SystemType::NES, rom_path, 0x3000'0000u, rom_file_sz, 0, false, rom_overrides);
+
+    // File 0: ROM @ 0x30400000 (jeremy.NES stages raw iNES here and unpacks PRG-ROM to 0x3000_0000)
     uint32_t loaded_rom_size = 0;
     if ((err = load_file_to_fpga(0, rom_path, 0x3040'0000, 20'000'000, hal::WordSize::Bits32,
-                                 &loaded_rom_size, nullptr, nullptr, 0, true)) != ESP_OK) return err;
+                                 &loaded_rom_size, nullptr, nullptr, 0, true,
+                                 rom_overrides.empty() ? nullptr : &rom_overrides)) != ESP_OK) return err;
 
     // File 1: Optional FDS BIOS @ 0x303B0000
     std::string fds_bios = resolve_core_bitstream("jeremy.NES", "fds_bios.bin");
@@ -1534,17 +1661,15 @@ esp_err_t CoreLauncher::launch_nes(const std::string& rom_path) {
     fpga_.write_u32(0x0000'0028, 0x0000'0026u);
     fpga_.write_u32(0x0000'002C, 0u);
 
-    // jeremy.NES stages the raw iNES file at 0x3040_0000 and unpacks PRG-ROM to 0x3000_0000
     active_rom_sdram_base_ = 0x3000'0000u;
     active_rom_size_       = loaded_rom_size;
-    cheats_.load_for_rom(SystemType::NES, rom_path, active_rom_sdram_base_, active_rom_size_, 0);
-    apply_pending_cheats_before_start(rom_path);
 
     if ((err = start_core_execution(1000)) != ESP_OK) return err;
 
     active_rom_path_         = rom_path;
     active_rom_title_        = make_rom_title(rom_path);
     active_is_physical_cart_ = false;
+    active_phys_cart_        = {};
     active_cart_cfg_base_    = 0;
     active_has_rumble_       = false;
     active_default_rtc_      = false;
@@ -1567,10 +1692,20 @@ esp_err_t CoreLauncher::launch_snes(const std::string& rom_path) {
     if ((err = poll_status(cmd::STATUS_SETUP, 2000)) != ESP_OK) return err;
     sync_hw_sysclk_and_runtime_info();
 
+    // Pre-load cheats (with jeremy.SNES direct WRAM support) & stream-patch pre-enabled ROM codes
+    struct stat rst{};
+    const uint32_t rom_file_sz = (stat(rom_path.c_str(), &rst) == 0 && rst.st_size > 0)
+                                     ? static_cast<uint32_t>(rst.st_size)
+                                     : 0;
+    std::vector<std::pair<uint32_t, uint8_t>> rom_overrides;
+    prepare_stream_rom_cheats(SystemType::SNES, rom_path, 0x3000'0000u, rom_file_sz, 0,
+                              /*snes_wram_direct=*/true, rom_overrides);
+
     // File 0: ROM @ 0x30000000
     uint32_t loaded_rom_size = 0;
     if ((err = load_file_to_fpga(0, rom_path, 0x3000'0000, 20'000'000, hal::WordSize::Bits32,
-                                 &loaded_rom_size, nullptr, nullptr, 0, true)) != ESP_OK) return err;
+                                 &loaded_rom_size, nullptr, nullptr, 0, true,
+                                 rom_overrides.empty() ? nullptr : &rom_overrides)) != ESP_OK) return err;
 
     // File 1: Save (.srm) @ 0x40000000 (max 256 KB)
     active_sav_path_      = make_ext_path(rom_path, ".srm");
@@ -1594,14 +1729,13 @@ esp_err_t CoreLauncher::launch_snes(const std::string& rom_path) {
 
     active_rom_sdram_base_ = 0x3000'0000u;
     active_rom_size_       = loaded_rom_size;
-    cheats_.load_for_rom(SystemType::SNES, rom_path, active_rom_sdram_base_, active_rom_size_, 0);
-    apply_pending_cheats_before_start(rom_path);
 
     if ((err = start_core_execution(1000)) != ESP_OK) return err;
 
     active_rom_path_         = rom_path;
     active_rom_title_        = make_rom_title(rom_path);
     active_is_physical_cart_ = false;
+    active_phys_cart_        = {};
     active_cart_cfg_base_    = 0;
     active_has_rumble_       = false;
     active_default_rtc_      = false;
@@ -1640,6 +1774,19 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core, const
     active_sav_max_hz_    = 10'000'000;
     active_rom_sdram_base_ = 0x3000'0000u;
     active_rom_size_       = 0;
+    active_ext_core_id_    = core.id;
+    active_phys_cart_      = {};
+    cheats_.clear();
+
+    const SystemType eff_sys     = CheatEngine::infer_system(SystemType::External, rom_path);
+    const bool       snes_wram   = (core.id == "jeremy.SNES");
+    uint32_t         est_sav_sz  = 0;
+    for (const auto& s : core.files) {
+        if (!s.on_demand && s.dependent_on_0 && !s.read_only && !s.extensions.empty()) {
+            est_sav_sz = s.max_size ? s.max_size : s.exact_size;
+            break;
+        }
+    }
 
     for (const auto& slot : core.files) {
         // files.json max_transfer_speed is in KB/s; QSPI transfers 4 bits/clk -> clock = KB/s * 2000 Hz
@@ -1680,21 +1827,34 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core, const
         }
 
         if (slot.id == 0) {
-            uint32_t loaded_sz = 0;
-            if ((err = load_file_to_fpga(0, rom_path, slot.address, max_hz, slot.word_size,
-                                         &loaded_sz, nullptr, nullptr, 0, true)) != ESP_OK) {
-                load_boot_menu();
-                return err;
-            }
             if (core.id == "jeremy.NES" ||
-                (CheatEngine::infer_system(SystemType::External, rom_path) == SystemType::NES &&
-                 slot.address == 0x3040'0000u)) {
+                (eff_sys == SystemType::NES && slot.address == 0x3040'0000u)) {
                 // jeremy.NES stages the raw iNES file at 0x3040_0000 and unpacks PRG-ROM to 0x3000_0000
                 active_rom_sdram_base_ = 0x3000'0000u;
             } else {
                 active_rom_sdram_base_ = slot.address;
             }
-            active_rom_size_       = loaded_sz;
+
+            // Stream-patch pre-enabled ROM cheats in volatile RAM during upload so both
+            // jeremy.* and danisla (regRomLoading-gated) cores boot cleanly with cheats active
+            struct stat rst{};
+            const uint32_t rom_file_sz = (stat(rom_path.c_str(), &rst) == 0 && rst.st_size > 0)
+                                             ? static_cast<uint32_t>(rst.st_size)
+                                             : 0;
+            std::vector<std::pair<uint32_t, uint8_t>> rom_overrides;
+            if (rom_file_sz > 0) {
+                prepare_stream_rom_cheats(eff_sys, rom_path, active_rom_sdram_base_,
+                                          rom_file_sz, est_sav_sz, snes_wram, rom_overrides);
+            }
+
+            uint32_t loaded_sz = 0;
+            if ((err = load_file_to_fpga(0, rom_path, slot.address, max_hz, slot.word_size,
+                                         &loaded_sz, nullptr, nullptr, 0, true,
+                                         rom_overrides.empty() ? nullptr : &rom_overrides)) != ESP_OK) {
+                load_boot_menu();
+                return err;
+            }
+            active_rom_size_ = loaded_sz;
         } else if (!slot.filename.empty()) {
             if (file_exists(resolved_path)) {
                 uint32_t slot_len = slot.max_size ? slot.max_size : slot.exact_size;
@@ -1741,7 +1901,6 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core, const
     }
 
     // Load and apply v1.1.0 settings.json (with fallback to legacy hardcoded defaults if absent)
-    active_ext_core_id_ = core.id;
     active_ext_settings_ = core.settings;
     active_ext_setting_vals_.clear();
     if (!active_ext_settings_.empty()) {
@@ -1762,10 +1921,7 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core, const
         fpga_.write_u32(0x0000'002C, 0u);
     }
 
-    if (active_rom_size_ > 0) {
-        cheats_.load_for_rom(SystemType::External, rom_path, active_rom_sdram_base_, active_rom_size_, active_sav_size_);
-        apply_pending_cheats_before_start(rom_path);
-    } else {
+    if (active_rom_size_ == 0) {
         cheats_.clear();
     }
 
@@ -1787,6 +1943,8 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core, const
 esp_err_t CoreLauncher::launch_rom(SystemType sys, const std::string& rom_path) {
     if (running_) exit_game();
     ESP_LOGI(TAG, "Launching ROM: %s", rom_path.c_str());
+    active_phys_cart_     = {};
+    active_ext_core_id_.clear();
     active_sav_file_id_   = 1;
     active_sav_addr_      = 0x4000'0000;
     active_sav_word_size_ = hal::WordSize::Bits16;
@@ -1814,6 +1972,9 @@ esp_err_t CoreLauncher::launch_physical_cart(bool is_gb_cart) {
     gpio_set_level(PIN_CART_POWER, 0);
 
     esp_err_t err = ESP_OK;
+    PhysicalCartInfo detected_cart{};
+    std::string gba_bios_path;
+
     if (is_gb_cart) {
         err = reprogram_with_lcd_guard(resolve_system_file("gameboy.bit.hs"), 8 * 1024 * 1024, true);
         if (err == ESP_OK) {
@@ -1858,7 +2019,39 @@ esp_err_t CoreLauncher::launch_physical_cart(bool is_gb_cart) {
             sync_hw_sysclk_and_runtime_info();
             gpio_set_level(PIN_CART_POWER, 1);
             vTaskDelay(pdMS_TO_TICKS(50));
-            err = load_file_to_fpga(2, resolve_system_file("gba.bios.bin"), 0x1000'0000, 10'000'000, hal::WordSize::Bits32);
+            fpga_.write_u32(0x0000'0000, 0u); // Physical cartridge mode
+
+            // Identify inserted physical GBA cartridge via 11-word ARM7TDMI header probe (~25 us)
+            uint8_t cart_hdr[192]{};
+            if (read_physical_gba_header(cart_hdr)) {
+                detected_cart.sys = SystemType::GBA;
+                detected_cart.rev = cart_hdr[0xBC];
+                std::string t;
+                for (int i = 0; i < 12; ++i) {
+                    uint8_t ch = cart_hdr[0xA0 + i];
+                    if (ch == 0) break;
+                    if (ch >= 0x20u && ch <= 0x7Eu) t.push_back(static_cast<char>(ch));
+                }
+                while (!t.empty() && t.back() == ' ') t.pop_back();
+                detected_cart.title = std::move(t);
+
+                std::string code;
+                for (int i = 0; i < 4; ++i) {
+                    unsigned char ch = cart_hdr[0xAC + i];
+                    if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) {
+                        code.push_back(static_cast<char>(ch));
+                    }
+                }
+                if (code.size() == 4) detected_cart.code = std::move(code);
+                ESP_LOGI(TAG, "Physical GBA cart identified: title='%s' code='%s' rev=%u",
+                         detected_cart.title.c_str(), detected_cart.code.c_str(),
+                         static_cast<unsigned>(detected_cart.rev));
+            } else {
+                ESP_LOGW(TAG, "Physical GBA header probe did not detect a valid cartridge header");
+            }
+
+            gba_bios_path = resolve_system_file("gba.bios.bin");
+            err = load_file_to_fpga(2, gba_bios_path, 0x1000'0000, 10'000'000, hal::WordSize::Bits32);
         }
         if (err == ESP_OK) {
             fpga_.write_u32(0x0000'0000, 0u);
@@ -1868,13 +2061,31 @@ esp_err_t CoreLauncher::launch_physical_cart(bool is_gb_cart) {
         }
     }
 
+    cheats_.clear();
+    if (err == ESP_OK && !is_gb_cart && detected_cart.valid()) {
+        const std::string cart_cht = CheatEngine::physical_cart_cheat_path(detected_cart);
+        if (!cart_cht.empty() && file_exists(cart_cht)) {
+            const GbaBiosHookInfo gba_bios_info = CheatEngine::inspect_gba_bios(gba_bios_path);
+            cheats_.load_for_rom(SystemType::GBA, "", 0x3000'0000u, 0, 0, false,
+                                 &gba_bios_info, false, cart_cht);
+        }
+    }
+
     if (err == ESP_OK) err = start_core_execution(1000);
 
     if (err == ESP_OK) {
         active_rom_path_.clear();
-        active_rom_title_        = is_gb_cart ? "GB / GBC Cartridge" : "GBA Cartridge";
+        active_phys_cart_        = detected_cart;
+        if (is_gb_cart) {
+            active_rom_title_ = "GB / GBC Cartridge";
+        } else if (!detected_cart.title.empty()) {
+            active_rom_title_ = detected_cart.title;
+        } else if (!detected_cart.code.empty()) {
+            active_rom_title_ = "GBA: " + detected_cart.code;
+        } else {
+            active_rom_title_ = "GBA Cartridge";
+        }
         active_rom_size_         = 0;
-        cheats_.clear();
         active_is_physical_cart_ = true;
         active_cart_cfg_base_    = 0;
         active_has_rumble_       = false;
@@ -2286,6 +2497,52 @@ void CoreLauncher::set_pending_cheats(const std::string& rom_path, std::vector<u
     pending_cheat_indices_ = std::move(indices);
 }
 
+bool CoreLauncher::supports_cheats() const {
+    if (!running_) return false;
+    if (active_is_physical_cart_) {
+        // Physical GBA carts support live EWRAM (0x4004_0000) and BIOS VBlank IRQ IWRAM cheats.
+        // Physical GB/GBC carts cannot be patched on unmodified gameboy.bit (WRAM is internal BRAM).
+        return active_sys_ == SystemType::GBA && active_phys_cart_.valid();
+    }
+    return CheatEngine::is_system_supported(active_sys_, active_rom_path_);
+}
+
+bool CoreLauncher::active_snes_wram_direct() const {
+    return active_sys_ == SystemType::SNES || active_ext_core_id_ == "jeremy.SNES";
+}
+
+bool CoreLauncher::active_rom_writes_supported_live() const {
+    if (active_is_physical_cart_) return false;
+    // danisla/gamebub-snes ("SNES") and danisla/gamebub-nes ("NES") gate SDRAM writes on regRomLoading
+    if (active_ext_core_id_ == "SNES" || active_ext_core_id_ == "NES") {
+        return false;
+    }
+    return true;
+}
+
+void CoreLauncher::prepare_stream_rom_cheats(SystemType eff_sys,
+                                             const std::string& rom_path,
+                                             uint32_t rom_sdram_base,
+                                             uint32_t rom_size,
+                                             uint32_t sav_size,
+                                             bool snes_wram_direct,
+                                             std::vector<std::pair<uint32_t, uint8_t>>& out_overrides) {
+    out_overrides.clear();
+    cheats_.load_for_rom(eff_sys, rom_path, rom_sdram_base, rom_size, sav_size,
+                         false, nullptr, snes_wram_direct);
+    if (pending_cheat_rom_ == rom_path && !pending_cheat_indices_.empty() && cheats_.has_cheats()) {
+        const size_t applied = cheats_.apply_enabled_indices(nullptr, pending_cheat_indices_);
+        cheats_.collect_enabled_file_patches(out_overrides);
+        cheats_.mark_enabled_rom_patches_applied();
+        if (applied > 0) {
+            ESP_LOGI(TAG, "Prepared %u pre-enabled cheats (%u ROM stream byte overrides)",
+                     static_cast<unsigned>(applied), static_cast<unsigned>(out_overrides.size()));
+        }
+    }
+    pending_cheat_rom_.clear();
+    pending_cheat_indices_.clear();
+}
+
 void CoreLauncher::apply_pending_cheats_before_start(const std::string& rom_path) {
     if (pending_cheat_rom_ == rom_path && !pending_cheat_indices_.empty() && cheats_.has_cheats()) {
         size_t applied = cheats_.apply_enabled_indices(&fpga_, pending_cheat_indices_);
@@ -2297,19 +2554,54 @@ void CoreLauncher::apply_pending_cheats_before_start(const std::string& rom_path
     pending_cheat_indices_.clear();
 }
 
+bool CoreLauncher::reload_cheats_live() {
+    if (!running_ || !supports_cheats()) return false;
+    hal::FpgaBus* fpga_ptr = (active_rom_writes_supported_live() || active_is_physical_cart_) ? &fpga_ : nullptr;
+    cheats_.disable_all(fpga_ptr);
+
+    if (active_is_physical_cart_) {
+        if (active_sys_ != SystemType::GBA || !active_phys_cart_.valid()) return false;
+        const std::string cart_cht = CheatEngine::physical_cart_cheat_path(active_phys_cart_);
+        if (cart_cht.empty()) return false;
+        const GbaBiosHookInfo gba_bios_info = CheatEngine::inspect_gba_bios(resolve_system_file("gba.bios.bin"));
+        return cheats_.load_for_rom(SystemType::GBA, "", 0x3000'0000u, 0, 0, false,
+                                    &gba_bios_info, false, cart_cht);
+    }
+
+    const SystemType eff = CheatEngine::infer_system(active_sys_, active_rom_path_);
+    GbaBiosHookInfo gba_bios_info{};
+    if (eff == SystemType::GBA) {
+        gba_bios_info = CheatEngine::inspect_gba_bios(resolve_system_file("gba.bios.bin"));
+    }
+    const bool is_cgb = (active_sys_ == SystemType::GBC);
+    return cheats_.load_for_rom(eff, active_rom_path_, active_rom_sdram_base_, active_rom_size_,
+                                active_sav_size_, is_cgb,
+                                (eff == SystemType::GBA) ? &gba_bios_info : nullptr,
+                                active_snes_wram_direct());
+}
+
 bool CoreLauncher::toggle_cheat(size_t idx) {
     if (!running_) return false;
-    return cheats_.toggle(&fpga_, idx);
+    hal::FpgaBus* fpga_ptr = (active_rom_writes_supported_live() || active_is_physical_cart_) ? &fpga_ : nullptr;
+    return cheats_.toggle(fpga_ptr, idx);
 }
 
 void CoreLauncher::disable_all_cheats() {
     if (!running_) return;
-    cheats_.disable_all(&fpga_);
+    hal::FpgaBus* fpga_ptr = (active_rom_writes_supported_live() || active_is_physical_cart_) ? &fpga_ : nullptr;
+    cheats_.disable_all(fpga_ptr);
 }
 
 void CoreLauncher::tick_live_cheats(int32_t merged_gba_keyinput) {
     if (!running_ || !cheats_.has_active_live_ram()) return;
-    cheats_.tick_live_ram(fpga_, merged_gba_keyinput);
+    if (cheats_.system() == SystemType::SNES) {
+        cheats_.tick_live_ram(fpga_, merged_gba_keyinput, [this](bool pause) {
+            uint32_t req[2] = {cmd::NOTIFY_FOCUS, pause ? 0u : 1u};
+            run_cmd(req, {}, 50);
+        });
+    } else {
+        cheats_.tick_live_ram(fpga_, merged_gba_keyinput);
+    }
 }
 
 void CoreLauncher::poll_core_requests(bool* out_button_activity, uint32_t* out_vblank_count) {
@@ -2448,7 +2740,9 @@ esp_err_t CoreLauncher::restart_core() {
 
     // Re-apply cartridge config, RTC, and any active session cheats while core is held in reset
     apply_active_cart_cfg_and_rtc(/*init_rtc=*/active_sys_ == SystemType::GBA);
-    cheats_.reapply_hardware_cheats(fpga_);
+    if (active_rom_writes_supported_live() || active_is_physical_cart_) {
+        cheats_.reapply_hardware_cheats(fpga_);
+    }
     has_prev_stats_ = false;
 
     uint32_t run_req[1] = {cmd::CORE_RUN};

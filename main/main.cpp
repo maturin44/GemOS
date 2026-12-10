@@ -1020,6 +1020,23 @@ static void ui_task(void*) {
         else             session_cheats[rom_opt_path] = std::move(sel);
     };
 
+    auto snes_wram_direct_for_rom_opt = [&]() -> bool {
+        const auto eff = gamebub::core::CheatEngine::infer_system(rom_opt_sys, rom_opt_path);
+        if (eff != gamebub::core::SystemType::SNES) return false;
+        if (rom_opt_sys == gamebub::core::SystemType::SNES) return true;
+        if (rom_opt_ext_matches.empty()) return true;
+        std::string pref_id = g_cores.get_folder_core(cur_dir);
+        if (!pref_id.empty()) {
+            for (const auto* c : rom_opt_ext_matches) {
+                if (c->id == pref_id) return c->id == "jeremy.SNES";
+            }
+        }
+        for (const auto* c : rom_opt_ext_matches) {
+            if (c->id == "jeremy.SNES") return true;
+        }
+        return false;
+    };
+
     auto refresh_rom_options = [&]() {
         rom_opt_actions.clear();
         rom_opt_rows.clear();
@@ -1039,7 +1056,8 @@ static void ui_task(void*) {
             const auto eff = gamebub::core::CheatEngine::infer_system(rom_opt_sys, rom_opt_path);
             const bool is_cgb = (eff == gamebub::core::SystemType::GBC);
             rom_cheats_engine.load_for_rom(eff, rom_opt_path, 0x3000'0000u, rom_sz, 32 * 1024, is_cgb,
-                                           (eff == gamebub::core::SystemType::GBA) ? get_gba_bios_info() : nullptr);
+                                           (eff == gamebub::core::SystemType::GBA) ? get_gba_bios_info() : nullptr,
+                                           snes_wram_direct_for_rom_opt());
             if (auto it = session_cheats.find(rom_opt_path); it != session_cheats.end()) {
                 rom_cheats_engine.apply_enabled_indices(nullptr, it->second);
             }
@@ -1138,7 +1156,7 @@ static void ui_task(void*) {
         last_dock_seq      = dock_snap.input_seq;
         last_imu_us        = esp_timer_get_time();
         last_input_us      = last_imu_us;
-        last_cheat_tick_us = last_imu_us;
+        last_cheat_tick_us = 0;
         sync_perf_hud_state();
     };
 
@@ -1623,7 +1641,7 @@ static void ui_task(void*) {
                     g_launcher->poll_imu();
                 }
 
-                // Tick active live RAM cheats (GBA EWRAM / Cart SRAM) at ~60 Hz
+                // Tick active live RAM cheats (GBA EWRAM / Cart SRAM / SNES WRAM) at ~60 Hz
                 if (g_launcher->cheats().has_active_live_ram() && (now_us - last_cheat_tick_us >= 16'000)) {
                     last_cheat_tick_us = now_us;
                     int32_t gba_keyinput = -1;
@@ -1808,11 +1826,15 @@ static void ui_task(void*) {
                     actions.push_back({InGameAction::Restart, 0});
                     rows.push_back({"Restart Core", "", false, false});
 
-                    if (g_launcher->has_cheats()) {
-                        char cbuf[20];
-                        std::snprintf(cbuf, sizeof(cbuf), "%u/%u On >",
-                                      static_cast<unsigned>(g_launcher->cheats().enabled_count()),
-                                      static_cast<unsigned>(g_launcher->cheats().supported_count()));
+                    if (g_launcher->supports_cheats()) {
+                        char cbuf[24];
+                        if (g_launcher->has_cheats()) {
+                            std::snprintf(cbuf, sizeof(cbuf), "%u/%u On >",
+                                          static_cast<unsigned>(g_launcher->cheats().enabled_count()),
+                                          static_cast<unsigned>(g_launcher->cheats().supported_count()));
+                        } else {
+                            std::snprintf(cbuf, sizeof(cbuf), "Download >");
+                        }
                         actions.push_back({InGameAction::CheatsMenu, 0});
                         rows.push_back({"Cheats...", cbuf, false, true});
                     }
@@ -1861,13 +1883,17 @@ static void ui_task(void*) {
                     rows.push_back({"Clock HH:MM",   g_perf_osd.has_metric(perf_metric::CLOCK)   ? "[ ON ]" : "[OFF ]", false, false});
                     rows.push_back({"FPGA Stall %",  g_perf_osd.has_metric(perf_metric::STALL)   ? "[ ON ]" : "[OFF ]", false, false});
                 } else if (ingame_page == InGamePage::Cheats) {
-                    const auto& list = g_launcher->cheats().items();
-                    rows.reserve(list.size());
-                    for (const auto& c : list) {
-                        std::string val = c.supported
-                                              ? (c.enabled ? "[ ON ]" : "[OFF ]")
-                                              : (std::string("[") + (c.tag[0] ? c.tag : "N/A") + "]");
-                        rows.push_back({c.desc, std::move(val), false, c.enabled});
+                    if (g_launcher->has_cheats()) {
+                        const auto& list = g_launcher->cheats().items();
+                        rows.reserve(list.size());
+                        for (const auto& c : list) {
+                            std::string val = c.supported
+                                                  ? (c.enabled ? "[ ON ]" : "[OFF ]")
+                                                  : (std::string("[") + (c.tag[0] ? c.tag : "N/A") + "]");
+                            rows.push_back({c.desc, std::move(val), false, c.enabled});
+                        }
+                    } else {
+                        rows.push_back({"Download Cheats (Wi-Fi)", "", false, true});
                     }
                 }
             };
@@ -1918,6 +1944,7 @@ static void ui_task(void*) {
                 g_ingame_menu       = false;
                 ingame_page         = InGamePage::Main;
                 ingame_needs_redraw = false;
+                last_cheat_tick_us  = 0; // Apply any newly enabled live RAM/WRAM cheats on first resumed frame
                 sync_perf_hud_state();
                 g_usb.get_snapshot(dock_snap);
                 prev            = g_input.poll(g_fpga, &dock_snap);
@@ -1977,7 +2004,60 @@ static void ui_task(void*) {
                     if (sel.empty()) session_cheats.erase(rpath);
                     else             session_cheats[rpath] = std::move(sel);
                 };
-                if (edge(cur.l1, prev.l1) && !rows.empty()) {
+                auto run_ingame_cheat_download = [&]() {
+                    if (!g_wifi.is_connected()) {
+                        ingame_notice = "Connect to Wi-Fi in Settings first";
+                        ingame_needs_redraw = true;
+                        return;
+                    }
+                    g_scraper.disconnect_and_wait(1500);
+                    g_wifi.set_power_save(false);
+                    auto prog = [&](const char* st) {
+                        std::vector<gamebub::ui::MenuRenderer::InGameMenuRow> prows;
+                        prows.push_back({st ? st : "Working...", "", false, true});
+                        g_ui.render_ingame_menu(g_fpga, "DOWNLOADING CHEATS...", prows, 0,
+                                                "", "Please wait...");
+                    };
+                    gamebub::core::CheatDownloadResult res{};
+                    if (g_launcher->is_physical_cart()) {
+                        res = gamebub::core::CheatEngine::download_for_physical_cart(
+                            g_launcher->active_physical_cart(), prog, get_gba_bios_info());
+                    } else {
+                        const auto eff = gamebub::core::CheatEngine::infer_system(
+                            g_launcher->active_system(), g_launcher->active_rom_path());
+                        res = gamebub::core::CheatEngine::download_for_rom(
+                            g_launcher->active_system(), g_launcher->active_rom_path(), prog,
+                            (eff == gamebub::core::SystemType::GBA) ? get_gba_bios_info() : nullptr,
+                            g_launcher->active_snes_wram_direct());
+                    }
+                    g_wifi.set_power_save(true);
+                    if (res.ok) {
+                        if (!g_launcher->active_rom_path().empty()) {
+                            session_cheats.erase(g_launcher->active_rom_path());
+                        }
+                        g_launcher->reload_cheats_live();
+                        ingame_cheat_sel = 0;
+                        char nbuf[48];
+                        std::snprintf(nbuf, sizeof(nbuf), "Loaded %u/%u cheats ready",
+                                      static_cast<unsigned>(res.supported_cheats),
+                                      static_cast<unsigned>(res.total_cheats));
+                        ingame_notice = nbuf;
+                    } else {
+                        ingame_notice = res.error_msg.empty() ? "Cheat download failed" : res.error_msg;
+                    }
+                    rebuild_ingame_rows();
+                    ingame_needs_redraw = true;
+                    g_usb.get_snapshot(dock_snap);
+                    cur       = g_input.poll(g_fpga, &dock_snap);
+                    phys_home = (gpio_get_level(gamebub::rev4::PIN_BTN_HOME) == 0);
+                    dock_home = dock_home_now(dock_snap);
+                };
+
+                if (!g_launcher->has_cheats()) {
+                    if (edge(cur.a, prev.a)) {
+                        run_ingame_cheat_download();
+                    }
+                } else if (edge(cur.l1, prev.l1) && !rows.empty()) {
                     ingame_cheat_sel = std::max(0, ingame_cheat_sel - 8);
                     ingame_needs_redraw = true;
                 } else if (edge(cur.r1, prev.r1) && !rows.empty()) {
@@ -1989,14 +2069,26 @@ static void ui_task(void*) {
                     ingame_notice = "All session cheats disabled";
                     rebuild_ingame_rows();
                     ingame_needs_redraw = true;
+                } else if (edge(cur.y, prev.y)) {
+                    run_ingame_cheat_download();
                 } else if (!rows.empty() &&
                            (edge(cur.a, prev.a) || edge(cur.left, prev.left) || edge(cur.right, prev.right))) {
                     const size_t cidx = static_cast<size_t>(ingame_cheat_sel);
                     if (g_launcher->toggle_cheat(cidx)) {
                         sync_active_cheats_to_session();
                         const auto& ci = g_launcher->cheats().items()[cidx];
-                        if (g_launcher->cheats().system() == gamebub::core::SystemType::SNES) {
-                            ingame_notice = ci.enabled ? "SNES ON (best set pre-game)" : "SNES OFF (relaunch if cached)";
+                        if (g_launcher->cheats().system() == gamebub::core::SystemType::SNES &&
+                            !ci.live_ops.empty()) {
+                            if (!ci.rom_patches.empty()) {
+                                ingame_notice = ci.enabled ? "SNES RAM+ROM cheat ON" : "SNES RAM+ROM cheat OFF";
+                            } else {
+                                ingame_notice = ci.enabled ? "SNES RAM cheat ON" : "SNES RAM cheat OFF";
+                            }
+                        } else if (!ci.rom_patches.empty() && !g_launcher->active_rom_writes_supported_live()) {
+                            ingame_notice = "Saved - relaunch game to apply";
+                        } else if (g_launcher->cheats().system() == gamebub::core::SystemType::SNES) {
+                            ingame_notice = ci.enabled ? "SNES ROM ON (relaunch if cached)"
+                                                       : "SNES ROM OFF (relaunch if cached)";
                         } else {
                             ingame_notice = ci.enabled ? "Cheat enabled" : "Cheat disabled";
                         }
@@ -2027,6 +2119,7 @@ static void ui_task(void*) {
                     g_ingame_menu       = false;
                     ingame_page         = InGamePage::Main;
                     ingame_needs_redraw = false;
+                    last_cheat_tick_us  = 0;
                     sync_perf_hud_state();
                     prev                = g_input.poll(g_fpga, &dock_snap);
                     prev_phys_home      = (gpio_get_level(gamebub::rev4::PIN_BTN_HOME) == 0);
@@ -2037,7 +2130,17 @@ static void ui_task(void*) {
                 } else if (entry.action == InGameAction::CheatsMenu && edge(cur.a, prev.a)) {
                     ingame_page = InGamePage::Cheats;
                     ingame_cheat_sel = 0;
-                    ingame_notice.clear();
+                    if (!g_launcher->has_cheats() && g_launcher->is_physical_cart()) {
+                        const auto& pc = g_launcher->active_physical_cart();
+                        char cinfo[48];
+                        std::snprintf(cinfo, sizeof(cinfo), "Cart: %s (v%u) %s",
+                                      pc.code.empty() ? "GBA" : pc.code.c_str(),
+                                      static_cast<unsigned>(pc.rev),
+                                      pc.title.c_str());
+                        ingame_notice = cinfo;
+                    } else {
+                        ingame_notice.clear();
+                    }
                     rebuild_ingame_rows();
                     ingame_needs_redraw = true;
                 } else if (entry.action == InGameAction::HudMenu) {
@@ -2142,11 +2245,16 @@ static void ui_task(void*) {
                     g_ui.render_ingame_menu(g_fpga, "OVERLAY HUD CONFIG", rows, ingame_hud_sel,
                                             "", "A/L/R:Toggle  B:Back  HOME:Resume");
                 } else {
-                    char ctitle[32];
-                    std::snprintf(ctitle, sizeof(ctitle), "SESSION CHEATS (%u ON)",
-                                  static_cast<unsigned>(g_launcher->cheats().enabled_count()));
-                    g_ui.render_ingame_menu(g_fpga, ctitle, rows, ingame_cheat_sel,
-                                            ingame_notice, "A:Toggle  X:All Off  B:Back");
+                    if (g_launcher->has_cheats()) {
+                        char ctitle[32];
+                        std::snprintf(ctitle, sizeof(ctitle), "SESSION CHEATS (%u ON)",
+                                      static_cast<unsigned>(g_launcher->cheats().enabled_count()));
+                        g_ui.render_ingame_menu(g_fpga, ctitle, rows, ingame_cheat_sel,
+                                                ingame_notice, "A:Toggle X:Off Y:Redl B:Back");
+                    } else {
+                        g_ui.render_ingame_menu(g_fpga, "SESSION CHEATS", rows, ingame_cheat_sel,
+                                                ingame_notice, "A:Download  B:Back  HOME:Resume");
+                    }
                 }
             }
 
@@ -2393,7 +2501,8 @@ static void ui_task(void*) {
                             rom_opt_sys, rom_opt_path, [&](const char* status) {
                                 g_ui.render_message(g_fpga, "DOWNLOADING CHEATS...", status);
                             },
-                            (eff == gamebub::core::SystemType::GBA) ? get_gba_bios_info() : nullptr);
+                            (eff == gamebub::core::SystemType::GBA) ? get_gba_bios_info() : nullptr,
+                            snes_wram_direct_for_rom_opt());
                         g_wifi.set_power_save(true);
                         if (res.ok) {
                             session_cheats.erase(rom_opt_path);
