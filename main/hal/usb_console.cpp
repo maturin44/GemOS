@@ -19,6 +19,7 @@ static constexpr const char* TAG = "usb_console";
 static bool    s_reconnect_log_pending = false;
 static int64_t s_restore_us            = 0;
 static int64_t s_ep1_seen_us           = 0;
+static int64_t s_tx_backoff_until_us   = 0;
 
 bool usb_serial_jtag_needs_restore() {
     bool mod_enabled = false;
@@ -88,6 +89,7 @@ bool usb_serial_jtag_restore(bool only_if_needed) {
     REG_SET_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_DP_PULLUP);
     REG_CLR_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_PAD_PULL_OVERRIDE);
 
+    s_tx_backoff_until_us = 0;
     if (!only_if_needed) {
         s_reconnect_log_pending = true;
         s_restore_us            = esp_timer_get_time();
@@ -99,6 +101,7 @@ bool usb_serial_jtag_restore(bool only_if_needed) {
 void usb_serial_jtag_prepare_for_otg() {
     s_reconnect_log_pending = false;
     s_ep1_seen_us           = 0;
+    s_tx_backoff_until_us   = 0;
 
     bool mod_enabled = false;
     PERIPH_RCC_ATOMIC() {
@@ -132,40 +135,76 @@ void usb_serial_jtag_prepare_for_otg() {
     REG_SET_BIT(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_PHY_SEL);
 }
 
-void usb_serial_jtag_poll_reconnect_log() {
-    if (!s_reconnect_log_pending) {
+void usb_serial_jtag_write_raw(const char* data, size_t len) {
+    if (!data || len == 0) {
         return;
+    }
+    if (usb_serial_jtag_needs_restore() || !usb_serial_jtag_is_connected()) {
+        return;
+    }
+
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(data);
+    size_t rem = len;
+    while (rem > 0) {
+        if (!usb_serial_jtag_ll_txfifo_writable()) {
+            const int64_t now = esp_timer_get_time();
+            if (now < s_tx_backoff_until_us) {
+                return;
+            }
+            const int64_t deadline = now + 25'000;
+            while (!usb_serial_jtag_ll_txfifo_writable()) {
+                if (esp_timer_get_time() >= deadline) {
+                    s_tx_backoff_until_us = esp_timer_get_time() + 500'000;
+                    return;
+                }
+                vTaskDelay(1);
+            }
+        }
+        s_tx_backoff_until_us = 0;
+        const uint32_t wrote = usb_serial_jtag_ll_write_txfifo(p, static_cast<uint32_t>(rem));
+        if (wrote == 0) {
+            break;
+        }
+        p   += wrote;
+        rem -= wrote;
+    }
+    usb_serial_jtag_ll_txfifo_flush();
+}
+
+bool usb_serial_jtag_poll_reconnect_log() {
+    if (!s_reconnect_log_pending) {
+        return false;
     }
     const int64_t now_us = esp_timer_get_time();
     if (now_us - s_restore_us > 15'000'000) {
         s_reconnect_log_pending = false;
         s_ep1_seen_us           = 0;
-        return;
+        return false;
     }
     if (!usb_serial_jtag_is_connected()) {
         s_ep1_seen_us = 0;
-        return;
+        return false;
     }
     const uint32_t raw = usb_serial_jtag_ll_get_intraw_mask();
     if ((raw & USB_SERIAL_JTAG_INTR_TOKEN_REC_IN_EP1) == 0) {
-        return;
+        return false;
     }
     if (s_ep1_seen_us == 0) {
         // Clear the first EP1 IN token latch and wait 800 ms so esp-idf-monitor's
         // 500 ms reconnect poll + pyserial PurgeComm() has finished before logging.
         usb_serial_jtag_ll_clr_intsts_mask(USB_SERIAL_JTAG_INTR_TOKEN_REC_IN_EP1);
         s_ep1_seen_us = now_us;
-        return;
+        return false;
     }
     if (now_us - s_ep1_seen_us < 800'000) {
-        return;
+        return false;
     }
     if (!usb_serial_jtag_ll_txfifo_writable()) {
-        return;
+        return false;
     }
     s_reconnect_log_pending = false;
     s_ep1_seen_us           = 0;
-    ESP_LOGI(TAG, "USB Serial/JTAG console reconnected");
+    return true;
 }
 
 } // namespace gamebub::hal

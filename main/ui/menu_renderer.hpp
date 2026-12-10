@@ -34,6 +34,7 @@ enum class SettingsItem : int {
     DockScreen,
     DockSwapAbxy,
     PowerOnHold,
+    UsbMode,
     WifiRadio,
     WifiScan,
     FileManager,
@@ -59,6 +60,7 @@ struct SettingsViewState {
     bool        dock_use_builtin{false};
     bool        dock_swap_abxy{false};
     bool        power_on_hold{false};
+    bool        usb_jtag_mode{false};
     bool        ui_classic{false};
     bool        perf_osd_enabled{false};
     std::string perf_osd_summary;

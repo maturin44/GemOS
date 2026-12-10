@@ -1312,6 +1312,12 @@ void MenuRenderer::draw_settings_row_in_strip(int sy, int ry, SettingsItem item,
             draw_text_in_strip(sy, 166, ry + 1, st.power_on_hold ? "[ ON  ]" : "[ OFF ]",
                                st.power_on_hold ? theme::FILL : theme::DIM, 10);
             break;
+        case SettingsItem::UsbMode:
+            draw_text_in_strip(sy, 18, ry + 1, "USB Console", theme::TEXT, 15);
+            draw_text_in_strip(sy, 166, ry + 1,
+                               st.usb_jtag_mode ? "< Serial/JTAG >" : "< Dock+Serial >",
+                               st.usb_jtag_mode ? theme::AMBER : theme::ACCENT, 20);
+            break;
         case SettingsItem::WifiRadio:
             draw_text_in_strip(sy, 18, ry + 1, "Wi-Fi Radio", theme::TEXT, 14);
             draw_text_in_strip(sy, 166, ry + 1, st.wifi_enabled ? "[ ON  ]" : "[ OFF ]",
@@ -1670,6 +1676,12 @@ void MenuRenderer::render_settings_category(hal::FpgaBus& fpga,
         else                        std::snprintf(info_line, sizeof(info_line), "Wi-Fi: Not configured");
     } else if (cat == SettingsCategory::DisplayAudio) {
         std::snprintf(info_line, sizeof(info_line), "Home Style switches Modern / Classic UI");
+    } else if (cat == SettingsCategory::System) {
+        if (st.usb_jtag_mode) {
+            std::snprintf(info_line, sizeof(info_line), "USB: Serial/JTAG active (Dock off until reboot)");
+        } else {
+            std::snprintf(info_line, sizeof(info_line), "USB: Dock + CDC Serial active simultaneously");
+        }
     }
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {

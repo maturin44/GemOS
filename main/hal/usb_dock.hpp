@@ -87,6 +87,9 @@ struct PendingUsbActions {
 
 class UsbDock {
 public:
+    // Install ESP_LOG vprintf hook + ring buffer early in app_main() before any boot logs.
+    static void install_log_hook();
+
     esp_err_t init();
     void      set_notify_task(TaskHandle_t task);
     esp_err_t set_mode(UsbMode mode);
@@ -111,6 +114,7 @@ public:
     bool on_vendor_control_xfer(uint8_t rhport, uint8_t stage, const void* raw_request);
     void on_vendor_bulk_rx(uint8_t itf, const uint8_t* data, size_t len);
     void on_usb_detached();
+    void on_cdc_state_changed();
     void on_vbus_lost_isr();
 
     static UsbDock* instance();

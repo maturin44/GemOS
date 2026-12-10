@@ -540,7 +540,7 @@ static std::vector<gamebub::ui::SettingsItem> settings_items_for_category(gamebu
         case gamebub::ui::SettingsCategory::NetworkStorage:
             return { SI::WifiRadio, SI::WifiScan, SI::FileManager, SI::UsbMsc, SI::TimeZone };
         case gamebub::ui::SettingsCategory::System:
-            return { SI::PowerOnHold, SI::Diagnostics, SI::About, SI::Reboot, SI::PowerOff, SI::FactoryReset };
+            return { SI::PowerOnHold, SI::UsbMode, SI::Diagnostics, SI::About, SI::Reboot, SI::PowerOff, SI::FactoryReset };
         default:
             return {};
     }
@@ -1093,6 +1093,7 @@ static void ui_task(void*) {
         st.dock_use_builtin = g_dock_use_builtin;
         st.dock_swap_abxy   = g_dock_swap_abxy;
         st.power_on_hold    = g_power_on_hold;
+        st.usb_jtag_mode    = (g_usb.mode() == gamebub::hal::UsbMode::SerialJtag);
         st.ui_classic       = g_ui_classic;
         st.perf_osd_enabled = g_perf_osd.enabled;
         st.perf_osd_summary = format_perf_osd_summary(g_perf_osd);
@@ -1755,10 +1756,6 @@ static void ui_task(void*) {
         if (g_sleeping) {
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
             continue;
-        }
-
-        if (g_usb.mode() == gamebub::hal::UsbMode::SerialJtag) {
-            gamebub::hal::usb_serial_jtag_poll_reconnect_log();
         }
 
         // Apply SNTP->PCF8563 RTC write on Core 1 so all I2C0 access stays single-threaded
@@ -3486,6 +3483,22 @@ static void ui_task(void*) {
                             needs_redraw = true;
                         }
                         break;
+                    case SI::UsbMode:
+                        if (edge(cur.a, prev.a) || edge(cur.left, prev.left) || edge(cur.right, prev.right)) {
+                            const bool want_jtag = (g_usb.mode() != gamebub::hal::UsbMode::SerialJtag);
+                            if (want_jtag && dock_snap.dock.docked) {
+                                g_ui.render_message(g_fpga, "UNDOCK FIRST", "Serial/JTAG disables Dock support");
+                                vTaskDelay(pdMS_TO_TICKS(1600));
+                            } else {
+                                g_ui.render_message(g_fpga,
+                                                    want_jtag ? "SWITCHING TO SERIAL/JTAG" : "SWITCHING TO DOCK+SERIAL",
+                                                    "Re-enumerating USB...");
+                                g_usb.set_mode(want_jtag ? gamebub::hal::UsbMode::SerialJtag
+                                                         : gamebub::hal::UsbMode::DockAndConsole);
+                            }
+                            needs_redraw = true;
+                        }
+                        break;
                     case SI::WifiRadio:
                         if (edge(cur.a, prev.a) || edge(cur.left, prev.left) || edge(cur.right, prev.right)) {
                             g_wifi.set_enabled(!g_wifi.is_enabled());
@@ -4058,6 +4071,9 @@ static void ui_task(void*) {
 }
 
 extern "C" void app_main(void) {
+    // Capture all boot logs from the very beginning so opening the USB COM monitor replays them
+    gamebub::hal::UsbDock::install_log_hook();
+
     // 0. Init NVS and check official v1.1.0 deep-sleep 1s power-on hold BEFORE powering hardware
     esp_err_t nvs_err = nvs_flash_init();
     if (nvs_err == ESP_ERR_NVS_NO_FREE_PAGES || nvs_err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
