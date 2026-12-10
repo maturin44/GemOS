@@ -13,6 +13,12 @@
 
 namespace gamebub::net {
 
+enum class WifiState : uint8_t {
+    Off = 0, // Radio disabled in settings (red NET-OFF)
+    Idle,    // Enabled in settings, parked / standby for battery life (yellow NET-IDLE)
+    Active,  // Connected with IP and actively in use (green NET)
+};
+
 struct WifiNetwork {
     std::string ssid;
     int8_t      rssi{0};
@@ -30,6 +36,17 @@ public:
     void      set_power_save(bool enabled);
     bool      is_enabled() const { return enabled_.load(); }
     bool      is_connected() const { return connected_.load(); }
+    bool      is_parked() const { return parked_.load(); }
+    bool      has_credentials() const;
+    WifiState state() const;
+
+    // On-demand Wi-Fi radio management (auto-parks radio to 0 mA when idle/in-game)
+    void      acquire_network();
+    void      release_network();
+    void      touch_activity();
+    void      park_now();
+    void      poll_idle_park();
+    bool      wake_and_wait(uint32_t timeout_ms, const std::function<bool()>& cancel_cb = {});
 
     std::string current_ssid() const;
     std::string ip_address() const;
@@ -39,13 +56,23 @@ public:
     bool fetch_auto_tz_offset_min(int& out_offset_min);
 
 private:
+    static constexpr int64_t kModemSleepDelayUs  =  3'000'000LL; // 3s idle -> WIFI_PS_MAX_MODEM
+    static constexpr int64_t kIdleParkDelayUs    = 20'000'000LL; // 20s idle -> stop radio (NET-IDLE)
+    static constexpr int64_t kUnavailParkDelayUs = 30'000'000LL; // 30s unreachable AP -> stop radio
+
     SemaphoreHandle_t mtx_{nullptr};
+    SemaphoreHandle_t ctrl_mtx_{nullptr};
     esp_timer_handle_t reconnect_timer_{nullptr};
     std::atomic<bool> initialized_{false};
     std::atomic<bool> enabled_{false};
+    std::atomic<bool> parked_{false};
     std::atomic<bool> sta_started_{false};
     std::atomic<bool> connected_{false};
     std::atomic<bool> scanning_{false};
+    std::atomic<bool> modem_ps_active_{false};
+    std::atomic<bool> sntp_synced_{false};
+    std::atomic<int>  active_leases_{0};
+    std::atomic<int64_t> last_activity_us_{0};
     std::atomic<uint8_t> reconnect_attempt_{0};
     std::string ssid_;
     std::string pass_;
@@ -62,6 +89,17 @@ private:
 
     static void reconnect_timer_cb(void* arg);
     static void event_handler(void* arg, esp_event_base_t base, int32_t id, void* data);
+};
+
+// RAII guard that holds an active Wi-Fi lease so idle-parking does not stop the radio mid-transfer.
+class ScopedWifiLease {
+public:
+    explicit ScopedWifiLease(WifiManager& mgr) : mgr_(&mgr) { mgr_->acquire_network(); }
+    ~ScopedWifiLease() { if (mgr_) mgr_->release_network(); }
+    ScopedWifiLease(const ScopedWifiLease&) = delete;
+    ScopedWifiLease& operator=(const ScopedWifiLease&) = delete;
+private:
+    WifiManager* mgr_{nullptr};
 };
 
 } // namespace gamebub::net

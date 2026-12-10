@@ -1633,7 +1633,8 @@ bool decode_gb_gg(const std::string& raw, uint16_t& addr, uint8_t& val, bool& ha
 
 void resolve_gb_cheat(CheatItem& item, const std::string& code_str,
                       FILE* rom_fp, uint32_t rom_sdram_base, uint32_t rom_size,
-                      uint32_t sram_size, bool is_cgb_mode, bool gb_hook_avail) {
+                      uint32_t sram_size, bool is_cgb_mode, bool gb_hook_avail,
+                      bool allow_deferred_gg = false) {
     // Libretro GB/GBC .cht uses either "00A-17B-C49+..." OR "208+60A+E6E+..." (3-hex chunks separated by '+')
     std::vector<std::string> raw_toks = split_delim(code_str, "+;, \t\r\n");
     std::vector<std::string> codes;
@@ -1659,6 +1660,7 @@ void resolve_gb_cheat(CheatItem& item, const std::string& code_str,
     bool saw_wram_unavail = false;
     bool saw_rom_phys_na  = false;
     bool saw_unmatched    = false;
+    bool saw_deferred_gg  = false;
 
     for (const auto& c : codes) {
         if (c.size() >= 6 && !is_all_hex(c) && c.find('(') == std::string::npos && has_placeholder_chars(c)) {
@@ -1671,7 +1673,11 @@ void resolve_gb_cheat(CheatItem& item, const std::string& code_str,
 
         if (decode_gb_gg(c, addr, val, has_cmp, cmp)) {
             if (!rom_fp || rom_size == 0) {
-                saw_rom_phys_na = true;
+                if (allow_deferred_gg && addr < 0x8000u) {
+                    saw_deferred_gg = true;
+                } else {
+                    saw_rom_phys_na = true;
+                }
                 continue;
             }
             if (addr >= 0x8000u) {
@@ -1756,10 +1762,12 @@ void resolve_gb_cheat(CheatItem& item, const std::string& code_str,
         }
     }
 
-    if (!item.live_ops.empty() || !item.gb_wram_ops.empty() || !item.rom_patches.empty()) {
+    if (!item.live_ops.empty() || !item.gb_wram_ops.empty() || !item.rom_patches.empty() || saw_deferred_gg) {
         item.supported = true;
         const bool has_ram = !item.live_ops.empty() || !item.gb_wram_ops.empty();
-        std::snprintf(item.tag, sizeof(item.tag), "%s", has_ram ? "RAM" : "GENIE");
+        const bool has_gg  = !item.rom_patches.empty() || saw_deferred_gg;
+        if (has_ram && has_gg) std::snprintf(item.tag, sizeof(item.tag), "RAM+GG");
+        else                   std::snprintf(item.tag, sizeof(item.tag), "%s", has_ram ? "RAM" : "GENIE");
     } else if (saw_var) {
         std::snprintf(item.tag, sizeof(item.tag), "VAR N/A");
     } else if (saw_wram_unavail) {
@@ -3647,6 +3655,33 @@ GbPhysicalHookInfo CheatEngine::inspect_gb_physical_hook(const uint8_t cart_low[
     }
 
     if (chosen.empty()) {
+        // Check if this physical cartridge uses a standard non-RTC MBC supported by gameboy.bit.hs EmuCartridge.
+        // If so (e.g. Rare's Donkey Kong Land III, MBC5 0x1B, where 0x0000..0x00FF is 100% packed),
+        // seamlessly run via verified SDRAM shadow mode with live physical cartridge SRAM sync!
+        const uint8_t ct = cart_low[0x0147u];
+        const bool shadow_mbc_ok =
+            (ct == 0x00u || ct == 0x08u || ct == 0x09u || // ROM-only (+RAM/Bat)
+             (ct >= 0x01u && ct <= 0x03u) ||              // MBC1 (+RAM/Bat)
+             ct == 0x05u || ct == 0x06u ||                // MBC2 (+Bat)
+             (ct >= 0x11u && ct <= 0x13u) ||              // MBC3 non-RTC (+RAM/Bat)
+             (ct >= 0x19u && ct <= 0x1Eu));               // MBC5 (+Rumble/RAM/Bat)
+        if (shadow_mbc_ok) {
+            info.available        = true;
+            info.use_sdram_shadow = true;
+            info.is_cgb           = is_cgb;
+            info.vector_addr      = vec_addr;
+            info.vec_patch_len    = vec_patch_len;
+            info.orig_vec_bytes[0] = cart_low[vec_addr];
+            info.orig_vec_bytes[1] = cart_low[vec_addr + 1u];
+            info.orig_vec_bytes[2] = cart_low[vec_addr + 2u];
+            std::memcpy(info.epilogue, epi, epi_len);
+            info.epilogue_len     = epi_len;
+            info.bios_fpga_base   = is_cgb ? 0x1000'0100u : 0x1000'0000u;
+            ESP_LOGI(TAG, "GB phys cart 00-FF packed (40:%02X%02X%02X, mbc=0x%02X): enabling verified SDRAM shadow cheat mode",
+                     cart_low[0x40], cart_low[0x41], cart_low[0x42], static_cast<unsigned>(ct));
+            return info;
+        }
+
         std::snprintf(info.fail_reason, sizeof(info.fail_reason),
                       "00-FF packed (best:%uB 40:%02X%02X%02X)",
                       static_cast<unsigned>(best_single.size),
@@ -4361,9 +4396,12 @@ bool CheatEngine::load_for_rom(SystemType sys,
         gba_bios_ = *gba_bios;
     }
 
-    // Setup GB / GBC VBlank/IRQ WRAM+HRAM hook geometry (physical BIOS-BRAM hook OR SD-ROM volatile SDRAM Bank 0 hook)
+    // Setup GB / GBC VBlank/IRQ WRAM+HRAM hook geometry (physical BIOS-BRAM hook, shadow preview, OR SDRAM Bank 0 hook)
+    const bool allow_deferred_gb_gg = ((sys_ == SystemType::GB || sys_ == SystemType::GBC) &&
+                                       gb_phys_hook && gb_phys_hook->available &&
+                                       gb_phys_hook->use_sdram_shadow && !rom_fp);
     if ((sys_ == SystemType::GB || sys_ == SystemType::GBC) && gb_phys_hook && gb_phys_hook->available &&
-        gb_phys_hook->chunk_count > 0) {
+        !gb_phys_hook->use_sdram_shadow && gb_phys_hook->chunk_count > 0) {
         gb_hook_avail_         = true;
         gb_hook_in_bios_       = true;
         gb_hook_bios_base_     = gb_phys_hook->bios_fpga_base;
@@ -4380,6 +4418,20 @@ bool CheatEngine::load_for_rom(SystemType sys,
         for (uint8_t ci = 0; ci < gb_hook_chunk_count_; ++ci) {
             gb_hook_chunks_[ci] = gb_phys_hook->chunks[ci];
         }
+    } else if (allow_deferred_gb_gg) {
+        // Pre-launch preview for packed physical cart (full Bank 0 cave is scanned when shadow ROM dumps on launch)
+        gb_hook_avail_         = true;
+        gb_hook_in_bios_       = false;
+        gb_hook_vec_addr_      = gb_phys_hook->vector_addr;
+        gb_hook_vec_patch_len_ = gb_phys_hook->vec_patch_len;
+        std::memcpy(gb_hook_orig_vec_, gb_phys_hook->orig_vec_bytes, 3);
+        std::memcpy(gb_hook_epilogue_, gb_phys_hook->epilogue, gb_phys_hook->epilogue_len);
+        gb_hook_epilogue_len_  = gb_phys_hook->epilogue_len;
+        gb_hook_cave_start_    = 0x3E00u;
+        gb_hook_cave_size_     = 256u;
+        gb_hook_fill_          = 0xFFu;
+        gb_hook_chunks_[0]     = {0x3E00u, 256u, 0xFFu};
+        gb_hook_chunk_count_   = 1u;
     } else if ((sys_ == SystemType::GB || sys_ == SystemType::GBC) && rom_fp && rom_size >= 0x4000u) {
         uint8_t rom0_low[0x100]{};
         if (std::fseek(rom_fp.get(), 0, SEEK_SET) == 0 &&
@@ -4393,8 +4445,9 @@ bool CheatEngine::load_for_rom(SystemType sys,
                 uint16_t cave_size  = 0;
                 uint8_t  cave_fill  = 0xFF;
 
-                // Bank 0 tail (0x3C00..0x3FFF) requires 3-byte JP abs16 at vec_addr
+                // Bank 0 caves (0x0150..0x3FFF) require 3-byte JP abs16 at vec_addr
                 if (vec_patch_len == 3u) {
+                    // Fast path: check trailing uniform pad at end of Bank 0 (0x3C00..0x3FFF)
                     uint8_t tail[1024]{};
                     if (std::fseek(rom_fp.get(), 0x3C00, SEEK_SET) == 0 &&
                         std::fread(tail, 1, sizeof(tail), rom_fp.get()) == sizeof(tail)) {
@@ -4410,6 +4463,62 @@ bool CheatEngine::load_for_rom(SystemType sys,
                                 cave_start = static_cast<uint16_t>(0x4000u - usable);
                                 cave_size  = usable;
                                 cave_fill  = fill;
+                            }
+                        }
+                    }
+
+                    // Thorough fallback: scan ALL of Bank 0 (0x0150..0x3FFF) for the largest uniform 0x00/0xFF cave
+                    // Handles ROMs (e.g. Rare's Donkey Kong Land series) with non-pad bytes at 0x3FFF or mid-bank gaps.
+                    if (cave_size < static_cast<uint16_t>(7u + epi_len)) {
+                        if (std::fseek(rom_fp.get(), 0x0150, SEEK_SET) == 0) {
+                            uint8_t  cur_val  = 0xAAu; // non-pad sentinel
+                            uint16_t run_pos  = 0x0150u;
+                            uint16_t run_len  = 0;
+                            uint16_t best_pos = 0;
+                            uint16_t best_len = 0;
+                            uint8_t  best_val = 0xFFu;
+
+                            auto finish_run = [&](uint16_t end_addr) {
+                                if (run_len < 20u) return;
+                                const bool at_bank_end = (end_addr == 0x4000u);
+                                const uint16_t g_pre   = (run_len >= 64u) ? 16u : 4u;
+                                const uint16_t g_post  = at_bank_end ? 0u : ((run_len >= 64u) ? 16u : 4u);
+                                if (run_len <= g_pre + g_post) return;
+                                const uint16_t usable = static_cast<uint16_t>(run_len - g_pre - g_post);
+                                if (usable > best_len) {
+                                    best_len = usable;
+                                    best_pos = static_cast<uint16_t>(run_pos + g_pre);
+                                    best_val = cur_val;
+                                }
+                            };
+
+                            uint16_t addr = 0x0150u;
+                            while (addr < 0x4000u) {
+                                const size_t want = std::min<size_t>(sizeof(tail), 0x4000u - addr);
+                                if (std::fread(tail, 1, want, rom_fp.get()) != want) break;
+                                for (size_t k = 0; k < want; ++k, ++addr) {
+                                    const uint8_t b = tail[k];
+                                    if (b == 0x00u || b == 0xFFu) {
+                                        if (run_len > 0 && b == cur_val) {
+                                            ++run_len;
+                                        } else {
+                                            finish_run(addr);
+                                            cur_val = b;
+                                            run_pos = addr;
+                                            run_len = 1;
+                                        }
+                                    } else if (run_len > 0) {
+                                        finish_run(addr);
+                                        run_len = 0;
+                                    }
+                                }
+                            }
+                            finish_run(addr);
+
+                            if (best_len >= static_cast<uint16_t>(7u + epi_len)) {
+                                cave_start = best_pos;
+                                cave_size  = best_len;
+                                cave_fill  = best_val;
                             }
                         }
                     }
@@ -4431,11 +4540,11 @@ bool CheatEngine::load_for_rom(SystemType sys,
                     gb_hook_chunks_[0]     = {cave_start, cave_size, cave_fill};
                     gb_hook_chunk_count_   = 1u;
                 } else {
-                    // Fallback: if Bank 0 tail is packed (or vec requires 2-byte JR), reuse low-page scanner (0x0000..0x00FF)
+                    // Fallback: if Bank 0 has no single cave (or vec requires 2-byte JR), reuse low-page scanner (0x0000..0x00FF)
                     uint8_t tmp_low[0x900]{};
                     std::memcpy(tmp_low, rom0_low, sizeof(rom0_low));
                     const GbPhysicalHookInfo low_hook = inspect_gb_physical_hook(tmp_low, false);
-                    if (low_hook.available && low_hook.chunk_count > 0) {
+                    if (low_hook.available && !low_hook.use_sdram_shadow && low_hook.chunk_count > 0) {
                         gb_hook_avail_         = true;
                         gb_hook_in_bios_       = false;
                         gb_hook_vec_addr_      = low_hook.vector_addr;
@@ -4451,6 +4560,24 @@ bool CheatEngine::load_for_rom(SystemType sys,
                         for (uint8_t ci = 0; ci < gb_hook_chunk_count_; ++ci) {
                             gb_hook_chunks_[ci] = low_hook.chunks[ci];
                         }
+                    } else if (vec_patch_len == 3u && 48u >= static_cast<uint16_t>(7u + epi_len)) {
+                        // Last-resort fallback for 100%-packed Bank 0 ROMs (zero 00/FF pad anywhere in 0x0000..0x3FFF):
+                        // GameBub's built-in DMG/CGB boot ROMs do not verify the 48-byte logo at 0x0104..0x0133.
+                        gb_hook_avail_         = true;
+                        gb_hook_in_bios_       = false;
+                        gb_hook_vec_addr_      = vec_addr;
+                        gb_hook_vec_patch_len_ = 3u;
+                        gb_hook_orig_vec_[0]   = rom0_low[vec_addr];
+                        gb_hook_orig_vec_[1]   = rom0_low[vec_addr + 1u];
+                        gb_hook_orig_vec_[2]   = rom0_low[vec_addr + 2u];
+                        std::memcpy(gb_hook_epilogue_, epi, epi_len);
+                        gb_hook_epilogue_len_  = epi_len;
+                        gb_hook_cave_start_    = 0x0104u;
+                        gb_hook_cave_size_     = 48u;
+                        gb_hook_fill_          = 0x00u;
+                        gb_hook_chunks_[0]     = {0x0104u, 48u, 0x00u};
+                        gb_hook_chunk_count_   = 1u;
+                        ESP_LOGI(TAG, "GB/GBC Bank 0 100%% packed; using 48B boot-logo cave @ 0x0104");
                     }
                 }
             }
@@ -4469,7 +4596,7 @@ bool CheatEngine::load_for_rom(SystemType sys,
             case SystemType::GB:
             case SystemType::GBC:
                 resolve_gb_cheat(item, parsed[i].code, rom_fp.get(), rom_sdram_base, rom_size,
-                                 cart_sram_size, is_cgb_mode_, gb_hook_avail_);
+                                 cart_sram_size, is_cgb_mode_, gb_hook_avail_, allow_deferred_gb_gg);
                 break;
             case SystemType::GBA:
                 resolve_gba_cheat(item, parsed[i].code, rom_fp.get(), rom_sdram_base, rom_size,

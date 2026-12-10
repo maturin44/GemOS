@@ -113,6 +113,7 @@ public:
 
     // FlashGBX secondary USB CDC ACM 1 stream helpers (valid when mode() == UsbMode::FlashGbx)
     void   set_flashgbx_rx_task(TaskHandle_t task);
+    bool   is_flashgbx_usb_ready() const;
     bool   is_flashgbx_connected() const;
     size_t flashgbx_read(uint8_t* dst, size_t max_len);
     size_t flashgbx_write(const uint8_t* src, size_t len, bool flush = true);

@@ -145,6 +145,7 @@ public:
     bool active_has_rtc() const { return active_has_rtc_; }
     const std::string& active_rom_path() const { return active_rom_path_; }
     const std::string& active_rom_title() const { return active_rom_title_; }
+    static void cleanup_ephemeral_cart_shadow();
 
 private:
     struct OnDemandEntry {
@@ -177,6 +178,10 @@ private:
     std::string   active_rom_path_;
     std::string   active_rom_title_;
     bool          active_is_physical_cart_{false};
+    bool          active_gb_shadow_mode_{false};
+    uint32_t      active_gb_shadow_hdr_crc_{0};
+    uint32_t      active_gb_shadow_init_sram_crc_{0};
+    uint32_t      active_gb_shadow_sram_size_{0};
     PhysicalCartInfo     active_phys_cart_{};
     GbPhysicalHookInfo   active_gb_phys_hook_{};
     std::vector<uint8_t> active_gb_phys_low_;
@@ -253,6 +258,12 @@ private:
     void      sync_hw_sysclk_and_runtime_info();
     esp_err_t verify_rom_in_sdram(const std::string& rom_path, uint32_t rom_size);
     bool      read_physical_gb_cart(PhysicalCartInfo& out_cart, uint8_t out_low[0x900]);
+    bool      dump_physical_gb_cart_rom(const std::string& dst_path, uint32_t expected_crc32,
+                                        uint32_t& out_rom_size, uint32_t& out_sram_size);
+    bool      read_physical_gb_cart_sram(const std::string& dst_path, uint32_t expected_sram_size,
+                                         uint32_t& out_sram_crc);
+    bool      write_physical_gb_cart_sram(const std::string& src_path, uint32_t expected_hdr_crc,
+                                          uint32_t expected_sram_size);
     bool      read_physical_gba_cart(uint8_t out_hdr[192], PhysicalCartInfo& out_cart);
     bool      boot_physical_gb_with_bios_hook(const uint8_t cart_low[0x900], bool is_cgb);
     esp_err_t write_dmg_palette(int palette_idx);

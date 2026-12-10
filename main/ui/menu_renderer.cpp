@@ -731,6 +731,7 @@ void MenuRenderer::render_diagnostics(hal::FpgaBus& fpga,
 void MenuRenderer::render_flashgbx(hal::FpgaBus& fpga,
                                    bool is_gb_slot,
                                    bool cart_powered,
+                                   bool usb_ready,
                                    bool usb_connected,
                                    uint64_t tx_bytes,
                                    uint64_t rx_bytes) {
@@ -750,9 +751,15 @@ void MenuRenderer::render_flashgbx(hal::FpgaBus& fpga,
     fmt_bytes(rx_bytes, rx_str, sizeof(rx_str));
     fmt_bytes(tx_bytes, tx_str, sizeof(tx_str));
 
+    const char* usb_label = usb_connected ? "Connected (FlashGBX)"
+                          : usb_ready     ? "USB Ready (Open FlashGBX)"
+                                          : "Waiting for USB cable...";
+    const uint16_t usb_col = usb_connected ? theme::GREEN
+                           : usb_ready     ? theme::ACCENT
+                                           : theme::AMBER;
+
     char l_usb[48], l_slot[48], l_pwr[48], l_rx[48], l_tx[48];
-    std::snprintf(l_usb,  sizeof(l_usb),  "USB Link    : %s",
-                  usb_connected ? "Connected (FlashGBX)" : "Waiting for PC...");
+    std::snprintf(l_usb,  sizeof(l_usb),  "USB Link    : %s", usb_label);
     std::snprintf(l_slot, sizeof(l_slot), "Cart Slot   : %s",
                   is_gb_slot ? "GB / GBC" : "GBA");
     std::snprintf(l_pwr,  sizeof(l_pwr),  "Cart Power  : %s",
@@ -768,10 +775,10 @@ void MenuRenderer::render_flashgbx(hal::FpgaBus& fpga,
         fill_rect_in_strip(sy, 14, 30, 332, 102, theme::PANEL);
         fill_rect_in_strip(sy, 14, 30, 332, 1, theme::BORDER);
         fill_rect_in_strip(sy, 14, 131, 332, 1, theme::BORDER);
-        fill_rect_in_strip(sy, 14, 30, 3, 102, usb_connected ? theme::GREEN : theme::AMBER);
+        fill_rect_in_strip(sy, 14, 30, 3, 102, usb_col);
 
         draw_text_in_strip(sy, 24,  38, "BRIDGE STATUS", theme::ACCENT, 24);
-        draw_text_in_strip(sy, 24,  54, l_usb,  usb_connected ? theme::GREEN : theme::AMBER, 40);
+        draw_text_in_strip(sy, 24,  54, l_usb,  usb_col, 40);
         draw_text_in_strip(sy, 24,  70, l_slot, is_gb_slot ? theme::GBC : theme::ACCENT, 40);
         draw_text_in_strip(sy, 24,  86, l_pwr,  cart_powered ? theme::GREEN : theme::DIM, 40);
         draw_text_in_strip(sy, 24, 102, l_rx,   theme::TEXT, 40);
@@ -1080,11 +1087,28 @@ static std::string clean_display_name(const char* raw) {
     return s.empty() ? std::string(raw ? raw : "") : s;
 }
 
+static void wifi_pill_spec(net::WifiState st, const char*& out_txt, uint16_t& out_col) {
+    switch (st) {
+        case net::WifiState::Active:
+            out_txt = "NET";
+            out_col = theme::WIFI_ON;
+            break;
+        case net::WifiState::Idle:
+            out_txt = "NET-IDLE";
+            out_col = theme::AMBER;
+            break;
+        case net::WifiState::Off:
+        default:
+            out_txt = "NET-OFF";
+            out_col = theme::WIFI_OF;
+            break;
+    }
+}
+
 void MenuRenderer::render_menu(hal::FpgaBus& fpga,
                                const std::string& header_title,
                                const std::string& footer_status,
-                               bool wifi_enabled,
-                               bool wifi_connected,
+                               net::WifiState wifi_state,
                                const std::vector<core::RomEntry>& visible_rows,
                                uint32_t selected_in_window,
                                bool show_art_panel,
@@ -1119,8 +1143,12 @@ void MenuRenderer::render_menu(hal::FpgaBus& fpga,
         }
     }
 
-    const char* wifi_txt = !wifi_enabled ? "OFF" : (wifi_connected ? "NET" : "...");
-    uint16_t wifi_col = !wifi_enabled ? theme::WIFI_OF : (wifi_connected ? theme::WIFI_ON : theme::AMBER);
+    const char* wifi_txt = "NET-OFF";
+    uint16_t wifi_col = theme::WIFI_OF;
+    wifi_pill_spec(wifi_state, wifi_txt, wifi_col);
+    const int wifi_len = static_cast<int>(std::strlen(wifi_txt));
+    const int wifi_pw  = 13 + wifi_len * 8;
+    const int wifi_px  = WIDTH - 3 - wifi_pw;
 
     char dock_pill[8]{};
     if (docked) {
@@ -1169,20 +1197,20 @@ void MenuRenderer::render_menu(hal::FpgaBus& fpga,
         fill_rect_in_strip(sy, 0, 0, WIDTH, 21, theme::BAR_DK);
         fill_rect_in_strip(sy, 0, 21, WIDTH / 2, 1, theme::ACCENT);
         fill_rect_in_strip(sy, WIDTH / 2, 21, WIDTH - WIDTH / 2, 1, theme::ACCENT2);
-        draw_text_in_strip(sy, 8, 7, header_title.c_str(), theme::TEXT, docked ? 17 : 22);
+        draw_text_in_strip(sy, 8, 7, header_title.c_str(), theme::TEXT, docked ? 15 : 20);
 
         if (docked) {
-            fill_rect_in_strip(sy, 152, 4, 44, 13, theme::TRACK_D);
-            draw_text_in_strip(sy, 158, 7, dock_pill, theme::ACCENT, 4);
+            fill_rect_in_strip(sy, 134, 4, 40, 13, theme::TRACK_D);
+            draw_text_in_strip(sy, 138, 7, dock_pill, theme::ACCENT, 4);
         }
 
         if (!clock_str.empty()) {
-            draw_text_in_strip(sy, WIDTH - 156, 7, clock_str.c_str(), theme::ACCENT, 5);
+            draw_text_in_strip(sy, 178, 7, clock_str.c_str(), theme::ACCENT, 5);
         }
         // Battery icon + %
         if (batt_pct >= 0) {
             uint16_t bcol = batt_charging ? theme::ACCENT : (batt_pct <= 15 ? theme::ACCENT2 : theme::WIFI_ON);
-            int bx = WIDTH - 108;
+            constexpr int bx = 223;
             fill_rect_in_strip(sy, bx, 6, 16, 9, theme::BORDER);
             fill_rect_in_strip(sy, bx + 1, 7, 14, 7, theme::BAR_DK);
             fill_rect_in_strip(sy, bx + 16, 8, 2, 5, theme::BORDER);
@@ -1192,10 +1220,10 @@ void MenuRenderer::render_menu(hal::FpgaBus& fpga,
             std::snprintf(bbuf, sizeof(bbuf), "%d%%", std::clamp(batt_pct, 0, 100));
             draw_text_in_strip(sy, bx + 20, 7, bbuf, bcol, 4);
         }
-        // Wi-Fi status pill
-        fill_rect_in_strip(sy, WIDTH - 48, 4, 42, 13, theme::TRACK_D);
-        fill_rect_in_strip(sy, WIDTH - 44, 8, 5, 5, wifi_col);
-        draw_text_in_strip(sy, WIDTH - 36, 7, wifi_txt, wifi_col, 3);
+        // 3-state Wi-Fi status pill (green NET / yellow NET-IDLE / red NET-OFF)
+        fill_rect_in_strip(sy, wifi_px, 4, wifi_pw, 13, theme::TRACK_D);
+        fill_rect_in_strip(sy, wifi_px + 3, 8, 4, 5, wifi_col);
+        draw_text_in_strip(sy, wifi_px + 10, 7, wifi_txt, wifi_col, wifi_len);
 
         // ROM / Folder list
         for (uint32_t i = 0; i < visible_rows.size() && i < 13; ++i) {
@@ -1384,11 +1412,17 @@ void MenuRenderer::draw_settings_row_in_strip(int sy, int ry, SettingsItem item,
                                st.usb_jtag_mode ? "< Serial/JTAG >" : "< Dock+Serial >",
                                st.usb_jtag_mode ? theme::AMBER : theme::ACCENT, 20);
             break;
-        case SettingsItem::WifiRadio:
+        case SettingsItem::WifiRadio: {
             draw_text_in_strip(sy, 18, ry + 1, "Wi-Fi Radio", theme::TEXT, 14);
-            draw_text_in_strip(sy, 166, ry + 1, st.wifi_enabled ? "[ ON  ]" : "[ OFF ]",
-                               st.wifi_enabled ? theme::FILL : theme::DIM, 10);
+            const char* wlbl = (st.wifi_state == net::WifiState::Off)    ? "[ OFF ]"
+                             : (st.wifi_state == net::WifiState::Active) ? "[ ON  ]"
+                                                                         : "[IDLE ]";
+            const uint16_t wcol = (st.wifi_state == net::WifiState::Off)    ? theme::WIFI_OF
+                                : (st.wifi_state == net::WifiState::Active) ? theme::FILL
+                                                                            : theme::AMBER;
+            draw_text_in_strip(sy, 166, ry + 1, wlbl, wcol, 10);
             break;
+        }
         case SettingsItem::WifiScan:
             draw_text_in_strip(sy, 18, ry + 1, "Scan Wi-Fi Networks...", theme::TEXT, 26);
             break;
@@ -1435,8 +1469,12 @@ void MenuRenderer::draw_settings_row_in_strip(int sy, int ry, SettingsItem item,
 void MenuRenderer::render_home(hal::FpgaBus& fpga, int selected_tile, const HomeViewState& st) {
     if (!strip_) return;
 
-    const char* wifi_txt = !st.wifi_enabled ? "OFF" : (st.wifi_connected ? "NET" : "...");
-    const uint16_t wifi_col = !st.wifi_enabled ? theme::WIFI_OF : (st.wifi_connected ? theme::WIFI_ON : theme::AMBER);
+    const char* wifi_txt = "NET-OFF";
+    uint16_t wifi_col = theme::WIFI_OF;
+    wifi_pill_spec(st.wifi_state, wifi_txt, wifi_col);
+    const int wifi_len = static_cast<int>(std::strlen(wifi_txt));
+    const int wifi_pw  = 13 + wifi_len * 8;
+    const int wifi_px  = WIDTH - 3 - wifi_pw;
 
     char dock_pill[8]{};
     if (st.docked) {
@@ -1481,19 +1519,19 @@ void MenuRenderer::render_home(hal::FpgaBus& fpga, int selected_tile, const Home
         fill_rect_in_strip(sy, WIDTH / 2, 21, WIDTH - WIDTH / 2, 1, theme::ACCENT2);
         draw_text_in_strip(sy, 8, 7, "GEM OS", theme::ACCENT, 6);
         if (!st.docked) {
-            draw_text_in_strip(sy, 62, 7, "v" GEM_OS_VERSION, theme::DIM, 16);
+            draw_text_in_strip(sy, 60, 7, "v" GEM_OS_VERSION, theme::DIM, 14);
         }
 
         if (st.docked) {
-            fill_rect_in_strip(sy, 152, 4, 44, 13, theme::TRACK_D);
-            draw_text_in_strip(sy, 158, 7, dock_pill, theme::ACCENT, 4);
+            fill_rect_in_strip(sy, 134, 4, 40, 13, theme::TRACK_D);
+            draw_text_in_strip(sy, 138, 7, dock_pill, theme::ACCENT, 4);
         }
         if (!st.clock_str.empty()) {
-            draw_text_in_strip(sy, WIDTH - 156, 7, st.clock_str.c_str(), theme::ACCENT, 5);
+            draw_text_in_strip(sy, 178, 7, st.clock_str.c_str(), theme::ACCENT, 5);
         }
         if (st.batt_pct >= 0) {
             uint16_t bcol = st.batt_charging ? theme::ACCENT : (st.batt_pct <= 15 ? theme::ACCENT2 : theme::WIFI_ON);
-            int bx = WIDTH - 108;
+            constexpr int bx = 223;
             fill_rect_in_strip(sy, bx, 6, 16, 9, theme::BORDER);
             fill_rect_in_strip(sy, bx + 1, 7, 14, 7, theme::BAR_DK);
             fill_rect_in_strip(sy, bx + 16, 8, 2, 5, theme::BORDER);
@@ -1503,9 +1541,9 @@ void MenuRenderer::render_home(hal::FpgaBus& fpga, int selected_tile, const Home
             std::snprintf(bbuf, sizeof(bbuf), "%d%%", std::clamp(st.batt_pct, 0, 100));
             draw_text_in_strip(sy, bx + 20, 7, bbuf, bcol, 4);
         }
-        fill_rect_in_strip(sy, WIDTH - 48, 4, 42, 13, theme::TRACK_D);
-        fill_rect_in_strip(sy, WIDTH - 44, 8, 5, 5, wifi_col);
-        draw_text_in_strip(sy, WIDTH - 36, 7, wifi_txt, wifi_col, 3);
+        fill_rect_in_strip(sy, wifi_px, 4, wifi_pw, 13, theme::TRACK_D);
+        fill_rect_in_strip(sy, wifi_px + 3, 8, 4, 5, wifi_col);
+        draw_text_in_strip(sy, wifi_px + 10, 7, wifi_txt, wifi_col, wifi_len);
 
         // 2. Retro Synthwave Hero Banner (y = 24..72)
         fill_rect_in_strip(sy, 12, 26, 336, 44, theme::PANEL);
@@ -1615,10 +1653,11 @@ void MenuRenderer::render_power_menu(hal::FpgaBus& fpga, int selected_row, bool 
         const char* desc;
         uint16_t    accent;
     };
-    const PowerOpt opts[5] = {
+    const PowerOpt opts[6] = {
         { "Boot Physical Cartridge", is_gb_cart ? "Slot: GB/GBC Mode  (X: Cheats)" : "Slot: GBA Mode  (X: Cheats)", theme::ACCENT  },
         { "Cartridge Cheats & Info", "Identify cart, download & toggle cheats",                                        theme::WIFI_ON },
-        { "Sleep Mode",              "Low-power standby (Wake: POWER)",                                                 theme::GBC     },
+        { "FlashGBX Cart Utility",   "Dump/flash GB, GBC & GBA carts over USB",                                        theme::GBC     },
+        { "Sleep Mode",              "Low-power standby (Wake: POWER)",                                                 theme::AMBER   },
         { "Reboot System",           "Clean restart of GemOS firmware",                                                 theme::AMBER   },
         { "Power Off",               "Clean shutdown (Hold POWER to boot)",                                             theme::ACCENT2 },
     };
@@ -1630,17 +1669,17 @@ void MenuRenderer::render_power_menu(hal::FpgaBus& fpga, int selected_row, bool 
         fill_rect_in_strip(sy, WIDTH / 2, 21, WIDTH - WIDTH / 2, 1, theme::ACCENT2);
         draw_text_in_strip(sy, 8, 7, "POWER & CARTRIDGE", theme::ACCENT2, 28);
 
-        for (int i = 0; i < 5; ++i) {
-            const int cy = 29 + i * 36;
+        for (int i = 0; i < 6; ++i) {
+            const int cy = 27 + i * 31;
             const bool sel = (i == selected_row);
-            fill_rect_in_strip(sy, 14, cy, 332, 30, sel ? theme::SEL_DK : theme::PANEL);
+            fill_rect_in_strip(sy, 14, cy, 332, 27, sel ? theme::SEL_DK : theme::PANEL);
             fill_rect_in_strip(sy, 14, cy, 332, sel ? 2 : 1, sel ? opts[i].accent : theme::BORDER);
-            fill_rect_in_strip(sy, 14, cy + 29, 332, 1, sel ? opts[i].accent : theme::BORDER);
-            fill_rect_in_strip(sy, 14, cy, sel ? 4 : 2, 30, opts[i].accent);
-            fill_rect_in_strip(sy, 345, cy, 1, 30, sel ? opts[i].accent : theme::BORDER);
+            fill_rect_in_strip(sy, 14, cy + 26, 332, 1, sel ? opts[i].accent : theme::BORDER);
+            fill_rect_in_strip(sy, 14, cy, sel ? 4 : 2, 27, opts[i].accent);
+            fill_rect_in_strip(sy, 345, cy, 1, 27, sel ? opts[i].accent : theme::BORDER);
 
-            draw_text_in_strip(sy, 26, cy + 5,  opts[i].title, sel ? theme::TEXT : opts[i].accent, 34);
-            draw_text_in_strip(sy, 26, cy + 17, opts[i].desc,  sel ? theme::TEXT : theme::DIM, 39);
+            draw_text_in_strip(sy, 26, cy + 4,  opts[i].title, sel ? theme::TEXT : opts[i].accent, 34);
+            draw_text_in_strip(sy, 26, cy + 15, opts[i].desc,  sel ? theme::TEXT : theme::DIM, 39);
         }
 
         draw_footer_bar(sy, "A:Confirm   X:Cart Cheats   B:Home");
@@ -1667,12 +1706,12 @@ void MenuRenderer::render_settings_hub(hal::FpgaBus& fpga, int selected_cat, con
                       st.dock_use_builtin ? "LCD" : "HDMI",
                       st.dock_swap_abxy ? "ON" : "OFF");
     }
-    if (!st.wifi_enabled) {
+    if (st.wifi_state == net::WifiState::Off) {
         std::snprintf(net_sub, sizeof(net_sub), "Wi-Fi OFF | File Mgr | USB SD");
-    } else if (st.wifi_connected) {
+    } else if (st.wifi_state == net::WifiState::Active) {
         std::snprintf(net_sub, sizeof(net_sub), "Wi-Fi: %s | Files | USB SD", st.ssid.c_str());
     } else {
-        std::snprintf(net_sub, sizeof(net_sub), "Wi-Fi ON | File Mgr | USB SD");
+        std::snprintf(net_sub, sizeof(net_sub), "Wi-Fi IDLE (Save) | Files | USB");
     }
 
     struct CatSpec {
@@ -1744,10 +1783,17 @@ void MenuRenderer::render_settings_category(hal::FpgaBus& fpga,
             std::snprintf(info_line, sizeof(info_line), "Dock: Not connected (plug into Dock)");
         }
     } else if (cat == SettingsCategory::NetworkStorage) {
-        if (!st.wifi_enabled)      std::snprintf(info_line, sizeof(info_line), "Wi-Fi: Radio OFF (Power Save)");
-        else if (st.wifi_connected) std::snprintf(info_line, sizeof(info_line), "Wi-Fi: %s (%s)", st.ssid.c_str(), st.ip.c_str());
-        else if (!st.ssid.empty())  std::snprintf(info_line, sizeof(info_line), "Wi-Fi: Connecting to %s...", st.ssid.c_str());
-        else                        std::snprintf(info_line, sizeof(info_line), "Wi-Fi: Not configured");
+        if (st.wifi_state == net::WifiState::Off) {
+            std::snprintf(info_line, sizeof(info_line), "Wi-Fi: OFF (0 mA Power Save)");
+        } else if (st.wifi_state == net::WifiState::Active) {
+            std::snprintf(info_line, sizeof(info_line), "Wi-Fi: %s (%s)", st.ssid.c_str(), st.ip.c_str());
+        } else if (!st.ssid.empty() && st.wifi_parked) {
+            std::snprintf(info_line, sizeof(info_line), "Wi-Fi: Parked/Idle (%s)", st.ssid.c_str());
+        } else if (!st.ssid.empty()) {
+            std::snprintf(info_line, sizeof(info_line), "Wi-Fi: Connecting to %s...", st.ssid.c_str());
+        } else {
+            std::snprintf(info_line, sizeof(info_line), "Wi-Fi: Idle (Not configured)");
+        }
     } else if (cat == SettingsCategory::DisplayAudio) {
         std::snprintf(info_line, sizeof(info_line), "Home Style switches Modern / Classic UI");
     } else if (cat == SettingsCategory::System) {
@@ -1969,28 +2015,33 @@ void MenuRenderer::render_confirm_dialog(hal::FpgaBus& fpga,
                                          const std::string& line1,
                                          const std::string& line2,
                                          const std::string& confirm_label,
-                                         bool confirm_selected) {
+                                         bool confirm_selected,
+                                         bool is_danger) {
     if (!strip_) return;
 
+    const uint16_t accent = is_danger ? theme::WARN : theme::ACCENT;
     constexpr int CX = 28, CY = 56, CW = 304, CH = 124;
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
         fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG_DARK);
         fill_rect_in_strip(sy, CX, CY, CW, CH, theme::PANEL);
-        fill_rect_in_strip(sy, CX, CY, CW, 2, theme::WARN);
-        fill_rect_in_strip(sy, CX, CY + CH - 1, CW, 1, theme::WARN);
-        fill_rect_in_strip(sy, CX, CY, 1, CH, theme::WARN);
-        fill_rect_in_strip(sy, CX + CW - 1, CY, 1, CH, theme::WARN);
+        fill_rect_in_strip(sy, CX, CY, CW, 2, accent);
+        fill_rect_in_strip(sy, CX, CY + CH - 1, CW, 1, accent);
+        fill_rect_in_strip(sy, CX, CY, 1, CH, accent);
+        fill_rect_in_strip(sy, CX + CW - 1, CY, 1, CH, accent);
 
-        draw_text_in_strip(sy, CX + 14, CY + 12, title.c_str(), theme::WARN, 34);
+        draw_text_in_strip(sy, CX + 14, CY + 12, title.c_str(), accent, 34);
         draw_text_in_strip(sy, CX + 14, CY + 34, line1.c_str(), theme::TEXT, 34);
         draw_text_in_strip(sy, CX + 14, CY + 50, line2.c_str(), theme::DIM,  34);
 
         // Two buttons: Cancel (left) and Confirm (right)
         fill_rect_in_strip(sy, CX + 20,  CY + 80, 120, 26, !confirm_selected ? theme::SEL : theme::KEY);
-        fill_rect_in_strip(sy, CX + 164, CY + 80, 120, 26,  confirm_selected ? theme::WARN : theme::KEY);
+        fill_rect_in_strip(sy, CX + 164, CY + 80, 120, 26,  confirm_selected ? (is_danger ? theme::WARN : theme::SEL) : theme::KEY);
+        if (!is_danger && confirm_selected) {
+            fill_rect_in_strip(sy, CX + 164, CY + 80, 120, 2, theme::ACCENT);
+        }
         draw_text_in_strip(sy, CX + 54,  CY + 89, "Cancel", theme::TEXT, 8);
-        int clen = std::min<int>(static_cast<int>(confirm_label.size()), 12);
-        draw_text_in_strip(sy, CX + 164 + (120 - clen * 8) / 2, CY + 89, confirm_label.c_str(), theme::TEXT, 12);
+        int clen = std::min<int>(static_cast<int>(confirm_label.size()), 14);
+        draw_text_in_strip(sy, CX + 164 + std::max(4, (120 - clen * 8) / 2), CY + 89, confirm_label.c_str(), theme::TEXT, 14);
 
         draw_footer_bar(sy, "L/R:Choose   A:Confirm   B:Cancel");
         draw_overlays_in_strip(sy);
@@ -2250,10 +2301,17 @@ void MenuRenderer::render_settings(hal::FpgaBus& fpga,
             std::snprintf(status_line_buf, sizeof(status_line_buf), "Dock: Not connected (plug into Dock)");
         }
     } else {
-        if (!st.wifi_enabled)       std::snprintf(status_line_buf, sizeof(status_line_buf), "Wi-Fi: Radio OFF (Power Save)");
-        else if (st.wifi_connected) std::snprintf(status_line_buf, sizeof(status_line_buf), "Wi-Fi: %s (%s)", st.ssid.c_str(), st.ip.c_str());
-        else if (!st.ssid.empty())  std::snprintf(status_line_buf, sizeof(status_line_buf), "Wi-Fi: Connecting to %s...", st.ssid.c_str());
-        else                        std::snprintf(status_line_buf, sizeof(status_line_buf), "Wi-Fi: Not configured");
+        if (st.wifi_state == net::WifiState::Off) {
+            std::snprintf(status_line_buf, sizeof(status_line_buf), "Wi-Fi: OFF (0 mA Power Save)");
+        } else if (st.wifi_state == net::WifiState::Active) {
+            std::snprintf(status_line_buf, sizeof(status_line_buf), "Wi-Fi: %s (%s)", st.ssid.c_str(), st.ip.c_str());
+        } else if (!st.ssid.empty() && st.wifi_parked) {
+            std::snprintf(status_line_buf, sizeof(status_line_buf), "Wi-Fi: Parked/Idle (%s)", st.ssid.c_str());
+        } else if (!st.ssid.empty()) {
+            std::snprintf(status_line_buf, sizeof(status_line_buf), "Wi-Fi: Connecting to %s...", st.ssid.c_str());
+        } else {
+            std::snprintf(status_line_buf, sizeof(status_line_buf), "Wi-Fi: Idle (Not configured)");
+        }
     }
 
     constexpr int kTotalRows   = static_cast<int>(SettingsItem::Count);

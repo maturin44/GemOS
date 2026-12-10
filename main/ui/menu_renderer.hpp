@@ -66,28 +66,27 @@ struct SettingsViewState {
     bool        ui_classic{false};
     bool        perf_osd_enabled{false};
     std::string perf_osd_summary;
-    bool        docked{false};
-    std::string dock_fw;
-    uint32_t    dock_serial{0};
-    uint32_t    dock_gamepads{0};
-    bool        wifi_enabled{false};
-    bool        wifi_connected{false};
-    std::string ssid;
-    std::string ip;
+    bool           docked{false};
+    std::string    dock_fw;
+    uint32_t       dock_serial{0};
+    uint32_t       dock_gamepads{0};
+    net::WifiState wifi_state{net::WifiState::Off};
+    bool           wifi_parked{false};
+    std::string    ssid;
+    std::string    ip;
 };
 
 struct HomeViewState {
-    std::string clock_str;
-    int         batt_pct{-1};
-    bool        batt_charging{false};
-    bool        wifi_enabled{false};
-    bool        wifi_connected{false};
-    bool        docked{false};
-    uint32_t    dock_gamepads{0};
-    bool        dock_use_builtin{false};
-    bool        is_gb_cart{false};
-    size_t      ext_core_count{0};
-    bool        sd_mounted{false};
+    std::string    clock_str;
+    int            batt_pct{-1};
+    bool           batt_charging{false};
+    net::WifiState wifi_state{net::WifiState::Off};
+    bool           docked{false};
+    uint32_t       dock_gamepads{0};
+    bool           dock_use_builtin{false};
+    bool           is_gb_cart{false};
+    size_t         ext_core_count{0};
+    bool           sd_mounted{false};
 };
 
 struct FileManagerEntry {
@@ -165,13 +164,13 @@ public:
                                const std::string& line1,
                                const std::string& line2,
                                const std::string& confirm_label,
-                               bool confirm_selected);
+                               bool confirm_selected,
+                               bool is_danger = true);
 
     void render_menu(hal::FpgaBus& fpga,
                      const std::string& header_title,
                      const std::string& footer_status,
-                     bool wifi_enabled,
-                     bool wifi_connected,
+                     net::WifiState wifi_state,
                      const std::vector<core::RomEntry>& visible_rows,
                      uint32_t selected_in_window,
                      bool show_art_panel,
@@ -198,6 +197,7 @@ public:
     void render_flashgbx(hal::FpgaBus& fpga,
                          bool is_gb_slot,
                          bool cart_powered,
+                         bool usb_ready,
                          bool usb_connected,
                          uint64_t tx_bytes,
                          uint64_t rx_bytes);

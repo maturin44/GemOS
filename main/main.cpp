@@ -173,18 +173,22 @@ static std::string format_clock_hhmm(int& out_min) {
     return std::string(buf);
 }
 
+static std::atomic<bool> g_tz_synced_once{false};
+
 static void tz_fetch_task(void*) {
     int detected = 0;
     if (g_wifi.fetch_auto_tz_offset_min(detected)) {
         g_tz_detected_min.store(detected);
         g_tz_dirty.store(true);
+        g_tz_synced_once.store(true);
     }
     g_tz_fetching.store(false);
     vTaskDelete(nullptr);
 }
 
-static void trigger_auto_tz_fetch() {
+static void trigger_auto_tz_fetch(bool force = false) {
     if (!g_tz_auto || !g_wifi.is_connected()) return;
+    if (!force && g_tz_synced_once.load()) return;
     if (!g_tz_fetching.exchange(true)) {
         if (xTaskCreatePinnedToCore(&tz_fetch_task, "tz_fetch", 4096, nullptr, 3, nullptr, 0) != pdPASS) {
             g_tz_fetching.store(false);
@@ -925,6 +929,7 @@ static void enter_sleep() {
     g_sleeping = true;
     g_screen_dimmed = false;
     g_scraper.disconnect_now();
+    g_wifi.park_now();
     if (g_launcher && g_launcher->is_running() && !g_ingame_menu) {
         g_launcher->pause_game();
         g_dac.set_power_down(0, true);
@@ -1050,10 +1055,12 @@ static void ui_task(void*) {
     int about_scroll              = 0;
     int about_max_scroll          = 0;
     int64_t last_diag_us          = 0;
+    UiScreen flashgbx_return_scr  = UiScreen::SettingsCategory;
     int64_t flashgbx_last_btn_us  = 0;
     int64_t flashgbx_last_draw_us = 0;
     bool    flashgbx_ui_gb        = false;
     bool    flashgbx_ui_pwr       = false;
+    bool    flashgbx_ui_ready     = false;
     bool    flashgbx_ui_usb       = false;
     uint64_t flashgbx_ui_tx       = 0;
     uint64_t flashgbx_ui_rx       = 0;
@@ -1120,6 +1127,7 @@ static void ui_task(void*) {
     uint32_t batch_idx            = 0;
     uint32_t batch_total          = 0;
     uint32_t batch_found          = 0;
+    bool     batch_wifi_lease     = false;
 
     // Unified On-Screen Keyboard state
     OskMode     osk_mode          = OskMode::WifiPassword;
@@ -1155,19 +1163,20 @@ static void ui_task(void*) {
     bool     hud_force_redraw     = false;
     int64_t  last_cheat_tick_us   = 0;
 
-    bool needs_redraw      = true;
-    bool last_wifi         = false;
-    int  last_clock_min    = -1;
-    uint32_t clk_tick      = 0;
-    bool prev_pwr          = false;
-    bool prev_phys_home    = false;
-    bool prev_dock_home    = false;
-    bool home_combo_used   = false;
-    uint32_t hp_poll_tick  = 0;
-    uint32_t last_dock_seq = 0;
-    int64_t last_batt_us   = esp_timer_get_time();
-    int64_t last_input_us  = esp_timer_get_time();
-    int64_t last_imu_us    = esp_timer_get_time();
+    bool needs_redraw               = true;
+    gamebub::net::WifiState last_wifi_state = g_wifi.state();
+    int64_t last_wifi_park_poll_us  = esp_timer_get_time();
+    int  last_clock_min             = -1;
+    uint32_t clk_tick               = 0;
+    bool prev_pwr                   = false;
+    bool prev_phys_home             = false;
+    bool prev_dock_home             = false;
+    bool home_combo_used            = false;
+    uint32_t hp_poll_tick           = 0;
+    uint32_t last_dock_seq          = 0;
+    int64_t last_batt_us            = esp_timer_get_time();
+    int64_t last_input_us           = esp_timer_get_time();
+    int64_t last_imu_us             = esp_timer_get_time();
     gamebub::hal::DockSnapshot dock_snap{};
     gamebub::hal::InputState prev{};
     std::vector<gamebub::core::RomEntry> window;
@@ -1185,7 +1194,7 @@ static void ui_task(void*) {
         "ZXCVBNM<>?~ "
     };
 
-    auto build_settings_view = [&](bool wifi_now) {
+    auto build_settings_view = [&](gamebub::net::WifiState wifi_st) {
         gamebub::ui::SettingsViewState st{};
         st.volume           = g_dac.get_volume();
         st.brightness       = g_user_brightness;
@@ -1205,8 +1214,8 @@ static void ui_task(void*) {
         st.dock_fw          = dock_snap.dock.firmware_version;
         st.dock_serial      = dock_snap.dock.serial;
         st.dock_gamepads    = dock_snap.gamepad_count;
-        st.wifi_enabled     = g_wifi.is_enabled();
-        st.wifi_connected   = wifi_now;
+        st.wifi_state       = wifi_st;
+        st.wifi_parked      = g_wifi.is_parked();
         st.ssid             = g_wifi.current_ssid();
         st.ip               = g_wifi.ip_address();
         return st;
@@ -1280,6 +1289,7 @@ static void ui_task(void*) {
             const bool gb_cart = (pc.sys == gamebub::core::SystemType::GB ||
                                   pc.sys == gamebub::core::SystemType::GBC);
             const bool hook_ok = pc.valid() && (!gb_cart || cached_cart_probe.gb_hook.available);
+            const bool shadow  = gb_cart && cached_cart_probe.gb_hook.use_sdram_shadow;
             const std::string cht_file = hook_ok
                                              ? gamebub::core::CheatEngine::resolve_physical_cart_cheat_path(pc)
                                              : std::string{};
@@ -1316,20 +1326,22 @@ static void ui_task(void*) {
                 if (rd == 0) {
                     std::snprintf(cb, sizeof(cb), "Cheats: 0 compatible (change source)");
                 } else if (en > 0) {
-                    std::snprintf(cb, sizeof(cb), "Cheats: %u / %u ON",
+                    std::snprintf(cb, sizeof(cb), shadow ? "Cheats: %u/%u ON (Shadow)" : "Cheats: %u / %u ON",
                                   static_cast<unsigned>(en), static_cast<unsigned>(rd));
                 } else {
-                    std::snprintf(cb, sizeof(cb), "Cheats: %u ready",
+                    std::snprintf(cb, sizeof(cb), shadow ? "Cheats: %u ready (Shadow)" : "Cheats: %u ready",
                                   static_cast<unsigned>(rd));
                 }
                 rom_opt_cheat_status = cb;
             } else {
                 char cb[64];
                 if (pc.has_crc32) {
-                    std::snprintf(cb, sizeof(cb), "CRC:%08lX | Cheats: None saved",
+                    std::snprintf(cb, sizeof(cb), shadow ? "CRC:%08lX | Shadow Cheats Ready"
+                                                         : "CRC:%08lX | Cheats: None saved",
                                   static_cast<unsigned long>(pc.crc32));
                 } else {
-                    std::snprintf(cb, sizeof(cb), "Cheats: None saved (download below)");
+                    std::snprintf(cb, sizeof(cb), shadow ? "Shadow Cheats Ready (download below)"
+                                                         : "Cheats: None saved (download below)");
                 }
                 rom_opt_cheat_status = cb;
             }
@@ -1497,20 +1509,393 @@ static void ui_task(void*) {
         cur_in = g_input.poll(g_fpga, &dock_snap);
     };
 
+    // On-demand Wi-Fi readiness helper usable from ANY OS screen or the In-Game Home menu.
+    // - Active (green NET)   : returns true immediately.
+    // - Idle   (yellow IDLE) : auto-wakes parked radio seamlessly with saved credentials.
+    // - Off / unconfigured   : prompts user in-place to turn Wi-Fi on, pick a network, enter password,
+    //                          and connect without leaving the current screen or game.
+    auto ensure_wifi_ready_for_action = [&](const char* action_desc,
+                                            bool in_game,
+                                            gamebub::hal::InputState& cur_in) -> bool {
+        if (g_wifi.is_connected()) {
+            g_wifi.touch_activity();
+            return true;
+        }
+
+        auto poll_btn = [&]() -> gamebub::hal::InputState {
+            g_usb.get_snapshot(dock_snap);
+            return g_input.poll(g_fpga, &dock_snap);
+        };
+        auto wait_release = [&]() {
+            const int64_t dl = esp_timer_get_time() + 240'000;
+            while (esp_timer_get_time() < dl) {
+                auto s = poll_btn();
+                if (!s.a && !s.b && !s.start && !s.y) break;
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
+        };
+        auto show_status = [&](const std::string& title, const std::string& sub,
+                               const char* footer = "Please wait...") {
+            if (in_game) {
+                std::vector<gamebub::ui::MenuRenderer::InGameMenuRow> mrows;
+                mrows.push_back({sub, "", false, true});
+                g_ui.render_ingame_menu(g_fpga, title, mrows, 0, "", footer);
+            } else {
+                g_ui.render_message(g_fpga, title, sub);
+            }
+        };
+        auto do_wake = [&](uint32_t timeout_ms, bool& out_cancelled) -> bool {
+            out_cancelled = false;
+            const std::string ssid = g_wifi.current_ssid();
+            std::string sub = ssid.empty() ? "Connecting..." : ("Joining " + ssid + "...");
+            show_status("WAKING WI-FI...", sub, "Press B to cancel");
+            wait_release();
+            auto mp = poll_btn();
+            bool ok = g_wifi.wake_and_wait(timeout_ms, [&]() {
+                auto mc = poll_btn();
+                bool cancel = (mc.b && !mp.b);
+                mp = mc;
+                if (cancel) out_cancelled = true;
+                return cancel;
+            });
+            return ok;
+        };
+        auto run_inline_setup = [&]() -> bool {
+            std::vector<gamebub::net::WifiNetwork> nets;
+            std::string status = "Scanning...";
+            auto do_scan = [&]() {
+                show_status("SCANNING WI-FI...", "Searching nearby networks...");
+                if (g_wifi.scan_networks(nets) != ESP_OK || nets.empty()) {
+                    status = "No networks found. START: Rescan";
+                } else {
+                    status.clear();
+                }
+            };
+            do_scan();
+            int sel = 0;
+            wait_release();
+            auto mp = poll_btn();
+            bool redraw = true;
+
+            while (true) {
+                if (redraw) {
+                    redraw = false;
+                    if (in_game) {
+                        std::vector<gamebub::ui::MenuRenderer::InGameMenuRow> rows;
+                        if (nets.empty()) {
+                            rows.push_back({status.empty() ? "No networks found" : status, "", false, false});
+                        } else {
+                            rows.reserve(nets.size());
+                            for (const auto& n : nets) {
+                                char rbuf[16];
+                                std::snprintf(rbuf, sizeof(rbuf), "%s%ddBm", n.secured ? "*" : "", n.rssi);
+                                rows.push_back({n.ssid, rbuf, false, false});
+                            }
+                        }
+                        if (sel >= static_cast<int>(rows.size())) sel = 0;
+                        g_ui.render_ingame_menu(g_fpga, "SELECT WI-FI NETWORK", rows, sel,
+                                                "", "A:Pick  START:Rescan  B:Cancel");
+                    } else {
+                        g_ui.render_wifi_scan(g_fpga, nets, sel, status);
+                    }
+                }
+
+                auto mc = poll_btn();
+                auto ed = [](bool now, bool was) { return now && !was; };
+                if (ed(mc.b, mp.b)) {
+                    if (!g_wifi.is_connected()) g_wifi.park_now();
+                    wait_release();
+                    return false;
+                }
+                if (ed(mc.start, mp.start)) {
+                    sel = 0;
+                    do_scan();
+                    wait_release();
+                    mp = poll_btn();
+                    redraw = true;
+                    continue;
+                }
+                if (!nets.empty()) {
+                    if (ed(mc.down, mp.down)) {
+                        sel = (sel + 1) % static_cast<int>(nets.size());
+                        redraw = true;
+                    } else if (ed(mc.up, mp.up)) {
+                        sel = (sel + static_cast<int>(nets.size()) - 1) % static_cast<int>(nets.size());
+                        redraw = true;
+                    } else if (ed(mc.a, mp.a)) {
+                        const std::string chosen_ssid = nets[static_cast<size_t>(sel)].ssid;
+                        const bool secured = nets[static_cast<size_t>(sel)].secured;
+                        std::string pass;
+                        bool submit = !secured;
+
+                        if (secured) {
+                            int r = 0, c = 0;
+                            bool sh = false;
+                            bool osk_draw = true;
+                            wait_release();
+                            auto op = poll_btn();
+                            while (true) {
+                                if (osk_draw) {
+                                    osk_draw = false;
+                                    g_ui.render_osk(g_fpga, "PASS: " + chosen_ssid, pass, r, c, sh, "Connect");
+                                }
+                                auto oc = poll_btn();
+                                if (ed(oc.down, op.down)) {
+                                    r = (r + 1) % 5;
+                                    if (r == 4 && c > 3) c = 3;
+                                    osk_draw = true;
+                                } else if (ed(oc.up, op.up)) {
+                                    r = (r + 4) % 5;
+                                    if (r == 4 && c > 3) c = 3;
+                                    osk_draw = true;
+                                } else if (ed(oc.right, op.right)) {
+                                    int max_c = (r == 4) ? 4 : 12;
+                                    c = (c + 1) % max_c;
+                                    osk_draw = true;
+                                } else if (ed(oc.left, op.left)) {
+                                    int max_c = (r == 4) ? 4 : 12;
+                                    c = (c + max_c - 1) % max_c;
+                                    osk_draw = true;
+                                } else if (ed(oc.y, op.y)) {
+                                    submit = false;
+                                    break;
+                                } else if (ed(oc.b, op.b)) {
+                                    if (!pass.empty()) {
+                                        pass.pop_back();
+                                        osk_draw = true;
+                                    } else {
+                                        submit = false;
+                                        break;
+                                    }
+                                } else if (ed(oc.start, op.start)) {
+                                    submit = true;
+                                    break;
+                                } else if (ed(oc.a, op.a)) {
+                                    if (r < 4) {
+                                        const char** keys = sh ? OSK_UPPER : OSK_LOWER;
+                                        if (pass.size() < 63) pass.push_back(keys[r][c]);
+                                        osk_draw = true;
+                                    } else if (c == 0) {
+                                        sh = !sh;
+                                        osk_draw = true;
+                                    } else if (c == 1) {
+                                        if (!pass.empty()) pass.pop_back();
+                                        osk_draw = true;
+                                    } else if (c == 2) {
+                                        if (pass.size() < 63) pass.push_back(' ');
+                                        osk_draw = true;
+                                    } else {
+                                        submit = true;
+                                        break;
+                                    }
+                                }
+                                op = oc;
+                                vTaskDelay(pdMS_TO_TICKS(25));
+                            }
+                        }
+
+                        if (!submit) {
+                            wait_release();
+                            mp = poll_btn();
+                            redraw = true;
+                            continue;
+                        }
+
+                        show_status("CONNECTING WI-FI...", "Joining " + chosen_ssid + "...", "Press B to cancel");
+                        g_wifi.connect_and_save(chosen_ssid, pass);
+                        wait_release();
+                        auto wp = poll_btn();
+                        const int64_t dl = esp_timer_get_time() + 12'000'000LL;
+                        bool conn_ok = false;
+                        while (esp_timer_get_time() < dl) {
+                            if (g_wifi.is_connected()) {
+                                conn_ok = true;
+                                break;
+                            }
+                            auto wc = poll_btn();
+                            if (wc.b && !wp.b) break;
+                            wp = wc;
+                            vTaskDelay(pdMS_TO_TICKS(40));
+                        }
+                        if (conn_ok) {
+                            g_wifi.touch_activity();
+                            show_status("WI-FI CONNECTED!", chosen_ssid + " (" + g_wifi.ip_address() + ")", "Continuing...");
+                            vTaskDelay(pdMS_TO_TICKS(550));
+                            return true;
+                        }
+                        show_status("CONNECTION FAILED", "Check password or pick another", "Returning to list...");
+                        vTaskDelay(pdMS_TO_TICKS(1200));
+                        wait_release();
+                        mp = poll_btn();
+                        redraw = true;
+                        continue;
+                    }
+                }
+                mp = mc;
+                vTaskDelay(pdMS_TO_TICKS(25));
+            }
+        };
+
+        // 1. If Wi-Fi is ON and credentials are saved (parked NET-IDLE), auto-wake seamlessly!
+        bool wake_failed = false;
+        if (g_wifi.is_enabled() && g_wifi.has_credentials()) {
+            bool cancelled = false;
+            if (do_wake(10000, cancelled)) {
+                last_input_us = esp_timer_get_time();
+                cur_in = poll_btn();
+                return true;
+            }
+            if (cancelled) {
+                last_input_us = esp_timer_get_time();
+                cur_in = poll_btn();
+                return false;
+            }
+            wake_failed = true;
+        }
+
+        // 2. Wi-Fi is OFF, unconfigured, or saved AP unreachable -> prompt user right here!
+        const bool was_enabled = g_wifi.is_enabled();
+        const bool has_creds   = g_wifi.has_credentials();
+        const std::string saved_ssid = g_wifi.current_ssid();
+
+        std::string title, line1, line2, confirm_lbl;
+        if (!was_enabled && has_creds) {
+            title       = "WI-FI IS TURNED OFF";
+            line1       = action_desc ? action_desc : "This feature requires Wi-Fi.";
+            line2       = "Turn on & join " + saved_ssid + "?";
+            confirm_lbl = "Enable Wi-Fi";
+        } else if (!has_creds) {
+            title       = "WI-FI SETUP REQUIRED";
+            line1       = action_desc ? action_desc : "This feature requires Wi-Fi.";
+            line2       = "Turn on Wi-Fi & pick a network?";
+            confirm_lbl = "Setup Wi-Fi";
+        } else {
+            title       = "WI-FI NOT CONNECTED";
+            line1       = "Could not reach " + saved_ssid;
+            line2       = "Scan and choose another network?";
+            confirm_lbl = "Scan Wi-Fi";
+        }
+
+        bool confirm_sel = true;
+        wait_release();
+        auto cp = poll_btn();
+        bool redraw = true;
+        bool user_confirmed = false;
+
+        while (true) {
+            if (redraw) {
+                redraw = false;
+                if (in_game) {
+                    std::vector<gamebub::ui::MenuRenderer::InGameMenuRow> crows = {
+                        {confirm_lbl, "", false, true},
+                        {"Cancel",    "", false, false},
+                    };
+                    g_ui.render_ingame_menu(g_fpga, title, crows, confirm_sel ? 0 : 1,
+                                            line2, "A:Confirm   B:Cancel");
+                } else {
+                    g_ui.render_confirm_dialog(g_fpga, title, line1, line2, confirm_lbl, confirm_sel,
+                                               /*is_danger=*/false);
+                }
+            }
+            auto cc = poll_btn();
+            auto ed = [](bool now, bool was) { return now && !was; };
+            if (ed(cc.left, cp.left) || ed(cc.right, cp.right) ||
+                ed(cc.up, cp.up) || ed(cc.down, cp.down)) {
+                confirm_sel = !confirm_sel;
+                redraw = true;
+            } else if (ed(cc.b, cp.b)) {
+                user_confirmed = false;
+                break;
+            } else if (ed(cc.a, cp.a)) {
+                user_confirmed = confirm_sel;
+                break;
+            }
+            cp = cc;
+            vTaskDelay(pdMS_TO_TICKS(25));
+        }
+
+        if (!user_confirmed) {
+            if (g_wifi.is_enabled() && !g_wifi.is_connected()) g_wifi.park_now();
+            wait_release();
+            last_input_us = esp_timer_get_time();
+            cur_in = poll_btn();
+            return false;
+        }
+
+        if (!was_enabled) {
+            g_wifi.set_enabled(true);
+        }
+
+        // If we just enabled Wi-Fi and saved credentials exist, try joining directly first
+        if (!was_enabled && has_creds && !wake_failed) {
+            bool cancelled = false;
+            if (do_wake(10000, cancelled)) {
+                last_input_us = esp_timer_get_time();
+                cur_in = poll_btn();
+                return true;
+            }
+            if (cancelled) {
+                last_input_us = esp_timer_get_time();
+                cur_in = poll_btn();
+                return false;
+            }
+        }
+
+        const bool ok = run_inline_setup();
+        last_input_us = esp_timer_get_time();
+        cur_in = poll_btn();
+        return ok;
+    };
+
+    auto enter_flashgbx_mode = [&](UiScreen ret_scr, gamebub::hal::InputState& cur_in) -> bool {
+        if (dock_snap.dock.docked) {
+            g_ui.render_message(g_fpga, "UNDOCK FOR FLASHGBX", "Remove from Dock and connect to PC");
+            vTaskDelay(pdMS_TO_TICKS(1800));
+            needs_redraw = true;
+            return false;
+        }
+        g_ui.render_message(g_fpga, "STARTING FLASHGBX...", "Loading cartridge utility firmware");
+        g_scraper.disconnect_and_wait();
+        g_wifi.park_now();
+        // Reload fresh boot.bit.hs so FPGA FIFO queues & cartridge bus start completely clean
+        if (g_launcher) {
+            g_launcher->load_boot_menu();
+            g_ui.render_message(g_fpga, "STARTING FLASHGBX...", "Loading cartridge utility firmware");
+        }
+        const std::string fw_path =
+            gamebub::core::CoreLauncher::resolve_system_file("fw_cart_backup.bin");
+        if (g_flashgbx.begin(g_fpga, g_usb, fw_path) == ESP_OK) {
+            flashgbx_return_scr   = ret_scr;
+            flashgbx_last_btn_us  = esp_timer_get_time();
+            flashgbx_last_draw_us = 0;
+            flashgbx_ui_gb        = (gpio_get_level(gamebub::rev4::PIN_CART_SWITCH) == 1);
+            flashgbx_ui_pwr       = g_flashgbx.is_cart_powered();
+            flashgbx_ui_ready     = g_usb.is_flashgbx_usb_ready();
+            flashgbx_ui_usb       = g_usb.is_flashgbx_connected();
+            flashgbx_ui_tx        = 0;
+            flashgbx_ui_rx        = 0;
+            screen                = UiScreen::FlashGbx;
+            needs_redraw          = true;
+            prev                  = cur_in;
+            return true;
+        }
+        g_ui.render_message(g_fpga, "FLASHGBX FAILED", "Missing fw_cart_backup.bin or USB err");
+        vTaskDelay(pdMS_TO_TICKS(1800));
+        needs_redraw = true;
+        return false;
+    };
+
     auto download_rom_opt_candidate = [&](const std::string& cand_name,
                                           gamebub::hal::InputState& cur_in) {
-        if (!g_wifi.is_connected()) {
-            g_ui.render_message(g_fpga, "WI-FI NOT CONNECTED", "Connect to Wi-Fi in Settings first");
-            vTaskDelay(pdMS_TO_TICKS(1500));
+        if (!ensure_wifi_ready_for_action("Download cheats for this game?", false, cur_in)) {
             cheat_src_candidates.clear();
             cheat_src_rows.clear();
             screen = UiScreen::RomOptions;
             needs_redraw = true;
-            g_usb.get_snapshot(dock_snap);
-            cur_in = g_input.poll(g_fpga, &dock_snap);
             return;
         }
         g_scraper.disconnect_and_wait(1500);
+        gamebub::net::ScopedWifiLease wifi_lease(g_wifi);
         g_wifi.set_power_save(false);
         gamebub::core::CheatDownloadResult res{};
         if (rom_opt_is_cart) {
@@ -1619,6 +2004,7 @@ static void ui_task(void*) {
                                          ? preprobed->cart.title
                                          : (is_gb ? "Detected: GB / GBC Slot" : "Detected: GBA Slot");
         g_scraper.disconnect_and_wait(1500);
+        g_wifi.park_now();
         g_ui.render_message(g_fpga, "BOOTING CARTRIDGE...", slot_lbl);
         g_launcher->set_progress_callback([slot_lbl](uint8_t pct, bool bar_only) {
             g_ui.render_loading_progress(g_fpga, "IDENTIFYING CARTRIDGE...", slot_lbl, pct, bar_only);
@@ -1653,6 +2039,7 @@ static void ui_task(void*) {
             sys == gamebub::core::SystemType::GBA) {
             g_ui.render_message(g_fpga, "LOADING GAME...", rom_title);
             g_scraper.disconnect_and_wait(1500);
+            g_wifi.park_now();
             stage_pending_cheats(full_path);
             g_launcher->set_progress_callback([rom_title](uint8_t pct, bool bar_only) {
                 g_ui.render_loading_progress(g_fpga, "LOADING GAME...", rom_title, pct, bar_only);
@@ -1686,6 +2073,7 @@ static void ui_task(void*) {
         if (chosen) {
             g_ui.render_message(g_fpga, "LOADING GAME...", rom_title);
             g_scraper.disconnect_and_wait(1500);
+            g_wifi.park_now();
             stage_pending_cheats(full_path);
             g_launcher->set_progress_callback([rom_title](uint8_t pct, bool bar_only) {
                 g_ui.render_loading_progress(g_fpga, "LOADING GAME...", rom_title, pct, bar_only);
@@ -1709,14 +2097,14 @@ static void ui_task(void*) {
         return false;
     };
 
-    auto render_current_screen = [&](bool wifi_now, bool allow_scrape_enqueue) {
+    auto render_current_screen = [&](gamebub::net::WifiState wifi_st, bool allow_scrape_enqueue) {
+        const bool wifi_active = (wifi_st == gamebub::net::WifiState::Active);
         if (screen == UiScreen::Home) {
             gamebub::ui::HomeViewState hst{};
             hst.clock_str        = format_clock_hhmm(last_clock_min);
             hst.batt_pct         = g_batt_pct;
             hst.batt_charging    = g_batt_charging;
-            hst.wifi_enabled     = g_wifi.is_enabled();
-            hst.wifi_connected   = wifi_now;
+            hst.wifi_state       = wifi_st;
             hst.docked           = dock_snap.dock.docked;
             hst.dock_gamepads    = dock_snap.gamepad_count;
             hst.dock_use_builtin = g_dock_use_builtin;
@@ -1751,11 +2139,11 @@ static void ui_task(void*) {
                         show_art_panel = true;
                         std::string stem = gamebub::net::BoxArtScraper::strip_extension(window[rel].filename);
                         art = gamebub::net::BoxArtScraper::art_path_for(sys, stem.c_str());
-                        if (allow_scrape_enqueue && wifi_now) g_scraper.enqueue(sys, stem.c_str(), true);
+                        if (allow_scrape_enqueue && wifi_active) g_scraper.enqueue(sys, stem.c_str(), true);
                     }
                 }
-                // Prefetch next 2 visible supported ROMs in the background so scrolling feels instant
-                if (allow_scrape_enqueue && wifi_now) {
+                // Prefetch next 2 visible supported ROMs only while Wi-Fi is already active (never wakes parked radio)
+                if (allow_scrape_enqueue && wifi_active) {
                     for (uint32_t pf = 1; pf <= 2 && (rel + pf) < window.size(); ++pf) {
                         const auto& entry = window[rel + pf];
                         if (!(entry.flags & 0x01)) {
@@ -1777,7 +2165,7 @@ static void ui_task(void*) {
             std::string clk_str = format_clock_hhmm(last_clock_min);
             std::string hdr;
             if (cur_dir == "/sdcard/roms" || cur_dir == "/sdcard") {
-                hdr = dock_snap.dock.docked ? std::string("GEM OS") : std::string("GEM OS v" GEM_OS_VERSION);
+                hdr = dock_snap.dock.docked ? std::string("GEM OS") : std::string("GEM OS " GEM_OS_VERSION);
             } else if (cur_dir.rfind("/sdcard/roms/", 0) == 0) {
                 hdr = cur_dir.substr(13);
             } else if (cur_dir.rfind("/sdcard/", 0) == 0) {
@@ -1786,7 +2174,7 @@ static void ui_task(void*) {
                 hdr = cur_dir;
             }
             g_ui.render_menu(g_fpga, hdr, footer,
-                             g_wifi.is_enabled(), wifi_now, window, cursor - window_start,
+                             wifi_st, window, cursor - window_start,
                              show_art_panel, art, clk_str,
                              cursor, g_index.count(), g_batt_pct, g_batt_charging,
                              dock_snap.dock.docked, dock_snap.gamepad_count);
@@ -1829,11 +2217,11 @@ static void ui_task(void*) {
                                        fm_del_is_dir ? "All contents will be erased!" : "This cannot be undone.",
                                        "Delete", fm_del_confirm_sel);
         } else if (screen == UiScreen::Settings) {
-            g_ui.render_settings_hub(g_fpga, settings_cat, build_settings_view(wifi_now));
+            g_ui.render_settings_hub(g_fpga, settings_cat, build_settings_view(wifi_st));
         } else if (screen == UiScreen::SettingsCategory) {
             auto cat = static_cast<gamebub::ui::SettingsCategory>(settings_cat);
             g_ui.render_settings_category(g_fpga, cat, settings_items_for_category(cat),
-                                          settings_sub_row, build_settings_view(wifi_now));
+                                          settings_sub_row, build_settings_view(wifi_st));
         } else if (screen == UiScreen::HudConfig) {
             g_ui.render_hud_config(g_fpga, g_perf_osd, hud_cfg_row);
         } else if (screen == UiScreen::WifiScan) {
@@ -1845,6 +2233,7 @@ static void ui_task(void*) {
         } else if (screen == UiScreen::FlashGbx) {
             const bool is_gb = (gpio_get_level(gamebub::rev4::PIN_CART_SWITCH) == 1);
             g_ui.render_flashgbx(g_fpga, is_gb, g_flashgbx.is_cart_powered(),
+                                 g_usb.is_flashgbx_usb_ready(),
                                  g_usb.is_flashgbx_connected(),
                                  g_flashgbx.tx_bytes(), g_flashgbx.rx_bytes());
         } else if (screen == UiScreen::FactoryResetChoice) {
@@ -1872,6 +2261,16 @@ static void ui_task(void*) {
                               fw, static_cast<unsigned long>(dock_snap.gamepad_count));
                 dock_status = dbuf;
             }
+            std::string wifi_diag;
+            if (wifi_st == gamebub::net::WifiState::Off) {
+                wifi_diag = "Radio OFF (0 mA)";
+            } else if (wifi_st == gamebub::net::WifiState::Active) {
+                wifi_diag = g_wifi.ip_address();
+            } else if (g_wifi.is_parked()) {
+                wifi_diag = "Idle / Parked (0 mA)";
+            } else {
+                wifi_diag = "Connecting...";
+            }
             g_ui.render_diagnostics(g_fpga,
                                     heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                                     heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
@@ -1880,7 +2279,7 @@ static void ui_task(void*) {
                                     cpu0, cpu1,
                                     bp, bv, bma, bc,
                                     static_cast<uint32_t>(esp_timer_get_time() / 1'000'000),
-                                    g_wifi.ip_address(),
+                                    wifi_diag,
                                     dock_status,
                                     g_usb.serial_string());
         } else if (screen == UiScreen::CoreSelect) {
@@ -1904,7 +2303,7 @@ static void ui_task(void*) {
             std::string shot_path = make_screenshot_path();
             bool ok = false;
             if (g_ui.begin_screenshot(shot_path)) {
-                render_current_screen(g_wifi.is_connected(), false);
+                render_current_screen(g_wifi.state(), false);
                 ok = g_ui.end_screenshot();
             }
             show_toast(ok ? "Screenshot saved!" : "Screenshot failed", needs_redraw);
@@ -1970,7 +2369,9 @@ static void ui_task(void*) {
 
     while (true) {
         // 1. Poll physical VBUS undock + pending USB Dock/PC tool commands (runs even while sleeping)
-        g_usb.poll_vbus_undock();
+        if (screen != UiScreen::FlashGbx) {
+            g_usb.poll_vbus_undock();
+        }
         auto usb_act = g_usb.consume_pending_actions();
         g_usb.get_snapshot(dock_snap);
 
@@ -2061,7 +2462,7 @@ static void ui_task(void*) {
             g_rtc.write_unix_time(static_cast<time_t>(g_sntp_pending_ts.load()));
         }
 
-        if (++hp_poll_tick >= 10) {
+        if (screen != UiScreen::FlashGbx && ++hp_poll_tick >= 10) {
             hp_poll_tick = 0;
             update_audio_routing(false);
         }
@@ -2436,6 +2837,7 @@ static void ui_task(void*) {
 
             auto resume_from_menu = [&]() {
                 wait_close_released();
+                g_wifi.park_now();
                 g_osd_visible = false;
                 g_osd_is_bri  = false;
                 g_ui.set_volume_osd(false, g_dac.get_volume(), g_hp_plugged);
@@ -2469,9 +2871,10 @@ static void ui_task(void*) {
             };
 
             auto open_ingame_cheat_osk = [&](const std::string& initial_query) {
-                if (!g_wifi.is_connected()) {
-                    ingame_notice = "Connect to Wi-Fi in Settings first";
+                if (!ensure_wifi_ready_for_action("Search online cheat database?", true, cur)) {
+                    ingame_notice = "Wi-Fi required for cheat search";
                     ingame_needs_redraw = true;
+                    resync_ingame_input();
                     return;
                 }
                 osk_text   = initial_query;
@@ -2480,17 +2883,20 @@ static void ui_task(void*) {
                 osk_shift  = false;
                 ingame_page = InGamePage::CheatOsk;
                 ingame_needs_redraw = true;
+                resync_ingame_input();
             };
 
             auto run_ingame_manual_cheat_search = [&](const std::string& query) {
-                if (!g_wifi.is_connected()) {
-                    ingame_notice = "Connect to Wi-Fi in Settings first";
+                if (!ensure_wifi_ready_for_action("Search online cheat database?", true, cur)) {
+                    ingame_notice = "Wi-Fi required for cheat search";
                     ingame_page   = InGamePage::Cheats;
                     rebuild_ingame_rows();
                     ingame_needs_redraw = true;
+                    resync_ingame_input();
                     return;
                 }
                 g_scraper.disconnect_and_wait(1500);
+                gamebub::net::ScopedWifiLease wifi_lease(g_wifi);
                 g_wifi.set_power_save(false);
                 auto prog = [&](const char* st) {
                     std::vector<gamebub::ui::MenuRenderer::InGameMenuRow> prows;
@@ -2531,14 +2937,16 @@ static void ui_task(void*) {
             };
 
             auto download_ingame_candidate = [&](const std::string& cand_name) {
-                if (!g_wifi.is_connected()) {
-                    ingame_notice = "Connect to Wi-Fi in Settings first";
+                if (!ensure_wifi_ready_for_action("Download cheats for this game?", true, cur)) {
+                    ingame_notice = "Wi-Fi required to download cheats";
                     ingame_page   = InGamePage::Cheats;
                     rebuild_ingame_rows();
                     ingame_needs_redraw = true;
+                    resync_ingame_input();
                     return;
                 }
                 g_scraper.disconnect_and_wait(1500);
+                gamebub::net::ScopedWifiLease wifi_lease(g_wifi);
                 g_wifi.set_power_save(false);
                 auto prog = [&](const char* st) {
                     std::vector<gamebub::ui::MenuRenderer::InGameMenuRow> prows;
@@ -2595,12 +3003,14 @@ static void ui_task(void*) {
             };
 
             auto start_ingame_cheat_search = [&](bool force_picker) {
-                if (!g_wifi.is_connected()) {
-                    ingame_notice = "Connect to Wi-Fi in Settings first";
+                if (!ensure_wifi_ready_for_action("Download cheats for this game?", true, cur)) {
+                    ingame_notice = "Wi-Fi required to download cheats";
                     ingame_needs_redraw = true;
+                    resync_ingame_input();
                     return;
                 }
                 g_scraper.disconnect_and_wait(1500);
+                gamebub::net::ScopedWifiLease wifi_lease(g_wifi);
                 g_wifi.set_power_save(false);
                 auto prog = [&](const char* st) {
                     std::vector<gamebub::ui::MenuRenderer::InGameMenuRow> prows;
@@ -2842,6 +3252,7 @@ static void ui_task(void*) {
                     continue;
                 } else if (entry.action == InGameAction::Restart && edge(cur.a, prev.a)) {
                     wait_close_released();
+                    g_wifi.park_now();
                     g_osd_visible = false;
                     g_osd_is_bri  = false;
                     g_ui.set_volume_osd(false, g_dac.get_volume(), g_hp_plugged);
@@ -3049,7 +3460,7 @@ static void ui_task(void*) {
                     g_ui.render_message(g_fpga, "EXITING FLASHGBX...", "Restoring USB & cartridge power");
                     g_flashgbx.end(g_fpga, g_usb);
                     cached_cart_probe.valid = false;
-                    screen = UiScreen::SettingsCategory;
+                    screen = flashgbx_return_scr;
                     needs_redraw = true;
                     g_usb.get_snapshot(dock_snap);
                     prev = g_input.poll(g_fpga, &dock_snap);
@@ -3060,27 +3471,36 @@ static void ui_task(void*) {
                 prev = cur;
             }
 
-            const bool is_gb_now  = (gpio_get_level(gamebub::rev4::PIN_CART_SWITCH) == 1);
-            const bool pwr_now_fb = g_flashgbx.is_cart_powered();
-            const bool usb_now_fb = g_flashgbx.is_active() && g_usb.is_flashgbx_connected();
-            const uint64_t tx_now = g_flashgbx.tx_bytes();
-            const uint64_t rx_now = g_flashgbx.rx_bytes();
+            const bool is_gb_now    = (gpio_get_level(gamebub::rev4::PIN_CART_SWITCH) == 1);
+            const bool pwr_now_fb   = g_flashgbx.is_cart_powered();
+            const bool ready_now_fb = g_flashgbx.is_active() && g_usb.is_flashgbx_usb_ready();
+            const bool usb_now_fb   = g_flashgbx.is_active() && g_usb.is_flashgbx_connected();
+            const uint64_t tx_now   = g_flashgbx.tx_bytes();
+            const uint64_t rx_now   = g_flashgbx.rx_bytes();
             const bool state_changed = (is_gb_now != flashgbx_ui_gb) ||
                                        (pwr_now_fb != flashgbx_ui_pwr) ||
+                                       (ready_now_fb != flashgbx_ui_ready) ||
                                        (usb_now_fb != flashgbx_ui_usb);
             const bool bytes_changed = (tx_now != flashgbx_ui_tx || rx_now != flashgbx_ui_rx);
+            const int64_t idle_since_act_us = now_us - g_flashgbx.last_activity_us();
 
-            if (needs_redraw || state_changed ||
-                (bytes_changed && !any_moved && (now_us - flashgbx_last_draw_us >= 350'000)) ||
-                (bytes_changed && (now_us - flashgbx_last_draw_us >= 1'000'000))) {
+            // Never stall FlashGBX's 75 ms QUERY_FW_INFO handshake with a ~18 ms full-screen SPI render:
+            // defer state/byte redraws until the USB bridge has been quiet for >= 300 ms (or 1 Hz during dumps).
+            const bool quiet_redraw = (state_changed || bytes_changed) && !any_moved &&
+                                      (idle_since_act_us >= 300'000) &&
+                                      (now_us - flashgbx_last_draw_us >= 250'000);
+            const bool periodic_dump_redraw = bytes_changed && (now_us - flashgbx_last_draw_us >= 1'000'000);
+
+            if (needs_redraw || quiet_redraw || periodic_dump_redraw) {
                 needs_redraw          = false;
                 flashgbx_ui_gb        = is_gb_now;
                 flashgbx_ui_pwr       = pwr_now_fb;
+                flashgbx_ui_ready     = ready_now_fb;
                 flashgbx_ui_usb       = usb_now_fb;
                 flashgbx_ui_tx        = tx_now;
                 flashgbx_ui_rx        = rx_now;
                 flashgbx_last_draw_us = now_us;
-                g_ui.render_flashgbx(g_fpga, is_gb_now, pwr_now_fb, usb_now_fb, tx_now, rx_now);
+                g_ui.render_flashgbx(g_fpga, is_gb_now, pwr_now_fb, ready_now_fb, usb_now_fb, tx_now, rx_now);
             }
 
             if (!any_moved) {
@@ -3148,10 +3568,10 @@ static void ui_task(void*) {
                 screen = g_ui_classic ? UiScreen::Browser : UiScreen::Home;
                 needs_redraw = true;
             } else if (edge(cur.down, prev.down)) {
-                power_sel = (power_sel + 1) % 5;
+                power_sel = (power_sel + 1) % 6;
                 needs_redraw = true;
             } else if (edge(cur.up, prev.up)) {
-                power_sel = (power_sel + 4) % 5;
+                power_sel = (power_sel + 5) % 6;
                 needs_redraw = true;
             } else if (edge(cur.x, prev.x)) {
                 open_cart_options(UiScreen::PowerMenu, cur);
@@ -3165,13 +3585,17 @@ static void ui_task(void*) {
                 } else if (power_sel == 1 && g_launcher) {
                     open_cart_options(UiScreen::PowerMenu, cur);
                 } else if (power_sel == 2) {
+                    if (enter_flashgbx_mode(UiScreen::PowerMenu, cur)) {
+                        continue;
+                    }
+                } else if (power_sel == 3) {
                     enter_sleep();
                     vTaskDelay(pdMS_TO_TICKS(250));
                     continue;
-                } else if (power_sel == 3) {
+                } else if (power_sel == 4) {
                     g_ui.render_message(g_fpga, "REBOOTING...", "Please wait");
                     clean_reboot(false);
-                } else if (power_sel == 4) {
+                } else if (power_sel == 5) {
                     g_ui.render_message(g_fpga, "POWERING OFF...", "Goodbye");
                     vTaskDelay(pdMS_TO_TICKS(300));
                     clean_power_off();
@@ -3292,12 +3716,8 @@ static void ui_task(void*) {
         }
         else if (screen == UiScreen::RomOptions) {
             auto open_rom_cheat_osk = [&](const std::string& initial_query) {
-                if (!g_wifi.is_connected()) {
-                    g_ui.render_message(g_fpga, "WI-FI NOT CONNECTED", "Connect to Wi-Fi in Settings first");
-                    vTaskDelay(pdMS_TO_TICKS(1500));
+                if (!ensure_wifi_ready_for_action("Search online cheat database?", false, cur)) {
                     needs_redraw = true;
-                    g_usb.get_snapshot(dock_snap);
-                    cur = g_input.poll(g_fpga, &dock_snap);
                     return;
                 }
                 osk_mode       = OskMode::CheatSearch;
@@ -3350,14 +3770,11 @@ static void ui_task(void*) {
                     screen = UiScreen::RomCheats;
                     needs_redraw = true;
                 } else if (act == RomOptAction::DownloadCheats && edge(cur.a, prev.a)) {
-                    if (!g_wifi.is_connected()) {
-                        g_ui.render_message(g_fpga, "WI-FI NOT CONNECTED", "Connect to Wi-Fi in Settings first");
-                        vTaskDelay(pdMS_TO_TICKS(1500));
+                    if (!ensure_wifi_ready_for_action("Download cheats for this game?", false, cur)) {
                         needs_redraw = true;
-                        g_usb.get_snapshot(dock_snap);
-                        cur = g_input.poll(g_fpga, &dock_snap);
                     } else {
                         g_scraper.disconnect_and_wait(1500);
+                        gamebub::net::ScopedWifiLease wifi_lease(g_wifi);
                         g_wifi.set_power_save(false);
                         gamebub::core::CheatSearchResult sr{};
                         auto prog = [&](const char* status) {
@@ -3822,7 +4239,7 @@ static void ui_task(void*) {
                         if (edge(cur.a, prev.a)) {
                             g_tz_auto = !g_tz_auto;
                             save_tz_settings();
-                            if (g_tz_auto) trigger_auto_tz_fetch();
+                            if (g_tz_auto) trigger_auto_tz_fetch(true);
                             needs_redraw = true;
                         } else if (edge(cur.right, prev.right)) {
                             g_tz_auto = false;
@@ -3954,50 +4371,28 @@ static void ui_task(void*) {
                         break;
                     case SI::FlashGbx:
                         if (edge(cur.a, prev.a)) {
-                            if (dock_snap.dock.docked) {
-                                g_ui.render_message(g_fpga, "UNDOCK FOR FLASHGBX", "Remove from Dock and connect to PC");
-                                vTaskDelay(pdMS_TO_TICKS(1800));
-                                needs_redraw = true;
-                            } else {
-                                g_ui.render_message(g_fpga, "STARTING FLASHGBX...", "Loading cartridge utility firmware");
-                                g_scraper.disconnect_and_wait();
-                                const std::string fw_path =
-                                    gamebub::core::CoreLauncher::resolve_system_file("fw_cart_backup.bin");
-                                if (g_flashgbx.begin(g_fpga, g_usb, fw_path) == ESP_OK) {
-                                    flashgbx_last_btn_us  = esp_timer_get_time();
-                                    flashgbx_last_draw_us = 0;
-                                    flashgbx_ui_gb        = (gpio_get_level(gamebub::rev4::PIN_CART_SWITCH) == 1);
-                                    flashgbx_ui_pwr       = g_flashgbx.is_cart_powered();
-                                    flashgbx_ui_usb       = g_usb.is_flashgbx_connected();
-                                    flashgbx_ui_tx        = 0;
-                                    flashgbx_ui_rx        = 0;
-                                    screen = UiScreen::FlashGbx;
-                                    needs_redraw = true;
-                                    prev = cur;
-                                    continue;
-                                } else {
-                                    g_ui.render_message(g_fpga, "FLASHGBX FAILED", "Missing fw_cart_backup.bin or USB err");
-                                    vTaskDelay(pdMS_TO_TICKS(1800));
-                                    needs_redraw = true;
-                                }
+                            if (enter_flashgbx_mode(UiScreen::SettingsCategory, cur)) {
+                                continue;
                             }
                         }
                         break;
                     case SI::BatchScrape:
                         if (edge(cur.a, prev.a)) {
-                            if (!g_wifi.is_connected()) {
-                                g_ui.render_message(g_fpga, "WI-FI NOT CONNECTED", "Connect to Wi-Fi first");
-                                vTaskDelay(pdMS_TO_TICKS(1500));
-                                needs_redraw = true;
-                            } else if (g_index.count() == 0) {
+                            if (g_index.count() == 0) {
                                 g_ui.render_message(g_fpga, "FOLDER IS EMPTY", "Open a ROM folder first");
                                 vTaskDelay(pdMS_TO_TICKS(1500));
+                                needs_redraw = true;
+                            } else if (!ensure_wifi_ready_for_action("Scrape box art for this folder?", false, cur)) {
                                 needs_redraw = true;
                             } else {
                                 batch_idx   = 0;
                                 batch_total = g_index.count();
                                 batch_found = 0;
                                 g_batch_scraping.store(true);
+                                if (!batch_wifi_lease) {
+                                    g_wifi.acquire_network();
+                                    batch_wifi_lease = true;
+                                }
                                 g_wifi.set_power_save(false);
                                 screen = UiScreen::BatchScrape;
                                 needs_redraw = true;
@@ -4013,6 +4408,7 @@ static void ui_task(void*) {
                             } else {
                                 g_ui.render_message(g_fpga, "MOUNTING USB SD...", "Please wait");
                                 g_scraper.disconnect_and_wait();
+                                g_wifi.park_now();
                                 if (g_sd.begin_usb_msc(g_usb) == ESP_OK) {
                                     screen = UiScreen::UsbMsc;
                                 } else {
@@ -4195,6 +4591,7 @@ static void ui_task(void*) {
                 }
                 g_ui.render_message(g_fpga, "LOADING GAME...", cs_rom_name);
                 g_scraper.disconnect_and_wait(1500);
+                g_wifi.park_now();
                 stage_pending_cheats(cs_rom_path);
                 UiScreen launch_ret = (cs_return_scr == UiScreen::FileManager) ? UiScreen::FileManager : UiScreen::Browser;
                 screen = launch_ret;
@@ -4215,6 +4612,10 @@ static void ui_task(void*) {
                 const bool lost_wifi = !g_wifi.is_connected();
                 g_batch_scraping.store(false);
                 g_scraper.disconnect_now();
+                if (batch_wifi_lease) {
+                    g_wifi.release_network();
+                    batch_wifi_lease = false;
+                }
                 g_wifi.set_power_save(true);
                 if (lost_wifi) {
                     g_ui.render_message(g_fpga, "SCRAPE STOPPED", "Wi-Fi connection lost");
@@ -4228,6 +4629,10 @@ static void ui_task(void*) {
             } else if (batch_idx >= batch_total) {
                 g_batch_scraping.store(false);
                 g_scraper.disconnect_now();
+                if (batch_wifi_lease) {
+                    g_wifi.release_network();
+                    batch_wifi_lease = false;
+                }
                 g_wifi.set_power_save(true);
                 char done_msg[48];
                 std::snprintf(done_msg, sizeof(done_msg), "Cached %lu / %lu items",
@@ -4339,16 +4744,13 @@ static void ui_task(void*) {
                     screen = UiScreen::SettingsCategory;
                     needs_redraw = true;
                 } else if (osk_mode == OskMode::CheatSearch) {
-                    if (!g_wifi.is_connected()) {
-                        g_ui.render_message(g_fpga, "WI-FI NOT CONNECTED", "Connect to Wi-Fi in Settings first");
-                        vTaskDelay(pdMS_TO_TICKS(1500));
+                    if (!ensure_wifi_ready_for_action("Search online cheat database?", false, cur)) {
                         screen = UiScreen::RomOptions;
                         needs_redraw = true;
-                        g_usb.get_snapshot(dock_snap);
-                        cur = g_input.poll(g_fpga, &dock_snap);
                         return;
                     }
                     g_scraper.disconnect_and_wait(1500);
+                    gamebub::net::ScopedWifiLease wifi_lease(g_wifi);
                     g_wifi.set_power_save(false);
                     const auto eff = rom_opt_is_cart
                                          ? rom_opt_sys
@@ -4478,10 +4880,18 @@ static void ui_task(void*) {
             }
         }
 
-        bool wifi_now = g_wifi.is_connected();
-        if (wifi_now != last_wifi) {
-            last_wifi = wifi_now;
-            if (wifi_now) trigger_auto_tz_fetch();
+        if (now_us - last_wifi_park_poll_us >= 1'000'000) {
+            last_wifi_park_poll_us = now_us;
+            if (screen != UiScreen::BatchScrape && screen != UiScreen::WifiScan) {
+                g_wifi.poll_idle_park();
+            }
+        }
+        const gamebub::net::WifiState wifi_st_now = g_wifi.state();
+        if (wifi_st_now != last_wifi_state) {
+            const bool became_active = (wifi_st_now == gamebub::net::WifiState::Active &&
+                                        last_wifi_state != gamebub::net::WifiState::Active);
+            last_wifi_state = wifi_st_now;
+            if (became_active) trigger_auto_tz_fetch();
             needs_redraw = true;
         }
         if (g_tz_dirty.exchange(false) && g_tz_auto) {
@@ -4505,7 +4915,7 @@ static void ui_task(void*) {
 
         if (needs_redraw && !(g_launcher && g_launcher->is_running())) {
             needs_redraw = false;
-            render_current_screen(wifi_now, true);
+            render_current_screen(wifi_st_now, true);
         }
 
         prev = cur;
@@ -4574,6 +4984,7 @@ extern "C" void app_main(void) {
     // 1. Mount internal stock 'system_data' FAT partition (/system) & SD card (/sdcard)
     gamebub::hal::SdCard::mount_system_data("/system");
     g_sd.mount("/sdcard");
+    gamebub::core::CoreLauncher::cleanup_ephemeral_cart_shadow();
     g_cores.scan("/sdcard/cores");
     gamebub::core::RomIndex::set_extra_extensions(g_cores.known_extensions());
     g_overrides.load();
@@ -4644,9 +5055,13 @@ extern "C" void app_main(void) {
         },
         [](bool active) {
             if (active) {
+                g_wifi.acquire_network();
                 g_wifi.set_power_save(false);
-            } else if (!g_batch_scraping.load()) {
-                g_wifi.set_power_save(true);
+            } else {
+                g_wifi.release_network();
+                if (!g_batch_scraping.load()) {
+                    g_wifi.set_power_save(true);
+                }
             }
         });
 

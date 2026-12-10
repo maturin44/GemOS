@@ -21,13 +21,27 @@ static constexpr const char* TAG = "wifi_mgr";
 static constexpr const char* NVS_NS = "gb_wifi";
 
 std::string WifiManager::current_ssid() const {
+    if (!mtx_) return {};
     ScopedMutex lock(mtx_);
     return ssid_;
 }
 
 std::string WifiManager::ip_address() const {
+    if (!mtx_) return {};
     ScopedMutex lock(mtx_);
     return ip_str_;
+}
+
+bool WifiManager::has_credentials() const {
+    if (!mtx_) return false;
+    ScopedMutex lock(mtx_);
+    return !ssid_.empty();
+}
+
+WifiState WifiManager::state() const {
+    if (!enabled_.load()) return WifiState::Off;
+    if (connected_.load() && !parked_.load()) return WifiState::Active;
+    return WifiState::Idle;
 }
 
 bool WifiManager::load_from_nvs(bool& out_enabled, std::string& out_ssid, std::string& out_pass) {
@@ -84,16 +98,21 @@ bool WifiManager::load_from_file(const char* cfg_path, std::string& out_ssid, st
 }
 
 static WifiManager::TimeSyncCallback g_sntp_cb;
+static std::atomic<bool>*            g_sntp_synced_flag = nullptr;
 
 static void sntp_sync_cb(struct timeval* tv) {
+    if (g_sntp_synced_flag) {
+        g_sntp_synced_flag->store(true);
+    }
     if (tv && g_sntp_cb) {
         g_sntp_cb(tv->tv_sec);
     }
 }
 
 void WifiManager::start_sntp() {
-    if (esp_sntp_enabled()) return;
-    g_sntp_cb = on_time_sync_;
+    if (sntp_synced_.load() || esp_sntp_enabled()) return;
+    g_sntp_cb          = on_time_sync_;
+    g_sntp_synced_flag = &sntp_synced_;
     esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
     esp_sntp_setservername(0, "pool.ntp.org");
     esp_sntp_set_time_sync_notification_cb(sntp_sync_cb);
@@ -127,7 +146,10 @@ void WifiManager::schedule_reconnect() {
 
 void WifiManager::reconnect_timer_cb(void* arg) {
     auto* self = static_cast<WifiManager*>(arg);
-    if (!self->enabled_.load() || self->scanning_.load() || self->connected_.load()) return;
+    if (!self->enabled_.load() || self->parked_.load() ||
+        self->scanning_.load() || self->connected_.load() || !self->sta_started_.load()) {
+        return;
+    }
     bool has_ssid = false;
     { ScopedMutex lock(self->mtx_); has_ssid = !self->ssid_.empty(); }
     if (has_ssid) {
@@ -137,6 +159,7 @@ void WifiManager::reconnect_timer_cb(void* arg) {
 
 bool WifiManager::fetch_auto_tz_offset_min(int& out_offset_min) {
     if (!connected_.load()) return false;
+    ScopedWifiLease lease(*this);
     esp_http_client_config_t cfg{};
     cfg.url         = "http://ip-api.com/line/?fields=offset";
     cfg.timeout_ms  = 5000;
@@ -178,14 +201,16 @@ void WifiManager::event_handler(void* arg, esp_event_base_t base, int32_t id, vo
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         self->sta_started_.store(true);
         self->reconnect_attempt_.store(0);
+        self->last_activity_us_.store(esp_timer_get_time());
         bool has_ssid = false;
         { ScopedMutex lock(self->mtx_); has_ssid = !self->ssid_.empty(); }
-        if (self->enabled_.load() && !self->scanning_.load() && has_ssid) {
+        if (self->enabled_.load() && !self->parked_.load() && !self->scanning_.load() && has_ssid) {
             esp_wifi_connect();
         }
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_STOP) {
         self->sta_started_.store(false);
         self->connected_.store(false);
+        self->modem_ps_active_.store(false);
         self->cancel_reconnect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         self->connected_.store(false);
@@ -195,7 +220,7 @@ void WifiManager::event_handler(void* arg, esp_event_base_t base, int32_t id, vo
             self->ip_str_.clear();
             has_ssid = !self->ssid_.empty();
         }
-        if (self->enabled_.load() && !self->scanning_.load() && has_ssid) {
+        if (self->enabled_.load() && !self->parked_.load() && !self->scanning_.load() && has_ssid) {
             self->schedule_reconnect();
         }
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
@@ -210,6 +235,8 @@ void WifiManager::event_handler(void* arg, esp_event_base_t base, int32_t id, vo
         }
         self->cancel_reconnect();
         self->reconnect_attempt_.store(0);
+        self->last_activity_us_.store(esp_timer_get_time());
+        self->modem_ps_active_.store(false);
         self->connected_.store(true);
         ESP_LOGI(TAG, "Connected to '%s' (%s)", log_ssid.c_str(), ip_buf);
         self->start_sntp();
@@ -221,7 +248,8 @@ esp_err_t WifiManager::init(const char* fallback_cfg_path, TimeSyncCallback on_t
     if (initialized_.load()) return ESP_OK;
 
     if (!mtx_) mtx_ = xSemaphoreCreateMutex();
-    if (!mtx_) return ESP_ERR_NO_MEM;
+    if (!ctrl_mtx_) ctrl_mtx_ = xSemaphoreCreateMutex();
+    if (!mtx_ || !ctrl_mtx_) return ESP_ERR_NO_MEM;
 
     if (!reconnect_timer_) {
         esp_timer_create_args_t targs{};
@@ -264,56 +292,226 @@ esp_err_t WifiManager::init(const char* fallback_cfg_path, TimeSyncCallback on_t
     }
 
     enabled_.store(saved_enabled);
+    last_activity_us_.store(esp_timer_get_time());
     if (saved_enabled) {
-        ESP_LOGI(TAG, "Starting Wi-Fi (SSID='%s')", loaded_ssid.c_str());
-        if (esp_wifi_start() == ESP_OK) {
-            esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+        if (!loaded_ssid.empty()) {
+            // Brief startup sync (SNTP + auto-TZ); auto-parks into NET-IDLE after 20s idle
+            parked_.store(false);
+            ESP_LOGI(TAG, "Starting Wi-Fi for startup sync (SSID='%s')", loaded_ssid.c_str());
+            if (esp_wifi_start() == ESP_OK) {
+                esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+            }
+        } else {
+            // Enabled but unconfigured: keep radio parked (0 mA) until user sets up a network
+            parked_.store(true);
+            ESP_LOGI(TAG, "Wi-Fi enabled but unconfigured -> parked in NET-IDLE (0 mA)");
         }
     } else {
-        ESP_LOGI(TAG, "Wi-Fi disabled in settings (power-save mode)");
+        parked_.store(false);
+        ESP_LOGI(TAG, "Wi-Fi disabled in settings (NET-OFF)");
     }
     return ESP_OK;
 }
 
 esp_err_t WifiManager::set_enabled(bool enabled) {
     if (!initialized_.load()) return ESP_ERR_INVALID_STATE;
+    ScopedMutex ctrl(ctrl_mtx_);
     if (enabled_.load() == enabled) return ESP_OK;
 
     enabled_.store(enabled);
     save_enabled_nvs(enabled);
 
     if (enabled) {
-        ESP_LOGI(TAG, "Enabling Wi-Fi");
         reconnect_attempt_.store(0);
-        esp_err_t err = esp_wifi_start();
-        if (err == ESP_OK) esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
-        return err;
+        last_activity_us_.store(esp_timer_get_time());
+        if (has_credentials()) {
+            parked_.store(false);
+            ESP_LOGI(TAG, "Enabling Wi-Fi (connecting to saved network)");
+            esp_err_t err = esp_wifi_start();
+            if (err == ESP_OK) {
+                esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+                modem_ps_active_.store(false);
+            }
+            return err;
+        }
+        // No saved SSID yet: enter NET-IDLE without powering radio until user scans
+        parked_.store(true);
+        ESP_LOGI(TAG, "Wi-Fi enabled (no credentials yet -> NET-IDLE)");
+        return ESP_OK;
     } else {
-        ESP_LOGI(TAG, "Disabling Wi-Fi");
+        ESP_LOGI(TAG, "Disabling Wi-Fi (NET-OFF)");
+        parked_.store(false);
         cancel_reconnect();
+        if (esp_sntp_enabled()) esp_sntp_stop();
         connected_.store(false);
+        modem_ps_active_.store(false);
         { ScopedMutex lock(mtx_); ip_str_.clear(); }
-        esp_wifi_disconnect();
-        return esp_wifi_stop();
+        if (sta_started_.load()) {
+            esp_wifi_disconnect();
+            return esp_wifi_stop();
+        }
+        return ESP_OK;
     }
+}
+
+void WifiManager::acquire_network() {
+    active_leases_.fetch_add(1);
+    last_activity_us_.store(esp_timer_get_time());
+    if (initialized_.load() && sta_started_.load() && modem_ps_active_.exchange(false)) {
+        esp_wifi_set_ps(WIFI_PS_NONE);
+    }
+}
+
+void WifiManager::release_network() {
+    int prev = active_leases_.fetch_sub(1);
+    if (prev <= 1) {
+        active_leases_.store(0);
+    }
+    last_activity_us_.store(esp_timer_get_time());
+}
+
+void WifiManager::touch_activity() {
+    last_activity_us_.store(esp_timer_get_time());
+}
+
+void WifiManager::park_now() {
+    if (!initialized_.load() || !enabled_.load()) return;
+    ScopedMutex ctrl(ctrl_mtx_);
+    if (!enabled_.load() || scanning_.load()) return;
+
+    const bool was_started = sta_started_.load();
+    parked_.store(true);
+    cancel_reconnect();
+    if (esp_sntp_enabled()) esp_sntp_stop();
+    connected_.store(false);
+    modem_ps_active_.store(false);
+    { ScopedMutex lock(mtx_); ip_str_.clear(); }
+
+    if (was_started) {
+        ESP_LOGI(TAG, "Parking Wi-Fi radio into NET-IDLE (0 mA power save)");
+        esp_wifi_disconnect();
+        esp_wifi_stop();
+    }
+}
+
+void WifiManager::poll_idle_park() {
+    if (!initialized_.load() || !enabled_.load() || parked_.load() ||
+        scanning_.load() || active_leases_.load() > 0) {
+        return;
+    }
+    if (!sta_started_.load()) {
+        parked_.store(true);
+        return;
+    }
+
+    const int64_t idle_us = esp_timer_get_time() - last_activity_us_.load();
+    if (connected_.load()) {
+        if (idle_us >= kIdleParkDelayUs) {
+            park_now();
+        } else if (idle_us >= kModemSleepDelayUs && !modem_ps_active_.exchange(true)) {
+            esp_wifi_set_ps(WIFI_PS_MAX_MODEM);
+        }
+    } else {
+        const int64_t limit = has_credentials() ? kUnavailParkDelayUs : kIdleParkDelayUs;
+        if (idle_us >= limit) {
+            ESP_LOGI(TAG, "Wi-Fi AP unreachable for %llds -> parking in NET-IDLE",
+                     static_cast<long long>(idle_us / 1'000'000LL));
+            park_now();
+        }
+    }
+}
+
+bool WifiManager::wake_and_wait(uint32_t timeout_ms, const std::function<bool()>& cancel_cb) {
+    if (!initialized_.load() || !enabled_.load() || !has_credentials()) return false;
+    if (connected_.load() && !parked_.load()) {
+        touch_activity();
+        set_power_save(false);
+        return true;
+    }
+
+    {
+        ScopedMutex ctrl(ctrl_mtx_);
+        if (!enabled_.load()) return false;
+        std::string saved_ssid, saved_pass;
+        {
+            ScopedMutex lock(mtx_);
+            saved_ssid = ssid_;
+            saved_pass = pass_;
+        }
+        if (saved_ssid.empty()) return false;
+
+        parked_.store(false);
+        reconnect_attempt_.store(0);
+        last_activity_us_.store(esp_timer_get_time());
+        modem_ps_active_.store(false);
+
+        wifi_config_t wcfg{};
+        std::strncpy(reinterpret_cast<char*>(wcfg.sta.ssid), saved_ssid.c_str(), sizeof(wcfg.sta.ssid) - 1);
+        std::strncpy(reinterpret_cast<char*>(wcfg.sta.password), saved_pass.c_str(), sizeof(wcfg.sta.password) - 1);
+        esp_wifi_set_config(WIFI_IF_STA, &wcfg);
+
+        if (!sta_started_.load()) {
+            ESP_LOGI(TAG, "Waking parked Wi-Fi radio (SSID='%s')", saved_ssid.c_str());
+            if (esp_wifi_start() != ESP_OK) {
+                parked_.store(true);
+                return false;
+            }
+            esp_wifi_set_ps(WIFI_PS_NONE);
+        } else if (!connected_.load()) {
+            esp_wifi_set_ps(WIFI_PS_NONE);
+            esp_wifi_connect();
+        }
+    }
+
+    const int64_t deadline_us = esp_timer_get_time() + static_cast<int64_t>(timeout_ms) * 1000LL;
+    while (esp_timer_get_time() < deadline_us) {
+        if (connected_.load()) {
+            touch_activity();
+            esp_wifi_set_ps(WIFI_PS_NONE);
+            modem_ps_active_.store(false);
+            return true;
+        }
+        if (cancel_cb && cancel_cb()) {
+            park_now();
+            return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(40));
+    }
+
+    if (connected_.load()) {
+        touch_activity();
+        esp_wifi_set_ps(WIFI_PS_NONE);
+        modem_ps_active_.store(false);
+        return true;
+    }
+    return false;
 }
 
 esp_err_t WifiManager::scan_networks(std::vector<WifiNetwork>& out) {
     out.clear();
     if (!initialized_.load()) return ESP_ERR_INVALID_STATE;
 
+    ScopedMutex ctrl(ctrl_mtx_);
     scanning_.store(true);
+    parked_.store(false);
     cancel_reconnect();
+    last_activity_us_.store(esp_timer_get_time());
 
     if (!enabled_.load()) {
-        esp_err_t en_err = set_enabled(true);
-        if (en_err != ESP_OK) {
+        enabled_.store(true);
+        save_enabled_nvs(true);
+    }
+    if (!sta_started_.load()) {
+        esp_err_t serr = esp_wifi_start();
+        if (serr != ESP_OK) {
             scanning_.store(false);
-            return en_err;
+            return serr;
         }
+        esp_wifi_set_ps(WIFI_PS_NONE);
+        modem_ps_active_.store(false);
     }
     // Wait briefly for WIFI_EVENT_STA_START when radio was just powered on
-    for (int i = 0; i < 50 && !sta_started_.load(); ++i) {
+    for (int i = 0; i < 60 && !sta_started_.load(); ++i) {
         vTaskDelay(pdMS_TO_TICKS(20));
     }
 
@@ -357,9 +555,10 @@ esp_err_t WifiManager::scan_networks(std::vector<WifiNetwork>& out) {
 
     scanning_.store(false);
     reconnect_attempt_.store(0);
+    last_activity_us_.store(esp_timer_get_time());
     bool has_ssid = false;
     { ScopedMutex lock(mtx_); has_ssid = !ssid_.empty(); }
-    if (enabled_.load() && has_ssid && !connected_.load()) {
+    if (enabled_.load() && !parked_.load() && has_ssid && !connected_.load()) {
         esp_wifi_connect();
     }
     return ESP_OK;
@@ -367,8 +566,11 @@ esp_err_t WifiManager::scan_networks(std::vector<WifiNetwork>& out) {
 
 esp_err_t WifiManager::connect_and_save(const std::string& ssid, const std::string& pass) {
     if (!initialized_.load()) return ESP_ERR_INVALID_STATE;
+    ScopedMutex ctrl(ctrl_mtx_);
     cancel_reconnect();
     reconnect_attempt_.store(0);
+    parked_.store(false);
+    last_activity_us_.store(esp_timer_get_time());
     {
         ScopedMutex lock(mtx_);
         ssid_ = ssid;
@@ -377,15 +579,9 @@ esp_err_t WifiManager::connect_and_save(const std::string& ssid, const std::stri
     }
     save_creds_nvs(ssid, pass);
 
-    if (!enabled_.load()) {
-        enabled_.store(true);
-        if (esp_wifi_start() == ESP_OK) {
-            esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
-        }
-    }
-
+    enabled_.store(true);
     connected_.store(false);
-    esp_wifi_disconnect();
+    modem_ps_active_.store(false);
 
     wifi_config_t wcfg{};
     std::strncpy(reinterpret_cast<char*>(wcfg.sta.ssid), ssid.c_str(), sizeof(wcfg.sta.ssid) - 1);
@@ -394,12 +590,28 @@ esp_err_t WifiManager::connect_and_save(const std::string& ssid, const std::stri
     if (err != ESP_OK) return err;
 
     ESP_LOGI(TAG, "Connecting to '%s'...", ssid.c_str());
+    if (!sta_started_.load()) {
+        err = esp_wifi_start();
+        if (err == ESP_OK) {
+            esp_wifi_set_ps(WIFI_PS_NONE);
+        }
+        return err; // WIFI_EVENT_STA_START calls esp_wifi_connect()
+    }
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    esp_wifi_disconnect();
     return esp_wifi_connect();
 }
 
 void WifiManager::set_power_save(bool enabled) {
-    if (!initialized_.load() || !enabled_.load()) return;
-    esp_wifi_set_ps(enabled ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE);
+    if (!initialized_.load() || !enabled_.load() || !sta_started_.load()) return;
+    if (!enabled) {
+        last_activity_us_.store(esp_timer_get_time());
+        modem_ps_active_.store(false);
+        esp_wifi_set_ps(WIFI_PS_NONE);
+    } else {
+        modem_ps_active_.store(true);
+        esp_wifi_set_ps(WIFI_PS_MAX_MODEM);
+    }
 }
 
 } // namespace gamebub::net

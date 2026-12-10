@@ -28,7 +28,7 @@ def build_pico_gb_probe(tmp):
     ])
     subprocess.check_call([RV_PREFIX + "objcopy", "-O", "binary", elf, raw])
     data = open(raw, "rb").read()
-    assert len(data) > 0 and len(data) <= 4096 and (len(data) % 4) == 0, f"Bad size: {len(data)}"
+    assert len(data) > 0 and len(data) <= 6144 and (len(data) % 4) == 0, f"Bad size: {len(data)}"
     return struct.unpack(f"<{len(data)//4}I", data)
 
 

@@ -85,6 +85,7 @@ struct GbCaveChunk {
 struct GbPhysicalHookInfo {
     bool        available{false};
     bool        is_cgb{false};
+    bool        use_sdram_shadow{false};         // True when 00-FF is packed and cart uses verified SDRAM shadow mode
     uint16_t    vector_addr{0x0040u};            // Hooked interrupt vector (0x0040 VBlank, fallback 0x0050 Timer / 0x0048 STAT)
     uint8_t     vec_patch_len{3};                // 3 (JP abs16) or 2 (JR rel8 when vec+2 holds non-pad code)
     uint8_t     orig_vec_bytes[3]{};             // Exact original bytes at vector_addr..vector_addr+2 (for clean restore)
