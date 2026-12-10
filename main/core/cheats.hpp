@@ -73,18 +73,30 @@ struct GbaBiosHookInfo {
     uint32_t cave_words{0};      // Number of free 32-bit words available at cave_start..0x3FFC
 };
 
+static constexpr size_t MAX_GB_CAVE_CHUNKS = 16;
+
+struct GbCaveChunk {
+    uint16_t start{0};
+    uint16_t size{0};
+    uint8_t  fill{0};
+};
+
 // Geometry of the host-writable gameboy.bit.hs BIOS BRAM interrupt hook for physical GB/GBC cartridges
 struct GbPhysicalHookInfo {
-    bool     available{false};
-    bool     is_cgb{false};
-    uint16_t vector_addr{0x0040u};            // Hooked interrupt vector (0x0040 VBlank, fallback 0x0050 Timer / 0x0048 STAT)
-    uint8_t  orig_vec_bytes[3]{};             // Exact original 3 bytes at vector_addr..vector_addr+2 (for clean restore)
-    uint8_t  epilogue[16]{};                  // Exact relocated SM83 epilogue bytes to run original handler after POP AF
-    uint8_t  epilogue_len{0};                 // Byte length of epilogue (1..16)
-    uint16_t cave_start{0};                   // SM83 address inside shadowed BIOS window (0x0000..0x00FF or 0x0200..0x08FF)
-    uint16_t cave_size{0};                    // Available free bytes in cave
-    uint8_t  cave_fill{0x00};
-    uint32_t bios_fpga_base{0x1000'0000u};    // 0x1000_0000 (DMG) or 0x1000_0100 (CGB)
+    bool        available{false};
+    bool        is_cgb{false};
+    uint16_t    vector_addr{0x0040u};            // Hooked interrupt vector (0x0040 VBlank, fallback 0x0050 Timer / 0x0048 STAT)
+    uint8_t     vec_patch_len{3};                // 3 (JP abs16) or 2 (JR rel8 when vec+2 holds non-pad code)
+    uint8_t     orig_vec_bytes[3]{};             // Exact original bytes at vector_addr..vector_addr+2 (for clean restore)
+    uint8_t     epilogue[16]{};                  // Exact relocated SM83 epilogue bytes to run original handler after POP AF
+    uint8_t     epilogue_len{0};                 // Byte length of epilogue (1..16)
+    uint16_t    cave_start{0};                   // Primary entry address (chunks[0].start)
+    uint16_t    cave_size{0};                    // Total bytes across all chunks
+    uint8_t     cave_fill{0x00};
+    GbCaveChunk chunks[MAX_GB_CAVE_CHUNKS]{};    // 1 contiguous cave OR chained dead vector-tail/gap chunks
+    uint8_t     chunk_count{0};
+    uint32_t    bios_fpga_base{0x1000'0000u};    // 0x1000_0000 (DMG) or 0x1000_0100 (CGB)
+    char        fail_reason[48]{};               // Diagnostic summary if available == false
 };
 
 struct CheatItem {
@@ -272,18 +284,26 @@ private:
     bool                   gba_bios_hook_active_{false};
 
     // GB / GBC VBlank/IRQ WRAM+HRAM hook state (volatile SDRAM Bank 0 on SD ROMs, or BIOS BRAM on physical carts)
+    struct GbPackedChunk {
+        uint16_t             start{0};
+        std::vector<uint8_t> bytes;
+    };
+
     bool                   gb_hook_avail_{false};
     bool                   gb_hook_in_bios_{false};
     uint32_t               gb_hook_bios_base_{0x1000'0000u};
     uint16_t               gb_hook_vec_addr_{0x0040u};
+    uint8_t                gb_hook_vec_patch_len_{3};
     uint8_t                gb_hook_orig_vec_[3]{};
     uint8_t                gb_hook_epilogue_[16]{};
     uint8_t                gb_hook_epilogue_len_{0};
     uint16_t               gb_hook_cave_start_{0};
     uint16_t               gb_hook_cave_size_{0};
     uint8_t                gb_hook_fill_{0xFF};
+    GbCaveChunk            gb_hook_chunks_[MAX_GB_CAVE_CHUNKS]{};
+    uint8_t                gb_hook_chunk_count_{0};
     bool                   gb_hook_active_{false};
-    uint8_t                gb_hook_slot_{0}; // Ping-pong slot when cave >= 2 * stub size
+    uint8_t                gb_hook_slot_{0}; // Ping-pong slot when single cave >= 2 * stub size
 
     bool        flush_rom_word(hal::FpgaBus& fpga, const CheatRomPatch& ref) const;
     static bool patch_sdram_byte(hal::FpgaBus& fpga, uint32_t sdram_addr, uint8_t value);
@@ -296,7 +316,7 @@ private:
     bool build_gba_iwram_stub(std::vector<uint32_t>& out_words) const;
     bool flush_gba_iwram_hook(hal::FpgaBus& fpga);
 
-    bool build_gb_wram_stub(std::vector<uint8_t>& out_bytes) const;
+    bool build_gb_wram_stub(std::vector<GbPackedChunk>& out_chunks, uint16_t& out_entry) const;
     bool flush_gb_wram_hook(hal::FpgaBus& fpga);
 
     void sync_master_cheats(hal::FpgaBus* fpga);

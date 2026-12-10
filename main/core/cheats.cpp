@@ -2931,26 +2931,220 @@ uint8_t sm83_reloc_insn_len(uint8_t op) {
 }
 
 bool is_sm83_vec_pad(uint8_t b) {
-    return b == 0x00u || b == 0xFFu || b == 0xC9u || b == 0xD9u;
+    return b == 0x00u || b == 0xFFu || b == 0xC9u || b == 0xD9u || b == 0x76u;
+}
+
+bool sm83_can_jr(uint16_t from_pc, uint16_t target) {
+    const int delta = static_cast<int>(target) - static_cast<int>(from_pc + 2u);
+    return delta >= -128 && delta <= 127;
+}
+
+uint8_t sm83_bridge_len(uint16_t from_pc, uint16_t target) {
+    return sm83_can_jr(from_pc, target) ? 2u : 3u;
+}
+
+struct Sm83Insn {
+    uint8_t bytes[3]{};
+    uint8_t len{0};
+};
+
+struct Sm83PackedChunk {
+    uint16_t             start{0};
+    std::vector<uint8_t> bytes;
+};
+
+bool append_sm83_epilogue_insns(const uint8_t* epi, uint8_t epi_len, std::vector<Sm83Insn>& out) {
+    uint8_t p = 0;
+    while (p < epi_len) {
+        const uint8_t l = sm83_reloc_insn_len(epi[p]);
+        if (l == 0 || static_cast<uint8_t>(p + l) > epi_len) return false;
+        Sm83Insn ins{};
+        ins.len = l;
+        for (uint8_t k = 0; k < l; ++k) ins.bytes[k] = epi[p + k];
+        out.push_back(ins);
+        p = static_cast<uint8_t>(p + l);
+    }
+    return !out.empty();
+}
+
+// Pack atomic SM83 instructions across 1 or more non-overlapping cave chunks using exact DP,
+// minimizing the number of bridge jumps (2-byte JR rel8 or 3-byte JP abs16 when > 127B apart).
+bool pack_sm83_insns_into_chunks(const std::vector<Sm83Insn>& insns,
+                                 const GbCaveChunk* chunks,
+                                 uint8_t chunk_count,
+                                 uint16_t vec_addr,
+                                 uint8_t vec_patch_len,
+                                 std::vector<Sm83PackedChunk>& out_packed,
+                                 uint16_t& out_entry) {
+    out_packed.clear();
+    out_entry = 0;
+    if (insns.empty() || !chunks || chunk_count == 0) return false;
+
+    const size_t n = insns.size();
+    std::vector<size_t> rem(n + 1, 0);
+    for (size_t i = n; i-- > 0; ) {
+        rem[i] = rem[i + 1] + insns[i].len;
+    }
+
+    // Fast path for single-chunk caves (also avoids DP allocation on large CGB caves)
+    if (chunk_count == 1u) {
+        if (rem[0] > chunks[0].size) return false;
+        if (vec_patch_len == 2u && !sm83_can_jr(vec_addr, chunks[0].start)) return false;
+        Sm83PackedChunk pc{};
+        pc.start = chunks[0].start;
+        pc.bytes.reserve(rem[0]);
+        for (const auto& ins : insns) {
+            for (uint8_t k = 0; k < ins.len; ++k) pc.bytes.push_back(ins.bytes[k]);
+        }
+        out_entry = pc.start;
+        out_packed.push_back(std::move(pc));
+        return true;
+    }
+
+    constexpr uint8_t  kInfC = 0xFFu;
+    constexpr uint16_t kInfB = 0xFFFFu;
+    const size_t C = chunk_count;
+    const size_t states = C * n;
+
+    std::vector<uint8_t>  dp_c(states, kInfC);
+    std::vector<uint16_t> dp_b(states, kInfB);
+    std::vector<uint16_t> ch_kend(states, 0);
+    std::vector<uint8_t>  ch_next(states, static_cast<uint8_t>(C));
+
+    auto idx = [n](size_t ci, size_t ii) { return ci * n + ii; };
+
+    for (size_t ci = C; ci-- > 0; ) {
+        const uint16_t c_start = chunks[ci].start;
+        const uint16_t c_size  = chunks[ci].size;
+
+        for (size_t ii = n; ii-- > 0; ) {
+            const size_t cell = idx(ci, ii);
+
+            // Option 1: All remaining instructions fit directly inside chunks[ci] (1 chunk, optimal)
+            if (rem[ii] <= c_size) {
+                dp_c[cell]    = 1u;
+                dp_b[cell]    = static_cast<uint16_t>(rem[ii]);
+                ch_kend[cell] = static_cast<uint16_t>(n);
+                ch_next[cell] = static_cast<uint8_t>(C);
+                continue;
+            }
+
+            // Option 2: Place insns[ii..k-1] in chunks[ci], then jump to some later chunk nj > ci
+            uint8_t  best_c    = kInfC;
+            uint16_t best_b    = kInfB;
+            uint16_t best_kend = 0;
+            uint8_t  best_next = static_cast<uint8_t>(C);
+
+            size_t sum = 0;
+            for (size_t k = ii + 1; k < n; ++k) {
+                sum += insns[k - 1].len;
+                if (sum + 2u > c_size) break; // Not even a 2-byte JR fits anymore
+                const uint16_t jmp_pc = static_cast<uint16_t>(c_start + sum);
+
+                for (size_t nj = ci + 1; nj < C; ++nj) {
+                    const size_t ncell = idx(nj, k);
+                    if (dp_c[ncell] == kInfC) continue;
+                    const uint8_t bl = sm83_bridge_len(jmp_pc, chunks[nj].start);
+                    if (sum + bl > c_size) continue;
+
+                    const uint8_t  cand_c = static_cast<uint8_t>(1u + dp_c[ncell]);
+                    const uint16_t cand_b = static_cast<uint16_t>(sum + bl + dp_b[ncell]);
+                    if (cand_c < best_c || (cand_c == best_c && cand_b < best_b)) {
+                        best_c    = cand_c;
+                        best_b    = cand_b;
+                        best_kend = static_cast<uint16_t>(k);
+                        best_next = static_cast<uint8_t>(nj);
+                    }
+                }
+            }
+
+            dp_c[cell]    = best_c;
+            dp_b[cell]    = best_b;
+            ch_kend[cell] = best_kend;
+            ch_next[cell] = best_next;
+        }
+    }
+
+    // Pick best entry chunk reachable from vec_addr with vec_patch_len
+    int      best_start = -1;
+    uint8_t  best_c     = kInfC;
+    uint16_t best_b     = kInfB;
+    for (size_t ci = 0; ci < C; ++ci) {
+        if (vec_patch_len == 2u && !sm83_can_jr(vec_addr, chunks[ci].start)) continue;
+        const size_t cell = idx(ci, 0);
+        if (dp_c[cell] == kInfC) continue;
+        if (dp_c[cell] < best_c || (dp_c[cell] == best_c && dp_b[cell] < best_b)) {
+            best_c     = dp_c[cell];
+            best_b     = dp_b[cell];
+            best_start = static_cast<int>(ci);
+        }
+    }
+    if (best_start < 0) return false;
+
+    out_entry = chunks[best_start].start;
+    size_t ci = static_cast<size_t>(best_start);
+    size_t ii = 0;
+    while (ii < n) {
+        const size_t   cell = idx(ci, ii);
+        const size_t   kend = ch_kend[cell];
+        const size_t   next = ch_next[cell];
+        if (kend <= ii || kend > n) return false;
+
+        Sm83PackedChunk cur{};
+        cur.start = chunks[ci].start;
+        cur.bytes.reserve(chunks[ci].size);
+        for (size_t p = ii; p < kend; ++p) {
+            for (uint8_t k = 0; k < insns[p].len; ++k) cur.bytes.push_back(insns[p].bytes[k]);
+        }
+
+        if (kend < n) {
+            if (next >= C || next <= ci) return false;
+            const uint16_t jmp_pc = static_cast<uint16_t>(cur.start + cur.bytes.size());
+            const uint16_t dst    = chunks[next].start;
+            if (sm83_can_jr(jmp_pc, dst)) {
+                const int8_t disp = static_cast<int8_t>(static_cast<int>(dst) - static_cast<int>(jmp_pc + 2u));
+                cur.bytes.push_back(0x18u);
+                cur.bytes.push_back(static_cast<uint8_t>(disp));
+            } else {
+                cur.bytes.push_back(0xC3u);
+                cur.bytes.push_back(static_cast<uint8_t>(dst & 0xFFu));
+                cur.bytes.push_back(static_cast<uint8_t>((dst >> 8) & 0xFFu));
+            }
+        }
+
+        if (cur.bytes.size() > chunks[ci].size) return false;
+        out_packed.push_back(std::move(cur));
+        ii = kend;
+        ci = next;
+    }
+
+    return !out_packed.empty();
 }
 
 // Analyze an SM83 interrupt vector slot (vec..vec+7) and build a position-independent epilogue
 // that executes the exact original handler after our cheat stub runs PUSH AF / <writes> / POP AF.
+// Sets out_patch_len = 3 (JP abs16) normally, or 2 (JR rel8) if vec+2 holds non-pad code.
 bool build_sm83_vector_epilogue(const uint8_t* rom, size_t rom_len, uint16_t vec,
-                                uint8_t out_epilogue[16], uint8_t& out_len, bool& out_is_trivial) {
+                                uint8_t out_epilogue[16], uint8_t& out_len,
+                                uint8_t& out_patch_len, bool& out_is_trivial) {
     out_len        = 0;
+    out_patch_len  = 3;
     out_is_trivial = false;
     if (!rom || static_cast<size_t>(vec) + 8u > rom_len) return false;
 
     const uint8_t op0 = rom[vec];
-    // Blank / unimplemented interrupt vector
-    if (op0 == 0x00u || op0 == 0xFFu) return false;
+    // Blank / unimplemented interrupt vector (only blank when all 3 bytes are uniform 0x00 or 0xFF)
+    if ((op0 == 0x00u && rom[vec + 1u] == 0x00u && rom[vec + 2u] == 0x00u) ||
+        (op0 == 0xFFu && rom[vec + 1u] == 0xFFu && rom[vec + 2u] == 0xFFu)) {
+        return false;
+    }
 
     // Bare RETI (0xD9) or RET (0xC9) — e.g., HALT-wakeup VBlank handler
     if (op0 == 0xD9u || op0 == 0xC9u) {
-        if (!is_sm83_vec_pad(rom[vec + 1u]) || !is_sm83_vec_pad(rom[vec + 2u])) return false;
+        if (!is_sm83_vec_pad(rom[vec + 1u])) return false;
         out_epilogue[0] = op0;
         out_len         = 1;
+        out_patch_len   = is_sm83_vec_pad(rom[vec + 2u]) ? 3u : 2u;
         out_is_trivial  = true;
         return true;
     }
@@ -2963,16 +3157,34 @@ bool build_sm83_vector_epilogue(const uint8_t* rom, size_t rom_len, uint16_t vec
         out_epilogue[1] = rom[vec + 1u];
         out_epilogue[2] = rom[vec + 2u];
         out_len         = 3;
+        out_patch_len   = 3;
         return true;
     }
 
-    // General inline handler (including JR, PUSH AF; JP, CALL; RETI, LDH ...; RETI, etc.)
+    // General inline handler (including JR, PUSH AF; JP, CALL; RETI, RST; RETI, NOP; JP, LDH ...; RETI, etc.)
     uint16_t pc        = vec;
     uint8_t  out       = 0;
     bool     terminated = false;
 
     while (pc < vec + 3u) {
-        const uint8_t op  = rom[pc];
+        const uint8_t op = rom[pc];
+
+        // Relocate safe RST 00..30 when immediately followed by RETI/RET (cannot be an inline-table RST)
+        if (op >= 0xC7u && op <= 0xF7u && (op & 0x07u) == 0x07u &&
+            pc + 1u < vec + 8u && (rom[pc + 1u] == 0xD9u || rom[pc + 1u] == 0xC9u)) {
+            if (out + 4u > 16u) return false;
+            out_epilogue[out++] = 0xCDu; // CALL 0x00xx
+            out_epilogue[out++] = static_cast<uint8_t>(op & 0x38u);
+            out_epilogue[out++] = 0x00u;
+            out_epilogue[out++] = rom[pc + 1u];
+            pc = static_cast<uint16_t>(pc + 2u);
+            if (pc == vec + 2u && !is_sm83_vec_pad(rom[vec + 2u])) {
+                out_patch_len = 2u;
+            }
+            terminated = true;
+            break;
+        }
+
         const uint8_t len = sm83_reloc_insn_len(op);
         if (len == 0 || static_cast<uint16_t>(pc + len) > static_cast<uint16_t>(vec + 8u)) return false;
 
@@ -2980,7 +3192,13 @@ bool build_sm83_vector_epilogue(const uint8_t* rom, size_t rom_len, uint16_t vec
             // Unconditional JR e8 -> JP abs16
             const uint16_t target = static_cast<uint16_t>((pc + 2u) + static_cast<int8_t>(rom[pc + 1u]));
             if (target >= vec && target < vec + 3u) return false;
-            if (pc + 2u < vec + 3u && !is_sm83_vec_pad(rom[pc + 2u])) return false;
+            if (pc + 2u < vec + 3u && !is_sm83_vec_pad(rom[pc + 2u])) {
+                if (pc == vec) {
+                    out_patch_len = 2u; // Use 2-byte JR hook so rom[vec+2] is untouched
+                } else {
+                    return false;
+                }
+            }
             if (out + 3u > 16u) return false;
             out_epilogue[out++] = 0xC3u;
             out_epilogue[out++] = static_cast<uint8_t>(target & 0xFFu);
@@ -3008,8 +3226,16 @@ bool build_sm83_vector_epilogue(const uint8_t* rom, size_t rom_len, uint16_t vec
         pc = static_cast<uint16_t>(pc + len);
 
         if (op == 0xC3u || op == 0xD9u || op == 0xC9u || op == 0xE9u) {
+            bool all_pad = true;
             for (uint16_t k = pc; k < vec + 3u; ++k) {
-                if (!is_sm83_vec_pad(rom[k])) return false;
+                if (!is_sm83_vec_pad(rom[k])) { all_pad = false; break; }
+            }
+            if (!all_pad) {
+                if (pc == vec + 2u) {
+                    out_patch_len = 2u; // Use 2-byte JR hook so rom[vec+2] is untouched
+                } else {
+                    return false;
+                }
             }
             terminated = true;
             break;
@@ -3041,42 +3267,50 @@ bool build_sm83_vector_epilogue(const uint8_t* rom, size_t rom_len, uint16_t vec
 //   3) Bare RETI/RET VBlank (0x0040) (HALT-wakeup games)
 //   4) Non-trivial STAT (0x0048) fallback if VBlank & Timer are both blank/unhookable
 bool select_gb_hook_vector(const uint8_t* rom, size_t rom_len,
-                           uint16_t& out_vec, uint8_t out_epilogue[16], uint8_t& out_len) {
+                           uint16_t& out_vec, uint8_t out_epilogue[16], uint8_t& out_len,
+                           uint8_t* out_patch_len = nullptr) {
     uint8_t epi[16]{};
-    uint8_t len = 0;
-    bool    trivial = false;
+    uint8_t len       = 0;
+    uint8_t patch_len = 3;
+    bool    trivial   = false;
 
     bool    has_vb_trivial = false;
     uint8_t vb_epi[16]{};
-    uint8_t vb_len = 0;
+    uint8_t vb_len       = 0;
+    uint8_t vb_patch_len = 3;
 
-    if (build_sm83_vector_epilogue(rom, rom_len, 0x0040u, epi, len, trivial)) {
+    if (build_sm83_vector_epilogue(rom, rom_len, 0x0040u, epi, len, patch_len, trivial)) {
         if (!trivial) {
             out_vec = 0x0040u;
             std::memcpy(out_epilogue, epi, len);
             out_len = len;
+            if (out_patch_len) *out_patch_len = patch_len;
             return true;
         }
         has_vb_trivial = true;
         std::memcpy(vb_epi, epi, len);
-        vb_len = len;
+        vb_len       = len;
+        vb_patch_len = patch_len;
     }
-    if (build_sm83_vector_epilogue(rom, rom_len, 0x0050u, epi, len, trivial) && !trivial) {
+    if (build_sm83_vector_epilogue(rom, rom_len, 0x0050u, epi, len, patch_len, trivial) && !trivial) {
         out_vec = 0x0050u;
         std::memcpy(out_epilogue, epi, len);
         out_len = len;
+        if (out_patch_len) *out_patch_len = patch_len;
         return true;
     }
     if (has_vb_trivial) {
         out_vec = 0x0040u;
         std::memcpy(out_epilogue, vb_epi, vb_len);
         out_len = vb_len;
+        if (out_patch_len) *out_patch_len = vb_patch_len;
         return true;
     }
-    if (build_sm83_vector_epilogue(rom, rom_len, 0x0048u, epi, len, trivial) && !trivial) {
+    if (build_sm83_vector_epilogue(rom, rom_len, 0x0048u, epi, len, patch_len, trivial) && !trivial) {
         out_vec = 0x0048u;
         std::memcpy(out_epilogue, epi, len);
         out_len = len;
+        if (out_patch_len) *out_patch_len = patch_len;
         return true;
     }
     return false;
@@ -3088,49 +3322,91 @@ GbPhysicalHookInfo CheatEngine::inspect_gb_physical_hook(const uint8_t cart_low[
     GbPhysicalHookInfo info{};
     if (!cart_low) return info;
 
-    uint16_t vec_addr = 0x0040u;
+    auto log_low_dump = [&]() {
+        for (uint16_t row = 0; row < 0x0100u; row += 16u) {
+            ESP_LOGW(TAG, "GB 00-FF [%02X]: %02X %02X %02X %02X %02X %02X %02X %02X  %02X %02X %02X %02X %02X %02X %02X %02X",
+                     static_cast<unsigned>(row),
+                     cart_low[row + 0], cart_low[row + 1], cart_low[row + 2], cart_low[row + 3],
+                     cart_low[row + 4], cart_low[row + 5], cart_low[row + 6], cart_low[row + 7],
+                     cart_low[row + 8], cart_low[row + 9], cart_low[row + 10], cart_low[row + 11],
+                     cart_low[row + 12], cart_low[row + 13], cart_low[row + 14], cart_low[row + 15]);
+        }
+    };
+
+    uint16_t vec_addr      = 0x0040u;
     uint8_t  epi[16]{};
-    uint8_t  epi_len = 0;
-    if (!select_gb_hook_vector(cart_low, 0x900u, vec_addr, epi, epi_len)) {
-        ESP_LOGW(TAG, "GB phys hook: no hookable IRQ vector (0040: %02X %02X %02X %02X %02X %02X %02X %02X)",
-                 cart_low[0x40], cart_low[0x41], cart_low[0x42], cart_low[0x43],
-                 cart_low[0x44], cart_low[0x45], cart_low[0x46], cart_low[0x47]);
+    uint8_t  epi_len       = 0;
+    uint8_t  vec_patch_len = 3;
+    if (!select_gb_hook_vector(cart_low, 0x900u, vec_addr, epi, epi_len, &vec_patch_len)) {
+        std::snprintf(info.fail_reason, sizeof(info.fail_reason),
+                      "No IRQ vec (40:%02X%02X%02X 48:%02X%02X%02X)",
+                      cart_low[0x40], cart_low[0x41], cart_low[0x42],
+                      cart_low[0x48], cart_low[0x49], cart_low[0x4A]);
+        ESP_LOGW(TAG, "GB phys hook: %s", info.fail_reason);
+        log_low_dump();
         return info;
     }
 
-    struct CaveCand {
+    // Helper: dry-run the exact SM83 multi-chunk packer to prove >= 1 GameShark cheat fits
+    auto verify_chunks_fit = [&](const GbCaveChunk* chunks, uint8_t count) -> bool {
+        if (count == 0) return false;
+        // Require at least 1 WRAM write (5B) — or fall back to 1 HRAM write (4B) on ultra-tight carts
+        for (int pass = 0; pass < 2; ++pass) {
+            std::vector<Sm83Insn> test_insns;
+            test_insns.push_back({{0xF5u, 0, 0}, 1});          // PUSH AF
+            test_insns.push_back({{0x3Eu, 0x01u, 0}, 2});      // LD A, 0x01
+            if (pass == 0) {
+                test_insns.push_back({{0xEAu, 0x00u, 0xC0u}, 3}); // LD (0xC000), A
+            } else {
+                test_insns.push_back({{0xE0u, 0x80u, 0}, 2});     // LDH (0x80), A
+            }
+            test_insns.push_back({{0xF1u, 0, 0}, 1});          // POP AF
+            if (!append_sm83_epilogue_insns(epi, epi_len, test_insns)) return false;
+
+            std::vector<Sm83PackedChunk> packed;
+            uint16_t entry = 0;
+            if (pack_sm83_insns_into_chunks(test_insns, chunks, count, vec_addr, vec_patch_len, packed, entry)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // --- Pass 1: Look for a single large contiguous cave (>= 48B) for zero-overhead ping-pong hooks ---
+    struct SingleCand {
         uint16_t start{0};
         uint16_t size{0};
         uint8_t  fill{0};
-        int      priority{0}; // Higher = safer preferred region (0x0200+ / 0x0064+ > 0x0048+ > 0x0000+)
+        int      priority{0};
     };
-    CaveCand best{};
+    SingleCand best_single{};
 
-    auto consider = [&](uint16_t lo, uint16_t hi, uint8_t fill, int prio) {
+    auto consider_single = [&](uint16_t lo, uint16_t hi, uint8_t fill, int prio) {
         if (hi <= lo) return;
+        if (vec_patch_len == 2u && !sm83_can_jr(vec_addr, lo)) return;
         const uint16_t usable = static_cast<uint16_t>(hi - lo);
-        // Prefer primary regions (0x0064..0x00FF or CGB 0x0200..0x08FF) once they have ample space (>=48B),
-        // otherwise pick whichever safe cave gives the most bytes for cheats.
         bool take = false;
-        if (best.size == 0) {
+        if (best_single.size == 0) {
             take = true;
-        } else if (usable >= 48u && best.size >= 48u) {
-            take = (prio > best.priority) || (prio == best.priority && usable > best.size);
-        } else if (usable > best.size) {
+        } else if (usable >= 48u && best_single.size >= 48u) {
+            take = (prio > best_single.priority) || (prio == best_single.priority && usable > best_single.size);
+        } else if (usable > best_single.size) {
             take = true;
-        } else if (usable == best.size && prio > best.priority) {
+        } else if (usable == best_single.size && prio > best_single.priority) {
             take = true;
         }
         if (take) {
-            best = {lo, usable, fill, prio};
+            best_single = {lo, usable, fill, prio};
         }
     };
 
-    auto scan_range = [&](uint16_t r_start, uint16_t r_end, int prio, bool rst_region) {
+    auto scan_contiguous = [&](uint16_t r_start, uint16_t r_end, int prio, bool has_vectors) {
         uint16_t i = r_start;
         while (i < r_end) {
             const uint8_t v = cart_low[i];
-            if (v != 0x00u && v != 0xFFu && v != 0xC9u && v != 0xD9u) {
+            // Never let RETI/RET/HALT runs cross hardware RST/IRQ entry points (0x0000..0x0060)
+            const bool allowed = has_vectors ? (v == 0x00u || v == 0xFFu) : is_sm83_vec_pad(v);
+            if (!allowed) {
                 ++i;
                 continue;
             }
@@ -3138,76 +3414,282 @@ GbPhysicalHookInfo CheatEngine::inspect_gb_physical_hook(const uint8_t cart_low[
             while (j < r_end && cart_low[j] == v) ++j;
             const uint16_t raw_len = static_cast<uint16_t>(j - i);
 
-            // Only treat repeated RET/RETI (0xC9/0xD9) as unused ROM fill when >= 16 consecutive identical bytes
-            if ((v == 0xC9u || v == 0xD9u) && raw_len < 16u) {
+            if ((v == 0xC9u || v == 0xD9u || v == 0x76u) && raw_len < 12u) {
                 i = j;
                 continue;
             }
 
-            // Keep 2-byte safety guard away from adjacent code/tables (protects 16-bit 0x0000/0xFFFF operands & single RETI)
             uint16_t lo = i;
             if (i > r_start || (r_start > 0u && cart_low[r_start - 1u] != v)) {
                 lo = static_cast<uint16_t>(i + 2u);
             }
-            if (rst_region && i > 0u) {
-                // Never graze into an active 8-byte RST slot; align start up to the next unused RST boundary
+            if (r_start == 0x0000u && i > 0u) {
                 const uint16_t aligned = static_cast<uint16_t>((lo + 7u) & ~7u);
                 if (aligned > lo) lo = aligned;
             }
             uint16_t hi = (j == r_end && (r_end == 0x0100u || r_end == 0x0900u))
                               ? j
                               : static_cast<uint16_t>((j >= 2u) ? (j - 2u) : 0u);
-            consider(lo, hi, v, prio);
+            consider_single(lo, hi, v, prio);
             i = j;
         }
     };
 
-    // 1. Primary interrupt-table tail 0x0064..0x00FF (0x00FD handoff sentinel is only used pre-boot)
-    scan_range(0x0064u, 0x0100u, /*prio=*/3, /*rst_region=*/false);
-
-    // 2. Unused IRQ slots between hooked vector and 0x0100 (e.g. Serial 0x0058 / Joypad 0x0060 extending to 0x00FF)
+    scan_contiguous(0x0064u, 0x0100u, /*prio=*/3, /*has_vectors=*/false);
     const uint16_t post_vec = static_cast<uint16_t>(vec_addr + 8u);
     if (post_vec < 0x0064u) {
-        scan_range(post_vec, 0x0100u, /*prio=*/2, /*rst_region=*/false);
+        scan_contiguous(post_vec, 0x0100u, /*prio=*/2, /*has_vectors=*/true);
     }
-
-    // 3. Unused RST vector slots 0x0000..0x003F (64 bytes, often blank on carts with packed 0x0064..0x00FF)
-    scan_range(0x0000u, 0x0040u, /*prio=*/1, /*rst_region=*/true);
-
-    // 4. On CGB, 0x0200..0x08FF (1,792 bytes) is ALSO shadowed live by BIOS BRAM — always scan for max capacity
+    scan_contiguous(0x0000u, 0x0040u, /*prio=*/1, /*has_vectors=*/true);
     if (is_cgb) {
-        scan_range(0x0200u, 0x0900u, /*prio=*/4, /*rst_region=*/false);
+        scan_contiguous(0x0200u, 0x0900u, /*prio=*/4, /*has_vectors=*/false);
     }
 
-    // Minimum viable stub: PUSH AF (1) + 1 write (4..5) + POP AF (1) + epilogue_len
-    const uint16_t min_cave = static_cast<uint16_t>(7u + epi_len);
-    if (best.size < min_cave) {
-        ESP_LOGW(TAG, "GB phys hook: no cave >= %uB found (best=%uB @ 0x%04X, vec=0x%04X, 0040: %02X %02X %02X %02X)",
-                 static_cast<unsigned>(min_cave), static_cast<unsigned>(best.size),
-                 static_cast<unsigned>(best.start), static_cast<unsigned>(vec_addr),
-                 cart_low[0x40], cart_low[0x41], cart_low[0x42], cart_low[0x43]);
+    std::vector<GbCaveChunk> chosen;
+    if (best_single.size >= 48u) {
+        GbCaveChunk single{best_single.start, best_single.size, best_single.fill};
+        if (verify_chunks_fit(&single, 1)) {
+            chosen.push_back(single);
+        }
+    }
+
+    // --- Pass 2: Multi-chunk chained allocator (harvests dead IRQ/RST vector tails + small gaps) ---
+    // Handles packed DMG carts (e.g. Rare's Donkey Kong Land III) whose 0x0064..0x00FF holds Bank 0 code
+    // while 8-byte RST/IRQ vector slots (0x0000..0x0067) have 3-7B dead padding after JP/JR/RETI/RET.
+    if (chosen.empty()) {
+        // Record any explicit jump/call targets inside 0x0000..0x0067 so we never touch a live target
+        bool targeted[256]{};
+        for (uint16_t s = 0x0000u; s <= 0x0060u; s += 8u) {
+            uint16_t p = s;
+            while (p < s + 8u) {
+                const uint8_t op = cart_low[p];
+                const uint8_t l  = sm83_reloc_insn_len(op);
+                if (l == 0 || p + l > s + 8u) break;
+                if (op == 0x18u || op == 0x20u || op == 0x28u || op == 0x30u || op == 0x38u) {
+                    const uint16_t tgt = static_cast<uint16_t>((p + 2u) + static_cast<int8_t>(cart_low[p + 1u]));
+                    if (tgt < 0x0100u) targeted[tgt] = true;
+                } else if (op == 0xC3u || op == 0xC2u || op == 0xCAu || op == 0xD2u || op == 0xDAu ||
+                           op == 0xCDu || op == 0xC4u || op == 0xCCu || op == 0xD4u || op == 0xDCu) {
+                    const uint16_t tgt = static_cast<uint16_t>(
+                        cart_low[p + 1u] | (static_cast<uint16_t>(cart_low[p + 2u]) << 8));
+                    if (tgt < 0x0100u) targeted[tgt] = true;
+                }
+                p = static_cast<uint16_t>(p + l);
+                if (op == 0xC3u || op == 0x18u || op == 0xC9u || op == 0xD9u || op == 0xE9u) break;
+            }
+        }
+
+        auto is_uniform_pad = [&](uint16_t a, uint16_t b, uint8_t& out_fill, bool strict_zero_ff = false) -> bool {
+            if (b <= a) return false;
+            const uint8_t f = cart_low[a];
+            const bool ok_f = strict_zero_ff ? (f == 0x00u || f == 0xFFu) : is_sm83_vec_pad(f);
+            if (!ok_f) return false;
+            for (uint16_t k = a; k < b; ++k) {
+                if (cart_low[k] != f) return false;
+                if (k < 0x0100u && targeted[k]) return false;
+            }
+            out_fill = f;
+            return true;
+        };
+
+        std::vector<GbCaveChunk> raw_chunks;
+
+        // 2a. Scan all 13 hardware 8-byte vector slots (RST 00..38 + IRQ 40..60)
+        uint16_t merged_0060_end = 0x0068u;
+        for (uint16_t s = 0x0000u; s <= 0x0060u; s += 8u) {
+            uint8_t fill = 0;
+            // Whole 8-byte slot is blank 0x00 or 0xFF (never overwrite s+0 if slot starts with RETI/RET/HALT!)
+            if (s != vec_addr && is_uniform_pad(s, static_cast<uint16_t>(s + 8u), fill, /*strict_zero_ff=*/true)) {
+                bool safe_all8 = true;
+                if (fill == 0x00u && s < 0x0040u) {
+                    // Guard against an all-0x00 RST slot that intentionally NOP-slides into live code at s+8
+                    uint8_t nf = 0;
+                    const bool next_is_blank = (s + 8u == 0x0040u) ||
+                                               is_uniform_pad(static_cast<uint16_t>(s + 8u),
+                                                              static_cast<uint16_t>(s + 16u), nf, true);
+                    if (!next_is_blank) safe_all8 = false;
+                }
+                if (safe_all8) {
+                    uint16_t hi = static_cast<uint16_t>(s + 8u);
+                    if (s == 0x0060u && cart_low[0x0068u] == fill) {
+                        uint16_t j = 0x0068u;
+                        while (j < 0x0100u && cart_low[j] == fill && !targeted[j]) ++j;
+                        hi = (j == 0x0100u) ? 0x0100u : static_cast<uint16_t>((j >= 0x006Au) ? (j - 2u) : 0x0068u);
+                        merged_0060_end = j;
+                    }
+                    raw_chunks.push_back({s, static_cast<uint16_t>(hi - s), fill});
+                    continue;
+                }
+            }
+
+            // Walk instructions from slot entry to find first unconditional terminator inside s..s+5
+            uint16_t p = s;
+            uint16_t term_end = 0;
+            while (p < s + 5u) {
+                const uint8_t op = cart_low[p];
+                if (op >= 0xC7u && op <= 0xF7u && (op & 0x07u) == 0x07u &&
+                    p + 1u < s + 8u && (cart_low[p + 1u] == 0xD9u || cart_low[p + 1u] == 0xC9u)) {
+                    term_end = static_cast<uint16_t>(p + 2u);
+                    break;
+                }
+                const uint8_t l = sm83_reloc_insn_len(op);
+                if (l == 0 || p + l > s + 5u) break;
+                p = static_cast<uint16_t>(p + l);
+                if (op == 0xC3u || op == 0x18u || op == 0xC9u || op == 0xD9u || op == 0xE9u) {
+                    term_end = p;
+                    break;
+                }
+            }
+            if (term_end == 0) continue;
+            if (s == vec_addr && term_end < static_cast<uint16_t>(vec_addr + vec_patch_len)) {
+                term_end = static_cast<uint16_t>(vec_addr + vec_patch_len);
+            }
+
+            uint16_t tail_lo = term_end;
+            const uint16_t slot_end = static_cast<uint16_t>(s + 8u);
+            bool tail_ok = false;
+
+            if (tail_lo + 4u <= slot_end && is_uniform_pad(tail_lo, slot_end, fill, false)) {
+                tail_ok = true;
+            } else if (tail_lo + 3u == slot_end && is_uniform_pad(tail_lo, slot_end, fill, true)) {
+                // 3-byte 0x00/0xFF tail can still hold PUSH AF + JR, POP AF + JR, or final JP nn
+                tail_ok = true;
+            } else if (tail_lo + 4u < slot_end) {
+                // Mixed dead tail (e.g., RETI; NOP; FF*6): harvest trailing >= 4B uniform 0x00/0xFF suffix
+                const uint8_t end_f = cart_low[slot_end - 1u];
+                if (end_f == 0x00u || end_f == 0xFFu) {
+                    uint16_t k = slot_end;
+                    while (k > tail_lo && cart_low[k - 1u] == end_f && !targeted[k - 1u]) --k;
+                    if (static_cast<uint16_t>(slot_end - k) >= 4u) {
+                        tail_lo = k;
+                        fill    = end_f;
+                        tail_ok = true;
+                    }
+                }
+            }
+
+            if (tail_ok) {
+                uint16_t hi = slot_end;
+                if (s == 0x0060u && cart_low[0x0068u] == fill) {
+                    uint16_t j = 0x0068u;
+                    while (j < 0x0100u && cart_low[j] == fill && !targeted[j]) ++j;
+                    hi = (j == 0x0100u) ? 0x0100u : static_cast<uint16_t>((j >= 0x006Au) ? (j - 2u) : 0x0068u);
+                    merged_0060_end = j;
+                }
+                raw_chunks.push_back({tail_lo, static_cast<uint16_t>(hi - tail_lo), fill});
+            }
+        }
+
+        // 2b. Scan 0x0068..0x00FF (and CGB 0x0200..0x08FF) for any additional uniform pad gaps (>= 4B usable)
+        auto scan_gaps = [&](uint16_t r_start, uint16_t r_end) {
+            uint16_t i = r_start;
+            while (i < r_end) {
+                const uint8_t v = cart_low[i];
+                if (!is_sm83_vec_pad(v)) { ++i; continue; }
+                uint16_t j = i;
+                while (j < r_end && cart_low[j] == v) ++j;
+                const uint16_t raw_len = static_cast<uint16_t>(j - i);
+                const uint16_t min_raw = (v == 0x00u || v == 0xFFu) ? 6u : 12u;
+                if (raw_len >= min_raw) {
+                    uint16_t lo = (i > r_start || (r_start > 0u && cart_low[r_start - 1u] != v))
+                                      ? static_cast<uint16_t>(i + 2u)
+                                      : i;
+                    uint16_t hi = (j == r_end && (r_end == 0x0100u || r_end == 0x0900u))
+                                      ? j
+                                      : static_cast<uint16_t>((j >= 2u) ? (j - 2u) : 0u);
+                    if (hi > lo && static_cast<uint16_t>(hi - lo) >= 4u) {
+                        raw_chunks.push_back({lo, static_cast<uint16_t>(hi - lo), v});
+                    }
+                }
+                i = j;
+            }
+        };
+        if (merged_0060_end < 0x0100u) {
+            scan_gaps(merged_0060_end, 0x0100u);
+        }
+        if (is_cgb) {
+            scan_gaps(0x0200u, 0x0900u);
+        }
+
+        // 2c. Sort ascending by SM83 address and coalesce adjacent/overlapping chunks
+        std::sort(raw_chunks.begin(), raw_chunks.end(),
+                  [](const GbCaveChunk& a, const GbCaveChunk& b) { return a.start < b.start; });
+        std::vector<GbCaveChunk> merged;
+        for (const auto& c : raw_chunks) {
+            if (!merged.empty() && c.start <= static_cast<uint16_t>(merged.back().start + merged.back().size)) {
+                const uint16_t end_a = static_cast<uint16_t>(merged.back().start + merged.back().size);
+                const uint16_t end_b = static_cast<uint16_t>(c.start + c.size);
+                if (end_b > end_a) {
+                    merged.back().size = static_cast<uint16_t>(end_b - merged.back().start);
+                }
+            } else {
+                merged.push_back(c);
+            }
+        }
+
+        // Keep up to MAX_GB_CAVE_CHUNKS chunks (preferring chunks with largest capacity if > 16)
+        if (merged.size() > MAX_GB_CAVE_CHUNKS) {
+            std::sort(merged.begin(), merged.end(),
+                      [](const GbCaveChunk& a, const GbCaveChunk& b) { return a.size > b.size; });
+            merged.resize(MAX_GB_CAVE_CHUNKS);
+            std::sort(merged.begin(), merged.end(),
+                      [](const GbCaveChunk& a, const GbCaveChunk& b) { return a.start < b.start; });
+        }
+
+        if (!merged.empty() && verify_chunks_fit(merged.data(), static_cast<uint8_t>(merged.size()))) {
+            chosen = std::move(merged);
+        } else if (best_single.size > 0) {
+            GbCaveChunk single{best_single.start, best_single.size, best_single.fill};
+            if (verify_chunks_fit(&single, 1)) {
+                chosen.push_back(single);
+            }
+        }
+    }
+
+    if (chosen.empty()) {
+        std::snprintf(info.fail_reason, sizeof(info.fail_reason),
+                      "00-FF packed (best:%uB 40:%02X%02X%02X)",
+                      static_cast<unsigned>(best_single.size),
+                      cart_low[0x40], cart_low[0x41], cart_low[0x42]);
+        ESP_LOGW(TAG, "GB phys hook: %s (vec=0x%04X, epi=%uB, patch=%uB)",
+                 info.fail_reason, static_cast<unsigned>(vec_addr),
+                 static_cast<unsigned>(epi_len), static_cast<unsigned>(vec_patch_len));
+        log_low_dump();
         return info;
     }
 
-    info.available      = true;
-    info.is_cgb         = is_cgb;
-    info.vector_addr    = vec_addr;
+    uint16_t total_bytes = 0;
+    const uint8_t cnt = static_cast<uint8_t>(std::min<size_t>(chosen.size(), MAX_GB_CAVE_CHUNKS));
+    for (uint8_t i = 0; i < cnt; ++i) {
+        info.chunks[i] = chosen[i];
+        total_bytes    = static_cast<uint16_t>(total_bytes + chosen[i].size);
+    }
+
+    info.available         = true;
+    info.is_cgb            = is_cgb;
+    info.vector_addr       = vec_addr;
+    info.vec_patch_len     = vec_patch_len;
     info.orig_vec_bytes[0] = cart_low[vec_addr];
     info.orig_vec_bytes[1] = cart_low[vec_addr + 1u];
     info.orig_vec_bytes[2] = cart_low[vec_addr + 2u];
     std::memcpy(info.epilogue, epi, epi_len);
-    info.epilogue_len   = epi_len;
-    info.cave_start     = best.start;
-    info.cave_size      = best.size;
-    info.cave_fill      = best.fill;
-    info.bios_fpga_base = is_cgb ? 0x1000'0100u : 0x1000'0000u;
+    info.epilogue_len      = epi_len;
+    info.cave_start        = info.chunks[0].start;
+    info.cave_size         = total_bytes;
+    info.cave_fill         = info.chunks[0].fill;
+    info.chunk_count       = cnt;
+    info.bios_fpga_base    = is_cgb ? 0x1000'0100u : 0x1000'0000u;
 
-    ESP_LOGI(TAG, "GB phys hook ready: vec=0x%04X (%02X %02X %02X, epi=%uB) cave=0x%04X (%uB, fill=0x%02X, %s)",
+    ESP_LOGI(TAG, "GB phys hook ready: vec=0x%04X (%02X %02X %02X, patch=%uB, epi=%uB) chunks=%u total=%uB (first=0x%04X/%uB, %s)",
              static_cast<unsigned>(vec_addr),
              info.orig_vec_bytes[0], info.orig_vec_bytes[1], info.orig_vec_bytes[2],
+             static_cast<unsigned>(vec_patch_len),
              static_cast<unsigned>(epi_len),
-             static_cast<unsigned>(best.start), static_cast<unsigned>(best.size),
-             static_cast<unsigned>(best.fill), is_cgb ? "CGB" : "DMG");
+             static_cast<unsigned>(cnt),
+             static_cast<unsigned>(total_bytes),
+             static_cast<unsigned>(info.chunks[0].start),
+             static_cast<unsigned>(info.chunks[0].size),
+             is_cgb ? "CGB" : "DMG");
     return info;
 }
 
@@ -3880,75 +4362,96 @@ bool CheatEngine::load_for_rom(SystemType sys,
     }
 
     // Setup GB / GBC VBlank/IRQ WRAM+HRAM hook geometry (physical BIOS-BRAM hook OR SD-ROM volatile SDRAM Bank 0 hook)
-    if ((sys_ == SystemType::GB || sys_ == SystemType::GBC) && gb_phys_hook && gb_phys_hook->available) {
-        gb_hook_avail_        = true;
-        gb_hook_in_bios_      = true;
-        gb_hook_bios_base_    = gb_phys_hook->bios_fpga_base;
-        gb_hook_vec_addr_     = gb_phys_hook->vector_addr;
+    if ((sys_ == SystemType::GB || sys_ == SystemType::GBC) && gb_phys_hook && gb_phys_hook->available &&
+        gb_phys_hook->chunk_count > 0) {
+        gb_hook_avail_         = true;
+        gb_hook_in_bios_       = true;
+        gb_hook_bios_base_     = gb_phys_hook->bios_fpga_base;
+        gb_hook_vec_addr_      = gb_phys_hook->vector_addr;
+        gb_hook_vec_patch_len_ = gb_phys_hook->vec_patch_len;
         std::memcpy(gb_hook_orig_vec_, gb_phys_hook->orig_vec_bytes, 3);
         std::memcpy(gb_hook_epilogue_, gb_phys_hook->epilogue, gb_phys_hook->epilogue_len);
-        gb_hook_epilogue_len_ = gb_phys_hook->epilogue_len;
-        gb_hook_cave_start_   = gb_phys_hook->cave_start;
-        gb_hook_cave_size_    = gb_phys_hook->cave_size;
-        gb_hook_fill_         = gb_phys_hook->cave_fill;
+        gb_hook_epilogue_len_  = gb_phys_hook->epilogue_len;
+        gb_hook_cave_start_    = gb_phys_hook->cave_start;
+        gb_hook_cave_size_     = gb_phys_hook->cave_size;
+        gb_hook_fill_          = gb_phys_hook->cave_fill;
+        gb_hook_chunk_count_   = std::min<uint8_t>(gb_phys_hook->chunk_count,
+                                                   static_cast<uint8_t>(MAX_GB_CAVE_CHUNKS));
+        for (uint8_t ci = 0; ci < gb_hook_chunk_count_; ++ci) {
+            gb_hook_chunks_[ci] = gb_phys_hook->chunks[ci];
+        }
     } else if ((sys_ == SystemType::GB || sys_ == SystemType::GBC) && rom_fp && rom_size >= 0x4000u) {
         uint8_t rom0_low[0x100]{};
         if (std::fseek(rom_fp.get(), 0, SEEK_SET) == 0 &&
             std::fread(rom0_low, 1, sizeof(rom0_low), rom_fp.get()) == sizeof(rom0_low)) {
-            uint16_t vec_addr = 0x0040u;
+            uint16_t vec_addr      = 0x0040u;
             uint8_t  epi[16]{};
-            uint8_t  epi_len = 0;
-            if (select_gb_hook_vector(rom0_low, sizeof(rom0_low), vec_addr, epi, epi_len)) {
+            uint8_t  epi_len       = 0;
+            uint8_t  vec_patch_len = 3;
+            if (select_gb_hook_vector(rom0_low, sizeof(rom0_low), vec_addr, epi, epi_len, &vec_patch_len)) {
                 uint16_t cave_start = 0;
                 uint16_t cave_size  = 0;
                 uint8_t  cave_fill  = 0xFF;
 
-                uint8_t tail[1024]{};
-                if (std::fseek(rom_fp.get(), 0x3C00, SEEK_SET) == 0 &&
-                    std::fread(tail, 1, sizeof(tail), rom_fp.get()) == sizeof(tail)) {
-                    const uint8_t fill = tail[sizeof(tail) - 1];
-                    if (fill == 0x00u || fill == 0xFFu || fill == 0xC9u || fill == 0xD9u) {
-                        size_t run = 0;
-                        while (run < sizeof(tail) && tail[sizeof(tail) - 1 - run] == fill) {
-                            ++run;
+                // Bank 0 tail (0x3C00..0x3FFF) requires 3-byte JP abs16 at vec_addr
+                if (vec_patch_len == 3u) {
+                    uint8_t tail[1024]{};
+                    if (std::fseek(rom_fp.get(), 0x3C00, SEEK_SET) == 0 &&
+                        std::fread(tail, 1, sizeof(tail), rom_fp.get()) == sizeof(tail)) {
+                        const uint8_t fill = tail[sizeof(tail) - 1];
+                        if (fill == 0x00u || fill == 0xFFu || fill == 0xC9u || fill == 0xD9u) {
+                            size_t run = 0;
+                            while (run < sizeof(tail) && tail[sizeof(tail) - 1 - run] == fill) {
+                                ++run;
+                            }
+                            if (run >= 48u) {
+                                const uint16_t guard  = (run >= 96u) ? 32u : 16u;
+                                const uint16_t usable = static_cast<uint16_t>(run - guard);
+                                cave_start = static_cast<uint16_t>(0x4000u - usable);
+                                cave_size  = usable;
+                                cave_fill  = fill;
+                            }
                         }
-                        if (run >= 48u) {
-                            const uint16_t guard  = (run >= 96u) ? 32u : 16u;
-                            const uint16_t usable = static_cast<uint16_t>(run - guard);
-                            cave_start = static_cast<uint16_t>(0x4000u - usable);
-                            cave_size  = usable;
-                            cave_fill  = fill;
-                        }
-                    }
-                }
-
-                // Fallback: if Bank 0 tail is packed, reuse the low-page cave scanner (0x0000..0x00FF)
-                if (cave_size < static_cast<uint16_t>(7u + epi_len)) {
-                    uint8_t tmp_low[0x900]{};
-                    std::memcpy(tmp_low, rom0_low, sizeof(rom0_low));
-                    const GbPhysicalHookInfo low_hook = inspect_gb_physical_hook(tmp_low, false);
-                    if (low_hook.available && low_hook.cave_size > cave_size) {
-                        vec_addr = low_hook.vector_addr;
-                        std::memcpy(epi, low_hook.epilogue, low_hook.epilogue_len);
-                        epi_len    = low_hook.epilogue_len;
-                        cave_start = low_hook.cave_start;
-                        cave_size  = low_hook.cave_size;
-                        cave_fill  = low_hook.cave_fill;
                     }
                 }
 
                 if (cave_size >= static_cast<uint16_t>(7u + epi_len)) {
-                    gb_hook_avail_        = true;
-                    gb_hook_in_bios_      = false;
-                    gb_hook_vec_addr_     = vec_addr;
-                    gb_hook_orig_vec_[0]  = rom0_low[vec_addr];
-                    gb_hook_orig_vec_[1]  = rom0_low[vec_addr + 1u];
-                    gb_hook_orig_vec_[2]  = rom0_low[vec_addr + 2u];
+                    gb_hook_avail_         = true;
+                    gb_hook_in_bios_       = false;
+                    gb_hook_vec_addr_      = vec_addr;
+                    gb_hook_vec_patch_len_ = 3u;
+                    gb_hook_orig_vec_[0]   = rom0_low[vec_addr];
+                    gb_hook_orig_vec_[1]   = rom0_low[vec_addr + 1u];
+                    gb_hook_orig_vec_[2]   = rom0_low[vec_addr + 2u];
                     std::memcpy(gb_hook_epilogue_, epi, epi_len);
-                    gb_hook_epilogue_len_ = epi_len;
-                    gb_hook_cave_start_   = cave_start;
-                    gb_hook_cave_size_    = cave_size;
-                    gb_hook_fill_         = cave_fill;
+                    gb_hook_epilogue_len_  = epi_len;
+                    gb_hook_cave_start_    = cave_start;
+                    gb_hook_cave_size_     = cave_size;
+                    gb_hook_fill_          = cave_fill;
+                    gb_hook_chunks_[0]     = {cave_start, cave_size, cave_fill};
+                    gb_hook_chunk_count_   = 1u;
+                } else {
+                    // Fallback: if Bank 0 tail is packed (or vec requires 2-byte JR), reuse low-page scanner (0x0000..0x00FF)
+                    uint8_t tmp_low[0x900]{};
+                    std::memcpy(tmp_low, rom0_low, sizeof(rom0_low));
+                    const GbPhysicalHookInfo low_hook = inspect_gb_physical_hook(tmp_low, false);
+                    if (low_hook.available && low_hook.chunk_count > 0) {
+                        gb_hook_avail_         = true;
+                        gb_hook_in_bios_       = false;
+                        gb_hook_vec_addr_      = low_hook.vector_addr;
+                        gb_hook_vec_patch_len_ = low_hook.vec_patch_len;
+                        std::memcpy(gb_hook_orig_vec_, low_hook.orig_vec_bytes, 3);
+                        std::memcpy(gb_hook_epilogue_, low_hook.epilogue, low_hook.epilogue_len);
+                        gb_hook_epilogue_len_  = low_hook.epilogue_len;
+                        gb_hook_cave_start_    = low_hook.cave_start;
+                        gb_hook_cave_size_     = low_hook.cave_size;
+                        gb_hook_fill_          = low_hook.cave_fill;
+                        gb_hook_chunk_count_   = std::min<uint8_t>(low_hook.chunk_count,
+                                                                   static_cast<uint8_t>(MAX_GB_CAVE_CHUNKS));
+                        for (uint8_t ci = 0; ci < gb_hook_chunk_count_; ++ci) {
+                            gb_hook_chunks_[ci] = low_hook.chunks[ci];
+                        }
+                    }
                 }
             }
         }
@@ -3991,42 +4494,46 @@ bool CheatEngine::load_for_rom(SystemType sys,
         cheats_.push_back(std::move(item));
     }
 
-    ESP_LOGI(TAG, "Loaded %u working cheats (filtered from %u raw, snes_wram=%d, gba_bios_words=%lu, gb_cave=%uB%s) from %s",
+    ESP_LOGI(TAG, "Loaded %u working cheats (filtered from %u raw, snes_wram=%d, gba_bios_words=%lu, gb_cave=%uB/%u%s) from %s",
              static_cast<unsigned>(cheats_.size()),
              static_cast<unsigned>(raw_parsed_count_),
              snes_wram_direct_ ? 1 : 0,
              static_cast<unsigned long>(gba_bios_.available ? gba_bios_.cave_words : 0u),
              static_cast<unsigned>(gb_hook_avail_ ? gb_hook_cave_size_ : 0u),
+             static_cast<unsigned>(gb_hook_avail_ ? gb_hook_chunk_count_ : 0u),
              gb_hook_in_bios_ ? "/BIOS" : "",
              cht_path_.c_str());
     return !cheats_.empty();
 }
 
 void CheatEngine::clear() {
-    sys_                  = SystemType::Unknown;
-    is_cgb_mode_          = false;
-    snes_wram_direct_     = false;
-    rom_sdram_base_       = 0x3000'0000u;
+    sys_                   = SystemType::Unknown;
+    is_cgb_mode_           = false;
+    snes_wram_direct_      = false;
+    rom_sdram_base_        = 0x3000'0000u;
     cht_path_.clear();
     last_error_.clear();
     cheats_.clear();
-    raw_parsed_count_     = 0;
-    active_live_count_    = 0;
-    active_live_keypad_   = false;
-    gba_bios_             = {};
-    gba_bios_hook_active_ = false;
-    gb_hook_avail_        = false;
-    gb_hook_in_bios_      = false;
-    gb_hook_bios_base_    = 0x1000'0000u;
-    gb_hook_vec_addr_     = 0x0040u;
+    raw_parsed_count_      = 0;
+    active_live_count_     = 0;
+    active_live_keypad_    = false;
+    gba_bios_              = {};
+    gba_bios_hook_active_  = false;
+    gb_hook_avail_         = false;
+    gb_hook_in_bios_       = false;
+    gb_hook_bios_base_     = 0x1000'0000u;
+    gb_hook_vec_addr_      = 0x0040u;
+    gb_hook_vec_patch_len_ = 3u;
     std::memset(gb_hook_orig_vec_, 0, sizeof(gb_hook_orig_vec_));
     std::memset(gb_hook_epilogue_, 0, sizeof(gb_hook_epilogue_));
-    gb_hook_epilogue_len_ = 0;
-    gb_hook_cave_start_   = 0;
-    gb_hook_cave_size_    = 0;
-    gb_hook_fill_         = 0xFF;
-    gb_hook_active_       = false;
-    gb_hook_slot_         = 0;
+    gb_hook_epilogue_len_  = 0;
+    gb_hook_cave_start_    = 0;
+    gb_hook_cave_size_     = 0;
+    gb_hook_fill_          = 0xFF;
+    std::memset(gb_hook_chunks_, 0, sizeof(gb_hook_chunks_));
+    gb_hook_chunk_count_   = 0;
+    gb_hook_active_        = false;
+    gb_hook_slot_          = 0;
 }
 
 size_t CheatEngine::enabled_count() const {
@@ -4413,10 +4920,11 @@ bool CheatEngine::flush_gba_iwram_hook(hal::FpgaBus& fpga) {
     return true;
 }
 
-// --- GB / GBC VBlank/IRQ WRAM+HRAM Hook (Compact SM83 Codegen) ---
-bool CheatEngine::build_gb_wram_stub(std::vector<uint8_t>& out_bytes) const {
-    out_bytes.clear();
-    if (!gb_hook_avail_ || gb_hook_epilogue_len_ == 0) return false;
+// --- GB / GBC VBlank/IRQ WRAM+HRAM Hook (Compact SM83 Single- or Multi-Chunk Codegen) ---
+bool CheatEngine::build_gb_wram_stub(std::vector<GbPackedChunk>& out_chunks, uint16_t& out_entry) const {
+    out_chunks.clear();
+    out_entry = 0;
+    if (!gb_hook_avail_ || gb_hook_epilogue_len_ == 0 || gb_hook_chunk_count_ == 0) return false;
 
     std::vector<GbWramOp> fixed_ops;
     std::array<std::vector<GbWramOp>, 8> banked_ops;
@@ -4436,62 +4944,105 @@ bool CheatEngine::build_gb_wram_stub(std::vector<uint8_t>& out_bytes) const {
 
     if (fixed_ops.empty() && !any_banked) return true; // Empty stub = disable hook
 
-    const size_t tail_bytes = 1u + static_cast<size_t>(gb_hook_epilogue_len_); // POP AF + epilogue
-    out_bytes.reserve(gb_hook_cave_size_);
-    out_bytes.push_back(0xF5u); // PUSH AF
+    // Deduplicate writes to the exact same address (last cheat wins) and group by value
+    // so multiple cheats writing the same byte share a single LD A / XOR A instruction.
+    auto compact_ops = [](std::vector<GbWramOp>& ops) {
+        std::vector<GbWramOp> dedup;
+        dedup.reserve(ops.size());
+        for (const auto& op : ops) {
+            bool replaced = false;
+            for (auto& ex : dedup) {
+                if (ex.addr == op.addr) {
+                    ex.value = op.value;
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) dedup.push_back(op);
+        }
+        std::stable_sort(dedup.begin(), dedup.end(),
+                         [](const GbWramOp& a, const GbWramOp& b) { return a.value < b.value; });
+        ops.swap(dedup);
+    };
+    compact_ops(fixed_ops);
+    for (uint8_t b = 1; b <= 7; ++b) {
+        if (!banked_ops[b].empty()) compact_ops(banked_ops[b]);
+    }
+
+    std::vector<Sm83Insn> insns;
+    insns.reserve(fixed_ops.size() * 2u + 16u);
+    insns.push_back({{0xF5u, 0, 0}, 1}); // PUSH AF
 
     int last_a = -1;
     auto emit_write = [&](const GbWramOp& op) {
         if (last_a != static_cast<int>(op.value)) {
-            out_bytes.push_back(0x3Eu); // LD A, imm8
-            out_bytes.push_back(op.value);
+            if (op.value == 0u) {
+                insns.push_back({{0xAFu, 0, 0}, 1}); // XOR A (1 byte)
+            } else if (last_a >= 0 && static_cast<uint8_t>(last_a + 1) == op.value) {
+                insns.push_back({{0x3Cu, 0, 0}, 1}); // INC A (1 byte)
+            } else if (last_a >= 0 && static_cast<uint8_t>(last_a - 1) == op.value) {
+                insns.push_back({{0x3Du, 0, 0}, 1}); // DEC A (1 byte)
+            } else {
+                insns.push_back({{0x3Eu, op.value, 0}, 2}); // LD A, imm8
+            }
             last_a = op.value;
         }
         if (op.addr >= 0xFF80u && op.addr <= 0xFFFEu) {
-            out_bytes.push_back(0xE0u); // LDH (a8), A (2 bytes for HRAM)
-            out_bytes.push_back(static_cast<uint8_t>(op.addr & 0xFFu));
+            insns.push_back({{0xE0u, static_cast<uint8_t>(op.addr & 0xFFu), 0}, 2}); // LDH (a8), A
         } else {
-            out_bytes.push_back(0xEAu); // LD (nn), A (3 bytes for WRAM)
-            out_bytes.push_back(static_cast<uint8_t>(op.addr & 0xFFu));
-            out_bytes.push_back(static_cast<uint8_t>((op.addr >> 8) & 0xFFu));
+            insns.push_back({{0xEAu,
+                              static_cast<uint8_t>(op.addr & 0xFFu),
+                              static_cast<uint8_t>((op.addr >> 8) & 0xFFu)}, 3}); // LD (nn), A
         }
     };
 
     for (const auto& op : fixed_ops) {
         emit_write(op);
-        if (out_bytes.size() + tail_bytes > gb_hook_cave_size_) return false;
     }
 
     if (any_banked) {
-        out_bytes.push_back(0xF0u); out_bytes.push_back(0x70u); // LDH A, (0x70) [SVBK]
-        out_bytes.push_back(0xF5u);                             // PUSH AF
+        // Save original SVBK in register B (NOT on the stack!) because many CGB games place SP in 0xD000..0xDFFF
+        insns.push_back({{0xC5u, 0, 0}, 1});     // PUSH BC (on original WRAM bank)
+        insns.push_back({{0xF0u, 0x70u, 0}, 2}); // LDH A, (0x70) [SVBK]
+        insns.push_back({{0x47u, 0, 0}, 1});     // LD B, A
         for (uint8_t b = 1; b <= 7; ++b) {
             if (banked_ops[b].empty()) continue;
-            out_bytes.push_back(0x3Eu); out_bytes.push_back(b);     // LD A, bank
-            out_bytes.push_back(0xE0u); out_bytes.push_back(0x70u); // LDH (0x70), A
-            last_a = -1;
+            insns.push_back({{0x3Eu, b, 0}, 2});     // LD A, bank
+            insns.push_back({{0xE0u, 0x70u, 0}, 2}); // LDH (0x70), A
+            last_a = b;
             for (const auto& op : banked_ops[b]) {
                 emit_write(op);
-                if (out_bytes.size() + 3u + tail_bytes > gb_hook_cave_size_) return false;
             }
         }
-        out_bytes.push_back(0xF1u);                             // POP AF
-        out_bytes.push_back(0xE0u); out_bytes.push_back(0x70u); // LDH (0x70), A (restore SVBK)
+        insns.push_back({{0x78u, 0, 0}, 1});     // LD A, B
+        insns.push_back({{0xE0u, 0x70u, 0}, 2}); // LDH (0x70), A (restore original SVBK before popping stack)
+        insns.push_back({{0xC1u, 0, 0}, 1});     // POP BC
     }
 
-    out_bytes.push_back(0xF1u); // POP AF
-    for (uint8_t k = 0; k < gb_hook_epilogue_len_; ++k) {
-        out_bytes.push_back(gb_hook_epilogue_[k]);
+    insns.push_back({{0xF1u, 0, 0}, 1}); // POP AF
+    if (!append_sm83_epilogue_insns(gb_hook_epilogue_, gb_hook_epilogue_len_, insns)) {
+        return false;
     }
 
-    return out_bytes.size() <= gb_hook_cave_size_;
+    std::vector<Sm83PackedChunk> packed;
+    if (!pack_sm83_insns_into_chunks(insns, gb_hook_chunks_, gb_hook_chunk_count_,
+                                     gb_hook_vec_addr_, gb_hook_vec_patch_len_, packed, out_entry)) {
+        return false;
+    }
+
+    out_chunks.reserve(packed.size());
+    for (auto& pc : packed) {
+        out_chunks.push_back({pc.start, std::move(pc.bytes)});
+    }
+    return true;
 }
 
 bool CheatEngine::flush_gb_wram_hook(hal::FpgaBus& fpga) {
     if ((sys_ != SystemType::GB && sys_ != SystemType::GBC) || !gb_hook_avail_) return true;
 
-    std::vector<uint8_t> stub;
-    if (!build_gb_wram_stub(stub)) return false;
+    std::vector<GbPackedChunk> packed;
+    uint16_t entry_addr = 0;
+    if (!build_gb_wram_stub(packed, entry_addr)) return false;
 
     auto write_hook_bytes = [&](uint16_t sm83_addr, const uint8_t* data, size_t len) -> bool {
         if (len == 0) return true;
@@ -4513,9 +5064,11 @@ bool CheatEngine::flush_gb_wram_hook(hal::FpgaBus& fpga) {
         return true;
     };
 
-    if (stub.empty()) {
+    const size_t patch_len = (gb_hook_vec_patch_len_ == 2u) ? 2u : 3u;
+
+    if (packed.empty()) {
         if (gb_hook_active_) {
-            write_hook_bytes(gb_hook_vec_addr_, gb_hook_orig_vec_, 3);
+            write_hook_bytes(gb_hook_vec_addr_, gb_hook_orig_vec_, patch_len);
             gb_hook_active_ = false;
             ESP_LOGI(TAG, "GB/GBC IRQ WRAM hook disabled (restored 0x%04X: %02X %02X %02X)",
                      static_cast<unsigned>(gb_hook_vec_addr_),
@@ -4524,32 +5077,60 @@ bool CheatEngine::flush_gb_wram_hook(hal::FpgaBus& fpga) {
         return true;
     }
 
-    // Ping-pong between two halves of the cave when room permits so live updates are 100% atomic
-    uint16_t dest_addr = gb_hook_cave_start_;
-    if (static_cast<size_t>(gb_hook_cave_size_) >= stub.size() * 2u) {
+    size_t total_written = 0;
+    uint16_t dest_entry  = entry_addr;
+
+    // Single large contiguous cave with 3-byte JP hook: ping-pong between two halves for zero-window atomic swap
+    if (gb_hook_chunk_count_ == 1u && packed.size() == 1u && patch_len == 3u &&
+        static_cast<size_t>(gb_hook_chunks_[0].size) >= packed[0].bytes.size() * 2u) {
         gb_hook_slot_ ^= 1u;
-        const uint16_t half = static_cast<uint16_t>(gb_hook_cave_size_ / 2u);
-        dest_addr = (gb_hook_slot_ == 0) ? gb_hook_cave_start_ : static_cast<uint16_t>(gb_hook_cave_start_ + half);
+        const uint16_t half = static_cast<uint16_t>(gb_hook_chunks_[0].size / 2u);
+        dest_entry = (gb_hook_slot_ == 0)
+                         ? gb_hook_chunks_[0].start
+                         : static_cast<uint16_t>(gb_hook_chunks_[0].start + half);
+        if (!write_hook_bytes(dest_entry, packed[0].bytes.data(), packed[0].bytes.size())) {
+            return false;
+        }
+        total_written = packed[0].bytes.size();
+    } else {
+        // Multi-chunk chained or tight single cave: briefly restore original vector while updating chunks atomically
+        if (gb_hook_active_) {
+            if (!write_hook_bytes(gb_hook_vec_addr_, gb_hook_orig_vec_, patch_len)) {
+                return false;
+            }
+            esp_rom_delay_us(200); // Ensure any in-flight stub finishes before modifying cave chunks
+        }
+        for (const auto& pc : packed) {
+            if (!write_hook_bytes(pc.start, pc.bytes.data(), pc.bytes.size())) {
+                return false;
+            }
+            total_written += pc.bytes.size();
+        }
     }
 
-    if (!write_hook_bytes(dest_addr, stub.data(), stub.size())) {
-        return false;
+    uint8_t hook_jump[3]{};
+    if (patch_len == 2u) {
+        const int delta = static_cast<int>(dest_entry) - static_cast<int>(gb_hook_vec_addr_ + 2u);
+        if (delta < -128 || delta > 127) return false;
+        hook_jump[0] = 0x18u; // JR rel8
+        hook_jump[1] = static_cast<uint8_t>(static_cast<int8_t>(delta));
+    } else {
+        hook_jump[0] = 0xC3u; // JP abs16
+        hook_jump[1] = static_cast<uint8_t>(dest_entry & 0xFFu);
+        hook_jump[2] = static_cast<uint8_t>((dest_entry >> 8) & 0xFFu);
     }
-    const uint8_t hook_jp[3] = {
-        0xC3u,
-        static_cast<uint8_t>(dest_addr & 0xFFu),
-        static_cast<uint8_t>((dest_addr >> 8) & 0xFFu),
-    };
-    if (!write_hook_bytes(gb_hook_vec_addr_, hook_jp, 3)) {
+    if (!write_hook_bytes(gb_hook_vec_addr_, hook_jump, patch_len)) {
         return false;
     }
 
     gb_hook_active_ = true;
-    ESP_LOGI(TAG, "GB/GBC IRQ WRAM hook active (vec=0x%04X -> 0x%04X, %u/%u B%s)",
+    ESP_LOGI(TAG, "GB/GBC IRQ WRAM hook active (vec=0x%04X -> 0x%04X, %u/%u B across %u/%u chunks%s)",
              static_cast<unsigned>(gb_hook_vec_addr_),
-             static_cast<unsigned>(dest_addr),
-             static_cast<unsigned>(stub.size()),
+             static_cast<unsigned>(dest_entry),
+             static_cast<unsigned>(total_written),
              static_cast<unsigned>(gb_hook_cave_size_),
+             static_cast<unsigned>(packed.size()),
+             static_cast<unsigned>(gb_hook_chunk_count_),
              gb_hook_in_bios_ ? " BIOS" : "");
     return true;
 }
@@ -4581,8 +5162,9 @@ void CheatEngine::sync_master_cheats(hal::FpgaBus* fpga) {
                 need_gba_flush = true;
             }
             if (!c.gb_wram_ops.empty()) {
-                std::vector<uint8_t> test_stub;
-                if (!build_gb_wram_stub(test_stub)) {
+                std::vector<GbPackedChunk> test_stub;
+                uint16_t test_entry = 0;
+                if (!build_gb_wram_stub(test_stub, test_entry)) {
                     c.enabled = false;
                     continue;
                 }
@@ -4648,8 +5230,9 @@ bool CheatEngine::set_enabled(hal::FpgaBus* fpga, size_t idx, bool enable) {
         }
     }
     if (enable && !c.gb_wram_ops.empty()) {
-        std::vector<uint8_t> test_stub;
-        if (!build_gb_wram_stub(test_stub)) {
+        std::vector<GbPackedChunk> test_stub;
+        uint16_t test_entry = 0;
+        if (!build_gb_wram_stub(test_stub, test_entry)) {
             c.enabled   = false;
             last_error_ = "WRAM cheat slot limit reached";
             return false;
@@ -4740,8 +5323,9 @@ size_t CheatEngine::apply_enabled_indices(hal::FpgaBus* fpga, const std::vector<
             need_gba_flush = true;
         }
         if (!cheats_[idx].gb_wram_ops.empty()) {
-            std::vector<uint8_t> test_stub;
-            if (!build_gb_wram_stub(test_stub)) {
+            std::vector<GbPackedChunk> test_stub;
+            uint16_t test_entry = 0;
+            if (!build_gb_wram_stub(test_stub, test_entry)) {
                 cheats_[idx].enabled = false;
                 continue;
             }

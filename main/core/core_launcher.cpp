@@ -2405,8 +2405,10 @@ esp_err_t CoreLauncher::launch_physical_cart(
             } else {
                 if (detected_gb_hook.available) {
                     ESP_LOGW(TAG, "Physical GB/GBC BIOS hook boot handoff failed; falling back to standard BIOS");
+                    detected_gb_hook = {};
+                    std::snprintf(detected_gb_hook.fail_reason, sizeof(detected_gb_hook.fail_reason),
+                                  "BIOS hook handoff failed");
                 }
-                detected_gb_hook = {};
                 gb_cart_low.clear();
                 err = load_file_to_fpga(2, resolve_system_file("gameboy.bios-cgb.bin"), 0x1000'0100, 10'000'000, hal::WordSize::Bits8);
                 if (err == ESP_OK) {

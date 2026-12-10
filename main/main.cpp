@@ -1288,12 +1288,15 @@ static void ui_task(void*) {
             if (!pc.valid()) {
                 rom_opt_cheat_status = "No valid cartridge detected in slot";
             } else if (!hook_ok) {
-                char cb[64];
+                const char* reason = (cached_cart_probe.gb_hook.fail_reason[0] != '\0')
+                                         ? cached_cart_probe.gb_hook.fail_reason
+                                         : "No hook cave in 00-FF";
+                char cb[80];
                 if (pc.has_crc32) {
-                    std::snprintf(cb, sizeof(cb), "CRC:%08lX | No hook cave in 00-FF",
-                                  static_cast<unsigned long>(pc.crc32));
+                    std::snprintf(cb, sizeof(cb), "CRC:%08lX | %s",
+                                  static_cast<unsigned long>(pc.crc32), reason);
                 } else {
-                    std::snprintf(cb, sizeof(cb), "No hook cave in cart 0x0000-0x00FF");
+                    std::snprintf(cb, sizeof(cb), "%s", reason);
                 }
                 rom_opt_cheat_status = cb;
             } else if (rom_opt_cheat_ready) {
@@ -2370,7 +2373,11 @@ static void ui_task(void*) {
                     rows.push_back({"FPGA Stall %",  g_perf_osd.has_metric(perf_metric::STALL)   ? "[ ON ]" : "[OFF ]", false, false});
                 } else if (ingame_page == InGamePage::Cheats) {
                     if (!g_launcher->physical_cart_hook_ready()) {
-                        rows.push_back({"No free hook cave in cart 00-FF", "", false, false});
+                        const auto& gh = g_launcher->active_gb_physical_hook();
+                        const char* reason = (gh.fail_reason[0] != '\0')
+                                                 ? gh.fail_reason
+                                                 : "No free hook cave in cart 00-FF";
+                        rows.push_back({reason, "", false, false});
                     } else if (g_launcher->has_cheats()) {
                         const auto& list = g_launcher->cheats().items();
                         rows.reserve(list.size());
@@ -2863,10 +2870,10 @@ static void ui_task(void*) {
                         const auto& pc = g_launcher->active_physical_cart();
                         char cinfo[64];
                         if (pc.has_crc32) {
-                            std::snprintf(cinfo, sizeof(cinfo), "CRC:%08lX %s (packed 00-FF)",
+                            std::snprintf(cinfo, sizeof(cinfo), "CRC:%08lX %s (no hook)",
                                           static_cast<unsigned long>(pc.crc32), pc.title.c_str());
                         } else {
-                            std::snprintf(cinfo, sizeof(cinfo), "Cart ROM 0x00-0xFF has no free space");
+                            std::snprintf(cinfo, sizeof(cinfo), "Physical cart cheat hook unavailable");
                         }
                         ingame_notice = cinfo;
                     } else if (!g_launcher->has_cheats() && g_launcher->is_physical_cart()) {
