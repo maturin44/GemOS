@@ -120,7 +120,10 @@ struct GbaRtcState {
         const int mo = dec_bcd(month);
         const int dy = dec_bcd(day);
         const int wd = dec_bcd(weekday);
-        const int hr = dec_bcd(static_cast<uint8_t>(hour & 0x7Fu));
+        int hr = dec_bcd(static_cast<uint8_t>(hour & 0x3Fu));
+        if ((status & 0x40u) == 0 && (hour & 0x80u) != 0 && hr >= 0 && hr < 12) {
+            hr += 12;
+        }
         const int mn = dec_bcd(minute);
         const int sc = dec_bcd(second);
         if (yr < 0 || mo < 1 || mo > 12 || dy < 1 || dy > days_in_month(2000 + yr, mo)) return false;
@@ -547,7 +550,8 @@ esp_err_t CoreLauncher::poll_status(uint32_t expected, uint32_t timeout_ms) {
 }
 
 esp_err_t CoreLauncher::start_core_execution(uint32_t setup_timeout_ms) {
-    // Enable on-demand core file request IRQ before completing setup
+    // Clear stale IRQ latches and enable on-demand core file request IRQ before completing setup
+    fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::BUTTON | reg::irq::CORE_REQUEST);
     fpga_.write_u32(reg::CTRL_IRQ_ENABLE, reg::irq::BUTTON | reg::irq::CORE_REQUEST);
 
     uint32_t setup_done[1] = {cmd::SETUP_COMPLETE};
@@ -1665,7 +1669,7 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core, const
                 active_sav_file_id_   = slot.id;
                 active_sav_addr_      = slot.address;
                 active_sav_word_size_ = slot.word_size;
-                active_sav_max_hz_    = max_hz;
+                active_sav_max_hz_    = std::min<uint32_t>(max_hz, 10'000'000u);
             }
             if (file_exists(resolved_path)) {
                 if ((err = load_file_to_fpga(slot.id, resolved_path, slot.address, max_hz,
@@ -1976,6 +1980,12 @@ void CoreLauncher::poll_imu() {
 
 void CoreLauncher::close_on_demand_file() {
     if (open_od_fd_ >= 0) {
+        for (const auto& e : on_demand_files_) {
+            if (e.id == open_od_id_) {
+                if (!e.read_only) ::fsync(open_od_fd_);
+                break;
+            }
+        }
         ::close(open_od_fd_);
         open_od_fd_ = -1;
     }

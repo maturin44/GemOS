@@ -289,10 +289,10 @@ bool load_gba_rom_json(const std::string& json_path, GbaRomJsonConfig& out) {
         } else if (s == "sram") {
             out.save_code = 0b0001;
             out.save_size = 32 * 1024;
-        } else if (s == "flash64k") {
+        } else if (s == "flash64k" || s == "flash64_k") {
             out.save_code = 0b0010;
             out.save_size = 64 * 1024;
-        } else if (s == "flash128k") {
+        } else if (s == "flash128k" || s == "flash128_k") {
             out.save_code = 0b0110;
             out.save_size = 128 * 1024;
         } else if (s == "eeprom_auto") {
@@ -301,7 +301,7 @@ bool load_gba_rom_json(const std::string& json_path, GbaRomJsonConfig& out) {
         } else if (s == "eeprom512") {
             out.save_code = 0b0011;
             out.save_size = 512;
-        } else if (s == "eeprom8k") {
+        } else if (s == "eeprom8k" || s == "eeprom8_k") {
             out.save_code = 0b0111;
             out.save_size = 8 * 1024;
         } else {

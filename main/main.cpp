@@ -576,14 +576,32 @@ static void ui_task(void*) {
     {
         g_usb.poll_vbus_undock();
         auto boot_act = g_usb.consume_pending_actions();
+        if (boot_act.request_reboot || boot_act.request_reboot_dfu) {
+            clean_reboot(boot_act.request_reboot_dfu);
+        }
         if (boot_act.dock_changed && g_launcher) {
             g_launcher->set_dock_state(boot_act.now_docked, g_dock_use_builtin);
         }
     }
 
-    // Display embedded GEM OS 8-bit splash logo (~1.2s, zero-heap streaming)
+    // Display embedded GEM OS 8-bit splash logo (~1.2s, zero-heap streaming),
+    // responding immediately if the dock finishes enumerating mid-splash.
     g_ui.render_splash(g_fpga);
-    vTaskDelay(pdMS_TO_TICKS(1200));
+    {
+        const int64_t splash_end_us = esp_timer_get_time() + 1'200'000;
+        while (esp_timer_get_time() < splash_end_us) {
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
+            g_usb.poll_vbus_undock();
+            auto sp_act = g_usb.consume_pending_actions();
+            if (sp_act.request_reboot || sp_act.request_reboot_dfu) {
+                clean_reboot(sp_act.request_reboot_dfu);
+            }
+            if (sp_act.dock_changed && g_launcher) {
+                g_launcher->set_dock_state(sp_act.now_docked, g_dock_use_builtin);
+                g_ui.render_splash(g_fpga);
+            }
+        }
+    }
 
     std::string cur_dir = dir_exists("/sdcard/roms") ? "/sdcard/roms" : "/sdcard";
     std::vector<DirHistoryEntry> dir_stack;
@@ -825,15 +843,33 @@ static void ui_task(void*) {
                             {usb_act.lcd_debug_params, usb_act.lcd_debug_param_len});
         }
         if (usb_act.dock_changed) {
-            if (g_sleeping) {
-                exit_sleep(needs_redraw);
-            }
             last_input_us = esp_timer_get_time();
             restore_if_dimmed();
+            const bool was_external = (g_launcher && g_launcher->is_external_display());
             if (g_launcher) {
                 g_launcher->set_dock_state(usb_act.now_docked, g_dock_use_builtin);
                 if (g_launcher->is_running()) {
                     g_input.sync_fpga(g_fpga, dock_snap);
+                }
+            }
+            const bool now_external = (g_launcher && g_launcher->is_external_display());
+            if (g_sleeping) {
+                // If set_dock_state() already woke the built-in LCD (External -> Internal),
+                // avoid double-waking the panel; only wake LCD when staying on Internal.
+                if (!was_external && !now_external) {
+                    exit_sleep(needs_redraw);
+                } else {
+                    if (!now_external) {
+                        g_backlight.set_brightness(g_user_brightness);
+                        g_backlight.set_enabled(true);
+                    }
+                    if (g_launcher && g_launcher->is_running() && !g_ingame_menu) {
+                        g_launcher->resume_game();
+                        g_dac.set_power_down(0, false);
+                    } else {
+                        needs_redraw = true;
+                    }
+                    g_sleeping = false;
                 }
             }
             if (!(g_launcher && g_launcher->is_running())) {

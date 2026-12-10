@@ -581,6 +581,7 @@ bool UsbDock::handle_control_out(uint8_t req, uint16_t wValue, const uint8_t* da
                     if (gp.connected && gp.id == id) { exists = true; break; }
                 }
                 if (!exists) {
+                    bool added = false;
                     for (auto& gp : s_snap.gamepads) {
                         if (!gp.connected) {
                             gp = DockGamepad{};
@@ -589,16 +590,19 @@ bool UsbDock::handle_control_out(uint8_t req, uint16_t wValue, const uint8_t* da
                             gp.has_analog = has_analog;
                             std::strncpy(gp.model, model, sizeof(gp.model) - 1);
                             ++s_snap.gamepad_count;
+                            added = true;
                             break;
                         }
                     }
-                    for (auto& sid : s_snap.slot_ids) {
-                        if (sid == 0) { sid = id; break; }
+                    if (added) {
+                        for (auto& sid : s_snap.slot_ids) {
+                            if (sid == 0) { sid = id; break; }
+                        }
+                        ++s_snap.input_seq;
+                        s_pending.gamepad_toast_valid = true;
+                        std::snprintf(s_pending.gamepad_toast, sizeof(s_pending.gamepad_toast),
+                                      "Gamepad connected");
                     }
-                    ++s_snap.input_seq;
-                    s_pending.gamepad_toast_valid = true;
-                    std::snprintf(s_pending.gamepad_toast, sizeof(s_pending.gamepad_toast),
-                                  "Gamepad connected");
                 }
                 xSemaphoreGive(s_mutex);
             }
