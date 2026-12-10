@@ -240,6 +240,13 @@ public:
                            const std::vector<InGameMenuRow>& rows,
                            int selected_idx);
 
+    // Pre-game Cheat Version / Source Picker (shown on ambiguous matches or manual source change)
+    void render_cheat_sources(hal::FpgaBus& fpga,
+                              const std::string& subtitle,
+                              const std::vector<InGameMenuRow>& rows,
+                              int selected_idx,
+                              const std::string& selected_full_name);
+
     // Categorized Settings Hub + Category Sub-Menu + In-Game HUD Configurator
     void render_settings_hub(hal::FpgaBus& fpga,
                              int selected_cat,

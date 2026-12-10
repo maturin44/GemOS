@@ -2049,6 +2049,102 @@ void MenuRenderer::render_rom_cheats(hal::FpgaBus& fpga,
     }
 }
 
+void MenuRenderer::render_cheat_sources(hal::FpgaBus& fpga,
+                                        const std::string& subtitle,
+                                        const std::vector<InGameMenuRow>& rows,
+                                        int selected_idx,
+                                        const std::string& selected_full_name) {
+    if (!strip_) return;
+
+    const int total = static_cast<int>(rows.size());
+    char count_buf[24];
+    if (total > 0) {
+        std::snprintf(count_buf, sizeof(count_buf), "%d/%d", selected_idx + 1, total);
+    } else {
+        std::snprintf(count_buf, sizeof(count_buf), "0");
+    }
+    const int clen = static_cast<int>(std::strlen(count_buf));
+
+    constexpr int kVis = 8;
+    int scroll_top = 0;
+    if (selected_idx >= kVis) scroll_top = selected_idx - kVis + 1;
+    if (scroll_top > std::max(0, total - kVis)) scroll_top = std::max(0, total - kVis);
+
+    // Split selected_full_name cleanly across up to 2 lines (41 chars each) for the preview box
+    std::string line1, line2;
+    if (selected_full_name.size() <= 41) {
+        line1 = selected_full_name;
+    } else {
+        size_t brk = selected_full_name.rfind(' ', 41);
+        if (brk == std::string::npos || brk < 16) brk = 41;
+        line1 = selected_full_name.substr(0, brk);
+        size_t start2 = (brk < selected_full_name.size() && selected_full_name[brk] == ' ') ? (brk + 1) : brk;
+        line2 = selected_full_name.substr(start2);
+    }
+
+    for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG_DARK);
+        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, theme::BAR_DK);
+        fill_rect_in_strip(sy, 0, 21, WIDTH / 2, 1, theme::ACCENT);
+        fill_rect_in_strip(sy, WIDTH / 2, 21, WIDTH - WIDTH / 2, 1, theme::ACCENT2);
+        draw_text_in_strip(sy, 8, 7, "SELECT CHEAT SOURCE", theme::ACCENT, 24);
+        draw_text_in_strip(sy, WIDTH - 10 - clen * 8, 7, count_buf, theme::DIM, clen);
+
+        // Context / CRC bar
+        fill_rect_in_strip(sy, 10, 25, 340, 17, theme::PANEL);
+        fill_rect_in_strip(sy, 10, 25, 3, 17, theme::ACCENT2);
+        draw_text_in_strip(sy, 18, 29, subtitle.c_str(), theme::TEXT, 40);
+
+        for (int vis = 0; vis < kVis && (scroll_top + vis) < total; ++vis) {
+            const int idx = scroll_top + vis;
+            const int ry  = 46 + vis * 16;
+            const bool sel = (idx == selected_idx);
+            const auto& r  = rows[static_cast<size_t>(idx)];
+
+            if (sel) {
+                fill_rect_in_strip(sy, 10, ry - 1, 336, 14, theme::SEL_DK);
+                fill_rect_in_strip(sy, 10, ry - 1, 3, 14, r.is_accent ? theme::WIFI_ON : theme::ACCENT);
+            }
+
+            const int vlen = std::min<int>(static_cast<int>(r.value.size()), 16);
+            const int vx   = 342 - vlen * 8;
+            const int max_lchars = std::max(8, (vx - 24) / 8);
+
+            const uint16_t lcol = sel ? theme::TEXT : (r.is_accent ? theme::WIFI_ON : theme::DIM);
+            const uint16_t vcol = r.is_accent ? theme::WIFI_ON : (sel ? theme::ACCENT : theme::DIM);
+
+            draw_text_in_strip(sy, 18, ry + 2, r.label.c_str(), lcol, max_lchars);
+            if (vlen > 0) {
+                draw_text_in_strip(sy, vx, ry + 2, r.value.c_str(), vcol, vlen);
+            }
+        }
+
+        if (total > kVis) {
+            const int track_y = 46;
+            const int track_h = kVis * 16 - 2;
+            fill_rect_in_strip(sy, 350, track_y, 3, track_h, theme::PANEL);
+            const int thumb_h = std::max(14, (track_h * kVis) / total);
+            const int max_top = std::max(1, total - kVis);
+            const int thumb_y = track_y + ((track_h - thumb_h) * scroll_top) / max_top;
+            fill_rect_in_strip(sy, 350, thumb_y, 3, thumb_h, theme::ACCENT);
+        }
+
+        // Full selected filename preview box (2 lines so long titles & all tags stay readable)
+        fill_rect_in_strip(sy, 10, 179, 340, 34, theme::PANEL);
+        fill_rect_in_strip(sy, 10, 179, 3, 34, theme::ACCENT);
+        if (!line1.empty()) {
+            draw_text_in_strip(sy, 18, 184, line1.c_str(), theme::TEXT, 41);
+        }
+        if (!line2.empty()) {
+            draw_text_in_strip(sy, 18, 198, line2.c_str(), theme::ACCENT, 41);
+        }
+
+        draw_footer_bar(sy, "A:Download  L/R:Page  B:Cancel");
+        draw_overlays_in_strip(sy);
+        flush_strip(fpga, sy);
+    }
+}
+
 void MenuRenderer::render_settings(hal::FpgaBus& fpga,
                                    int selected_row,
                                    const SettingsViewState& st) {

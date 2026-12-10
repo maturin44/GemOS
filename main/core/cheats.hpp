@@ -76,6 +76,20 @@ struct CheatItem {
     char                        tag[16]{};   // Short badge: "RAM", "GENIE", "RAM+GG", "MASTER", "VAR N/A", etc.
 };
 
+struct CheatCandidate {
+    std::string name;     // Libretro .cht basename (e.g., "Super Mario World (USA)")
+    int         score{0}; // Ranking score (higher = stronger match)
+};
+
+struct CheatSearchResult {
+    bool                        ok{false};          // Catalog lookup succeeded
+    bool                        crc_matched{false}; // ROM CRC32 or cart serial matched No-Intro DAT
+    bool                        exact_match{false}; // Top candidate matches exact identified ROM version
+    std::string                 identified_name;    // No-Intro DAT name or ROM stem used for lookup
+    std::string                 error_msg;
+    std::vector<CheatCandidate> candidates;         // Ranked descending by score
+};
+
 struct CheatDownloadResult {
     bool        ok{false};
     bool        not_found{false};
@@ -91,7 +105,8 @@ struct CheatDownloadResult {
 // Works identically whether cheats are enabled before gameplay (ROM Options) or during gameplay.
 class CheatEngine {
 public:
-    static constexpr size_t MAX_CHEATS = 128;
+    static constexpr size_t MAX_CHEATS     = 128;
+    static constexpr size_t MAX_CANDIDATES = 24;
 
     // Infer cheat-capable system from SystemType + ROM filename extension (handles External NES/SNES cores)
     static SystemType infer_system(SystemType sys, const std::string& rom_path);
@@ -108,8 +123,34 @@ public:
     static bool        delete_cheat_file(SystemType sys, const std::string& rom_path);
     static size_t      count_cheats_in_file(const std::string& cht_path);
 
-    // Download & save best CRC32/revision/fuzzy-matched .cht file from libretro/libretro-database over Wi-Fi.
-    // progress_cb(status_line) is invoked on major phases (CRC, DAT/catalog fetch, matching, downloading).
+    // Search libretro-database for ranked matching .cht files (via CRC32/header rev/fuzzy title).
+    static CheatSearchResult search_for_rom(
+        SystemType sys,
+        const std::string& rom_path,
+        const std::function<void(const char*)>& progress_cb = {},
+        bool prefer_snes_wram = true);
+
+    // Search libretro-database for ranked matching .cht files for an identified physical GBA cart.
+    static CheatSearchResult search_for_physical_cart(
+        const PhysicalCartInfo& cart,
+        const std::function<void(const char*)>& progress_cb = {});
+
+    // Download a specific candidate .cht file chosen from search_for_rom / search_for_physical_cart.
+    static CheatDownloadResult download_candidate_for_rom(
+        SystemType sys,
+        const std::string& rom_path,
+        const std::string& candidate_name,
+        const std::function<void(const char*)>& progress_cb = {},
+        const GbaBiosHookInfo* gba_bios = nullptr,
+        bool prefer_snes_wram = true);
+
+    static CheatDownloadResult download_candidate_for_physical_cart(
+        const PhysicalCartInfo& cart,
+        const std::string& candidate_name,
+        const std::function<void(const char*)>& progress_cb = {},
+        const GbaBiosHookInfo* gba_bios = nullptr);
+
+    // Convenience wrappers: search + immediately download top-ranked candidate.
     static CheatDownloadResult download_for_rom(
         SystemType sys,
         const std::string& rom_path,
@@ -117,7 +158,6 @@ public:
         const GbaBiosHookInfo* gba_bios = nullptr,
         bool prefer_snes_wram = true);
 
-    // Download & save best serial/revision-matched .cht file for an identified physical GBA cartridge.
     static CheatDownloadResult download_for_physical_cart(
         const PhysicalCartInfo& cart,
         const std::function<void(const char*)>& progress_cb = {},

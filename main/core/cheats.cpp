@@ -1094,11 +1094,35 @@ bool lookup_dat_by_serial(const std::string& dat_path, const std::string& serial
     return true;
 }
 
-bool find_best_cheat_match(SystemType sys, const std::string& index_path,
+bool is_exact_version_match(const std::string& cand, const std::string& id_name) {
+    if (id_name.empty()) return false;
+    if (cand.size() == id_name.size() && equals_ci_raw(cand.data(), id_name.data(), id_name.size())) {
+        return true;
+    }
+    if (cand.size() > id_name.size() + 1 &&
+        equals_ci_raw(cand.data(), id_name.data(), id_name.size()) &&
+        cand[id_name.size()] == ' ') {
+        const char*  tail = cand.c_str() + id_name.size() + 1;
+        const size_t tlen = cand.size() - id_name.size() - 1;
+        auto eq = [&](const char* tag) {
+            const size_t n = std::strlen(tag);
+            return tlen == n && equals_ci_raw(tail, tag, n);
+        };
+        if (eq("(Game Genie)") || eq("(Code Breaker)") || eq("(GameShark)") ||
+            eq("(Action Replay)") || eq("(Pro Action Replay)")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool find_cheat_candidates(SystemType sys, const std::string& index_path,
                            const std::string& query_title,
                            int target_rev, char region_hint,
                            bool prefer_snes_wram,
-                           std::string& out_name) {
+                           size_t max_candidates,
+                           std::vector<CheatCandidate>& out_candidates) {
+    out_candidates.clear();
     ScopedFile f(std::fopen(index_path.c_str(), "rb"));
     if (!f) return false;
 
@@ -1120,8 +1144,14 @@ bool find_best_cheat_match(SystemType sys, const std::string& index_path,
     const bool q_wants_jp    = q_tag_jp || (!q_tag_us && !q_tag_eu && region_hint == 'J');
     const bool q_wants_us    = q_tag_us || (!q_tag_eu && !q_tag_jp && region_hint == 'U');
 
-    int best_score = 0;
-    std::string best_name;
+    struct RawCand {
+        std::string name;
+        int         score{0};
+        int         non_exact_score{0};
+    };
+    std::vector<RawCand> pool;
+    const size_t pool_cap = std::max<size_t>(max_candidates, 1u);
+    pool.reserve(pool_cap + 1u);
 
     constexpr size_t kReadBufSize = 4096;
     std::unique_ptr<char[]> heap_rbuf(new (std::nothrow) char[kReadBufSize]);
@@ -1191,9 +1221,10 @@ bool find_best_cheat_match(SystemType sys, const std::string& index_path,
 
         if (score < 760) return;
 
+        int exact_bonus = 0;
         // Exact canonical No-Intro name match bonus (when CRC/serial DAT matched)
         if (len == query_title.size() && equals_ci_raw(line, query_title.data(), len)) {
-            score += 120;
+            exact_bonus = 120;
         }
 
         // Region preference tie-breakers
@@ -1223,12 +1254,7 @@ bool find_best_cheat_match(SystemType sys, const std::string& index_path,
             }
         }
 
-        // Format preference tie-breakers within libretro-database:
-        // - GBA: Code Breaker (489/516 files), GameShark, and Action Replay all supported natively
-        // - GB/GBC: Both GameShark (WRAM/SRAM) and Game Genie (Cart bus) supported natively
-        // - SNES (jeremy.SNES): Plain No-Intro master files contain BOTH full GG and live 7E/7F WRAM AR codes
-        //   plus (Rev 1)/(Rev 2) variants; non-WRAM SNES cores prefer (Game Genie) while still respecting rev.
-        // - NES: Game Genie preferred (external cores keep WRAM internal)
+        // Format preference tie-breakers within libretro-database
         const bool is_gg  = contains_ci_raw(line, len, "(Game Genie)");
         const bool is_par = contains_ci_raw(line, len, "(Pro Action Replay)");
         const bool is_ar  = !is_par && contains_ci_raw(line, len, "(Action Replay)");
@@ -1272,10 +1298,18 @@ bool find_best_cheat_match(SystemType sys, const std::string& index_path,
         if (!q_wants_unl   && (contains_ci_raw(line, len, "(Unl)") || contains_ci_raw(line, len, "Hack"))) score -= 60;
         if (contains_ci_raw(line, len, "(Rumbles)"))                score -= 400;
 
-        if (score > best_score) {
-            best_score = score;
-            best_name.assign(line, len);
-        }
+        const int non_exact_score = score;
+        score += exact_bonus;
+        if (score < 760) return;
+
+        // Keep top pool_cap candidates sorted descending by score
+        if (pool.size() == pool_cap && score <= pool.back().score) return;
+        RawCand rc{std::string(line, len), score, non_exact_score};
+        auto pos = std::find_if(pool.begin(), pool.end(), [&](const RawCand& e) {
+            return rc.score > e.score || (rc.score == e.score && rc.name < e.name);
+        });
+        pool.insert(pos, std::move(rc));
+        if (pool.size() > pool_cap) pool.pop_back();
     };
 
     while (true) {
@@ -1289,12 +1323,21 @@ bool find_best_cheat_match(SystemType sys, const std::string& index_path,
     }
     if (line_len > 0) process_line();
 
-    if (best_score < 760 || best_name.empty()) return false;
-    out_name = std::move(best_name);
-    ESP_LOGI(TAG, "Cheat match '%s' (rev=%d, reg=%c) -> '%s' (score=%d)",
+    if (pool.empty() || pool[0].score < 760) return false;
+
+    // Keep all relevant versions/regions/devices of the matched game while pruning unrelated sequels
+    const int cutoff = std::max(760, pool[0].non_exact_score - 350);
+    out_candidates.reserve(pool.size());
+    for (const auto& c : pool) {
+        if (c.non_exact_score >= cutoff || out_candidates.empty()) {
+            out_candidates.push_back({c.name, c.score});
+        }
+    }
+    ESP_LOGI(TAG, "Cheat search '%s' (rev=%d, reg=%c) -> %u candidates (top='%s', score=%d)",
              query_title.c_str(), target_rev, region_hint ? region_hint : '-',
-             out_name.c_str(), best_score);
-    return true;
+             static_cast<unsigned>(out_candidates.size()),
+             out_candidates[0].name.c_str(), out_candidates[0].score);
+    return !out_candidates.empty();
 }
 
 // --- Cheat code decoding helpers ---
@@ -2752,13 +2795,12 @@ bool fetch_cht_file_to_path(const char* sdir, const char* ldir,
 
 } // namespace
 
-CheatDownloadResult CheatEngine::download_for_rom(
+CheatSearchResult CheatEngine::search_for_rom(
     SystemType sys,
     const std::string& rom_path,
     const std::function<void(const char*)>& progress_cb,
-    const GbaBiosHookInfo* gba_bios,
     bool prefer_snes_wram) {
-    CheatDownloadResult res{};
+    CheatSearchResult res{};
     const SystemType eff = infer_system(sys, rom_path);
     const char* sdir = short_sys_dir(eff);
     const char* ldir = libretro_cht_dir(eff);
@@ -2816,61 +2858,34 @@ CheatDownloadResult CheatEngine::download_for_rom(
         return res;
     }
 
-    if (progress_cb) progress_cb("Matching ROM version...");
-    std::string matched;
-    if (!find_best_cheat_match(eff, index_path, query_title, target_rev, hdr_region, prefer_snes_wram, matched)) {
-        // Fallback to filename stem if a CRC-matched special edition title didn't exist in cht/
+    if (progress_cb) progress_cb("Searching cheat catalog...");
+    bool found = find_cheat_candidates(eff, index_path, query_title, target_rev, hdr_region,
+                                       prefer_snes_wram, MAX_CANDIDATES, res.candidates);
+    if (!found) {
         const std::string stem = rom_stem_from_path(rom_path);
-        if (!crc_matched || stem == query_title ||
-            !find_best_cheat_match(eff, index_path, stem, target_rev, hdr_region, prefer_snes_wram, matched)) {
-            res.not_found = true;
-            res.error_msg = "No matching cheat file found";
-            return res;
+        if (crc_matched && stem != query_title) {
+            found = find_cheat_candidates(eff, index_path, stem, target_rev, hdr_region,
+                                          prefer_snes_wram, MAX_CANDIDATES, res.candidates);
         }
     }
 
-    const std::string final_path = canonical_cheat_path(eff, rom_path);
-    if (!fetch_cht_file_to_path(sdir, ldir, matched, final_path, progress_cb, res.error_msg)) {
+    res.ok              = true;
+    res.crc_matched     = crc_matched;
+    res.identified_name = query_title;
+    if (!found || res.candidates.empty()) {
+        res.error_msg = "No matching cheat file found";
         return res;
     }
-
-    // Dry-run decode against the ROM (read-only) to show accurate supported cheat count immediately
-    CheatEngine probe;
-    struct stat rst{};
-    uint32_t rom_sz = (stat(rom_path.c_str(), &rst) == 0 && rst.st_size > 0)
-                          ? static_cast<uint32_t>(rst.st_size)
-                          : 0;
-    const bool is_cgb = (eff == SystemType::GBC);
-    probe.load_for_rom(eff, rom_path, 0x3000'0000u, rom_sz, 32 * 1024, is_cgb, gba_bios, prefer_snes_wram);
-
-    res.ok               = true;
-    res.matched_name     = matched;
-    res.saved_path       = final_path;
-    res.total_cheats     = probe.count();
-    res.supported_cheats = probe.supported_count();
-    ESP_LOGI(TAG, "Saved cheats: %s (%u/%u ready, matched='%s')",
-             final_path.c_str(),
-             static_cast<unsigned>(res.supported_cheats),
-             static_cast<unsigned>(res.total_cheats),
-             matched.c_str());
+    res.exact_match = crc_matched && is_exact_version_match(res.candidates[0].name, query_title);
     return res;
 }
 
-CheatDownloadResult CheatEngine::download_for_physical_cart(
+CheatSearchResult CheatEngine::search_for_physical_cart(
     const PhysicalCartInfo& cart,
-    const std::function<void(const char*)>& progress_cb,
-    const GbaBiosHookInfo* gba_bios) {
-    CheatDownloadResult res{};
+    const std::function<void(const char*)>& progress_cb) {
+    CheatSearchResult res{};
     if (cart.sys != SystemType::GBA || !cart.valid()) {
         res.error_msg = "Cartridge cheats require GBA cart";
-        return res;
-    }
-
-    const char* sdir = short_sys_dir(SystemType::GBA);
-    const char* ldir = libretro_cht_dir(SystemType::GBA);
-    const std::string final_path = physical_cart_cheat_path(cart);
-    if (!sdir || !ldir || final_path.empty()) {
-        res.error_msg = "Invalid cartridge header";
         return res;
     }
 
@@ -2896,7 +2911,6 @@ CheatDownloadResult CheatEngine::download_for_physical_cart(
         }
     }
     if (query_title.empty()) {
-        res.not_found = true;
         res.error_msg = "Unrecognized cartridge header";
         return res;
     }
@@ -2907,20 +2921,90 @@ CheatDownloadResult CheatEngine::download_for_physical_cart(
         return res;
     }
 
-    if (progress_cb) progress_cb("Matching cartridge title...");
-    std::string matched;
-    if (!find_best_cheat_match(SystemType::GBA, index_path, query_title,
-                               static_cast<int>(cart.rev), region_hint, false, matched)) {
-        if (!dat_hit || cart.title.empty() || cart.title == query_title ||
-            !find_best_cheat_match(SystemType::GBA, index_path, cart.title,
-                                   static_cast<int>(cart.rev), region_hint, false, matched)) {
-            res.not_found = true;
-            res.error_msg = "No matching cheat file found";
-            return res;
-        }
+    if (progress_cb) progress_cb("Searching cheat catalog...");
+    bool found = find_cheat_candidates(SystemType::GBA, index_path, query_title,
+                                       static_cast<int>(cart.rev), region_hint, false,
+                                       MAX_CANDIDATES, res.candidates);
+    if (!found && dat_hit && !cart.title.empty() && cart.title != query_title) {
+        found = find_cheat_candidates(SystemType::GBA, index_path, cart.title,
+                                      static_cast<int>(cart.rev), region_hint, false,
+                                      MAX_CANDIDATES, res.candidates);
     }
 
-    if (!fetch_cht_file_to_path(sdir, ldir, matched, final_path, progress_cb, res.error_msg)) {
+    res.ok              = true;
+    res.crc_matched     = dat_hit;
+    res.identified_name = query_title;
+    if (!found || res.candidates.empty()) {
+        res.error_msg = "No matching cheat file found";
+        return res;
+    }
+    res.exact_match = dat_hit && is_exact_version_match(res.candidates[0].name, query_title);
+    return res;
+}
+
+CheatDownloadResult CheatEngine::download_candidate_for_rom(
+    SystemType sys,
+    const std::string& rom_path,
+    const std::string& candidate_name,
+    const std::function<void(const char*)>& progress_cb,
+    const GbaBiosHookInfo* gba_bios,
+    bool prefer_snes_wram) {
+    CheatDownloadResult res{};
+    const SystemType eff = infer_system(sys, rom_path);
+    const char* sdir = short_sys_dir(eff);
+    const char* ldir = libretro_cht_dir(eff);
+    if (!sdir || !ldir || candidate_name.empty()) {
+        res.error_msg = "Cheats unsupported for system";
+        return res;
+    }
+
+    const std::string final_path = canonical_cheat_path(eff, rom_path);
+    if (!fetch_cht_file_to_path(sdir, ldir, candidate_name, final_path, progress_cb, res.error_msg)) {
+        return res;
+    }
+
+    // Dry-run decode against the ROM (read-only) to show accurate supported cheat count immediately
+    CheatEngine probe;
+    struct stat rst{};
+    uint32_t rom_sz = (stat(rom_path.c_str(), &rst) == 0 && rst.st_size > 0)
+                          ? static_cast<uint32_t>(rst.st_size)
+                          : 0;
+    const bool is_cgb = (eff == SystemType::GBC);
+    probe.load_for_rom(eff, rom_path, 0x3000'0000u, rom_sz, 32 * 1024, is_cgb, gba_bios, prefer_snes_wram);
+
+    res.ok               = true;
+    res.matched_name     = candidate_name;
+    res.saved_path       = final_path;
+    res.total_cheats     = probe.count();
+    res.supported_cheats = probe.supported_count();
+    ESP_LOGI(TAG, "Saved cheats: %s (%u/%u ready, source='%s')",
+             final_path.c_str(),
+             static_cast<unsigned>(res.supported_cheats),
+             static_cast<unsigned>(res.total_cheats),
+             candidate_name.c_str());
+    return res;
+}
+
+CheatDownloadResult CheatEngine::download_candidate_for_physical_cart(
+    const PhysicalCartInfo& cart,
+    const std::string& candidate_name,
+    const std::function<void(const char*)>& progress_cb,
+    const GbaBiosHookInfo* gba_bios) {
+    CheatDownloadResult res{};
+    if (cart.sys != SystemType::GBA || !cart.valid() || candidate_name.empty()) {
+        res.error_msg = "Cartridge cheats require GBA cart";
+        return res;
+    }
+
+    const char* sdir = short_sys_dir(SystemType::GBA);
+    const char* ldir = libretro_cht_dir(SystemType::GBA);
+    const std::string final_path = physical_cart_cheat_path(cart);
+    if (!sdir || !ldir || final_path.empty()) {
+        res.error_msg = "Invalid cartridge header";
+        return res;
+    }
+
+    if (!fetch_cht_file_to_path(sdir, ldir, candidate_name, final_path, progress_cb, res.error_msg)) {
         return res;
     }
 
@@ -2929,16 +3013,47 @@ CheatDownloadResult CheatEngine::download_for_physical_cart(
     probe.load_for_rom(SystemType::GBA, "", 0x3000'0000u, 0, 0, false, gba_bios, false, final_path);
 
     res.ok               = true;
-    res.matched_name     = matched;
+    res.matched_name     = candidate_name;
     res.saved_path       = final_path;
     res.total_cheats     = probe.count();
     res.supported_cheats = probe.supported_count();
-    ESP_LOGI(TAG, "Saved physical GBA cart cheats: %s (%u/%u ready, matched='%s')",
+    ESP_LOGI(TAG, "Saved physical GBA cart cheats: %s (%u/%u ready, source='%s')",
              final_path.c_str(),
              static_cast<unsigned>(res.supported_cheats),
              static_cast<unsigned>(res.total_cheats),
-             matched.c_str());
+             candidate_name.c_str());
     return res;
+}
+
+CheatDownloadResult CheatEngine::download_for_rom(
+    SystemType sys,
+    const std::string& rom_path,
+    const std::function<void(const char*)>& progress_cb,
+    const GbaBiosHookInfo* gba_bios,
+    bool prefer_snes_wram) {
+    CheatSearchResult sr = search_for_rom(sys, rom_path, progress_cb, prefer_snes_wram);
+    if (!sr.ok || sr.candidates.empty()) {
+        CheatDownloadResult res{};
+        res.not_found = sr.ok;
+        res.error_msg = sr.error_msg.empty() ? "No matching cheat file found" : sr.error_msg;
+        return res;
+    }
+    return download_candidate_for_rom(sys, rom_path, sr.candidates[0].name,
+                                      progress_cb, gba_bios, prefer_snes_wram);
+}
+
+CheatDownloadResult CheatEngine::download_for_physical_cart(
+    const PhysicalCartInfo& cart,
+    const std::function<void(const char*)>& progress_cb,
+    const GbaBiosHookInfo* gba_bios) {
+    CheatSearchResult sr = search_for_physical_cart(cart, progress_cb);
+    if (!sr.ok || sr.candidates.empty()) {
+        CheatDownloadResult res{};
+        res.not_found = sr.ok;
+        res.error_msg = sr.error_msg.empty() ? "No matching cheat file found" : sr.error_msg;
+        return res;
+    }
+    return download_candidate_for_physical_cart(cart, sr.candidates[0].name, progress_cb, gba_bios);
 }
 
 bool CheatEngine::load_for_rom(SystemType sys,
