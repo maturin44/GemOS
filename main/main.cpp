@@ -218,8 +218,37 @@ enum class UiScreen {
 enum class OskMode {
     WifiPassword,
     FileRename,
-    NewFolder
+    NewFolder,
+    CheatSearch
 };
+
+static std::string clean_title_for_cheat_search(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    int dp = 0, db = 0;
+    bool prev_space = true;
+    for (char c : raw) {
+        if (c == '(') { ++dp; continue; }
+        if (c == ')') { if (dp > 0) --dp; continue; }
+        if (c == '[') { ++db; continue; }
+        if (c == ']') { if (db > 0) --db; continue; }
+        if (dp > 0 || db > 0) continue;
+        unsigned char uc = static_cast<unsigned char>(c);
+        if (c == '_' || std::isspace(uc)) {
+            if (!prev_space) {
+                out.push_back(' ');
+                prev_space = true;
+            }
+        } else if (uc >= 0x20u && uc < 0x7Fu) {
+            out.push_back(c);
+            prev_space = false;
+        }
+    }
+    while (!out.empty() && (out.back() == ' ' || out.back() == '-')) out.pop_back();
+    if (out.size() > 36) out.resize(36);
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
 
 static gamebub::ui::MenuRenderer::InGameMenuRow format_cheat_candidate_row(
     const std::string& full_name, bool is_best) {
@@ -941,7 +970,7 @@ static void ui_task(void*) {
     bool rom_opt_hidden           = false;
     int  rom_opt_sel              = 0;
     std::vector<const gamebub::core::ExternalCoreInfo*> rom_opt_ext_matches;
-    enum class RomOptAction { Launch, ManageCheats, DownloadCheats, DeleteCheats, RtcOverride, ChooseCore, ToggleHide };
+    enum class RomOptAction { Launch, ManageCheats, DownloadCheats, SearchCheatsManual, DeleteCheats, RtcOverride, ChooseCore, ToggleHide };
     std::vector<RomOptAction> rom_opt_actions;
     std::vector<gamebub::ui::MenuRenderer::InGameMenuRow> rom_opt_rows;
     std::string rom_opt_cheat_status;
@@ -954,6 +983,7 @@ static void ui_task(void*) {
     std::vector<gamebub::core::CheatCandidate> cheat_src_candidates;
     std::vector<gamebub::ui::MenuRenderer::InGameMenuRow> cheat_src_rows;
     std::string cheat_src_subtitle;
+    std::string cheat_last_query;
     gamebub::core::SystemType cheat_src_catalog_sys{gamebub::core::SystemType::Unknown};
     int cheat_src_sel             = 0;
 
@@ -998,7 +1028,7 @@ static void ui_task(void*) {
     bool osk_shift                = false;
 
     // In-game Home Menu & Perf HUD runtime state
-    enum class InGamePage { Main, HudConfig, Cheats, CheatSelect };
+    enum class InGamePage { Main, HudConfig, Cheats, CheatSelect, CheatOsk };
     InGamePage ingame_page        = InGamePage::Main;
     int  ingame_sel               = 0;
     int  ingame_hud_sel           = 0;
@@ -1006,6 +1036,7 @@ static void ui_task(void*) {
     int  ingame_src_sel           = 0;
     std::vector<gamebub::core::CheatCandidate> ingame_src_candidates;
     gamebub::core::SystemType ingame_src_catalog_sys{gamebub::core::SystemType::Unknown};
+    std::string ingame_cheat_query;
     std::string ingame_notice;
     bool ingame_boot_rtc          = false;
     bool ingame_needs_redraw      = false;
@@ -1193,6 +1224,8 @@ static void ui_task(void*) {
             rom_opt_actions.push_back(RomOptAction::DownloadCheats);
             rom_opt_rows.push_back({rom_opt_cheat_ready ? "Change Cheat Source (Wi-Fi)" : "Download Cheats (Wi-Fi)",
                                     "", false, !rom_opt_cheat_ready});
+            rom_opt_actions.push_back(RomOptAction::SearchCheatsManual);
+            rom_opt_rows.push_back({"Manual Cheat Search (Wi-Fi)", "", false, false});
             if (rom_opt_cheat_ready) {
                 rom_opt_actions.push_back(RomOptAction::DeleteCheats);
                 rom_opt_rows.push_back({"Delete Saved Cheat File", "", true, false});
@@ -1262,6 +1295,7 @@ static void ui_task(void*) {
         vTaskDelay(pdMS_TO_TICKS(1500));
         cheat_src_candidates.clear();
         cheat_src_rows.clear();
+        cheat_last_query.clear();
         refresh_rom_options();
         if (res.ok && rom_opt_actions.size() > 1 && rom_opt_actions[1] == RomOptAction::ManageCheats) {
             rom_opt_sel = 1; // Highlight Manage Cheats right after download
@@ -1289,6 +1323,7 @@ static void ui_task(void*) {
                                       g_launcher->input_caps(), &dock_snap);
         g_ingame_menu      = false;
         ingame_page        = InGamePage::Main;
+        ingame_cheat_query.clear();
         ingame_notice.clear();
         ingame_boot_rtc    = g_launcher->active_has_rtc();
         g_osd_visible      = false;
@@ -2049,6 +2084,7 @@ static void ui_task(void*) {
                         }
                     } else {
                         rows.push_back({"Download Cheats (Wi-Fi)", "", false, true});
+                        rows.push_back({"Manual Cheat Search (Wi-Fi)", "", false, false});
                     }
                 } else if (ingame_page == InGamePage::CheatSelect) {
                     rows.reserve(ingame_src_candidates.size());
@@ -2122,6 +2158,74 @@ static void ui_task(void*) {
                 dock_home = dock_home_now(dock_snap);
             };
 
+            auto default_ingame_cheat_query = [&]() -> std::string {
+                if (g_launcher->is_physical_cart()) {
+                    return clean_title_for_cheat_search(g_launcher->active_physical_cart().title);
+                }
+                return clean_title_for_cheat_search(g_launcher->active_rom_title());
+            };
+
+            auto open_ingame_cheat_osk = [&](const std::string& initial_query) {
+                if (!g_wifi.is_connected()) {
+                    ingame_notice = "Connect to Wi-Fi in Settings first";
+                    ingame_needs_redraw = true;
+                    return;
+                }
+                osk_text   = initial_query;
+                osk_row    = 0;
+                osk_col    = 0;
+                osk_shift  = false;
+                ingame_page = InGamePage::CheatOsk;
+                ingame_needs_redraw = true;
+            };
+
+            auto run_ingame_manual_cheat_search = [&](const std::string& query) {
+                if (!g_wifi.is_connected()) {
+                    ingame_notice = "Connect to Wi-Fi in Settings first";
+                    ingame_page   = InGamePage::Cheats;
+                    rebuild_ingame_rows();
+                    ingame_needs_redraw = true;
+                    return;
+                }
+                g_scraper.disconnect_and_wait(1500);
+                g_wifi.set_power_save(false);
+                auto prog = [&](const char* st) {
+                    std::vector<gamebub::ui::MenuRenderer::InGameMenuRow> prows;
+                    prows.push_back({st ? st : "Working...", "", false, true});
+                    g_ui.render_ingame_menu(g_fpga, "SEARCHING CHEATS...", prows, 0,
+                                            "", "Please wait...");
+                };
+                const auto eff = g_launcher->is_physical_cart()
+                                     ? g_launcher->active_physical_cart().sys
+                                     : gamebub::core::CheatEngine::infer_system(
+                                           g_launcher->active_system(), g_launcher->active_rom_path());
+                auto sr = gamebub::core::CheatEngine::search_catalog_by_query(
+                    eff, query, prog, g_launcher->active_snes_wram_direct());
+                g_wifi.set_power_save(true);
+
+                if (!sr.ok || sr.candidates.empty()) {
+                    std::vector<gamebub::ui::MenuRenderer::InGameMenuRow> mrows;
+                    mrows.push_back({sr.ok ? "No matches - try shorter title" : sr.error_msg, "", false, false});
+                    g_ui.render_ingame_menu(g_fpga, sr.ok ? "NO MATCHES FOUND" : "SEARCH FAILED",
+                                            mrows, 0, "", "Returning to keyboard...");
+                    vTaskDelay(pdMS_TO_TICKS(1000));
+                    ingame_page         = InGamePage::CheatOsk;
+                    ingame_needs_redraw = true;
+                    resync_ingame_input();
+                    return;
+                }
+
+                ingame_cheat_query     = sr.identified_name;
+                ingame_src_catalog_sys = sr.catalog_sys;
+                ingame_src_candidates  = std::move(sr.candidates);
+                ingame_src_sel         = 0;
+                ingame_page            = InGamePage::CheatSelect;
+                ingame_notice.clear();
+                rebuild_ingame_rows();
+                ingame_needs_redraw = true;
+                resync_ingame_input();
+            };
+
             auto download_ingame_candidate = [&](const std::string& cand_name) {
                 if (!g_wifi.is_connected()) {
                     ingame_notice = "Connect to Wi-Fi in Settings first";
@@ -2158,6 +2262,7 @@ static void ui_task(void*) {
                 }
                 g_wifi.set_power_save(true);
                 ingame_src_candidates.clear();
+                ingame_cheat_query.clear();
                 ingame_page = InGamePage::Cheats;
                 if (res.ok) {
                     if (!g_launcher->active_rom_path().empty()) {
@@ -2203,19 +2308,29 @@ static void ui_task(void*) {
                 }
                 g_wifi.set_power_save(true);
 
-                if (!sr.ok || sr.candidates.empty()) {
-                    ingame_notice = sr.error_msg.empty() ? "No matching cheat file found" : sr.error_msg;
+                if (!sr.ok) {
+                    ingame_notice = sr.error_msg.empty() ? "Cheat search failed" : sr.error_msg;
                     rebuild_ingame_rows();
                     ingame_needs_redraw = true;
+                    resync_ingame_input();
+                    return;
+                }
+                if (sr.candidates.empty()) {
+                    std::vector<gamebub::ui::MenuRenderer::InGameMenuRow> mrows;
+                    mrows.push_back({"Opening manual search...", "", false, true});
+                    g_ui.render_ingame_menu(g_fpga, "NO AUTO MATCH FOUND", mrows, 0,
+                                            "", "Edit title or press Y to cancel");
+                    vTaskDelay(pdMS_TO_TICKS(850));
+                    open_ingame_cheat_osk(default_ingame_cheat_query());
                     resync_ingame_input();
                     return;
                 }
 
                 ingame_src_catalog_sys = sr.catalog_sys;
 
-                // Auto-download on unambiguous exact CRC/serial match (or only 1 option);
-                // otherwise open the version/source picker so the player chooses the exact source.
-                if (sr.candidates.size() == 1 || (!force_picker && sr.crc_matched && sr.exact_match)) {
+                // Auto-download on unambiguous exact CRC/serial match (or only 1 option) on initial download;
+                // when changing source (force_picker), always open the picker (where X:Search is also available).
+                if (!force_picker && (sr.candidates.size() == 1 || (sr.crc_matched && sr.exact_match))) {
                     download_ingame_candidate(sr.candidates[0].name);
                     return;
                 }
@@ -2252,6 +2367,58 @@ static void ui_task(void*) {
                 resume_from_menu();
                 ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(16));
                 continue;
+            } else if (ingame_page == InGamePage::CheatOsk) {
+                if (edge(cur.down, prev.down)) {
+                    osk_row = (osk_row + 1) % 5;
+                    if (osk_row == 4 && osk_col > 3) osk_col = 3;
+                    ingame_needs_redraw = true;
+                } else if (edge(cur.up, prev.up)) {
+                    osk_row = (osk_row + 4) % 5;
+                    if (osk_row == 4 && osk_col > 3) osk_col = 3;
+                    ingame_needs_redraw = true;
+                } else if (edge(cur.right, prev.right)) {
+                    int max_c = (osk_row == 4) ? 4 : 12;
+                    osk_col = (osk_col + 1) % max_c;
+                    ingame_needs_redraw = true;
+                } else if (edge(cur.left, prev.left)) {
+                    int max_c = (osk_row == 4) ? 4 : 12;
+                    osk_col = (osk_col + max_c - 1) % max_c;
+                    ingame_needs_redraw = true;
+                } else if (edge(cur.y, prev.y)) {
+                    ingame_page = ingame_src_candidates.empty() ? InGamePage::Cheats : InGamePage::CheatSelect;
+                    rebuild_ingame_rows();
+                    ingame_needs_redraw = true;
+                } else if (edge(cur.b, prev.b)) {
+                    if (!osk_text.empty()) {
+                        osk_text.pop_back();
+                        ingame_needs_redraw = true;
+                    } else {
+                        ingame_page = ingame_src_candidates.empty() ? InGamePage::Cheats : InGamePage::CheatSelect;
+                        rebuild_ingame_rows();
+                        ingame_needs_redraw = true;
+                    }
+                } else if (edge(cur.start, prev.start)) {
+                    run_ingame_manual_cheat_search(osk_text);
+                } else if (edge(cur.a, prev.a)) {
+                    if (osk_row < 4) {
+                        const char** keys = osk_shift ? OSK_UPPER : OSK_LOWER;
+                        if (osk_text.size() < 63) osk_text.push_back(keys[osk_row][osk_col]);
+                        ingame_needs_redraw = true;
+                    } else {
+                        if (osk_col == 0) {
+                            osk_shift = !osk_shift;
+                            ingame_needs_redraw = true;
+                        } else if (osk_col == 1) {
+                            if (!osk_text.empty()) osk_text.pop_back();
+                            ingame_needs_redraw = true;
+                        } else if (osk_col == 2) {
+                            if (osk_text.size() < 63) osk_text.push_back(' ');
+                            ingame_needs_redraw = true;
+                        } else if (osk_col == 3) {
+                            run_ingame_manual_cheat_search(osk_text);
+                        }
+                    }
+                }
             } else if (ingame_page == InGamePage::CheatSelect && edge(cur.b, prev.b)) {
                 ingame_src_candidates.clear();
                 ingame_page = InGamePage::Cheats;
@@ -2285,6 +2452,9 @@ static void ui_task(void*) {
                 } else if (edge(cur.r1, prev.r1) && !rows.empty()) {
                     ingame_src_sel = std::min(static_cast<int>(rows.size()) - 1, ingame_src_sel + 8);
                     ingame_needs_redraw = true;
+                } else if (edge(cur.x, prev.x)) {
+                    open_ingame_cheat_osk(ingame_cheat_query.empty() ? default_ingame_cheat_query()
+                                                                     : ingame_cheat_query);
                 } else if (edge(cur.a, prev.a) && !ingame_src_candidates.empty()) {
                     const std::string chosen = ingame_src_candidates[static_cast<size_t>(ingame_src_sel)].name;
                     download_ingame_candidate(chosen);
@@ -2300,7 +2470,11 @@ static void ui_task(void*) {
 
                 if (!g_launcher->has_cheats()) {
                     if (edge(cur.a, prev.a)) {
-                        start_ingame_cheat_search(/*force_picker=*/false);
+                        if (ingame_cheat_sel == 0) {
+                            start_ingame_cheat_search(/*force_picker=*/false);
+                        } else {
+                            open_ingame_cheat_osk(default_ingame_cheat_query());
+                        }
                     }
                 } else if (edge(cur.l1, prev.l1) && !rows.empty()) {
                     ingame_cheat_sel = std::max(0, ingame_cheat_sel - 8);
@@ -2499,6 +2673,8 @@ static void ui_task(void*) {
                 } else if (ingame_page == InGamePage::HudConfig) {
                     g_ui.render_ingame_menu(g_fpga, "OVERLAY HUD CONFIG", rows, ingame_hud_sel,
                                             "", "A/L/R:Toggle  B:Back  HOME:Resume");
+                } else if (ingame_page == InGamePage::CheatOsk) {
+                    g_ui.render_osk(g_fpga, "MANUAL CHEAT SEARCH", osk_text, osk_row, osk_col, osk_shift, "Search");
                 } else if (ingame_page == InGamePage::CheatSelect) {
                     std::string sel_note;
                     if (!ingame_src_candidates.empty() && ingame_src_sel >= 0 &&
@@ -2507,7 +2683,7 @@ static void ui_task(void*) {
                         sel_note = (fn.size() <= 35) ? fn : ("..." + fn.substr(fn.size() - 32));
                     }
                     g_ui.render_ingame_menu(g_fpga, "SELECT CHEAT SOURCE", rows, ingame_src_sel,
-                                            sel_note, "A:Download  L/R:Page  B:Back");
+                                            sel_note, "A:Get  X:Search  L/R:Page  B:Back");
                 } else {
                     if (g_launcher->has_cheats()) {
                         char ctitle[32];
@@ -2517,7 +2693,7 @@ static void ui_task(void*) {
                                                 ingame_notice, "A:Toggle X:Off Y:Src B:Back");
                     } else {
                         g_ui.render_ingame_menu(g_fpga, "SESSION CHEATS", rows, ingame_cheat_sel,
-                                                ingame_notice, "A:Download  B:Back  HOME:Resume");
+                                                ingame_notice, "A:Select  B:Back  HOME:Resume");
                     }
                 }
             }
@@ -2734,10 +2910,30 @@ static void ui_task(void*) {
             else if (cursor >= window_start + PAGE_SIZE) window_start = cursor - PAGE_SIZE + 1;
         }
         else if (screen == UiScreen::RomOptions) {
+            auto open_rom_cheat_osk = [&](const std::string& initial_query) {
+                if (!g_wifi.is_connected()) {
+                    g_ui.render_message(g_fpga, "WI-FI NOT CONNECTED", "Connect to Wi-Fi in Settings first");
+                    vTaskDelay(pdMS_TO_TICKS(1500));
+                    needs_redraw = true;
+                    g_usb.get_snapshot(dock_snap);
+                    cur = g_input.poll(g_fpga, &dock_snap);
+                    return;
+                }
+                osk_mode       = OskMode::CheatSearch;
+                osk_title      = "MANUAL CHEAT SEARCH";
+                osk_submit_lbl = "Search";
+                osk_text       = initial_query;
+                osk_row = osk_col = 0;
+                osk_shift      = false;
+                screen         = UiScreen::TextOsk;
+                needs_redraw   = true;
+            };
+
             if (edge(cur.b, prev.b)) {
                 rom_cheats_engine.clear();
                 cheat_src_candidates.clear();
                 cheat_src_rows.clear();
+                cheat_last_query.clear();
                 screen = UiScreen::Browser;
                 needs_redraw = true;
             } else if (!rom_opt_actions.empty() && edge(cur.down, prev.down)) {
@@ -2752,6 +2948,7 @@ static void ui_task(void*) {
                     rom_cheats_engine.clear();
                     cheat_src_candidates.clear();
                     cheat_src_rows.clear();
+                    cheat_last_query.clear();
                     screen = UiScreen::Browser;
                     if (launch_rom_unified(rom_opt_sys, rom_opt_path, rom_opt_title, cur_dir, cur, UiScreen::Browser)) {
                         continue;
@@ -2778,16 +2975,23 @@ static void ui_task(void*) {
                             },
                             snes_wram_direct_for_rom_opt());
                         g_wifi.set_power_save(true);
-                        if (!sr.ok || sr.candidates.empty()) {
-                            g_ui.render_message(g_fpga,
-                                                sr.ok ? "NO CHEATS FOUND" : "CHEAT SEARCH FAILED",
-                                                sr.error_msg.empty() ? "No matching cheat file found" : sr.error_msg);
+                        if (!sr.ok) {
+                            g_ui.render_message(g_fpga, "CHEAT SEARCH FAILED",
+                                                sr.error_msg.empty() ? "Catalog fetch failed" : sr.error_msg);
                             vTaskDelay(pdMS_TO_TICKS(1500));
                             needs_redraw = true;
                             g_usb.get_snapshot(dock_snap);
                             cur = g_input.poll(g_fpga, &dock_snap);
-                        } else if (sr.candidates.size() == 1 ||
-                                   (!rom_opt_cheat_ready && sr.crc_matched && sr.exact_match)) {
+                        } else if (sr.candidates.empty()) {
+                            g_ui.render_message(g_fpga, "NO AUTO MATCH FOUND", "Opening manual search...");
+                            vTaskDelay(pdMS_TO_TICKS(900));
+                            cheat_src_candidates.clear();
+                            cheat_src_rows.clear();
+                            open_rom_cheat_osk(clean_title_for_cheat_search(rom_opt_title));
+                            g_usb.get_snapshot(dock_snap);
+                            cur = g_input.poll(g_fpga, &dock_snap);
+                        } else if (!rom_opt_cheat_ready &&
+                                   (sr.candidates.size() == 1 || (sr.crc_matched && sr.exact_match))) {
                             cheat_src_catalog_sys = sr.catalog_sys;
                             download_rom_opt_candidate(sr.candidates[0].name, cur);
                         } else {
@@ -2811,6 +3015,10 @@ static void ui_task(void*) {
                             cur = g_input.poll(g_fpga, &dock_snap);
                         }
                     }
+                } else if (act == RomOptAction::SearchCheatsManual && edge(cur.a, prev.a)) {
+                    cheat_src_candidates.clear();
+                    cheat_src_rows.clear();
+                    open_rom_cheat_osk(clean_title_for_cheat_search(rom_opt_title));
                 } else if (act == RomOptAction::DeleteCheats && edge(cur.a, prev.a)) {
                     gamebub::core::CheatEngine::delete_cheat_file(rom_opt_sys, rom_opt_path);
                     session_cheats.erase(rom_opt_path);
@@ -2895,6 +3103,16 @@ static void ui_task(void*) {
                 cheat_src_rows.clear();
                 screen = UiScreen::RomOptions;
                 needs_redraw = true;
+            } else if (edge(cur.x, prev.x)) {
+                osk_mode       = OskMode::CheatSearch;
+                osk_title      = "MANUAL CHEAT SEARCH";
+                osk_submit_lbl = "Search";
+                osk_text       = cheat_last_query.empty() ? clean_title_for_cheat_search(rom_opt_title)
+                                                          : cheat_last_query;
+                osk_row = osk_col = 0;
+                osk_shift      = false;
+                screen         = UiScreen::TextOsk;
+                needs_redraw   = true;
             } else if (total > 0 && edge(cur.down, prev.down)) {
                 cheat_src_sel = (cheat_src_sel + 1) % total;
                 needs_redraw = true;
@@ -3650,11 +3868,62 @@ static void ui_task(void*) {
             }
         }
         else if (screen == UiScreen::TextOsk) {
+            auto osk_cancel_screen = [&]() -> UiScreen {
+                if (osk_mode == OskMode::WifiPassword) return UiScreen::WifiScan;
+                if (osk_mode == OskMode::CheatSearch) {
+                    return cheat_src_candidates.empty() ? UiScreen::RomOptions : UiScreen::CheatSourceSelect;
+                }
+                return UiScreen::FileManager;
+            };
+
             auto submit_osk = [&]() {
                 if (osk_mode == OskMode::WifiPassword) {
                     g_wifi.connect_and_save(osk_target_id, osk_text);
                     screen = UiScreen::SettingsCategory;
                     needs_redraw = true;
+                } else if (osk_mode == OskMode::CheatSearch) {
+                    if (!g_wifi.is_connected()) {
+                        g_ui.render_message(g_fpga, "WI-FI NOT CONNECTED", "Connect to Wi-Fi in Settings first");
+                        vTaskDelay(pdMS_TO_TICKS(1500));
+                        screen = UiScreen::RomOptions;
+                        needs_redraw = true;
+                        g_usb.get_snapshot(dock_snap);
+                        cur = g_input.poll(g_fpga, &dock_snap);
+                        return;
+                    }
+                    g_scraper.disconnect_and_wait(1500);
+                    g_wifi.set_power_save(false);
+                    const auto eff = gamebub::core::CheatEngine::infer_system(rom_opt_sys, rom_opt_path);
+                    auto sr = gamebub::core::CheatEngine::search_catalog_by_query(
+                        eff, osk_text,
+                        [&](const char* status) {
+                            g_ui.render_message(g_fpga, "SEARCHING CHEATS...", status);
+                        },
+                        snes_wram_direct_for_rom_opt());
+                    g_wifi.set_power_save(true);
+                    if (!sr.ok || sr.candidates.empty()) {
+                        g_ui.render_message(g_fpga,
+                                            sr.ok ? "NO MATCHES FOUND" : "SEARCH FAILED",
+                                            sr.ok ? "Try a shorter or alternate game title" : sr.error_msg);
+                        vTaskDelay(pdMS_TO_TICKS(1100));
+                        needs_redraw = true;
+                    } else {
+                        cheat_last_query      = sr.identified_name;
+                        cheat_src_catalog_sys = sr.catalog_sys;
+                        cheat_src_candidates  = std::move(sr.candidates);
+                        cheat_src_rows.clear();
+                        cheat_src_rows.reserve(cheat_src_candidates.size());
+                        for (size_t i = 0; i < cheat_src_candidates.size(); ++i) {
+                            cheat_src_rows.push_back(
+                                format_cheat_candidate_row(cheat_src_candidates[i].name, i == 0));
+                        }
+                        cheat_src_subtitle = "Search: " + sr.identified_name;
+                        cheat_src_sel = 0;
+                        screen = UiScreen::CheatSourceSelect;
+                        needs_redraw = true;
+                    }
+                    g_usb.get_snapshot(dock_snap);
+                    cur = g_input.poll(g_fpga, &dock_snap);
                 } else if (osk_mode == OskMode::NewFolder) {
                     if (!is_valid_filename(osk_text)) {
                         show_toast("Invalid folder name", needs_redraw);
@@ -3715,14 +3984,14 @@ static void ui_task(void*) {
                 osk_col = (osk_col + max_c - 1) % max_c;
                 needs_redraw = true;
             } else if (edge(cur.y, prev.y)) {
-                screen = (osk_mode == OskMode::WifiPassword) ? UiScreen::WifiScan : UiScreen::FileManager;
+                screen = osk_cancel_screen();
                 needs_redraw = true;
             } else if (edge(cur.b, prev.b)) {
                 if (!osk_text.empty()) {
                     osk_text.pop_back();
                     needs_redraw = true;
                 } else {
-                    screen = (osk_mode == OskMode::WifiPassword) ? UiScreen::WifiScan : UiScreen::FileManager;
+                    screen = osk_cancel_screen();
                     needs_redraw = true;
                 }
             } else if (edge(cur.start, prev.start)) {

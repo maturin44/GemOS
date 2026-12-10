@@ -2139,7 +2139,7 @@ void MenuRenderer::render_cheat_sources(hal::FpgaBus& fpga,
             draw_text_in_strip(sy, 18, 198, line2.c_str(), theme::ACCENT, 41);
         }
 
-        draw_footer_bar(sy, "A:Download  L/R:Page  B:Cancel");
+        draw_footer_bar(sy, "A:Download  X:Search  L/R:Page  B:Back");
         draw_overlays_in_strip(sy);
         flush_strip(fpga, sy);
     }

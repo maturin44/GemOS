@@ -924,42 +924,102 @@ BoxArtScraper::DownloadStatus BoxArtScraper::download_to_file(const std::string&
     if (abort_active_.load(std::memory_order_relaxed)) return DownloadStatus::TransportError;
     mkdir("/sdcard/art", 0755);
 
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        if (abort_active_.load(std::memory_order_relaxed)) return DownloadStatus::TransportError;
-        if (!ensure_http_client(url)) return DownloadStatus::TransportError;
+    static constexpr uint8_t kPngMagic[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
 
-        dl_ctx_.fp       = std::fopen(tmp_path, "wb");
-        dl_ctx_.total    = 0;
-        dl_ctx_.write_ok = true;
-        if (!dl_ctx_.fp) return DownloadStatus::TransportError;
+    std::string cur_url = url;
+    for (int hop = 0; hop < 3; ++hop) {
+        bool followed_symlink = false;
 
-        esp_err_t err = esp_http_client_perform(http_client_);
-        int status    = esp_http_client_get_status_code(http_client_);
-        std::fclose(dl_ctx_.fp);
-        dl_ctx_.fp = nullptr;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (abort_active_.load(std::memory_order_relaxed)) return DownloadStatus::TransportError;
+            if (!ensure_http_client(cur_url)) return DownloadStatus::TransportError;
 
-        if (err == ESP_OK && status == 200 && dl_ctx_.write_ok && dl_ctx_.total > 64) {
-            ESP_LOGI(TAG, "HTTP 200 (%u B): %s", static_cast<unsigned>(dl_ctx_.total), url.c_str());
-            return DownloadStatus::Ok;
-        }
+            dl_ctx_.fp       = std::fopen(tmp_path, "wb");
+            dl_ctx_.total    = 0;
+            dl_ctx_.write_ok = true;
+            if (!dl_ctx_.fp) return DownloadStatus::TransportError;
 
-        std::remove(tmp_path);
+            esp_err_t err = esp_http_client_perform(http_client_);
+            int status    = esp_http_client_get_status_code(http_client_);
+            std::fclose(dl_ctx_.fp);
+            dl_ctx_.fp = nullptr;
 
-        if (abort_active_.load(std::memory_order_relaxed)) {
+            if (err == ESP_OK && status == 200 && dl_ctx_.write_ok && dl_ctx_.total > 0) {
+                uint8_t head[256]{};
+                size_t  head_n = 0;
+                if (FILE* rf = std::fopen(tmp_path, "rb")) {
+                    head_n = std::fread(head, 1, sizeof(head), rf);
+                    std::fclose(rf);
+                }
+
+                const bool is_png = (head_n >= sizeof(kPngMagic) &&
+                                     std::memcmp(head, kPngMagic, sizeof(kPngMagic)) == 0);
+                if (is_png && dl_ctx_.total > 64) {
+                    ESP_LOGI(TAG, "HTTP 200 (%u B): %s", static_cast<unsigned>(dl_ctx_.total), cur_url.c_str());
+                    return DownloadStatus::Ok;
+                }
+
+                // libretro-thumbnails stores region/revision aliases (e.g. "Mega Man X (USA) (Rev 1).png")
+                // as Git symlinks whose raw HTTP 200 body is the plain-text target filename ("Mega Man X (USA).png").
+                if (!is_png && dl_ctx_.total <= 255 && head_n == dl_ctx_.total && hop < 2) {
+                    std::string target(reinterpret_cast<const char*>(head), head_n);
+                    while (!target.empty() &&
+                           (target.back() == '\n' || target.back() == '\r' || target.back() == ' ')) {
+                        target.pop_back();
+                    }
+                    if (target.size() >= 2 && target[0] == '.' && target[1] == '/') {
+                        target.erase(0, 2);
+                    }
+                    bool safe_target = (target.size() > 4);
+                    if (safe_target) {
+                        const char* ext = target.c_str() + target.size() - 4;
+                        safe_target = (std::tolower(static_cast<unsigned char>(ext[0])) == '.' &&
+                                       std::tolower(static_cast<unsigned char>(ext[1])) == 'p' &&
+                                       std::tolower(static_cast<unsigned char>(ext[2])) == 'n' &&
+                                       std::tolower(static_cast<unsigned char>(ext[3])) == 'g');
+                    }
+                    for (size_t k = 0; k < target.size() && safe_target; ++k) {
+                        unsigned char ch = static_cast<unsigned char>(target[k]);
+                        if (ch < 0x20u || ch == '/' || ch == '\\') safe_target = false;
+                    }
+                    const size_t slash = cur_url.find_last_of('/');
+                    if (safe_target && slash != std::string::npos) {
+                        std::string next_url = cur_url.substr(0, slash + 1) + url_encode(target);
+                        if (next_url != cur_url) {
+                            ESP_LOGI(TAG, "Following boxart symlink -> %s", target.c_str());
+                            std::remove(tmp_path);
+                            cur_url          = std::move(next_url);
+                            followed_symlink = true;
+                            break;
+                        }
+                    }
+                }
+
+                std::remove(tmp_path);
+                ESP_LOGW(TAG, "Non-PNG HTTP 200 (%u B): %s", static_cast<unsigned>(dl_ctx_.total), cur_url.c_str());
+                return DownloadStatus::NotFound;
+            }
+
+            std::remove(tmp_path);
+
+            if (abort_active_.load(std::memory_order_relaxed)) {
+                reset_http_client();
+                return DownloadStatus::TransportError;
+            }
+
+            if (err == ESP_OK && status > 0) {
+                ESP_LOGD(TAG, "HTTP %d: %s", status, cur_url.c_str());
+                return (status == 404 || status == 410) ? DownloadStatus::NotFound
+                                                        : DownloadStatus::TransportError;
+            }
+
+            ESP_LOGW(TAG, "Transport err (%s, free=%u), resetting keep-alive client",
+                     esp_err_to_name(err),
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
             reset_http_client();
-            return DownloadStatus::TransportError;
         }
 
-        if (err == ESP_OK && status > 0) {
-            ESP_LOGD(TAG, "HTTP %d: %s", status, url.c_str());
-            return (status == 404 || status == 410) ? DownloadStatus::NotFound
-                                                    : DownloadStatus::TransportError;
-        }
-
-        ESP_LOGW(TAG, "Transport err (%s, free=%u), resetting keep-alive client",
-                 esp_err_to_name(err),
-                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
-        reset_http_client();
+        if (!followed_symlink) break;
     }
     return DownloadStatus::TransportError;
 }
@@ -1155,6 +1215,10 @@ bool BoxArtScraper::find_best_index_match(const std::string& index_path, const c
         tokenize_title_stack(line, len, *c_toks);
         if (c_toks->count == 0) return;
 
+        const bool compact_exact = (q_toks->compact_len >= 2 &&
+                                    q_toks->compact_len == c_toks->compact_len &&
+                                    std::memcmp(q_toks->compact, c_toks->compact, q_toks->compact_len) == 0);
+
         int matched = 0;
         uint32_t q_used_mask = 0;
         uint32_t c_used_mask = 0;
@@ -1170,13 +1234,12 @@ bool BoxArtScraper::find_best_index_match(const std::string& index_path, const c
                 }
             }
         }
-        if (matched == 0) return;
+        if (matched == 0 && !compact_exact) return;
 
         int score = (2000 * matched) / static_cast<int>(q_toks->count + c_toks->count);
 
-        if (q_toks->compact_len == c_toks->compact_len &&
-            std::memcmp(q_toks->compact, c_toks->compact, q_toks->compact_len) == 0) {
-            score += 300;
+        if (compact_exact) {
+            score = std::max(score + 300, 1280);
         } else if (matched == static_cast<int>(q_toks->count) && q_toks->count >= 2) {
             score += 200;
             int extra = static_cast<int>(c_toks->count) - matched;
@@ -1188,21 +1251,23 @@ bool BoxArtScraper::find_best_index_match(const std::string& index_path, const c
         }
 
         // Penalize mismatched sequel numbers (e.g. "Advance Wars 2" vs "Advance Wars")
-        auto is_digits = [](const TokSlice& t) {
-            if (t.len == 0) return false;
-            for (uint8_t k = 0; k < t.len; ++k) {
-                if (!std::isdigit(static_cast<unsigned char>(t.ptr[k]))) return false;
+        if (!compact_exact) {
+            auto is_digits = [](const TokSlice& t) {
+                if (t.len == 0) return false;
+                for (uint8_t k = 0; k < t.len; ++k) {
+                    if (!std::isdigit(static_cast<unsigned char>(t.ptr[k]))) return false;
+                }
+                return true;
+            };
+            for (size_t qi = 0; qi < q_toks->count; ++qi) {
+                if (!(q_used_mask & (1u << qi)) && is_digits(q_toks->toks[qi])) {
+                    score -= 240;
+                }
             }
-            return true;
-        };
-        for (size_t qi = 0; qi < q_toks->count; ++qi) {
-            if (!(q_used_mask & (1u << qi)) && is_digits(q_toks->toks[qi])) {
-                score -= 240;
-            }
-        }
-        for (size_t ci = 0; ci < c_toks->count; ++ci) {
-            if (!(c_used_mask & (1u << ci)) && is_digits(c_toks->toks[ci])) {
-                score -= 180;
+            for (size_t ci = 0; ci < c_toks->count; ++ci) {
+                if (!(c_used_mask & (1u << ci)) && is_digits(c_toks->toks[ci])) {
+                    score -= 180;
+                }
             }
         }
 

@@ -159,6 +159,13 @@ public:
         const PhysicalCartInfo& cart,
         const std::function<void(const char*)>& progress_cb = {});
 
+    // Search libretro-database cheat catalog manually using a user-entered query (fuzzy + substring fallback).
+    static CheatSearchResult search_catalog_by_query(
+        SystemType sys,
+        const std::string& custom_query,
+        const std::function<void(const char*)>& progress_cb = {},
+        bool prefer_snes_wram = true);
+
     // Download a specific candidate .cht file chosen from search_for_rom / search_for_physical_cart.
     static CheatDownloadResult download_candidate_for_rom(
         SystemType sys,

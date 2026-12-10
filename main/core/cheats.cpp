@@ -442,15 +442,32 @@ struct ChtTreeIndexCtx {
     }
 
     void emit_path() {
-        if (!fp || !write_ok || val_len < 5) return;
+        if (!fp || !write_ok || val_len == 0) return;
         val_buf[val_len] = '\0';
-        if (std::strcmp(val_buf + val_len - 4, ".cht") != 0) return;
-        const size_t name_len = val_len - 4;
-        if (name_len == 0 ||
-            std::memchr(val_buf, '/', name_len) != nullptr ||
-            std::memchr(val_buf, '\n', name_len) != nullptr) {
+        if (val_buf[0] == '.' ||
+            std::memchr(val_buf, '/', val_len) != nullptr ||
+            std::memchr(val_buf, '\n', val_len) != nullptr) {
             return;
         }
+
+        size_t name_len = val_len;
+        if (val_len > 4 && equals_ci_raw(val_buf + val_len - 4, ".cht", 4)) {
+            name_len = val_len - 4;
+        } else {
+            // Accept extensionless cheat files (e.g. "Pokemon Unbound" in libretro-database),
+            // while skipping non-cheat files that carry an alphabetic extension (e.g. ".xml", ".md", ".txt").
+            const char* dot = std::strrchr(val_buf, '.');
+            if (dot != nullptr) {
+                const size_t ext_len = static_cast<size_t>((val_buf + val_len) - (dot + 1));
+                bool all_alpha = (ext_len >= 1 && ext_len <= 6);
+                for (size_t k = 0; k < ext_len && all_alpha; ++k) {
+                    if (!std::isalpha(static_cast<unsigned char>(dot[1 + k]))) all_alpha = false;
+                }
+                if (all_alpha) return;
+            }
+        }
+        if (name_len == 0) return;
+
         write_out(val_buf, name_len);
         const char nl = '\n';
         write_out(&nl, 1);
@@ -465,11 +482,13 @@ bool ensure_cheat_index(SystemType sys, std::string& out_index_path,
     if (!sdir || !ldir) return false;
 
     mkdir("/sdcard/cheats", 0755);
-    out_index_path = std::string("/sdcard/cheats/.idx_") + sdir + ".txt";
+    out_index_path = std::string("/sdcard/cheats/.idx2_") + sdir + ".txt";
     struct stat st{};
     if (stat(out_index_path.c_str(), &st) == 0 && st.st_size > 64) {
         return true;
     }
+    // Remove legacy v1 index cache (which omitted extensionless cheat files like "Pokemon Unbound")
+    std::remove((std::string("/sdcard/cheats/.idx_") + sdir + ".txt").c_str());
 
     if (progress_cb) progress_cb("Downloading cheat catalog...");
 
@@ -1121,7 +1140,8 @@ bool find_cheat_candidates(SystemType sys, const std::string& index_path,
                            int target_rev, char region_hint,
                            bool prefer_snes_wram,
                            size_t max_candidates,
-                           std::vector<CheatCandidate>& out_candidates) {
+                           std::vector<CheatCandidate>& out_candidates,
+                           bool allow_relaxed_substring = false) {
     out_candidates.clear();
     ScopedFile f(std::fopen(index_path.c_str(), "rb"));
     if (!f) return false;
@@ -1183,6 +1203,10 @@ bool find_cheat_candidates(SystemType sys, const std::string& index_path,
         tokenize_title_stack(line, len, *c_toks);
         if (c_toks->count == 0) return;
 
+        const bool compact_exact = (q_toks->compact_len >= 2 &&
+                                    q_toks->compact_len == c_toks->compact_len &&
+                                    std::memcmp(q_toks->compact, c_toks->compact, q_toks->compact_len) == 0);
+
         int matched = 0;
         uint32_t q_used = 0, c_used = 0;
         for (size_t qi = 0; qi < q_toks->count; ++qi) {
@@ -1196,27 +1220,51 @@ bool find_cheat_candidates(SystemType sys, const std::string& index_path,
                 }
             }
         }
-        if (matched == 0) return;
 
-        int score = (2000 * matched) / static_cast<int>(q_toks->count + c_toks->count);
-        if (q_toks->compact_len == c_toks->compact_len &&
-            std::memcmp(q_toks->compact, c_toks->compact, q_toks->compact_len) == 0) {
-            score += 320;
-        } else if (matched == static_cast<int>(q_toks->count) && q_toks->count >= 2) {
-            score += 200;
-            int extra = static_cast<int>(c_toks->count) - matched;
-            score -= std::min(extra * 22, 130);
-        } else if (c_toks->compact_len >= 6 && q_toks->compact_len >= 6 &&
-                   (mem_contains(c_toks->compact, c_toks->compact_len, q_toks->compact, q_toks->compact_len) ||
-                    mem_contains(q_toks->compact, q_toks->compact_len, c_toks->compact, c_toks->compact_len))) {
-            score += 90;
+        int score = 0;
+        if (matched > 0 || compact_exact) {
+            score = (2000 * matched) / static_cast<int>(q_toks->count + c_toks->count);
+            if (compact_exact) {
+                score = std::max(score + 320, 1280);
+            } else if (matched == static_cast<int>(q_toks->count) && q_toks->count >= 2) {
+                score += 200;
+                int extra = static_cast<int>(c_toks->count) - matched;
+                score -= std::min(extra * 22, 130);
+            } else if (c_toks->compact_len >= 6 && q_toks->compact_len >= 6 &&
+                       (mem_contains(c_toks->compact, c_toks->compact_len, q_toks->compact, q_toks->compact_len) ||
+                        mem_contains(q_toks->compact, q_toks->compact_len, c_toks->compact, c_toks->compact_len))) {
+                score += 90;
+            }
+
+            if (!compact_exact && !allow_relaxed_substring) {
+                for (size_t qi = 0; qi < q_toks->count; ++qi) {
+                    if (!(q_used & (1u << qi)) && is_digits(q_toks->toks[qi])) score -= 240;
+                }
+                for (size_t ci = 0; ci < c_toks->count; ++ci) {
+                    if (!(c_used & (1u << ci)) && is_digits(c_toks->toks[ci])) score -= 180;
+                }
+            }
         }
 
-        for (size_t qi = 0; qi < q_toks->count; ++qi) {
-            if (!(q_used & (1u << qi)) && is_digits(q_toks->toks[qi])) score -= 240;
-        }
-        for (size_t ci = 0; ci < c_toks->count; ++ci) {
-            if (!(c_used & (1u << ci)) && is_digits(c_toks->toks[ci])) score -= 180;
+        if (score < 760 && allow_relaxed_substring) {
+            bool all_tok_sub = (q_toks->count > 0);
+            for (size_t qi = 0; qi < q_toks->count && all_tok_sub; ++qi) {
+                const auto& qt = q_toks->toks[qi];
+                if (!mem_contains(c_toks->compact, c_toks->compact_len, qt.ptr, qt.len)) {
+                    all_tok_sub = false;
+                }
+            }
+            const bool compact_sub = (q_toks->compact_len >= 2 &&
+                                      mem_contains(c_toks->compact, c_toks->compact_len,
+                                                   q_toks->compact, q_toks->compact_len));
+            const bool raw_sub     = (query_title.size() >= 2 &&
+                                      contains_ci_raw(line, len, query_title.c_str()));
+            if (all_tok_sub || compact_sub || raw_sub) {
+                const size_t denom = std::max<size_t>(c_toks->compact_len, std::max<size_t>(q_toks->compact_len, 1u));
+                const int cov      = static_cast<int>((200u * std::min(q_toks->compact_len, denom)) / denom);
+                int sub_score      = 780 + cov + (compact_sub ? 60 : 0) + (raw_sub ? 40 : 0);
+                if (sub_score > score) score = sub_score;
+            }
         }
 
         if (score < 760) return;
@@ -1326,15 +1374,16 @@ bool find_cheat_candidates(SystemType sys, const std::string& index_path,
     if (pool.empty() || pool[0].score < 760) return false;
 
     // Keep all relevant versions/regions/devices of the matched game while pruning unrelated sequels
-    const int cutoff = std::max(760, pool[0].non_exact_score - 350);
+    const int cutoff = allow_relaxed_substring ? 760 : std::max(760, pool[0].non_exact_score - 350);
     out_candidates.reserve(pool.size());
     for (const auto& c : pool) {
         if (c.non_exact_score >= cutoff || out_candidates.empty()) {
             out_candidates.push_back({c.name, c.score});
         }
     }
-    ESP_LOGI(TAG, "Cheat search '%s' (rev=%d, reg=%c) -> %u candidates (top='%s', score=%d)",
+    ESP_LOGI(TAG, "Cheat search '%s' (rev=%d, reg=%c, relaxed=%d) -> %u candidates (top='%s', score=%d)",
              query_title.c_str(), target_rev, region_hint ? region_hint : '-',
+             allow_relaxed_substring ? 1 : 0,
              static_cast<unsigned>(out_candidates.size()),
              out_candidates[0].name.c_str(), out_candidates[0].score);
     return !out_candidates.empty();
@@ -1600,7 +1649,9 @@ bool is_valid_raw_gsv1_pair(uint32_t a, uint32_t v) {
 bool is_valid_raw_arv3_pair(uint32_t a, uint32_t v) {
     if (a == 0x00000000u) {
         const uint8_t sub = static_cast<uint8_t>((v >> 24) & 0xFFu);
-        if (sub == 0x80u || sub == 0x82u || sub == 0x84u || sub == 0x18u || sub == 0x1Cu || sub == 0x14u) {
+        if (sub == 0x80u || sub == 0x82u || sub == 0x84u ||
+            sub == 0x18u || sub == 0x1Au || sub == 0x1Cu || sub == 0x1Eu ||
+            sub == 0x10u || sub == 0x12u || sub == 0x14u) {
             return true;
         }
         return (v == 0x00000000u || v == 0x001DC0DEu);
@@ -1627,6 +1678,7 @@ void resolve_gba_cheat(CheatItem& item, const std::string& code_str,
                        uint32_t sram_size, bool gba_bios_avail) {
     std::vector<std::string> toks = split_delim(code_str, "+;, :\t\r\n");
     bool saw_iwram_unavail = false;
+    bool saw_rom_unavail   = false;
     bool saw_master_only   = false;
     bool saw_var           = false;
 
@@ -1722,9 +1774,12 @@ void resolve_gba_cheat(CheatItem& item, const std::string& code_str,
                 if (arv3) {
                     if (is_valid_raw_arv3_pair(a, v)) {
                         s += 2;
-                        // Slide / ROM patch consumes next pair as payload data
-                        if (a == 0x00000000u && ((v >> 24) == 0x80u || (v >> 24) == 0x82u || (v >> 24) == 0x84u ||
-                                                 (v >> 24) == 0x18u || (v >> 24) == 0x1Cu || (v >> 24) == 0x14u)) {
+                        // Slide / ROM patch / button-trigger consumes next pair as payload data
+                        const uint8_t sub = static_cast<uint8_t>((v >> 24) & 0xFFu);
+                        if (a == 0x00000000u &&
+                            (sub == 0x80u || sub == 0x82u || sub == 0x84u ||
+                             sub == 0x18u || sub == 0x1Au || sub == 0x1Cu || sub == 0x1Eu ||
+                             sub == 0x10u || sub == 0x12u || sub == 0x14u)) {
                             if (i + 1 < ps.size()) { s += 2; ++i; }
                         }
                     } else {
@@ -1767,7 +1822,7 @@ void resolve_gba_cheat(CheatItem& item, const std::string& code_str,
                     continue;
                 }
 
-                // ARv3 Slide code: 00000000 8{0,2,4}RXXXXX + VVVVVVVV AACCIIII
+                // ARv3 Special codes (Slide / 16-bit ROM Patch / Button trigger)
                 if (a == 0x00000000u) {
                     const uint8_t sub = static_cast<uint8_t>((v >> 24) & 0xFFu);
                     if ((sub == 0x80u || sub == 0x82u || sub == 0x84u) && i + 1 < ps.size()) {
@@ -1787,7 +1842,28 @@ void resolve_gba_cheat(CheatItem& item, const std::string& code_str,
                         for (uint32_t k = 0; k < cnt; ++k) {
                             emit_ram_op(reg, off + k * step_b, opk, val0 + k * val_inc);
                         }
-                    } else if (sub == 0x18u || sub == 0x1Cu || sub == 0x14u) {
+                    } else if ((sub == 0x18u || sub == 0x1Au || sub == 0x1Cu || sub == 0x1Eu) && i + 1 < ps.size()) {
+                        // ARv3 16-bit ROM patch: 00000000 1{8,A,C,E}XXXXXX + 0000YYYY 00000000
+                        // Patches volatile FPGA SDRAM at 0x0800_0000 + ((v & 0x00FF_FFFF) << 1)
+                        const uint32_t rom_off = (v & 0x00FF'FFFFu) << 1;
+                        const uint16_t patch16 = static_cast<uint16_t>(ps[i + 1].first & 0xFFFFu);
+                        ++i;
+                        if (rom_fp && rom_size > 0 && (rom_off + 1u) < rom_size) {
+                            if (std::fseek(rom_fp, static_cast<long>(rom_off), SEEK_SET) == 0) {
+                                uint8_t orig[2]{};
+                                if (std::fread(orig, 1, 2, rom_fp) == 2) {
+                                    item.rom_patches.push_back(make_rom_patch(
+                                        rom_fp, rom_size, rom_off, rom_sdram_base + rom_off,
+                                        orig[0], static_cast<uint8_t>(patch16 & 0xFFu)));
+                                    item.rom_patches.push_back(make_rom_patch(
+                                        rom_fp, rom_size, rom_off + 1u, rom_sdram_base + rom_off + 1u,
+                                        orig[1], static_cast<uint8_t>((patch16 >> 8) & 0xFFu)));
+                                }
+                            }
+                        } else {
+                            saw_rom_unavail = true;
+                        }
+                    } else if (sub == 0x10u || sub == 0x12u || sub == 0x14u) {
                         saw_master_only = true;
                         if (i + 1 < ps.size()) ++i;
                     } else {
@@ -1976,11 +2052,17 @@ void resolve_gba_cheat(CheatItem& item, const std::string& code_str,
     if (!item.live_ops.empty() || !item.iwram_ops.empty() || !item.rom_patches.empty()) {
         item.supported = true;
         const bool has_ram = !item.live_ops.empty() || !item.iwram_ops.empty();
-        std::snprintf(item.tag, sizeof(item.tag), "%s", has_ram ? "RAM" : "GENIE");
+        if (has_ram && !item.rom_patches.empty()) {
+            std::snprintf(item.tag, sizeof(item.tag), "RAM+GG");
+        } else {
+            std::snprintf(item.tag, sizeof(item.tag), "%s", has_ram ? "RAM" : "GENIE");
+        }
     } else if (saw_var) {
         std::snprintf(item.tag, sizeof(item.tag), "VAR N/A");
     } else if (saw_iwram_unavail) {
         std::snprintf(item.tag, sizeof(item.tag), "IWRAM N/A");
+    } else if (saw_rom_unavail) {
+        std::snprintf(item.tag, sizeof(item.tag), "ROM N/A");
     } else if (saw_master_only) {
         std::snprintf(item.tag, sizeof(item.tag), "MASTER");
     } else {
@@ -2830,39 +2912,50 @@ bool fetch_cht_file_to_path(const char* sdir, const char* ldir,
     mkdir(sys_out_dir.c_str(), 0755);
 
     const std::string tmp_path = final_path + ".tmp";
-    const std::string raw_url  = std::string("https://raw.githubusercontent.com/libretro/libretro-database/master/cht/") +
-                                 url_encode(ldir) + "/" + url_encode(matched) + ".cht";
-
-    RawDlCtx dl{};
-    dl.fp = std::fopen(tmp_path.c_str(), "wb");
-    if (!dl.fp) {
-        out_err = "SD card write failed";
-        return false;
-    }
-
-    esp_http_client_config_t cfg{};
-    cfg.url                   = raw_url.c_str();
-    cfg.event_handler         = &raw_dl_event_handler;
-    cfg.user_data             = &dl;
-    cfg.crt_bundle_attach     = esp_crt_bundle_attach;
-    cfg.timeout_ms            = 15000;
-    cfg.buffer_size           = 4096;
-    cfg.buffer_size_tx        = 1024;
-    cfg.disable_auto_redirect = false;
-    cfg.max_redirection_count = 3;
-    cfg.user_agent            = "GemOS/" GEM_OS_VERSION;
+    const std::string base_url = std::string("https://raw.githubusercontent.com/libretro/libretro-database/master/cht/") +
+                                 url_encode(ldir) + "/" + url_encode(matched);
 
     bool dl_ok = false;
     int status = 0;
-    esp_http_client_handle_t client = esp_http_client_init(&cfg);
-    if (client) {
-        esp_err_t err = esp_http_client_perform(client);
-        status = esp_http_client_get_status_code(client);
-        esp_http_client_cleanup(client);
-        dl_ok = (err == ESP_OK && status == 200 && dl.write_ok && dl.rx_bytes > 12);
+
+    // Try standard "<name>.cht" first; if 404, retry bare "<name>" for extensionless files (e.g. "Pokemon Unbound")
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const std::string raw_url = (attempt == 0) ? (base_url + ".cht") : base_url;
+
+        RawDlCtx dl{};
+        dl.fp = std::fopen(tmp_path.c_str(), "wb");
+        if (!dl.fp) {
+            out_err = "SD card write failed";
+            return false;
+        }
+
+        esp_http_client_config_t cfg{};
+        cfg.url                   = raw_url.c_str();
+        cfg.event_handler         = &raw_dl_event_handler;
+        cfg.user_data             = &dl;
+        cfg.crt_bundle_attach     = esp_crt_bundle_attach;
+        cfg.timeout_ms            = 15000;
+        cfg.buffer_size           = 4096;
+        cfg.buffer_size_tx        = 1024;
+        cfg.disable_auto_redirect = false;
+        cfg.max_redirection_count = 3;
+        cfg.user_agent            = "GemOS/" GEM_OS_VERSION;
+
+        status = 0;
+        esp_http_client_handle_t client = esp_http_client_init(&cfg);
+        if (client) {
+            esp_err_t err = esp_http_client_perform(client);
+            status = esp_http_client_get_status_code(client);
+            esp_http_client_cleanup(client);
+            dl_ok = (err == ESP_OK && status == 200 && dl.write_ok && dl.rx_bytes > 12);
+        }
+        std::fclose(dl.fp);
+        dl.fp = nullptr;
+
+        if (dl_ok) break;
+        std::remove(tmp_path.c_str());
+        if (status != 404) break;
     }
-    std::fclose(dl.fp);
-    dl.fp = nullptr;
 
     if (!dl_ok) {
         std::remove(tmp_path.c_str());
@@ -3105,6 +3198,64 @@ CheatSearchResult CheatEngine::search_for_physical_cart(
         return res;
     }
     res.exact_match = dat_hit && is_exact_version_match(res.candidates[0].name, query_title);
+    return res;
+}
+
+CheatSearchResult CheatEngine::search_catalog_by_query(
+    SystemType sys,
+    const std::string& custom_query,
+    const std::function<void(const char*)>& progress_cb,
+    bool prefer_snes_wram) {
+    CheatSearchResult res{};
+    if (!short_sys_dir(sys) || !libretro_cht_dir(sys)) {
+        res.error_msg = "Cheats unsupported for system";
+        return res;
+    }
+
+    // Trim whitespace from user query
+    size_t a = 0, b = custom_query.size();
+    while (a < b && std::isspace(static_cast<unsigned char>(custom_query[a]))) ++a;
+    while (b > a && std::isspace(static_cast<unsigned char>(custom_query[b - 1]))) --b;
+    const std::string query = custom_query.substr(a, b - a);
+    if (query.empty()) {
+        res.ok        = true;
+        res.error_msg = "Enter a game title to search";
+        return res;
+    }
+
+    std::string primary_idx;
+    if (!ensure_cheat_index(sys, primary_idx, progress_cb)) {
+        res.error_msg = "Catalog fetch failed";
+        return res;
+    }
+
+    auto try_manual = [&](SystemType cat_sys) -> bool {
+        std::string index_path;
+        if (!ensure_cheat_index(cat_sys, index_path, progress_cb)) return false;
+        if (progress_cb) progress_cb("Searching cheat catalog...");
+        bool ok = find_cheat_candidates(cat_sys, index_path, query, -1, 0,
+                                        prefer_snes_wram, MAX_CANDIDATES, res.candidates,
+                                        /*allow_relaxed_substring=*/true);
+        if (ok && !res.candidates.empty()) {
+            res.catalog_sys = cat_sys;
+            return true;
+        }
+        return false;
+    };
+
+    bool found = try_manual(sys);
+    if (!found && (sys == SystemType::GB || sys == SystemType::GBC)) {
+        const SystemType alt_sys = (sys == SystemType::GB) ? SystemType::GBC : SystemType::GB;
+        found = try_manual(alt_sys);
+    }
+
+    res.ok              = true;
+    res.crc_matched     = false;
+    res.exact_match     = false;
+    res.identified_name = query;
+    if (!found || res.candidates.empty()) {
+        res.error_msg = "No matching cheat file found";
+    }
     return res;
 }
 
