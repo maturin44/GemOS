@@ -407,6 +407,14 @@ void MenuRenderer::render_perf_osd_ingame(hal::FpgaBus& fpga,
             }
             lines.emplace_back(buf);
         }
+        if (cfg.has_metric(perf_metric::POWER)) {
+            if (snap.batt_pct >= 0) {
+                std::snprintf(buf, sizeof(buf), "PWR %+dmA", snap.batt_ma);
+            } else {
+                std::snprintf(buf, sizeof(buf), "PWR N/A");
+            }
+            lines.emplace_back(buf);
+        }
         if (cfg.has_metric(perf_metric::CLOCK)) {
             std::snprintf(buf, sizeof(buf), "CLK %s", snap.clock_str);
             lines.emplace_back(buf);
@@ -446,6 +454,13 @@ void MenuRenderer::render_perf_osd_ingame(hal::FpgaBus& fpga,
                 std::snprintf(buf, sizeof(buf), "%d%%%s", snap.batt_pct, snap.batt_charging ? "+" : "");
             else
                 std::snprintf(buf, sizeof(buf), "--%%");
+            append_tok(buf);
+        }
+        if (cfg.has_metric(perf_metric::POWER)) {
+            if (snap.batt_pct >= 0)
+                std::snprintf(buf, sizeof(buf), "%+dmA", snap.batt_ma);
+            else
+                std::snprintf(buf, sizeof(buf), "--mA");
             append_tok(buf);
         }
         if (cfg.has_metric(perf_metric::CLOCK)) {
@@ -1689,7 +1704,7 @@ void MenuRenderer::render_hud_config(hal::FpgaBus& fpga, const PerfOsdConfig& cf
         std::string value;
         bool        is_on;
     };
-    const HudRow rows[10] = {
+    const HudRow rows[11] = {
         { "In-Game HUD",   cfg.enabled ? "[ ON  ]" : "[ OFF ]",                                         cfg.enabled },
         { "Position",      std::string("< ") + PerfOsdConfig::position_label(cfg.position) + " >",       true },
         { "Style",         std::string("< ") + PerfOsdConfig::style_label(cfg.style) + " >",             true },
@@ -1698,6 +1713,7 @@ void MenuRenderer::render_hud_config(hal::FpgaBus& fpga, const PerfOsdConfig& cf
         { "Show CPU %",    cfg.has_metric(perf_metric::CPU)     ? "[ ON  ]" : "[ OFF ]", cfg.has_metric(perf_metric::CPU) },
         { "Show Free RAM", cfg.has_metric(perf_metric::RAM)     ? "[ ON  ]" : "[ OFF ]", cfg.has_metric(perf_metric::RAM) },
         { "Show Battery",  cfg.has_metric(perf_metric::BATTERY) ? "[ ON  ]" : "[ OFF ]", cfg.has_metric(perf_metric::BATTERY) },
+        { "Power Draw mA", cfg.has_metric(perf_metric::POWER)   ? "[ ON  ]" : "[ OFF ]", cfg.has_metric(perf_metric::POWER) },
         { "Show Clock",    cfg.has_metric(perf_metric::CLOCK)   ? "[ ON  ]" : "[ OFF ]", cfg.has_metric(perf_metric::CLOCK) },
         { "FPGA Stall %",  cfg.has_metric(perf_metric::STALL)   ? "[ ON  ]" : "[ OFF ]", cfg.has_metric(perf_metric::STALL) },
     };
@@ -1709,8 +1725,8 @@ void MenuRenderer::render_hud_config(hal::FpgaBus& fpga, const PerfOsdConfig& cf
         fill_rect_in_strip(sy, WIDTH / 2, 21, WIDTH - WIDTH / 2, 1, theme::ACCENT2);
         draw_text_in_strip(sy, 8, 7, "IN-GAME PERFORMANCE HUD", theme::ACCENT, 34);
 
-        for (int i = 0; i < 10; ++i) {
-            const int ry = 28 + i * 18;
+        for (int i = 0; i < 11; ++i) {
+            const int ry = 26 + i * 17;
             const bool sel = (i == selected_row);
             if (sel) {
                 fill_rect_in_strip(sy, 12, ry - 2, 336, 14, theme::SEL_DK);

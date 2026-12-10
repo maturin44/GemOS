@@ -9,10 +9,11 @@ namespace perf_metric {
     constexpr uint8_t FPS      = 1u << 0; // Real FPGA VBlank frame rate
     constexpr uint8_t CPU      = 1u << 1; // ESP32-S3 dual-core CPU0/CPU1 usage %
     constexpr uint8_t RAM      = 1u << 2; // Free internal SRAM (KB)
-    constexpr uint8_t BATTERY  = 1u << 3; // Battery %, voltage, and power draw
+    constexpr uint8_t BATTERY  = 1u << 3; // Battery % and voltage
     constexpr uint8_t CLOCK    = 1u << 4; // Local wall-clock HH:MM
     constexpr uint8_t STALL    = 1u << 5; // FPGA core stall % (GB/GBC/GBA)
-    constexpr uint8_t DEFAULT  = FPS | CPU | RAM | BATTERY;
+    constexpr uint8_t POWER    = 1u << 6; // Real-time battery current draw (mA)
+    constexpr uint8_t DEFAULT  = FPS | CPU | RAM | BATTERY | POWER;
 } // namespace perf_metric
 
 enum class PerfOsdPosition : uint8_t {
@@ -79,6 +80,7 @@ struct PerfOsdSnapshot {
     uint32_t free_ram_kb{0};
     int      batt_pct{-1};
     float    batt_volts{0.0f};
+    int      batt_ma{0};       // Signed milliamps (- discharging, + charging)
     int      batt_mw{0};
     bool     batt_charging{false};
     int      stall_pct_x10{-1}; // FPGA core stall % x10 (-1 if unsupported)

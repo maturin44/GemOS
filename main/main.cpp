@@ -540,8 +540,9 @@ static bool adjust_perf_hud_row(int row, int dir) {
         case 5: g_perf_osd.toggle_metric(perf_metric::CPU);     return true;
         case 6: g_perf_osd.toggle_metric(perf_metric::RAM);     return true;
         case 7: g_perf_osd.toggle_metric(perf_metric::BATTERY); return true;
-        case 8: g_perf_osd.toggle_metric(perf_metric::CLOCK);   return true;
-        case 9: g_perf_osd.toggle_metric(perf_metric::STALL);   return true;
+        case 8: g_perf_osd.toggle_metric(perf_metric::POWER);   return true;
+        case 9: g_perf_osd.toggle_metric(perf_metric::CLOCK);   return true;
+        case 10: g_perf_osd.toggle_metric(perf_metric::STALL);  return true;
         default: return false;
     }
 }
@@ -1667,19 +1668,21 @@ static void ui_task(void*) {
                             if (g_perf_osd.has_metric(gamebub::ui::perf_metric::STALL)) {
                                 hud_last_stall_x10 = g_launcher->read_core_stall_pct_x10();
                             }
-                            if (g_perf_osd.has_metric(gamebub::ui::perf_metric::BATTERY) &&
-                                (now_us - hud_last_batt_us >= 2'000'000)) {
-                                hud_last_batt_us = now_us;
-                                int bp = g_batt_pct, bma = g_batt_ma;
-                                float bv = g_batt_volts;
-                                bool fg_chg = g_batt_charging;
-                                if (g_fuel_gauge.read_status(bp, bv, fg_chg, &bma) == ESP_OK) {
-                                    g_batt_pct      = bp;
-                                    g_batt_volts    = bv;
-                                    g_batt_ma       = bma;
-                                    g_batt_charging = gamebub::hal::UsbDock::is_battery_charging() ||
-                                                      (gamebub::hal::UsbDock::is_vbus_present() && fg_chg);
-                                }
+                        }
+
+                        const bool want_fg = g_perf_osd.has_metric(gamebub::ui::perf_metric::BATTERY) ||
+                                             g_perf_osd.has_metric(gamebub::ui::perf_metric::POWER);
+                        if (want_fg && (full_sample || (now_us - hud_last_batt_us >= 500'000))) {
+                            hud_last_batt_us = now_us;
+                            int bp = g_batt_pct, bma = g_batt_ma;
+                            float bv = g_batt_volts;
+                            bool fg_chg = g_batt_charging;
+                            if (g_fuel_gauge.read_status(bp, bv, fg_chg, &bma) == ESP_OK) {
+                                g_batt_pct      = bp;
+                                g_batt_volts    = bv;
+                                g_batt_ma       = bma;
+                                g_batt_charging = gamebub::hal::UsbDock::is_battery_charging() ||
+                                                  (gamebub::hal::UsbDock::is_vbus_present() && fg_chg);
                             }
                         }
 
@@ -1690,6 +1693,8 @@ static void ui_task(void*) {
                         snap.free_ram_kb   = static_cast<uint32_t>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024u);
                         snap.batt_pct      = g_batt_pct;
                         snap.batt_volts    = g_batt_volts;
+                        snap.batt_ma       = g_batt_ma;
+                        snap.batt_mw       = static_cast<int>(g_batt_volts * static_cast<float>(g_batt_ma));
                         snap.batt_charging = g_batt_charging;
                         snap.stall_pct_x10 = hud_last_stall_x10;
                         int dummy_min = 0;
@@ -1852,6 +1857,7 @@ static void ui_task(void*) {
                     rows.push_back({"CPU Usage %",   g_perf_osd.has_metric(perf_metric::CPU)     ? "[ ON ]" : "[OFF ]", false, false});
                     rows.push_back({"Free SRAM",     g_perf_osd.has_metric(perf_metric::RAM)     ? "[ ON ]" : "[OFF ]", false, false});
                     rows.push_back({"Battery",       g_perf_osd.has_metric(perf_metric::BATTERY) ? "[ ON ]" : "[OFF ]", false, false});
+                    rows.push_back({"Power Draw mA", g_perf_osd.has_metric(perf_metric::POWER)   ? "[ ON ]" : "[OFF ]", false, false});
                     rows.push_back({"Clock HH:MM",   g_perf_osd.has_metric(perf_metric::CLOCK)   ? "[ ON ]" : "[OFF ]", false, false});
                     rows.push_back({"FPGA Stall %",  g_perf_osd.has_metric(perf_metric::STALL)   ? "[ ON ]" : "[OFF ]", false, false});
                 } else if (ingame_page == InGamePage::Cheats) {
@@ -2954,10 +2960,10 @@ static void ui_task(void*) {
                 screen = UiScreen::SettingsCategory;
                 needs_redraw = true;
             } else if (edge(cur.down, prev.down)) {
-                hud_cfg_row = (hud_cfg_row + 1) % 10;
+                hud_cfg_row = (hud_cfg_row + 1) % 11;
                 needs_redraw = true;
             } else if (edge(cur.up, prev.up)) {
-                hud_cfg_row = (hud_cfg_row + 9) % 10;
+                hud_cfg_row = (hud_cfg_row + 10) % 11;
                 needs_redraw = true;
             } else if (edge(cur.a, prev.a) || edge(cur.left, prev.left) || edge(cur.right, prev.right)) {
                 int dir = edge(cur.left, prev.left) ? -1 : +1;
