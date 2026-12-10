@@ -23,8 +23,31 @@ static bool ends_with_ci(const char* str, const char* suffix) {
     return true;
 }
 
-static int strcasecmp_ascii(const char* a, const char* b) {
+static int natcasecmp_ascii(const char* a, const char* b) {
     while (*a && *b) {
+        const bool da = std::isdigit(static_cast<unsigned char>(*a)) != 0;
+        const bool db = std::isdigit(static_cast<unsigned char>(*b)) != 0;
+        if (da && db) {
+            // Skip leading zeros while tracking count for tie-breaking
+            const char* za = a;
+            const char* zb = b;
+            while (*a == '0') ++a;
+            while (*b == '0') ++b;
+            const char* sa = a;
+            const char* sb = b;
+            while (std::isdigit(static_cast<unsigned char>(*a))) ++a;
+            while (std::isdigit(static_cast<unsigned char>(*b))) ++b;
+            const size_t la = static_cast<size_t>(a - sa);
+            const size_t lb = static_cast<size_t>(b - sb);
+            if (la != lb) return (la < lb) ? -1 : 1;
+            for (size_t i = 0; i < la; ++i) {
+                if (sa[i] != sb[i]) return static_cast<unsigned char>(sa[i]) - static_cast<unsigned char>(sb[i]);
+            }
+            const size_t zca = static_cast<size_t>(sa - za);
+            const size_t zcb = static_cast<size_t>(sb - zb);
+            if (zca != zcb) return (zca < zcb) ? -1 : 1;
+            continue;
+        }
         int ca = std::tolower(static_cast<unsigned char>(*a++));
         int cb = std::tolower(static_cast<unsigned char>(*b++));
         if (ca != cb) return ca - cb;
@@ -36,7 +59,7 @@ static bool entry_less(const RomEntry& a, const RomEntry& b) {
     bool a_dir = (a.flags & 0x01) != 0;
     bool b_dir = (b.flags & 0x01) != 0;
     if (a_dir != b_dir) return a_dir > b_dir;
-    return strcasecmp_ascii(a.display_name, b.display_name) < 0;
+    return natcasecmp_ascii(a.display_name, b.display_name) < 0;
 }
 
 static uint32_t fnv1a_str(const char* s) {
@@ -165,7 +188,7 @@ esp_err_t RomIndex::open_directory(const std::string& dir_path, bool force_rebui
             GbidxHeader hdr{};
             if (std::fread(&hdr, sizeof(hdr), 1, f.get()) == 1 &&
                 std::memcmp(hdr.magic, "GBIX", 4) == 0 &&
-                hdr.version == 1 && hdr.dir_fingerprint == fp) {
+                hdr.version == 2 && hdr.dir_fingerprint == fp) {
                 std::fseek(f.get(), 0, SEEK_END);
                 long file_sz = std::ftell(f.get());
                 uint64_t expected_sz = sizeof(GbidxHeader) +
@@ -284,7 +307,7 @@ esp_err_t RomIndex::rebuild_index(uint32_t fingerprint) {
     d = ScopedDir();
 
     const std::string tmp_index = index_path_ + ".tmp";
-    const GbidxHeader hdr{ {'G','B','I','X'}, 1, total, fingerprint };
+    const GbidxHeader hdr{ {'G','B','I','X'}, 2, total, fingerprint };
 
     if (run_files.empty()) {
         ScopedFile out(std::fopen(tmp_index.c_str(), "wb"));

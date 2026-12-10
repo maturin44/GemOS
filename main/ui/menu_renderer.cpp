@@ -220,23 +220,23 @@ void MenuRenderer::draw_footer_bar(int strip_y, const char* hint, int max_chars)
     draw_text_in_strip(strip_y, 8, 226, hint, theme::DIM, max_chars);
 }
 
-void MenuRenderer::draw_volume_osd_in_strip(int strip_y, uint8_t volume, bool headphones, bool mono_2bit) {
+void MenuRenderer::draw_meter_osd_in_strip(int strip_y, const char* prefix, int pct, bool warn_zero, bool mono_2bit) {
     constexpr int OSD_Y = 8;
     constexpr int OSD_H = 24;
     constexpr int OSD_X = 90;
     constexpr int OSD_W = 180;
     if (strip_y >= OSD_Y + OSD_H || strip_y + STRIP_H <= OSD_Y) return;
 
+    pct = std::clamp(pct, 0, 100);
     const uint16_t col_bg     = mono_2bit ? osd_theme::BLACK : theme::BAR_DK;
     const uint16_t col_border = mono_2bit ? osd_theme::WHITE : theme::ACCENT;
     const uint16_t col_text   = mono_2bit ? osd_theme::WHITE : theme::TEXT;
     const uint16_t col_track  = mono_2bit ? osd_theme::GRAY  : theme::TRACK;
     const uint16_t col_fill   = mono_2bit ? osd_theme::WHITE
-                                          : ((volume == 0) ? theme::WARN : theme::FILL);
+                                          : ((warn_zero && pct == 0) ? theme::WARN : theme::FILL);
 
-    int pct = (static_cast<int>(volume) * 100 + 127) / 255;
     char label[24];
-    std::snprintf(label, sizeof(label), "%s %3d%%", headphones ? "HP " : "VOL", pct);
+    std::snprintf(label, sizeof(label), "%s %3d%%", prefix, pct);
 
     fill_rect_in_strip(strip_y, OSD_X, OSD_Y, OSD_W, OSD_H, col_bg);
     fill_rect_in_strip(strip_y, OSD_X, OSD_Y, OSD_W, 1, col_border);
@@ -250,11 +250,21 @@ void MenuRenderer::draw_volume_osd_in_strip(int strip_y, uint8_t volume, bool he
     int bar_y = OSD_Y + 8;
     int bar_w = 88;
     int bar_h = 8;
-    int fill_w = (static_cast<int>(volume) * bar_w) / 255;
+    int fill_w = (pct * bar_w) / 100;
     fill_rect_in_strip(strip_y, bar_x, bar_y, bar_w, bar_h, col_track);
     if (fill_w > 0) {
         fill_rect_in_strip(strip_y, bar_x, bar_y, fill_w, bar_h, col_fill);
     }
+}
+
+void MenuRenderer::draw_volume_osd_in_strip(int strip_y, uint8_t volume, bool headphones, bool mono_2bit) {
+    int pct = (static_cast<int>(volume) * 100 + 127) / 255;
+    draw_meter_osd_in_strip(strip_y, headphones ? "HP " : "VOL", pct, true, mono_2bit);
+}
+
+void MenuRenderer::draw_brightness_osd_in_strip(int strip_y, float brightness, bool mono_2bit) {
+    int pct = static_cast<int>(std::clamp(brightness, 0.0f, 1.0f) * 100.0f + 0.5f);
+    draw_meter_osd_in_strip(strip_y, "BRI", pct, false, mono_2bit);
 }
 
 void MenuRenderer::draw_toast_in_strip(int strip_y, bool mono_2bit) {
@@ -281,7 +291,10 @@ void MenuRenderer::draw_toast_in_strip(int strip_y, bool mono_2bit) {
 
 void MenuRenderer::draw_overlays_in_strip(int strip_y, bool mono_2bit) {
     if (is_capturing_screenshot()) return;
-    if (osd_visible_) draw_volume_osd_in_strip(strip_y, osd_volume_, osd_hp_, mono_2bit);
+    if (osd_visible_) {
+        if (osd_is_bri_) draw_brightness_osd_in_strip(strip_y, osd_bri_, mono_2bit);
+        else             draw_volume_osd_in_strip(strip_y, osd_volume_, osd_hp_, mono_2bit);
+    }
     if (toast_visible_) draw_toast_in_strip(strip_y, mono_2bit);
 }
 
@@ -323,6 +336,17 @@ void MenuRenderer::render_volume_osd_ingame(hal::FpgaBus& fpga, uint8_t volume, 
         fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
         if (!clear_transparent) {
             draw_volume_osd_in_strip(sy, volume, headphones, /*mono_2bit=*/true);
+        }
+        flush_strip(fpga, sy);
+    }
+}
+
+void MenuRenderer::render_brightness_osd_ingame(hal::FpgaBus& fpga, float brightness, bool clear_transparent) {
+    if (!strip_) return;
+    for (int sy = 0; sy < 32; sy += STRIP_H) {
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
+        if (!clear_transparent) {
+            draw_brightness_osd_in_strip(sy, brightness, /*mono_2bit=*/true);
         }
         flush_strip(fpga, sy);
     }
@@ -445,10 +469,12 @@ void MenuRenderer::render_diagnostics(hal::FpgaBus& fpga,
                                       size_t sram_largest,
                                       int cpu0_pct, int cpu1_pct,
                                       int batt_pct, float batt_volts, int batt_ma, bool batt_charging,
-                                      uint32_t uptime_sec, const std::string& wifi_ip) {
+                                      uint32_t uptime_sec, const std::string& wifi_ip,
+                                      const std::string& dock_status,
+                                      const std::string& hw_serial) {
     if (!strip_) return;
 
-    char l_sram[48], l_smin[48], l_lrg[48], l_cpu[48], l_batt[48], l_pwr[48], l_up[48], l_wifi[48];
+    char l_sram[48], l_smin[48], l_lrg[48], l_cpu[48], l_batt[48], l_pwr[48], l_up[48], l_wifi[48], l_dock[48], l_bld[48];
     std::snprintf(l_sram, sizeof(l_sram), "SRAM Free : %u / %u KB",
                   static_cast<unsigned>(sram_free / 1024), static_cast<unsigned>(sram_total / 1024));
     std::snprintf(l_smin, sizeof(l_smin), "SRAM Min  : %u KB",
@@ -479,23 +505,28 @@ void MenuRenderer::render_diagnostics(hal::FpgaBus& fpga,
     std::snprintf(l_up,   sizeof(l_up),   "Uptime    : %02u:%02u:%02u", hrs, mins, secs);
     std::snprintf(l_wifi, sizeof(l_wifi), "Wi-Fi IP  : %s",
                   wifi_ip.empty() ? "Disconnected" : wifi_ip.c_str());
+    std::snprintf(l_dock, sizeof(l_dock), "Dock      : %s",
+                  dock_status.empty() ? "Not docked" : dock_status.c_str());
+    std::snprintf(l_bld,  sizeof(l_bld),  "GEM OS v" GEM_OS_VERSION "  SN:%s",
+                  hw_serial.empty() ? "--------" : hw_serial.c_str());
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
         fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG);
         draw_header_bar(sy, "GEM OS v" GEM_OS_VERSION " - DIAGNOSTICS", theme::GREEN, 30);
 
-        draw_text_in_strip(sy, 14,  30, "MEMORY", theme::ACCENT, 20);
-        draw_text_in_strip(sy, 14,  44, l_sram,  theme::TEXT, 40);
-        draw_text_in_strip(sy, 14,  58, l_smin,  theme::DIM,  40);
-        draw_text_in_strip(sy, 14,  72, l_lrg,   theme::TEXT, 40);
+        draw_text_in_strip(sy, 14,  28, "MEMORY", theme::ACCENT, 20);
+        draw_text_in_strip(sy, 14,  42, l_sram,  theme::TEXT, 40);
+        draw_text_in_strip(sy, 14,  56, l_smin,  theme::DIM,  40);
+        draw_text_in_strip(sy, 14,  70, l_lrg,   theme::TEXT, 40);
 
-        draw_text_in_strip(sy, 14,  90, "CPU & POWER", theme::ACCENT, 20);
-        draw_text_in_strip(sy, 14, 104, l_cpu,   theme::TEXT, 40);
-        draw_text_in_strip(sy, 14, 118, l_batt,  theme::TEXT, 40);
-        draw_text_in_strip(sy, 14, 132, l_pwr,   theme::TEXT, 40);
-        draw_text_in_strip(sy, 14, 146, l_up,    theme::TEXT, 40);
-        draw_text_in_strip(sy, 14, 160, l_wifi,  theme::TEXT, 40);
-        draw_text_in_strip(sy, 14, 184, "Build: GEM OS v" GEM_OS_VERSION " (C++20 / ESP32-S3)", theme::DIM, 40);
+        draw_text_in_strip(sy, 14,  88, "CPU, POWER & DOCK", theme::ACCENT, 24);
+        draw_text_in_strip(sy, 14, 102, l_cpu,   theme::TEXT, 40);
+        draw_text_in_strip(sy, 14, 116, l_batt,  theme::TEXT, 40);
+        draw_text_in_strip(sy, 14, 130, l_pwr,   theme::TEXT, 40);
+        draw_text_in_strip(sy, 14, 144, l_up,    theme::TEXT, 40);
+        draw_text_in_strip(sy, 14, 158, l_wifi,  theme::TEXT, 40);
+        draw_text_in_strip(sy, 14, 172, l_dock,  theme::ACCENT, 40);
+        draw_text_in_strip(sy, 14, 194, l_bld,   theme::DIM, 40);
 
         draw_footer_bar(sy, "SEL:Shot  B:Back");
         draw_overlays_in_strip(sy);
@@ -680,13 +711,24 @@ void MenuRenderer::render_ingame_menu(hal::FpgaBus& fpga,
     constexpr int HEADER_H = 22;
     constexpr int ROW_H    = 18;
     constexpr int FOOTER_H = 18;
+    constexpr int MAX_VIS  = 8;
+
+    const int total_rows = static_cast<int>(rows.size());
+    const int vis_rows   = std::min(total_rows, MAX_VIS);
+    int scroll_top = 0;
+    if (total_rows > MAX_VIS) {
+        if (selected_idx >= MAX_VIS) scroll_top = selected_idx - MAX_VIS + 1;
+        if (scroll_top > total_rows - MAX_VIS) scroll_top = total_rows - MAX_VIS;
+        if (scroll_top < 0) scroll_top = 0;
+    }
+
     const int notice_h = notice.empty() ? 0 : 18;
-    const int body_h   = static_cast<int>(rows.size()) * ROW_H + 10;
+    const int body_h   = vis_rows * ROW_H + 10;
     const int card_h   = HEADER_H + body_h + notice_h + FOOTER_H;
-    const int card_y   = std::max(36, (HEIGHT - card_h) / 2);
+    const int card_y   = std::max(28, (HEIGHT - card_h) / 2);
 
     const int rows_top = card_y + HEADER_H + 6;
-    const int notice_y = rows_top + static_cast<int>(rows.size()) * ROW_H + 4;
+    const int notice_y = rows_top + vis_rows * ROW_H + 4;
     const int footer_y = card_y + card_h - FOOTER_H;
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
@@ -701,14 +743,21 @@ void MenuRenderer::render_ingame_menu(hal::FpgaBus& fpga,
         fill_rect_in_strip(sy, CARD_X, card_y, CARD_W, 2, osd_theme::WHITE);
         fill_rect_in_strip(sy, CARD_X + 1, card_y + HEADER_H - 1, CARD_W - 2, 1, osd_theme::GRAY);
 
-        draw_text_in_strip(sy, CARD_X + 12, card_y + 8, title.c_str(), osd_theme::WHITE, 35);
+        draw_text_in_strip(sy, CARD_X + 12, card_y + 8, title.c_str(), osd_theme::WHITE, 32);
+        if (total_rows > MAX_VIS) {
+            char pg[24];
+            std::snprintf(pg, sizeof(pg), "%d/%d", selected_idx + 1, total_rows);
+            const int pw = static_cast<int>(std::strlen(pg)) * 8;
+            draw_text_in_strip(sy, CARD_X + CARD_W - 10 - pw, card_y + 8, pg, osd_theme::GRAY, 8);
+        }
 
-        for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
-            const int ry = rows_top + i * ROW_H;
+        for (int vi = 0; vi < vis_rows; ++vi) {
+            const int i = scroll_top + vi;
+            const int ry = rows_top + vi * ROW_H;
             const bool sel = (i == selected_idx);
             const auto& r = rows[i];
 
-            if (i > 0 && r.is_danger) {
+            if (vi > 0 && r.is_danger) {
                 fill_rect_in_strip(sy, CARD_X + 12, ry - 5, CARD_W - 24, 1, osd_theme::GRAY);
             }
             if (sel) {
@@ -779,7 +828,9 @@ void MenuRenderer::render_menu(hal::FpgaBus& fpga,
                                uint32_t cursor_idx,
                                uint32_t total_items,
                                int batt_pct,
-                               bool batt_charging) {
+                               bool batt_charging,
+                               bool docked,
+                               uint32_t dock_gamepads) {
     if (!strip_) return;
 
     core::ScopedFile art_file;
@@ -805,6 +856,16 @@ void MenuRenderer::render_menu(hal::FpgaBus& fpga,
 
     const char* wifi_txt = !wifi_enabled ? "OFF" : (wifi_connected ? "NET" : "...");
     uint16_t wifi_col = !wifi_enabled ? theme::WIFI_OF : (wifi_connected ? theme::WIFI_ON : theme::AMBER);
+
+    char dock_pill[8]{};
+    if (docked) {
+        if (dock_gamepads > 0) {
+            std::snprintf(dock_pill, sizeof(dock_pill), "DK:%lu",
+                          static_cast<unsigned long>(std::min<uint32_t>(dock_gamepads, 9)));
+        } else {
+            std::snprintf(dock_pill, sizeof(dock_pill), "DOCK");
+        }
+    }
 
     char count_buf[16]{};
     if (total_items > 0) {
@@ -843,7 +904,12 @@ void MenuRenderer::render_menu(hal::FpgaBus& fpga,
         fill_rect_in_strip(sy, 0, 0, WIDTH, 21, theme::BAR_DK);
         fill_rect_in_strip(sy, 0, 21, WIDTH / 2, 1, theme::ACCENT);
         fill_rect_in_strip(sy, WIDTH / 2, 21, WIDTH - WIDTH / 2, 1, theme::ACCENT2);
-        draw_text_in_strip(sy, 8, 7, header_title.c_str(), theme::TEXT, 22);
+        draw_text_in_strip(sy, 8, 7, header_title.c_str(), theme::TEXT, docked ? 17 : 22);
+
+        if (docked) {
+            fill_rect_in_strip(sy, 152, 4, 44, 13, theme::TRACK_D);
+            draw_text_in_strip(sy, 158, 7, dock_pill, theme::ACCENT, 4);
+        }
 
         if (!clock_str.empty()) {
             draw_text_in_strip(sy, WIDTH - 156, 7, clock_str.c_str(), theme::ACCENT, 5);
@@ -971,36 +1037,43 @@ void MenuRenderer::render_menu(hal::FpgaBus& fpga,
 
 void MenuRenderer::render_settings(hal::FpgaBus& fpga,
                                    int selected_row,
-                                   uint8_t volume,
-                                   float brightness,
-                                   bool wifi_enabled,
-                                   bool wifi_connected,
-                                   const std::string& ssid,
-                                   const std::string& ip,
-                                   const std::string& tz_label,
-                                   const std::string& dmg_pal_label,
-                                   const std::string& color_prof_label) {
+                                   const SettingsViewState& st) {
     if (!strip_) return;
 
-    int vol_pct = (static_cast<int>(volume) * 100 + 127) / 255;
-    int bri_pct = static_cast<int>(brightness * 100.0f + 0.5f);
-    char vol_buf[16], bri_buf[16], wifi_info[48], tz_buf[32], pal_buf[32], col_buf[32], wifi_line_buf[64];
+    int vol_pct = (static_cast<int>(st.volume) * 100 + 127) / 255;
+    int bri_pct = static_cast<int>(st.brightness * 100.0f + 0.5f);
+    char vol_buf[16], bri_buf[16], dim_buf[28], tz_buf[32], pal_buf[32], col_buf[32], status_line_buf[64];
     std::snprintf(vol_buf, sizeof(vol_buf), "%3d%%", vol_pct);
     std::snprintf(bri_buf, sizeof(bri_buf), "%3d%%", bri_pct);
-    std::snprintf(tz_buf,  sizeof(tz_buf),  "< %s >", tz_label.c_str());
-    std::snprintf(pal_buf, sizeof(pal_buf), "< %s >", dmg_pal_label.c_str());
-    std::snprintf(col_buf, sizeof(col_buf), "< %s >", color_prof_label.c_str());
+    std::snprintf(dim_buf, sizeof(dim_buf), "< %s >", st.auto_dim_label.c_str());
+    std::snprintf(tz_buf,  sizeof(tz_buf),  "< %s >", st.tz_label.c_str());
+    std::snprintf(pal_buf, sizeof(pal_buf), "< %s >", st.dmg_pal_label.c_str());
+    std::snprintf(col_buf, sizeof(col_buf), "< %s >", st.color_prof_label.c_str());
 
-    if (!wifi_enabled) {
-        std::snprintf(wifi_info, sizeof(wifi_info), "Radio OFF (Power Save)");
-    } else if (wifi_connected) {
-        std::snprintf(wifi_info, sizeof(wifi_info), "%s (%s)", ssid.c_str(), ip.c_str());
-    } else if (!ssid.empty()) {
-        std::snprintf(wifi_info, sizeof(wifi_info), "Connecting to %s...", ssid.c_str());
+    const auto sel_item = static_cast<SettingsItem>(selected_row);
+    const bool show_dock_bar = (sel_item == SettingsItem::DockScreen || sel_item == SettingsItem::DockSwapAbxy);
+    if (show_dock_bar) {
+        if (st.docked) {
+            std::snprintf(status_line_buf, sizeof(status_line_buf), "Dock: v%s (%08lX) Pads:%lu",
+                          st.dock_fw.empty() ? "?" : st.dock_fw.c_str(),
+                          static_cast<unsigned long>(st.dock_serial),
+                          static_cast<unsigned long>(st.dock_gamepads));
+        } else {
+            std::snprintf(status_line_buf, sizeof(status_line_buf), "Dock: Not connected (plug into Dock)");
+        }
     } else {
-        std::snprintf(wifi_info, sizeof(wifi_info), "Not configured");
+        char wifi_info[48];
+        if (!st.wifi_enabled) {
+            std::snprintf(wifi_info, sizeof(wifi_info), "Radio OFF (Power Save)");
+        } else if (st.wifi_connected) {
+            std::snprintf(wifi_info, sizeof(wifi_info), "%s (%s)", st.ssid.c_str(), st.ip.c_str());
+        } else if (!st.ssid.empty()) {
+            std::snprintf(wifi_info, sizeof(wifi_info), "Connecting to %s...", st.ssid.c_str());
+        } else {
+            std::snprintf(wifi_info, sizeof(wifi_info), "Not configured");
+        }
+        std::snprintf(status_line_buf, sizeof(status_line_buf), "Wi-Fi: %s", wifi_info);
     }
-    std::snprintf(wifi_line_buf, sizeof(wifi_line_buf), "Wi-Fi: %s", wifi_info);
 
     constexpr int kTotalRows   = static_cast<int>(SettingsItem::Count);
     constexpr int kVisibleRows = 12;
@@ -1024,31 +1097,56 @@ void MenuRenderer::render_settings(hal::FpgaBus& fpga,
                 case SettingsItem::Volume:
                     draw_text_in_strip(sy, 18, ry, "Volume", theme::TEXT, 14);
                     fill_rect_in_strip(sy, 150, ry, 130, 8, theme::TRACK);
-                    fill_rect_in_strip(sy, 150, ry, (static_cast<int>(volume) * 130) / 255, 8, theme::FILL);
+                    fill_rect_in_strip(sy, 150, ry, (static_cast<int>(st.volume) * 130) / 255, 8, theme::FILL);
                     draw_text_in_strip(sy, 292, ry, vol_buf, theme::TEXT, 6);
                     break;
                 case SettingsItem::Brightness:
                     draw_text_in_strip(sy, 18, ry, "Brightness", theme::TEXT, 14);
                     fill_rect_in_strip(sy, 150, ry, 130, 8, theme::TRACK);
-                    fill_rect_in_strip(sy, 150, ry, static_cast<int>(brightness * 130.0f), 8, theme::FILL);
+                    fill_rect_in_strip(sy, 150, ry, static_cast<int>(st.brightness * 130.0f), 8, theme::FILL);
                     draw_text_in_strip(sy, 292, ry, bri_buf, theme::TEXT, 6);
+                    break;
+                case SettingsItem::AutoDim:
+                    draw_text_in_strip(sy, 18, ry, "Auto-Dim LCD", theme::TEXT, 15);
+                    draw_text_in_strip(sy, 156, ry, dim_buf, theme::TEXT, 22);
                     break;
                 case SettingsItem::TimeZone:
                     draw_text_in_strip(sy, 18, ry, "Time Zone", theme::TEXT, 14);
-                    draw_text_in_strip(sy, 146, ry, tz_buf, theme::TEXT, 24);
+                    draw_text_in_strip(sy, 156, ry, tz_buf, theme::TEXT, 23);
                     break;
                 case SettingsItem::DmgPalette:
                     draw_text_in_strip(sy, 18, ry, "DMG Palette", theme::TEXT, 14);
-                    draw_text_in_strip(sy, 146, ry, pal_buf, theme::TEXT, 24);
+                    draw_text_in_strip(sy, 156, ry, pal_buf, theme::TEXT, 23);
                     break;
                 case SettingsItem::ColorProfile:
                     draw_text_in_strip(sy, 18, ry, "Color Profile", theme::TEXT, 14);
-                    draw_text_in_strip(sy, 146, ry, col_buf, theme::TEXT, 24);
+                    draw_text_in_strip(sy, 156, ry, col_buf, theme::TEXT, 23);
+                    break;
+                case SettingsItem::GbaGbp:
+                    draw_text_in_strip(sy, 18, ry, "GBA GB Player", theme::TEXT, 15);
+                    draw_text_in_strip(sy, 160, ry, st.gba_gbp ? "[ ON  ]" : "[ OFF ]",
+                                       st.gba_gbp ? theme::FILL : theme::DIM, 10);
+                    break;
+                case SettingsItem::DockScreen:
+                    draw_text_in_strip(sy, 18, ry, "Dock Display", theme::TEXT, 15);
+                    draw_text_in_strip(sy, 156, ry,
+                                       st.dock_use_builtin ? "< Built-in >" : "< TV (HDMI) >",
+                                       st.docked ? theme::ACCENT : theme::TEXT, 18);
+                    break;
+                case SettingsItem::DockSwapAbxy:
+                    draw_text_in_strip(sy, 18, ry, "Dock Swap ABXY", theme::TEXT, 15);
+                    draw_text_in_strip(sy, 160, ry, st.dock_swap_abxy ? "[ ON  ]" : "[ OFF ]",
+                                       st.dock_swap_abxy ? theme::FILL : theme::DIM, 10);
+                    break;
+                case SettingsItem::PowerOnHold:
+                    draw_text_in_strip(sy, 18, ry, "1s Power Hold", theme::TEXT, 15);
+                    draw_text_in_strip(sy, 160, ry, st.power_on_hold ? "[ ON  ]" : "[ OFF ]",
+                                       st.power_on_hold ? theme::FILL : theme::DIM, 10);
                     break;
                 case SettingsItem::WifiRadio:
                     draw_text_in_strip(sy, 18, ry, "Wi-Fi Radio", theme::TEXT, 14);
-                    draw_text_in_strip(sy, 150, ry, wifi_enabled ? "[ ON  ]" : "[ OFF ]",
-                                       wifi_enabled ? theme::FILL : theme::DIM, 10);
+                    draw_text_in_strip(sy, 160, ry, st.wifi_enabled ? "[ ON  ]" : "[ OFF ]",
+                                       st.wifi_enabled ? theme::FILL : theme::DIM, 10);
                     break;
                 case SettingsItem::WifiScan:
                     draw_text_in_strip(sy, 18, ry, "Scan Wi-Fi Networks...", theme::TEXT, 26);
@@ -1060,7 +1158,8 @@ void MenuRenderer::render_settings(hal::FpgaBus& fpga,
                     draw_text_in_strip(sy, 18, ry, "Scrape Active Folder", theme::TEXT, 26);
                     break;
                 case SettingsItem::UsbMsc:
-                    draw_text_in_strip(sy, 18, ry, "Mount SD Card over USB", theme::TEXT, 26);
+                    draw_text_in_strip(sy, 18, ry, "Mount SD Card over USB",
+                                       st.docked ? theme::DIM : theme::TEXT, 26);
                     break;
                 case SettingsItem::Diagnostics:
                     draw_text_in_strip(sy, 18, ry, "System Diagnostics...", theme::AMBER, 26);
@@ -1084,7 +1183,7 @@ void MenuRenderer::render_settings(hal::FpgaBus& fpga,
 
         fill_rect_in_strip(sy, 10, 196, 340, 20, theme::BAR);
         fill_rect_in_strip(sy, 10, 196, 340, 1, theme::BORDER);
-        draw_text_in_strip(sy, 18, 202, wifi_line_buf, theme::DIM, 40);
+        draw_text_in_strip(sy, 18, 202, status_line_buf, show_dock_bar && st.docked ? theme::ACCENT : theme::DIM, 40);
 
         draw_footer_bar(sy, "L/R:Adjust  A:Select  SEL:Shot  B:Back");
         draw_overlays_in_strip(sy);

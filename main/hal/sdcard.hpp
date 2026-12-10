@@ -6,15 +6,21 @@
 
 namespace gamebub::hal {
 
+class UsbDock;
+
 class SdCard {
 public:
     esp_err_t mount(const char* mount_point = "/sdcard");
     void unmount();
     bool is_mounted() const { return card_ != nullptr; }
 
-    esp_err_t begin_usb_msc();
-    esp_err_t end_usb_msc();
+    esp_err_t begin_usb_msc(UsbDock& usb);
+    esp_err_t end_usb_msc(UsbDock& usb);
     bool is_usb_msc_active() const { return usb_msc_active_; }
+
+    // Briefly initializes then releases the SD card so its internal controller enters
+    // low-power standby before cold-boot deep sleep.
+    static void init_idle();
 
     // Mounts the stock read-only internal flash 'system_data' FAT partition at /system
     static esp_err_t mount_system_data(const char* mount_point = "/system");

@@ -11,6 +11,8 @@ idf_component_register(
         "hal/fuel_gauge.cpp"
         "hal/imu.cpp"
         "hal/usb_console.cpp"
+        "hal/usb_dock.cpp"
+        "hal/deep_sleep.cpp"
         "core/heatshrink.cpp"
         "core/rom_index.cpp"
         "core/rom_overrides.cpp"
@@ -21,6 +23,7 @@ idf_component_register(
         "ui/menu_renderer.cpp"
     INCLUDE_DIRS "."
     REQUIRES
+        efuse
         esp_driver_gpio
         esp_driver_spi
         esp_driver_i2c

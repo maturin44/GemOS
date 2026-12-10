@@ -10,33 +10,89 @@
 
 namespace gamebub::core {
 
+enum class CoreCartridgeMode : uint8_t {
+    No = 0,
+    Yes,
+    IfSelected,
+};
+
 struct CoreFileSlot {
     uint16_t                 id{0};
     std::string              label;
+    std::string              filename; // Static asset relative to core dir_path
     std::vector<std::string> extensions; // lowercased with leading '.'
     uint32_t                 address{0};
     uint32_t                 max_size{0};
     uint32_t                 exact_size{0};
-    uint32_t                 max_transfer_khz{10000};
+    uint32_t                 max_transfer_khz{5000};
     hal::WordSize            word_size{hal::WordSize::Bits32};
-    bool                     optional{false};
-    bool                     read_only{true};
+    bool                     optional{true};
+    bool                     read_only{false};
+    bool                     user_selected{false};
     bool                     dependent_on_0{false};
     bool                     initialize{false};
+    bool                     on_demand{false};
+};
+
+enum class CoreSettingKind : uint8_t {
+    Action = 0,
+    Checkbox,
+    List,
+};
+
+struct CoreSettingListItem {
+    std::string label;
+    uint32_t    value{0};
+};
+
+struct CoreSettingSpec {
+    uint16_t                         id{0};
+    std::string                      label;
+    CoreSettingKind                  kind{CoreSettingKind::Checkbox};
+    uint32_t                         address{0};
+    uint32_t                         mask{0};
+    uint32_t                         default_value{0};
+    uint32_t                         checked_value{1}; // Action/Checkbox non-zero write value
+    std::vector<CoreSettingListItem> items;
+
+    bool is_valid_value(uint32_t val) const;
 };
 
 struct ExternalCoreInfo {
-    std::string               id;
-    std::string               name;
-    std::string               author;
-    std::string               dir_path;
-    std::string               bitstream_path;
-    std::vector<CoreFileSlot> files;
+    std::string                  id;
+    std::string                  name;
+    std::string                  author;
+    std::string                  dir_path;
+    std::string                  bitstream_path;
+    CoreCartridgeMode            cartridge_enable{CoreCartridgeMode::No};
+    std::vector<CoreFileSlot>    files;
+    std::vector<CoreSettingSpec> settings;
 
     bool supports_extension(const std::string& ext_lower) const;
 };
 
-// Scans /sdcard/cores/ for community cores (core.json + files.json) and
+struct GbaRomJsonConfig {
+    bool     has_save_type{false};
+    uint32_t save_code{0};
+    uint32_t save_size{0};
+    bool     save_autodetect{true};
+    bool     has_rumble{false};
+    bool     has_rtc{false};
+    bool     has_accel{false};
+    bool     has_gyro{false};
+    bool     has_solar{false};
+};
+
+// Loads official Game Bub per-ROM GBA config override (<rom>.json) if present.
+bool load_gba_rom_json(const std::string& json_path, GbaRomJsonConfig& out);
+
+// Persists external core settings in official /sdcard/settings/<core_id>.json format.
+void load_external_core_settings(const ExternalCoreInfo& core,
+                                 std::vector<std::pair<uint16_t, uint32_t>>& out_values);
+void save_external_core_settings(const std::string& core_id,
+                                 const std::vector<std::pair<uint16_t, uint32_t>>& values);
+
+// Scans /sdcard/cores/ for community cores (core.json + files.json + settings.json) and
 // manages per-folder remembered core preferences in /sdcard/system/folder_cores.cfg.
 class CoreRegistry {
 public:

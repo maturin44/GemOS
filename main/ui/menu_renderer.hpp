@@ -14,9 +14,14 @@ namespace gamebub::ui {
 enum class SettingsItem : int {
     Volume = 0,
     Brightness,
+    AutoDim,
     TimeZone,
     DmgPalette,
     ColorProfile,
+    GbaGbp,
+    DockScreen,
+    DockSwapAbxy,
+    PowerOnHold,
     WifiRadio,
     WifiScan,
     BootCart,
@@ -28,6 +33,27 @@ enum class SettingsItem : int {
     About,
     FactoryReset,
     Count
+};
+
+struct SettingsViewState {
+    uint8_t     volume{180};
+    float       brightness{0.75f};
+    std::string auto_dim_label;
+    std::string tz_label;
+    std::string dmg_pal_label;
+    std::string color_prof_label;
+    bool        gba_gbp{true};
+    bool        dock_use_builtin{false};
+    bool        dock_swap_abxy{false};
+    bool        power_on_hold{false};
+    bool        docked{false};
+    std::string dock_fw;
+    uint32_t    dock_serial{0};
+    uint32_t    dock_gamepads{0};
+    bool        wifi_enabled{false};
+    bool        wifi_connected{false};
+    std::string ssid;
+    std::string ip;
 };
 
 class MenuRenderer {
@@ -49,11 +75,17 @@ public:
     bool end_screenshot();
     bool is_capturing_screenshot() const { return cap_fp_ != nullptr; }
 
-    // Set volume OSD state so menu renders composite it with zero flicker
+    // Set volume / brightness OSD state so menu renders composite it with zero flicker
     void set_volume_osd(bool visible, uint8_t volume, bool headphones) {
         osd_visible_ = visible;
+        osd_is_bri_  = false;
         osd_volume_  = volume;
         osd_hp_      = headphones;
+    }
+    void set_brightness_osd(bool visible, float brightness) {
+        osd_visible_ = visible;
+        osd_is_bri_  = true;
+        osd_bri_     = brightness;
     }
 
     // Set brief toast notification (e.g. "Screenshot saved") composited on all menu screens
@@ -62,8 +94,9 @@ public:
         toast_msg_     = message;
     }
 
-    // Standalone volume OSD for in-game transparent overlay only
+    // Standalone OSDs for in-game transparent overlay only
     void render_volume_osd_ingame(hal::FpgaBus& fpga, uint8_t volume, bool headphones, bool clear_transparent);
+    void render_brightness_osd_ingame(hal::FpgaBus& fpga, float brightness, bool clear_transparent);
 
     void render_menu(hal::FpgaBus& fpga,
                      const std::string& header_title,
@@ -78,7 +111,9 @@ public:
                      uint32_t cursor_idx,
                      uint32_t total_items,
                      int batt_pct,
-                     bool batt_charging);
+                     bool batt_charging,
+                     bool docked = false,
+                     uint32_t dock_gamepads = 0);
 
     void render_splash(hal::FpgaBus& fpga);
     void render_about(hal::FpgaBus& fpga, int scroll_offset, int& out_max_scroll);
@@ -88,7 +123,9 @@ public:
                             size_t sram_largest,
                             int cpu0_pct, int cpu1_pct,
                             int batt_pct, float batt_volts, int batt_ma, bool batt_charging,
-                            uint32_t uptime_sec, const std::string& wifi_ip);
+                            uint32_t uptime_sec, const std::string& wifi_ip,
+                            const std::string& dock_status = "Not docked",
+                            const std::string& hw_serial = "");
     void render_core_select(hal::FpgaBus& fpga,
                             const std::string& rom_name,
                             const std::vector<std::string>& core_names,
@@ -122,15 +159,7 @@ public:
 
     void render_settings(hal::FpgaBus& fpga,
                          int selected_row,
-                         uint8_t volume,
-                         float brightness,
-                         bool wifi_enabled,
-                         bool wifi_connected,
-                         const std::string& ssid,
-                         const std::string& ip,
-                         const std::string& tz_label,
-                         const std::string& dmg_pal_label,
-                         const std::string& color_prof_label);
+                         const SettingsViewState& st);
 
     void render_wifi_scan(hal::FpgaBus& fpga,
                           const std::vector<net::WifiNetwork>& networks,
@@ -147,8 +176,10 @@ public:
 private:
     uint16_t* strip_{nullptr};
     bool      osd_visible_{false};
+    bool      osd_is_bri_{false};
     uint8_t   osd_volume_{180};
     bool      osd_hp_{false};
+    float     osd_bri_{0.75f};
     bool      toast_visible_{false};
     std::string toast_msg_;
 
@@ -166,7 +197,9 @@ private:
     void draw_text_in_strip(int strip_y, int x, int y, const char* text, uint16_t fg, int max_chars);
     void draw_header_bar(int strip_y, const char* title, uint16_t title_col, int max_chars = 36);
     void draw_footer_bar(int strip_y, const char* hint, int max_chars = 42);
+    void draw_meter_osd_in_strip(int strip_y, const char* prefix, int pct, bool warn_zero, bool mono_2bit);
     void draw_volume_osd_in_strip(int strip_y, uint8_t volume, bool headphones, bool mono_2bit = false);
+    void draw_brightness_osd_in_strip(int strip_y, float brightness, bool mono_2bit = false);
     void draw_toast_in_strip(int strip_y, bool mono_2bit = false);
     void draw_overlays_in_strip(int strip_y, bool mono_2bit = false);
     void flush_strip(hal::FpgaBus& fpga, int sy);

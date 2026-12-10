@@ -29,7 +29,9 @@ public:
     esp_err_t write_block(uint32_t max_hz, WordSize ws, uint32_t addr, std::span<const uint8_t> data);
     esp_err_t read_block(uint32_t max_hz, WordSize ws, uint32_t addr, std::span<uint8_t> out);
     esp_err_t write_overlay(uint32_t byte_offset, std::span<const uint16_t> pixels);
+    esp_err_t set_dock_state(bool docked, bool use_internal_screen);
     esp_err_t set_internal_display_mode();
+    esp_err_t write_input_slot(size_t slot_idx, const uint32_t words[3]);
 
     void set_system_clock_hz(uint32_t hz) { sysclk_hz_ = hz; }
     uint32_t system_clock_hz() const { return sysclk_hz_; }

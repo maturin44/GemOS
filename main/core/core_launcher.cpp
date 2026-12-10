@@ -37,8 +37,20 @@ namespace cmd {
     constexpr uint32_t FILE_READ_START  = 0x0302;
     constexpr uint32_t FILE_READ_END    = 0x0303;
 
+    // Core -> Host on-demand file requests (v1.1.0)
+    constexpr uint32_t FILE_GET_SIZE    = 0x0400;
+    constexpr uint32_t FILE_SET_SIZE    = 0x0401;
+    constexpr uint32_t FILE_READ        = 0x0402;
+    constexpr uint32_t FILE_WRITE       = 0x0403;
+    constexpr uint32_t FILE_FLUSH       = 0x0404;
+
     constexpr uint32_t STATUS_SETUP     = 2;
     constexpr uint32_t STATUS_CORE_HALT = 3;
+
+    constexpr uint32_t FILE_STATUS_OK               = 0;
+    constexpr uint32_t FILE_STATUS_ERR_INVALID_FILE = 1;
+    constexpr uint32_t FILE_STATUS_ERR_IO           = 2;
+    constexpr uint32_t FILE_STATUS_ERR_BOUNDS       = 3;
 }
 
 
@@ -46,6 +58,101 @@ static uint8_t enc_bcd(int v) {
     v = std::clamp(v, 0, 99);
     return static_cast<uint8_t>(((v / 10) << 4) | (v % 10));
 }
+
+static int dec_bcd(uint8_t b) {
+    int hi = (b >> 4) & 0x0F;
+    int lo = b & 0x0F;
+    if (hi > 9 || lo > 9) return -1;
+    return hi * 10 + lo;
+}
+
+// Howard Hinnant civil-date algorithms (timezone-independent UTC epoch <-> Y/M/D)
+static int64_t days_from_civil(int y, int m, int d) {
+    y -= (m <= 2) ? 1 : 0;
+    const int era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = static_cast<unsigned>(y - era * 400);
+    const unsigned doy = (153u * static_cast<unsigned>(m + (m > 2 ? -3 : 9)) + 2u) / 5u + static_cast<unsigned>(d) - 1u;
+    const unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+    return static_cast<int64_t>(era) * 146097 + static_cast<int64_t>(doe) - 719468;
+}
+
+static void civil_from_days(int64_t z, int& y, int& m, int& d) {
+    z += 719468;
+    const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    const unsigned doe = static_cast<unsigned>(z - era * 146097);
+    const unsigned yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
+    y = static_cast<int>(yoe) + static_cast<int>(era * 400);
+    const unsigned doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
+    const unsigned mp  = (5u * doy + 2u) / 153u;
+    d = static_cast<int>(doy - (153u * mp + 2u) / 5u + 1u);
+    m = static_cast<int>(mp + (mp < 10u ? 3u : -9u));
+    y += (m <= 2) ? 1 : 0;
+}
+
+static int days_in_month(int y, int m) {
+    static constexpr int kDays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (m < 1 || m > 12) return 0;
+    if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0))) return 29;
+    return kDays[m - 1];
+}
+
+struct GbaRtcState {
+    uint8_t year{0}, month{1}, day{1}, weekday{0};
+    uint8_t hour{0}, minute{0}, second{0}, status{0x40};
+
+    static GbaRtcState from_disk(const uint8_t* p) {
+        return {p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]};
+    }
+
+    void to_fpga(uint32_t& lo, uint32_t& hi) const {
+        lo = static_cast<uint32_t>(year)
+           | (static_cast<uint32_t>(month) << 8)
+           | (static_cast<uint32_t>(day) << 16)
+           | (static_cast<uint32_t>(weekday) << 24);
+        hi = static_cast<uint32_t>(hour)
+           | (static_cast<uint32_t>(minute) << 8)
+           | (static_cast<uint32_t>(second) << 16)
+           | (static_cast<uint32_t>(status) << 24);
+    }
+
+    bool to_epoch_and_sunday_offset(int64_t& out_epoch, uint8_t& out_sunday_offset) const {
+        const int yr = dec_bcd(year);
+        const int mo = dec_bcd(month);
+        const int dy = dec_bcd(day);
+        const int wd = dec_bcd(weekday);
+        const int hr = dec_bcd(static_cast<uint8_t>(hour & 0x7Fu));
+        const int mn = dec_bcd(minute);
+        const int sc = dec_bcd(second);
+        if (yr < 0 || mo < 1 || mo > 12 || dy < 1 || dy > days_in_month(2000 + yr, mo)) return false;
+        if (wd < 0 || wd > 6 || hr < 0 || hr > 23 || mn < 0 || mn > 59 || sc < 0 || sc > 59) return false;
+
+        const int64_t days = days_from_civil(2000 + yr, mo, dy);
+        // 1970-01-01 was Thursday (4)
+        const int actual_wday = static_cast<int>(((days + 4) % 7 + 7) % 7);
+        out_sunday_offset = static_cast<uint8_t>((wd + 7 - actual_wday) % 7);
+        out_epoch = days * 86400 + hr * 3600 + mn * 60 + sc;
+        return true;
+    }
+
+    static GbaRtcState from_epoch(int64_t epoch, uint8_t sunday_offset) {
+        int64_t days = epoch / 86400;
+        int64_t rem  = epoch % 86400;
+        if (rem < 0) { rem += 86400; --days; }
+        int y = 2000, m = 1, d = 1;
+        civil_from_days(days, y, m, d);
+        const int actual_wday = static_cast<int>(((days + 4) % 7 + 7) % 7);
+        GbaRtcState s{};
+        s.year    = enc_bcd(std::clamp(y - 2000, 0, 99));
+        s.month   = enc_bcd(m);
+        s.day     = enc_bcd(d);
+        s.weekday = enc_bcd((actual_wday + sunday_offset) % 7);
+        s.hour    = enc_bcd(static_cast<int>(rem / 3600));
+        s.minute  = enc_bcd(static_cast<int>((rem % 3600) / 60));
+        s.second  = enc_bcd(static_cast<int>(rem % 60));
+        s.status  = 0x40; // STATUS_24H
+        return s;
+    }
+};
 
 struct GbRtcState {
     uint8_t  sec{0}, min{0}, hour{0};
@@ -204,9 +311,64 @@ std::string CoreLauncher::resolve_system_file(const char* filename) {
     return std::string("/system/") + filename;
 }
 
+void CoreLauncher::apply_dock_fpga_reg() {
+    const bool use_internal = docked_ && (display_mode_ == DisplayMode::Internal);
+    fpga_.set_dock_state(docked_, use_internal);
+}
+
+void CoreLauncher::set_dock_state(bool docked, bool use_builtin_screen) {
+    docked_ = docked;
+    dock_use_builtin_screen_ = use_builtin_screen;
+
+    const DisplayMode target = (docked_ && !dock_use_builtin_screen_)
+                                   ? DisplayMode::External
+                                   : DisplayMode::Internal;
+    const DisplayMode old = display_mode_;
+    if (old == target) {
+        apply_dock_fpga_reg();
+        return;
+    }
+
+    ESP_LOGI(TAG, "Display mode: %s (docked=%d builtin=%d)",
+             target == DisplayMode::External ? "External (HDMI)" : "Internal (LCD)",
+             docked_ ? 1 : 0, dock_use_builtin_screen_ ? 1 : 0);
+
+    if (old == DisplayMode::Internal) {
+        if (dac_) dac_->set_power_down(1, true);
+        bl_.set_enabled(false);
+        if (lcd_awake_) {
+            lcd_.enter_sleep();
+            lcd_awake_ = false;
+        }
+        backlight_deferred_ = false;
+    }
+
+    display_mode_ = target;
+    apply_dock_fpga_reg();
+
+    if (target == DisplayMode::Internal) {
+        if (!lcd_awake_) {
+            lcd_.exit_sleep();
+            lcd_awake_ = true;
+            lcd_wake_us_ = esp_timer_get_time();
+        }
+        vTaskDelay(pdMS_TO_TICKS(200));
+        bl_.set_enabled(true);
+        backlight_deferred_ = false;
+        if (dac_) dac_->set_power_down(1, false);
+    }
+}
+
 esp_err_t CoreLauncher::reprogram_with_lcd_guard(const std::string& bit_path, uint32_t sysclk_hz,
                                                  bool defer_backlight) {
-    if (lcd_awake_) {
+    if (display_mode_ == DisplayMode::None) {
+        display_mode_ = (docked_ && !dock_use_builtin_screen_)
+                            ? DisplayMode::External
+                            : DisplayMode::Internal;
+    }
+
+    const bool internal_display = (display_mode_ == DisplayMode::Internal);
+    if (internal_display && lcd_awake_) {
         bl_.set_enabled(false);
         lcd_.enter_sleep();
         lcd_awake_ = false;
@@ -220,33 +382,42 @@ esp_err_t CoreLauncher::reprogram_with_lcd_guard(const std::string& bit_path, ui
     }
 
     fpga_.set_system_clock_hz(sysclk_hz);
-    fpga_.set_internal_display_mode();
+    apply_dock_fpga_reg();
     fpga_.write_u32(reg::CTRL_IRQ_ENABLE, reg::irq::BUTTON);
     if (bit_path.find("boot.bit") != std::string::npos) {
-        // Push stock GameBub logo off-screen before LCD wakes
+        // Push stock GameBub logo off-screen before LCD/HDMI shows menu
         fpga_.write_u32(0x0000'0000, 0u);   // REG_LOGO_ANIM = 0
         fpga_.write_u32(0x0000'0004, 480u); // REG_LOGO_Y = 480 (hidden)
     }
 
-    lcd_.exit_sleep();
-    lcd_awake_ = true;
-    lcd_wake_us_ = esp_timer_get_time();
     drew_progress_ = false;
+    if (internal_display) {
+        lcd_.exit_sleep();
+        lcd_awake_ = true;
+        lcd_wake_us_ = esp_timer_get_time();
 
-    if (defer_backlight) {
-        // Overlap the 200 ms panel wake settle time with ROM loading; backlight turns on
-        // automatically once either loading finishes or the progress bar appears.
-        backlight_deferred_ = true;
+        if (defer_backlight) {
+            // Overlap the 200 ms panel wake settle time with ROM loading; backlight turns on
+            // automatically once either loading finishes or the progress bar appears.
+            backlight_deferred_ = true;
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(200)); // Stock empirical LCD stabilize delay
+            bl_.set_enabled(true);
+            backlight_deferred_ = false;
+        }
     } else {
-        vTaskDelay(pdMS_TO_TICKS(200)); // Stock empirical LCD stabilize delay
-        bl_.set_enabled(true);
+        // External HDMI output stays active without touching the sleeping internal LCD
+        lcd_wake_us_ = 0;
         backlight_deferred_ = false;
     }
     return ESP_OK;
 }
 
 void CoreLauncher::ensure_lcd_backlight_ready() {
-    if (!backlight_deferred_) return;
+    if (!backlight_deferred_ || display_mode_ != DisplayMode::Internal) {
+        backlight_deferred_ = false;
+        return;
+    }
     const int64_t elapsed_us = esp_timer_get_time() - lcd_wake_us_;
     if (elapsed_us < 200'000) {
         const int64_t rem_ms = (200'000 - elapsed_us + 999) / 1000;
@@ -282,6 +453,13 @@ esp_err_t CoreLauncher::load_boot_menu() {
         if (active_has_accel_) imu_->enable_accel(false);
         if (active_has_gyro_)  imu_->enable_gyro(false);
     }
+    close_on_demand_file();
+    on_demand_files_.clear();
+    active_ext_core_id_.clear();
+    active_ext_settings_.clear();
+    active_ext_setting_vals_.clear();
+    gpio_set_level(PIN_CART_POWER, 0);
+
     active_has_rtc_ = active_has_accel_ = active_has_gyro_ = false;
     active_has_rumble_ = false;
     active_default_rtc_ = false;
@@ -292,7 +470,11 @@ esp_err_t CoreLauncher::load_boot_menu() {
     active_rom_title_.clear();
     running_ = false;
     active_sys_ = SystemType::Unknown;
-    return reprogram_with_lcd_guard(resolve_system_file("boot.bit.hs"), 8 * 1024 * 1024, false);
+    esp_err_t err = reprogram_with_lcd_guard(resolve_system_file("boot.bit.hs"), 8 * 1024 * 1024, false);
+    if (err == ESP_OK) {
+        sync_hw_sysclk_and_runtime_info();
+    }
+    return err;
 }
 
 esp_err_t CoreLauncher::run_cmd(std::span<const uint32_t> req, std::span<uint32_t> resp, uint32_t timeout_ms) {
@@ -365,6 +547,9 @@ esp_err_t CoreLauncher::poll_status(uint32_t expected, uint32_t timeout_ms) {
 }
 
 esp_err_t CoreLauncher::start_core_execution(uint32_t setup_timeout_ms) {
+    // Enable on-demand core file request IRQ before completing setup
+    fpga_.write_u32(reg::CTRL_IRQ_ENABLE, reg::irq::BUTTON | reg::irq::CORE_REQUEST);
+
     uint32_t setup_done[1] = {cmd::SETUP_COMPLETE};
     esp_err_t err = run_cmd(setup_done, {}, setup_timeout_ms);
     if (err != ESP_OK) return err;
@@ -714,11 +899,22 @@ esp_err_t CoreLauncher::clear_file_slot(uint16_t file_id, uint32_t addr, uint32_
     return final_err;
 }
 
-void CoreLauncher::sync_hw_sysclk() {
+void CoreLauncher::sync_hw_sysclk_and_runtime_info() {
     uint32_t hw_clk = 0;
     if (fpga_.read_u32(reg::INFO_SYSCLK_HZ, hw_clk) == ESP_OK &&
         hw_clk >= 1'000'000u && hw_clk <= 100'000'000u) {
         fpga_.set_system_clock_hz(hw_clk);
+    }
+    uint32_t fw = 0, caps = 0;
+    if (fpga_.read_u32(reg::INFO_FRAMEWORK_VER, fw) == ESP_OK) {
+        framework_ver_ = fw;
+    } else {
+        framework_ver_ = 0;
+    }
+    if (framework_ver_ >= 0xB000'0003u && fpga_.read_u32(reg::INFO_INPUT_CAPS, caps) == ESP_OK) {
+        input_caps_ = caps;
+    } else {
+        input_caps_ = 0;
     }
 }
 
@@ -811,6 +1007,38 @@ void CoreLauncher::write_gb_rtc_from_save_or_localtime() {
     fpga_.write_u32(0x0000'001C, latched.to_fpga());
 }
 
+void CoreLauncher::write_gba_rtc_from_save_or_localtime() {
+    if (active_has_rtc_ && !active_sav_path_.empty() && active_sav_size_ > 0) {
+        if (ScopedFile rf(std::fopen(active_sav_path_.c_str(), "rb")); rf) {
+            if (std::fseek(rf.get(), static_cast<long>(active_sav_size_), SEEK_SET) == 0) {
+                uint8_t rbuf[16]{};
+                if (std::fread(rbuf, 1, 16, rf.get()) == 16) {
+                    GbaRtcState saved = GbaRtcState::from_disk(rbuf);
+                    uint64_t saved_ts = 0;
+                    std::memcpy(&saved_ts, rbuf + 8, 8);
+                    int64_t base_epoch = 0;
+                    uint8_t sunday_off = 0;
+                    if (saved.to_epoch_and_sunday_offset(base_epoch, sunday_off)) {
+                        const int64_t now_ts = static_cast<int64_t>(std::time(nullptr));
+                        const int64_t elapsed = (now_ts > static_cast<int64_t>(saved_ts))
+                                                    ? (now_ts - static_cast<int64_t>(saved_ts))
+                                                    : 0;
+                        GbaRtcState advanced = GbaRtcState::from_epoch(base_epoch + elapsed, sunday_off);
+                        uint32_t lo = 0, hi = 0;
+                        advanced.to_fpga(lo, hi);
+                        fpga_.write_u32(0x0000'0200, lo);
+                        fpga_.write_u32(0x0000'0204, hi);
+                        ESP_LOGI(TAG, "Loaded GBA RTC from save (+%lld s)", static_cast<long long>(elapsed));
+                        return;
+                    }
+                    ESP_LOGW(TAG, "Saved GBA RTC trailer invalid, falling back to system clock");
+                }
+            }
+        }
+    }
+    write_gba_rtc_from_localtime(fpga_);
+}
+
 void CoreLauncher::apply_active_cart_cfg_and_rtc(bool init_rtc) {
     if (active_is_physical_cart_) return;
     if (active_sys_ == SystemType::GBA) {
@@ -820,7 +1048,7 @@ void CoreLauncher::apply_active_cart_cfg_and_rtc(bool init_rtc) {
                                 | ((active_has_rtc_ ? 1u : 0u) << 7);
         fpga_.write_u32(0x0000'0000, cart_cfg);
         if (init_rtc) {
-            write_gba_rtc_from_localtime(fpga_);
+            write_gba_rtc_from_save_or_localtime();
         }
     } else if (active_sys_ == SystemType::GB || active_sys_ == SystemType::GBC) {
         if (init_rtc && active_has_rtc_) {
@@ -949,13 +1177,14 @@ esp_err_t CoreLauncher::launch_gb(const std::string& rom_path, bool is_dmg) {
         case 0x1A: case 0x1B: mbc = 4; has_ram = true; break;
         case 0x1C: mbc = 4; has_rumble = true; break;
         case 0x1D: case 0x1E: mbc = 4; has_rumble = true; has_ram = true; break;
-        case 0x22: mbc = 6; has_ram = true; break; // MBC7 tilt
+        case 0x22: mbc = 5; has_ram = true; break; // MBC7 tilt (256-byte EEPROM)
         default: mbc = 4; has_ram = true; break;
     }
 
     uint32_t rom_size = (32u * 1024u) << std::min<uint8_t>(hdr[0x148], 8);
     uint32_t ram_size = 0;
     if (mbc == 2) ram_size = 512;
+    else if (mbc == 5) ram_size = 256;
     else {
         switch (hdr[0x149]) {
             case 2: ram_size = 8 * 1024; break;
@@ -969,7 +1198,7 @@ esp_err_t CoreLauncher::launch_gb(const std::string& rom_path, bool is_dmg) {
     esp_err_t err = reprogram_with_lcd_guard(resolve_system_file("gameboy.bit.hs"), 8 * 1024 * 1024, true);
     if (err != ESP_OK) return err;
     if ((err = poll_status(cmd::STATUS_SETUP, 500)) != ESP_OK) return err;
-    sync_hw_sysclk();
+    sync_hw_sysclk_and_runtime_info();
 
     uint32_t loaded_rom_size = 0;
     if ((err = load_file_to_fpga(0, rom_path, 0x3000'0000, 20'000'000, hal::WordSize::Bits32,
@@ -1095,24 +1324,29 @@ static void gba_scan_chunk(void* ctx, const uint8_t* data, size_t len) {
 }
 
 esp_err_t CoreLauncher::launch_gba(const std::string& rom_path) {
-    // Read GBA header first so DB overrides (save size/type, RTC, gyro, accel) apply before loading .sav
+    // Check official Game Bub per-ROM <rom>.json override before DB lookup
+    GbaRomJsonConfig json_cfg{};
+    const bool has_json = load_gba_rom_json(make_ext_path(rom_path, ".json"), json_cfg);
+
+    // Read GBA header so DB overrides (save size/type, RTC, gyro, accel) apply before loading .sav
     uint8_t gba_hdr[0xC0]{};
     if (ScopedFile hf(std::fopen(rom_path.c_str(), "rb")); hf) {
         std::fread(gba_hdr, 1, sizeof(gba_hdr), hf.get());
     }
-    const GbaDbEntry* db = lookup_gba_db(gba_hdr + 0xAC);
+    const GbaDbEntry* db = has_json ? nullptr : lookup_gba_db(gba_hdr + 0xAC);
 
     esp_err_t err = reprogram_with_lcd_guard(resolve_system_file("gba.bit.hs"), 16 * 1024 * 1024, true);
     if (err != ESP_OK) return err;
     if ((err = poll_status(cmd::STATUS_SETUP, 500)) != ESP_OK) return err;
-    sync_hw_sysclk();
+    sync_hw_sysclk_and_runtime_info();
 
+    const bool need_save_scan = has_json ? json_cfg.save_autodetect : (db == nullptr);
     GbaSaveDetect det{};
     uint32_t rom_size = 0;
     // Load GBA ROM at 20 MHz QSPI (10 MB/s, clean 50% duty cycle on GPIO matrix,
     // well below GBA SDRAM's ~22 MB/s drain rate so fifoRequest never backs up).
     if ((err = load_file_to_fpga(0, rom_path, 0x3000'0000, 20'000'000, hal::WordSize::Bits32,
-                                 &rom_size, db ? nullptr : &gba_scan_chunk, &det, 0, true)) != ESP_OK) return err;
+                                 &rom_size, need_save_scan ? &gba_scan_chunk : nullptr, &det, 0, true)) != ESP_OK) return err;
     if (verify_rom_in_sdram(rom_path, rom_size) != ESP_OK) {
         ESP_LOGW(TAG, "GBA SDRAM verify failed @ 20 MHz, reloading ROM @ 10 MHz");
         if ((err = load_file_to_fpga(0, rom_path, 0x3000'0000, 10'000'000, hal::WordSize::Bits32,
@@ -1120,8 +1354,8 @@ esp_err_t CoreLauncher::launch_gba(const std::string& rom_path) {
         if ((err = verify_rom_in_sdram(rom_path, rom_size)) != ESP_OK) return err;
     }
 
-    const uint32_t save_code = db ? db->save_code : det.save_code;
-    const uint32_t save_size = db ? db->save_size : det.save_size;
+    const uint32_t save_code = need_save_scan ? det.save_code : (has_json ? json_cfg.save_code : db->save_code);
+    const uint32_t save_size = need_save_scan ? det.save_size : (has_json ? json_cfg.save_size : db->save_size);
     active_sav_path_      = make_sav_path(rom_path);
     active_sav_size_      = save_size;
     active_sav_file_id_   = 1;
@@ -1140,14 +1374,14 @@ esp_err_t CoreLauncher::launch_gba(const std::string& rom_path) {
     // 16 KiB BIOS at 10 MHz takes ~3 ms with huge timing margin
     if ((err = load_file_to_fpga(2, resolve_system_file("gba.bios.bin"), 0x1000'0000, 10'000'000, hal::WordSize::Bits32)) != ESP_OK) return err;
 
-    const bool default_rtc   = db ? db->has_rtc : false;
+    const bool default_rtc   = has_json ? json_cfg.has_rtc    : (db ? db->has_rtc    : false);
     const RtcOverride rtc_ov = overrides_.get_rtc(rom_path);
     const bool has_rtc       = (rtc_ov == RtcOverride::ForceOn)  ? true
                              : (rtc_ov == RtcOverride::ForceOff) ? false
                              : default_rtc;
-    const bool has_rumble    = db ? db->has_rumble : false;
-    const bool has_accel     = db ? db->has_accel  : false;
-    const bool has_gyro      = db ? db->has_gyro   : false;
+    const bool has_rumble    = has_json ? json_cfg.has_rumble : (db ? db->has_rumble : false);
+    const bool has_accel     = has_json ? json_cfg.has_accel  : (db ? db->has_accel  : false);
+    const bool has_gyro      = has_json ? json_cfg.has_gyro   : (db ? db->has_gyro   : false);
 
     active_sys_              = SystemType::GBA;
     active_rom_path_         = rom_path;
@@ -1167,7 +1401,7 @@ esp_err_t CoreLauncher::launch_gba(const std::string& rom_path) {
     apply_active_cart_cfg_and_rtc(/*init_rtc=*/true);
     const uint32_t rom_mask = rom_size ? (rom_size - 1) : 0;
     fpga_.write_u32(0x0000'0004, rom_mask);
-    fpga_.write_u32(0x0000'0008, 0);
+    fpga_.write_u32(0x0000'0008, gba_gbp_ ? 1u : 0u);
 
     // Verify cartridge config & ROM size mask latched cleanly in FPGA registers
     const uint32_t expected_cfg = active_cart_cfg_base_
@@ -1190,10 +1424,11 @@ esp_err_t CoreLauncher::launch_gba(const std::string& rom_path) {
         uint8_t c = gba_hdr[0xAC + i];
         code_str[i] = (c >= 32 && c <= 126) ? static_cast<char>(c) : '?';
     }
-    ESP_LOGI(TAG, "GBA ready: code=%s rom=%luB save=%luB(code=%lu) rtc=%d(ov=%d) cfg=0x%08lX",
-             code_str, static_cast<unsigned long>(rom_size),
+    ESP_LOGI(TAG, "GBA ready: code=%s json=%d rom=%luB save=%luB(code=%lu) rtc=%d(ov=%d) gbp=%d cfg=0x%08lX",
+             code_str, has_json ? 1 : 0, static_cast<unsigned long>(rom_size),
              static_cast<unsigned long>(save_size), static_cast<unsigned long>(save_code),
-             has_rtc ? 1 : 0, static_cast<int>(rtc_ov), static_cast<unsigned long>(expected_cfg));
+             has_rtc ? 1 : 0, static_cast<int>(rtc_ov), gba_gbp_ ? 1 : 0,
+             static_cast<unsigned long>(expected_cfg));
 
     active_color_profile_ = color_profile_;
     write_color_correction(0x5000'0000, active_color_profile_);
@@ -1235,7 +1470,7 @@ esp_err_t CoreLauncher::launch_nes(const std::string& rom_path) {
     err = reprogram_with_lcd_guard(bit, 10 * 1024 * 1024, true);
     if (err != ESP_OK) return err;
     if ((err = poll_status(cmd::STATUS_SETUP, 2000)) != ESP_OK) return err;
-    sync_hw_sysclk();
+    sync_hw_sysclk_and_runtime_info();
 
     // File 0: ROM @ 0x30400000
     if ((err = load_file_to_fpga(0, rom_path, 0x3040'0000, 20'000'000, hal::WordSize::Bits32,
@@ -1292,7 +1527,7 @@ esp_err_t CoreLauncher::launch_snes(const std::string& rom_path) {
     err = reprogram_with_lcd_guard(bit, 10 * 1024 * 1024, true);
     if (err != ESP_OK) return err;
     if ((err = poll_status(cmd::STATUS_SETUP, 2000)) != ESP_OK) return err;
-    sync_hw_sysclk();
+    sync_hw_sysclk_and_runtime_info();
 
     // File 0: ROM @ 0x30000000
     if ((err = load_file_to_fpga(0, rom_path, 0x3000'0000, 20'000'000, hal::WordSize::Bits32,
@@ -1344,8 +1579,15 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core, const
     esp_err_t err = reprogram_with_lcd_guard(core.bitstream_path, 10 * 1024 * 1024, true);
     if (err != ESP_OK) { load_boot_menu(); return err; }
     if ((err = poll_status(cmd::STATUS_SETUP, 2000)) != ESP_OK) { load_boot_menu(); return err; }
-    sync_hw_sysclk();
+    sync_hw_sysclk_and_runtime_info();
 
+    if (core.cartridge_enable == CoreCartridgeMode::Yes) {
+        gpio_set_level(PIN_CART_POWER, 1);
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+
+    close_on_demand_file();
+    on_demand_files_.clear();
     active_sav_path_.clear();
     active_sav_size_      = 0;
     active_sav_file_id_   = 1;
@@ -1355,27 +1597,78 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core, const
 
     for (const auto& slot : core.files) {
         // files.json max_transfer_speed is in KB/s; QSPI transfers 4 bits/clk -> clock = KB/s * 2000 Hz
-        uint64_t hz64 = static_cast<uint64_t>(slot.max_transfer_khz) * 2000ULL;
-        uint32_t max_hz = static_cast<uint32_t>(std::clamp<uint64_t>(hz64, 1'000'000ULL, 20'000'000ULL));
+        const uint64_t hz64 = static_cast<uint64_t>(slot.max_transfer_khz) * 2000ULL;
+        const uint32_t max_hz = static_cast<uint32_t>(std::clamp<uint64_t>(hz64, 1'000'000ULL, 20'000'000ULL));
+
+        std::string resolved_path;
+        if (slot.id == 0) {
+            resolved_path = rom_path;
+        } else if (!slot.filename.empty()) {
+            resolved_path = core.dir_path + "/" + slot.filename;
+        } else if (slot.dependent_on_0 && !slot.extensions.empty()) {
+            resolved_path = make_ext_path(rom_path, slot.extensions[0].c_str());
+        } else if (slot.optional && !slot.label.empty()) {
+            std::string candidate = core.dir_path + "/" + slot.label;
+            if (file_exists(candidate)) resolved_path = std::move(candidate);
+        }
+
+        // v1.1.0 On-demand files are served dynamically via CORE_REQUEST commands, not preloaded
+        if (slot.on_demand) {
+            if (!slot.optional && slot.read_only && (resolved_path.empty() || !file_exists(resolved_path))) {
+                ESP_LOGE(TAG, "Missing required on-demand file '%s' (%s)",
+                         slot.label.c_str(), resolved_path.c_str());
+                load_boot_menu();
+                return ESP_ERR_NOT_FOUND;
+            }
+            if (!resolved_path.empty()) {
+                on_demand_files_.push_back({
+                    slot.id,
+                    resolved_path,
+                    slot.read_only,
+                    slot.exact_size,
+                    slot.max_size,
+                    slot.max_transfer_khz,
+                });
+            }
+            continue;
+        }
+
         if (slot.id == 0) {
             if ((err = load_file_to_fpga(0, rom_path, slot.address, max_hz, slot.word_size,
                                          nullptr, nullptr, nullptr, 0, true)) != ESP_OK) {
                 load_boot_menu();
                 return err;
             }
+        } else if (!slot.filename.empty()) {
+            if (file_exists(resolved_path)) {
+                uint32_t slot_len = slot.max_size ? slot.max_size : slot.exact_size;
+                if ((err = load_file_to_fpga(slot.id, resolved_path, slot.address, max_hz,
+                                             slot.word_size, nullptr, nullptr, nullptr, slot_len)) != ESP_OK) {
+                    load_boot_menu();
+                    return err;
+                }
+            } else if (!slot.optional) {
+                ESP_LOGE(TAG, "Missing required core asset: %s", resolved_path.c_str());
+                load_boot_menu();
+                return ESP_ERR_NOT_FOUND;
+            } else if (slot.initialize) {
+                uint32_t slot_len = slot.max_size ? slot.max_size : slot.exact_size;
+                if (slot_len > 0) {
+                    clear_file_slot(slot.id, slot.address, slot_len, max_hz, slot.word_size);
+                }
+            }
         } else if (slot.dependent_on_0 && !slot.extensions.empty()) {
-            std::string dep_path = make_ext_path(rom_path, slot.extensions[0].c_str());
             uint32_t slot_len = slot.max_size ? slot.max_size : slot.exact_size;
             if (!slot.read_only) {
-                active_sav_path_      = dep_path;
+                active_sav_path_      = resolved_path;
                 active_sav_size_      = slot_len;
                 active_sav_file_id_   = slot.id;
                 active_sav_addr_      = slot.address;
                 active_sav_word_size_ = slot.word_size;
                 active_sav_max_hz_    = max_hz;
             }
-            if (file_exists(dep_path)) {
-                if ((err = load_file_to_fpga(slot.id, dep_path, slot.address, max_hz,
+            if (file_exists(resolved_path)) {
+                if ((err = load_file_to_fpga(slot.id, resolved_path, slot.address, max_hz,
                                              slot.word_size, nullptr, nullptr, nullptr, slot_len)) != ESP_OK) {
                     load_boot_menu();
                     return err;
@@ -1386,15 +1679,22 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core, const
                     return err;
                 }
             }
-        } else if (slot.optional && !slot.label.empty()) {
-            std::string p1 = core.dir_path + "/" + slot.label;
-            if (file_exists(p1)) {
-                load_file_to_fpga(slot.id, p1, slot.address, max_hz, slot.word_size);
-            }
+        } else if (!resolved_path.empty() && file_exists(resolved_path)) {
+            load_file_to_fpga(slot.id, resolved_path, slot.address, max_hz, slot.word_size);
         }
     }
 
-    if (core.id == "jeremy.NES") {
+    // Load and apply v1.1.0 settings.json (with fallback to legacy hardcoded defaults if absent)
+    active_ext_core_id_ = core.id;
+    active_ext_settings_ = core.settings;
+    active_ext_setting_vals_.clear();
+    if (!active_ext_settings_.empty()) {
+        load_external_core_settings(core, active_ext_setting_vals_);
+        for (size_t i = 0; i < active_ext_settings_.size() && i < active_ext_setting_vals_.size(); ++i) {
+            if (active_ext_settings_[i].kind == CoreSettingKind::Action) continue;
+            send_external_setting(active_ext_settings_[i], active_ext_setting_vals_[i].second);
+        }
+    } else if (core.id == "jeremy.NES") {
         fpga_.write_u32(0x0000'0000, 0x0000'00C0u);
         fpga_.write_u32(0x0000'0018, 0u);
         fpga_.write_u32(0x0000'0028, 0x0000'0026u);
@@ -1465,7 +1765,7 @@ esp_err_t CoreLauncher::launch_physical_cart(bool is_gb_cart) {
             }
         }
         if (err == ESP_OK) {
-            sync_hw_sysclk();
+            sync_hw_sysclk_and_runtime_info();
             gpio_set_level(PIN_CART_POWER, 1);
             vTaskDelay(pdMS_TO_TICKS(50));
             err = load_file_to_fpga(2, resolve_system_file("gameboy.bios-cgb.bin"), 0x1000'0100, 10'000'000, hal::WordSize::Bits8);
@@ -1492,14 +1792,14 @@ esp_err_t CoreLauncher::launch_physical_cart(bool is_gb_cart) {
             }
         }
         if (err == ESP_OK) {
-            sync_hw_sysclk();
+            sync_hw_sysclk_and_runtime_info();
             gpio_set_level(PIN_CART_POWER, 1);
             vTaskDelay(pdMS_TO_TICKS(50));
             err = load_file_to_fpga(2, resolve_system_file("gba.bios.bin"), 0x1000'0000, 10'000'000, hal::WordSize::Bits32);
         }
         if (err == ESP_OK) {
             fpga_.write_u32(0x0000'0000, 0u);
-            fpga_.write_u32(0x0000'0008, 0u);
+            fpga_.write_u32(0x0000'0008, gba_gbp_ ? 1u : 0u);
             active_color_profile_ = color_profile_;
             write_color_correction(0x5000'0000, active_color_profile_);
         }
@@ -1628,6 +1928,15 @@ esp_err_t CoreLauncher::exit_game() {
         imu_->enable_accel(false);
         imu_->enable_gyro(false);
     }
+    if (!active_ext_core_id_.empty() && !active_ext_setting_vals_.empty()) {
+        save_external_core_settings(active_ext_core_id_, active_ext_setting_vals_);
+    }
+    close_on_demand_file();
+    on_demand_files_.clear();
+    active_ext_core_id_.clear();
+    active_ext_settings_.clear();
+    active_ext_setting_vals_.clear();
+
     active_has_rtc_ = active_has_accel_ = active_has_gyro_ = false;
     gpio_set_level(PIN_CART_POWER, 0);
     return load_boot_menu();
@@ -1665,9 +1974,301 @@ void CoreLauncher::poll_imu() {
     }
 }
 
+void CoreLauncher::close_on_demand_file() {
+    if (open_od_fd_ >= 0) {
+        ::close(open_od_fd_);
+        open_od_fd_ = -1;
+    }
+    open_od_id_ = 0xFFFFu;
+}
+
+int CoreLauncher::ensure_on_demand_open(uint16_t file_id, const OnDemandEntry*& out_entry, uint32_t& out_err_status) {
+    out_entry = nullptr;
+    for (const auto& e : on_demand_files_) {
+        if (e.id == file_id) {
+            out_entry = &e;
+            break;
+        }
+    }
+    if (!out_entry || out_entry->path.empty()) {
+        out_err_status = cmd::FILE_STATUS_ERR_INVALID_FILE;
+        return -1;
+    }
+    if (open_od_fd_ >= 0 && open_od_id_ == file_id) {
+        out_err_status = cmd::FILE_STATUS_OK;
+        return open_od_fd_;
+    }
+
+    close_on_demand_file();
+    int flags = out_entry->read_only ? O_RDONLY : (O_RDWR | O_CREAT);
+    int fd = ::open(out_entry->path.c_str(), flags, 0644);
+    if (fd < 0) {
+        ESP_LOGE(TAG, "Failed to open on-demand file id=%u (%s)", file_id, out_entry->path.c_str());
+        out_err_status = cmd::FILE_STATUS_ERR_IO;
+        return -1;
+    }
+    open_od_fd_ = fd;
+    open_od_id_ = file_id;
+    out_err_status = cmd::FILE_STATUS_OK;
+    return open_od_fd_;
+}
+
+void CoreLauncher::handle_single_core_request() {
+    uint32_t status = 0;
+    if (fpga_.read_u32(reg::CTRL_CMD_CORE, status) != ESP_OK || (status & 0b1000u) == 0) {
+        return;
+    }
+
+    uint32_t words[6]{};
+    if (fpga_.read_block(10'000'000, hal::WordSize::Bits32, reg::CMD_CORE_BASE,
+                         {reinterpret_cast<uint8_t*>(words), sizeof(words)}) != ESP_OK) {
+        fpga_.write_u32(reg::CTRL_CMD_CORE, 0b1011u);
+        return;
+    }
+
+    const uint32_t cmd_id = words[0];
+    const uint32_t* p     = words + 1;
+    uint32_t res[3]{0, 0, 0};
+    bool ok = false;
+
+    if (cmd_id < cmd::FILE_GET_SIZE || cmd_id > cmd::FILE_FLUSH) {
+        ESP_LOGW(TAG, "Unknown core request 0x%04lX", static_cast<unsigned long>(cmd_id));
+        fpga_.write_u32(reg::CTRL_CMD_CORE, 0b1011u);
+        return;
+    }
+
+    // Mark command as BUSY (0b1100) while servicing file I/O
+    fpga_.write_u32(reg::CTRL_CMD_CORE, 0b1100u);
+
+    const uint16_t file_id = static_cast<uint16_t>(p[0] & 0xFFFFu);
+    const OnDemandEntry* entry = nullptr;
+    uint32_t err_st = cmd::FILE_STATUS_OK;
+    int fd = ensure_on_demand_open(file_id, entry, err_st);
+
+    if (fd < 0 || !entry) {
+        res[0] = err_st;
+        ok = false;
+    } else if (cmd_id == cmd::FILE_GET_SIZE) {
+        struct stat st{};
+        if (::fstat(fd, &st) == 0 && st.st_size >= 0) {
+            const uint64_t sz = static_cast<uint64_t>(st.st_size);
+            res[0] = cmd::FILE_STATUS_OK;
+            res[1] = static_cast<uint32_t>(sz & 0xFFFFFFFFu);
+            res[2] = static_cast<uint32_t>(sz >> 32);
+            ok = true;
+        } else {
+            res[0] = cmd::FILE_STATUS_ERR_IO;
+        }
+    } else if (cmd_id == cmd::FILE_SET_SIZE) {
+        const uint64_t new_sz = (static_cast<uint64_t>(p[2]) << 32) | p[1];
+        if (entry->read_only) {
+            res[0] = cmd::FILE_STATUS_ERR_INVALID_FILE;
+        } else if ((entry->max_size != 0 && new_sz > entry->max_size) ||
+                   (entry->exact_size != 0 && new_sz != entry->exact_size)) {
+            res[0] = cmd::FILE_STATUS_ERR_BOUNDS;
+        } else if (::ftruncate(fd, static_cast<off_t>(new_sz)) == 0) {
+            res[0] = cmd::FILE_STATUS_OK;
+            ok = true;
+        } else {
+            res[0] = cmd::FILE_STATUS_ERR_IO;
+        }
+    } else if (cmd_id == cmd::FILE_READ) {
+        const uint32_t addr   = p[1];
+        const uint64_t offset = (static_cast<uint64_t>(p[3]) << 32) | p[2];
+        const uint32_t length = p[4];
+        res[0] = cmd::FILE_STATUS_OK;
+        res[1] = 0;
+
+        if (::lseek(fd, static_cast<off_t>(offset), SEEK_SET) < 0) {
+            res[0] = cmd::FILE_STATUS_ERR_IO;
+        } else {
+            constexpr size_t CHUNK = 16 * 1024;
+            auto* buf = static_cast<uint8_t*>(heap_caps_malloc(CHUNK, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+            if (!buf) {
+                res[0] = cmd::FILE_STATUS_ERR_IO;
+            } else {
+                const uint64_t hz64 = static_cast<uint64_t>(entry->max_transfer_khz) * 2000ULL;
+                const uint32_t max_hz = static_cast<uint32_t>(std::clamp<uint64_t>(hz64, 1'000'000ULL, 20'000'000ULL));
+                uint32_t transferred = 0;
+                ok = true;
+                while (transferred < length) {
+                    const size_t want = std::min<size_t>(CHUNK, length - transferred);
+                    const ssize_t got = ::read(fd, buf, want);
+                    if (got < 0) {
+                        res[0] = cmd::FILE_STATUS_ERR_IO;
+                        ok = false;
+                        break;
+                    }
+                    if (got == 0) break; // Natural EOF
+                    if (fpga_.write_block(max_hz, hal::WordSize::Bits32, addr + transferred,
+                                          {buf, static_cast<size_t>(got)}) != ESP_OK) {
+                        res[0] = cmd::FILE_STATUS_ERR_IO;
+                        ok = false;
+                        break;
+                    }
+                    transferred += static_cast<uint32_t>(got);
+                }
+                res[1] = transferred;
+                heap_caps_free(buf);
+            }
+        }
+    } else if (cmd_id == cmd::FILE_WRITE) {
+        const uint32_t addr   = p[1];
+        const uint64_t offset = (static_cast<uint64_t>(p[3]) << 32) | p[2];
+        const uint32_t length = p[4];
+        const uint64_t end    = offset + length;
+        res[0] = cmd::FILE_STATUS_OK;
+        res[1] = 0;
+
+        if (entry->read_only) {
+            res[0] = cmd::FILE_STATUS_ERR_INVALID_FILE;
+        } else if ((entry->max_size != 0 && end > entry->max_size) ||
+                   (entry->exact_size != 0 && end > entry->exact_size)) {
+            res[0] = cmd::FILE_STATUS_ERR_BOUNDS;
+        } else if (::lseek(fd, static_cast<off_t>(offset), SEEK_SET) < 0) {
+            res[0] = cmd::FILE_STATUS_ERR_IO;
+        } else {
+            constexpr size_t CHUNK = 16 * 1024;
+            auto* buf = static_cast<uint8_t*>(heap_caps_malloc(CHUNK, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+            if (!buf) {
+                res[0] = cmd::FILE_STATUS_ERR_IO;
+            } else {
+                const uint64_t hz64 = static_cast<uint64_t>(entry->max_transfer_khz) * 2000ULL;
+                const uint32_t max_hz = static_cast<uint32_t>(std::clamp<uint64_t>(hz64, 1'000'000ULL, 10'000'000ULL));
+                uint32_t transferred = 0;
+                ok = true;
+                while (transferred < length) {
+                    const size_t want = std::min<size_t>(CHUNK, length - transferred);
+                    if (fpga_.read_block(max_hz, hal::WordSize::Bits32, addr + transferred, {buf, want}) != ESP_OK) {
+                        res[0] = cmd::FILE_STATUS_ERR_IO;
+                        ok = false;
+                        break;
+                    }
+                    size_t written = 0;
+                    while (written < want) {
+                        ssize_t w = ::write(fd, buf + written, want - written);
+                        if (w <= 0) {
+                            res[0] = cmd::FILE_STATUS_ERR_IO;
+                            ok = false;
+                            break;
+                        }
+                        written += static_cast<size_t>(w);
+                    }
+                    if (!ok) break;
+                    transferred += static_cast<uint32_t>(want);
+                }
+                res[1] = transferred;
+                heap_caps_free(buf);
+            }
+        }
+    } else if (cmd_id == cmd::FILE_FLUSH) {
+        if (::fsync(fd) == 0) {
+            res[0] = cmd::FILE_STATUS_OK;
+            ok = true;
+        } else {
+            res[0] = cmd::FILE_STATUS_ERR_IO;
+        }
+    }
+
+    fpga_.write_block(10'000'000, hal::WordSize::Bits32, reg::CMD_CORE_BASE,
+                      {reinterpret_cast<const uint8_t*>(res), sizeof(res)});
+    fpga_.write_u32(reg::CTRL_CMD_CORE, ok ? 0b1010u : 0b1011u);
+}
+
+void CoreLauncher::poll_core_requests(bool* out_button_activity) {
+    if (out_button_activity) *out_button_activity = false;
+    if (!running_) return;
+
+    // Fast path: PIN_IRQ is active-low; skip SPI reads entirely when deasserted
+    for (int iter = 0; iter < 16; ++iter) {
+        if (gpio_get_level(PIN_IRQ) != 0) break;
+
+        uint32_t pending = 0;
+        if (fpga_.read_u32(reg::CTRL_IRQ_PENDING, pending) != ESP_OK || pending == 0) break;
+
+        const uint32_t ack = pending & (reg::irq::BUTTON | reg::irq::CORE_REQUEST);
+        if (ack != 0) {
+            fpga_.write_u32(reg::CTRL_IRQ_PENDING, ack);
+        }
+        if ((pending & reg::irq::BUTTON) && out_button_activity) {
+            *out_button_activity = true;
+        }
+        if (pending & reg::irq::CORE_REQUEST) {
+            handle_single_core_request();
+        } else {
+            break;
+        }
+    }
+}
+
+void CoreLauncher::send_external_setting(const CoreSettingSpec& spec, uint32_t val) {
+    uint32_t base = 0;
+    if (spec.mask != 0) {
+        uint32_t cur = 0;
+        if (fpga_.read_u32(spec.address, cur) == ESP_OK) {
+            base = cur & spec.mask;
+        }
+    }
+    fpga_.write_u32(spec.address, base | val);
+}
+
+std::string CoreLauncher::external_setting_label(size_t idx) const {
+    if (idx >= active_ext_settings_.size()) return {};
+    return active_ext_settings_[idx].label;
+}
+
+bool CoreLauncher::external_setting_is_action(size_t idx) const {
+    if (idx >= active_ext_settings_.size()) return false;
+    return active_ext_settings_[idx].kind == CoreSettingKind::Action;
+}
+
+std::string CoreLauncher::external_setting_value_label(size_t idx) const {
+    if (idx >= active_ext_settings_.size() || idx >= active_ext_setting_vals_.size()) return {};
+    const auto& spec = active_ext_settings_[idx];
+    const uint32_t val = active_ext_setting_vals_[idx].second;
+    if (spec.kind == CoreSettingKind::Action) return "[Run]";
+    if (spec.kind == CoreSettingKind::Checkbox) return (val != 0) ? "< On >" : "< Off >";
+    for (const auto& it : spec.items) {
+        if (it.value == val) return std::string("< ") + it.label + " >";
+    }
+    return spec.items.empty() ? std::string{} : (std::string("< ") + spec.items[0].label + " >");
+}
+
+esp_err_t CoreLauncher::adjust_external_setting_live(size_t idx, int delta) {
+    if (!running_ || idx >= active_ext_settings_.size() || idx >= active_ext_setting_vals_.size()) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    const auto& spec = active_ext_settings_[idx];
+    uint32_t& val    = active_ext_setting_vals_[idx].second;
+
+    if (spec.kind == CoreSettingKind::Action) {
+        send_external_setting(spec, spec.checked_value);
+        return ESP_OK;
+    } else if (spec.kind == CoreSettingKind::Checkbox) {
+        val = (val == 0) ? spec.checked_value : 0u;
+    } else if (spec.kind == CoreSettingKind::List && !spec.items.empty()) {
+        size_t pos = 0;
+        for (size_t i = 0; i < spec.items.size(); ++i) {
+            if (spec.items[i].value == val) { pos = i; break; }
+        }
+        const size_t n = spec.items.size();
+        const size_t next = (delta < 0) ? ((pos + n - 1) % n) : ((pos + 1) % n);
+        val = spec.items[next].value;
+    }
+
+    send_external_setting(spec, val);
+    if (!active_ext_core_id_.empty()) {
+        save_external_core_settings(active_ext_core_id_, active_ext_setting_vals_);
+    }
+    return ESP_OK;
+}
 
 esp_err_t CoreLauncher::pause_game(bool darken_video) {
     if (!running_) return ESP_OK;
+    if (imu_) {
+        if (active_has_accel_) imu_->enable_accel(false);
+        if (active_has_gyro_)  imu_->enable_gyro(false);
+    }
     // Pause via focus loss (freezes core.io.enable WITHOUT asserting core.reset,
     // unlike CORE_HALT which resets CPU/RAM and wipes unsaved progress!)
     fpga_.write_u32(reg::CTRL_FOCUS, 0);
@@ -1682,7 +2283,12 @@ esp_err_t CoreLauncher::resume_game() {
     fpga_.write_u32(reg::CTRL_VIDEO_FILTER, 0);
     fpga_.write_u32(reg::CTRL_FOCUS, 1);
     uint32_t focus_req[2] = {cmd::NOTIFY_FOCUS, 1};
-    return run_cmd(focus_req, {}, 500);
+    esp_err_t err = run_cmd(focus_req, {}, 500);
+    if (imu_) {
+        if (active_has_accel_) imu_->enable_accel(true);
+        if (active_has_gyro_)  imu_->enable_gyro(true);
+    }
+    return err;
 }
 
 esp_err_t CoreLauncher::restart_core() {
@@ -1709,7 +2315,12 @@ esp_err_t CoreLauncher::restart_core() {
     fpga_.write_u32(reg::CTRL_VIBRATE, 1);
     fpga_.write_u32(reg::CTRL_FOCUS, 1);
     uint32_t focus_req[2] = {cmd::NOTIFY_FOCUS, 1};
-    return run_cmd(focus_req, {}, 500);
+    err = run_cmd(focus_req, {}, 500);
+    if (imu_) {
+        if (active_has_accel_) imu_->enable_accel(true);
+        if (active_has_gyro_)  imu_->enable_gyro(true);
+    }
+    return err;
 }
 
 esp_err_t CoreLauncher::apply_color_profile_live(int profile_idx) {
@@ -1724,6 +2335,12 @@ esp_err_t CoreLauncher::apply_dmg_palette_live(int palette_idx) {
     const int clamped = std::clamp(palette_idx, 0, 2);
     dmg_palette_ = clamped;
     return write_dmg_palette(clamped);
+}
+
+esp_err_t CoreLauncher::apply_gba_gbp_live(bool enabled) {
+    if (!running_ || !supports_gba_gbp()) return ESP_ERR_NOT_SUPPORTED;
+    gba_gbp_ = enabled;
+    return fpga_.write_u32(0x0000'0008, gba_gbp_ ? 1u : 0u);
 }
 
 esp_err_t CoreLauncher::set_active_rtc_override(RtcOverride mode) {
