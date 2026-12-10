@@ -4433,98 +4433,142 @@ bool CheatEngine::load_for_rom(SystemType sys,
         gb_hook_chunks_[0]     = {0x3E00u, 256u, 0xFFu};
         gb_hook_chunk_count_   = 1u;
     } else if ((sys_ == SystemType::GB || sys_ == SystemType::GBC) && rom_fp && rom_size >= 0x4000u) {
-        uint8_t rom0_low[0x100]{};
-        if (std::fseek(rom_fp.get(), 0, SEEK_SET) == 0 &&
-            std::fread(rom0_low, 1, sizeof(rom0_low), rom_fp.get()) == sizeof(rom0_low)) {
+        auto scan_sdram_gb_hook = [this](FILE* fp) __attribute__((noinline)) {
+            std::vector<uint8_t> rom0_low(0x100u, 0);
+            if (std::fseek(fp, 0, SEEK_SET) != 0 ||
+                std::fread(rom0_low.data(), 1, rom0_low.size(), fp) != rom0_low.size()) {
+                return;
+            }
             uint16_t vec_addr      = 0x0040u;
             uint8_t  epi[16]{};
             uint8_t  epi_len       = 0;
             uint8_t  vec_patch_len = 3;
-            if (select_gb_hook_vector(rom0_low, sizeof(rom0_low), vec_addr, epi, epi_len, &vec_patch_len)) {
-                uint16_t cave_start = 0;
-                uint16_t cave_size  = 0;
-                uint8_t  cave_fill  = 0xFF;
+            if (!select_gb_hook_vector(rom0_low.data(), rom0_low.size(), vec_addr, epi, epi_len, &vec_patch_len)) {
+                return;
+            }
 
-                // Bank 0 caves (0x0150..0x3FFF) require 3-byte JP abs16 at vec_addr
-                if (vec_patch_len == 3u) {
-                    // Fast path: check trailing uniform pad at end of Bank 0 (0x3C00..0x3FFF)
-                    uint8_t tail[1024]{};
-                    if (std::fseek(rom_fp.get(), 0x3C00, SEEK_SET) == 0 &&
-                        std::fread(tail, 1, sizeof(tail), rom_fp.get()) == sizeof(tail)) {
-                        const uint8_t fill = tail[sizeof(tail) - 1];
-                        if (fill == 0x00u || fill == 0xFFu || fill == 0xC9u || fill == 0xD9u) {
-                            size_t run = 0;
-                            while (run < sizeof(tail) && tail[sizeof(tail) - 1 - run] == fill) {
-                                ++run;
-                            }
-                            if (run >= 48u) {
-                                const uint16_t guard  = (run >= 96u) ? 32u : 16u;
-                                const uint16_t usable = static_cast<uint16_t>(run - guard);
-                                cave_start = static_cast<uint16_t>(0x4000u - usable);
-                                cave_size  = usable;
-                                cave_fill  = fill;
-                            }
+            uint16_t cave_start = 0;
+            uint16_t cave_size  = 0;
+            uint8_t  cave_fill  = 0xFF;
+
+            // Bank 0 caves (0x0150..0x3FFF) require 3-byte JP abs16 at vec_addr
+            if (vec_patch_len == 3u) {
+                // Fast path: check trailing uniform pad at end of Bank 0 (0x3C00..0x3FFF)
+                std::vector<uint8_t> tail(1024u, 0);
+                if (std::fseek(fp, 0x3C00, SEEK_SET) == 0 &&
+                    std::fread(tail.data(), 1, tail.size(), fp) == tail.size()) {
+                    const uint8_t fill = tail.back();
+                    if (fill == 0x00u || fill == 0xFFu || fill == 0xC9u || fill == 0xD9u) {
+                        size_t run = 0;
+                        while (run < tail.size() && tail[tail.size() - 1u - run] == fill) {
+                            ++run;
                         }
-                    }
-
-                    // Thorough fallback: scan ALL of Bank 0 (0x0150..0x3FFF) for the largest uniform 0x00/0xFF cave
-                    // Handles ROMs (e.g. Rare's Donkey Kong Land series) with non-pad bytes at 0x3FFF or mid-bank gaps.
-                    if (cave_size < static_cast<uint16_t>(7u + epi_len)) {
-                        if (std::fseek(rom_fp.get(), 0x0150, SEEK_SET) == 0) {
-                            uint8_t  cur_val  = 0xAAu; // non-pad sentinel
-                            uint16_t run_pos  = 0x0150u;
-                            uint16_t run_len  = 0;
-                            uint16_t best_pos = 0;
-                            uint16_t best_len = 0;
-                            uint8_t  best_val = 0xFFu;
-
-                            auto finish_run = [&](uint16_t end_addr) {
-                                if (run_len < 20u) return;
-                                const bool at_bank_end = (end_addr == 0x4000u);
-                                const uint16_t g_pre   = (run_len >= 64u) ? 16u : 4u;
-                                const uint16_t g_post  = at_bank_end ? 0u : ((run_len >= 64u) ? 16u : 4u);
-                                if (run_len <= g_pre + g_post) return;
-                                const uint16_t usable = static_cast<uint16_t>(run_len - g_pre - g_post);
-                                if (usable > best_len) {
-                                    best_len = usable;
-                                    best_pos = static_cast<uint16_t>(run_pos + g_pre);
-                                    best_val = cur_val;
-                                }
-                            };
-
-                            uint16_t addr = 0x0150u;
-                            while (addr < 0x4000u) {
-                                const size_t want = std::min<size_t>(sizeof(tail), 0x4000u - addr);
-                                if (std::fread(tail, 1, want, rom_fp.get()) != want) break;
-                                for (size_t k = 0; k < want; ++k, ++addr) {
-                                    const uint8_t b = tail[k];
-                                    if (b == 0x00u || b == 0xFFu) {
-                                        if (run_len > 0 && b == cur_val) {
-                                            ++run_len;
-                                        } else {
-                                            finish_run(addr);
-                                            cur_val = b;
-                                            run_pos = addr;
-                                            run_len = 1;
-                                        }
-                                    } else if (run_len > 0) {
-                                        finish_run(addr);
-                                        run_len = 0;
-                                    }
-                                }
-                            }
-                            finish_run(addr);
-
-                            if (best_len >= static_cast<uint16_t>(7u + epi_len)) {
-                                cave_start = best_pos;
-                                cave_size  = best_len;
-                                cave_fill  = best_val;
-                            }
+                        if (run >= 48u) {
+                            const uint16_t guard  = (run >= 96u) ? 32u : 16u;
+                            const uint16_t usable = static_cast<uint16_t>(run - guard);
+                            cave_start = static_cast<uint16_t>(0x4000u - usable);
+                            cave_size  = usable;
+                            cave_fill  = fill;
                         }
                     }
                 }
 
-                if (cave_size >= static_cast<uint16_t>(7u + epi_len)) {
+                // Thorough fallback: scan ALL of Bank 0 (0x0150..0x3FFF) for the largest uniform 0x00/0xFF cave
+                // Handles ROMs (e.g. Rare's Donkey Kong Land series) with non-pad bytes at 0x3FFF or mid-bank gaps.
+                if (cave_size < static_cast<uint16_t>(7u + epi_len)) {
+                    if (std::fseek(fp, 0x0150, SEEK_SET) == 0) {
+                        uint8_t  cur_val  = 0xAAu; // non-pad sentinel
+                        uint16_t run_pos  = 0x0150u;
+                        uint16_t run_len  = 0;
+                        uint16_t best_pos = 0;
+                        uint16_t best_len = 0;
+                        uint8_t  best_val = 0xFFu;
+
+                        auto finish_run = [&](uint16_t end_addr) {
+                            if (run_len < 20u) return;
+                            const bool at_bank_end = (end_addr == 0x4000u);
+                            const uint16_t g_pre   = (run_len >= 64u) ? 16u : 4u;
+                            const uint16_t g_post  = at_bank_end ? 0u : ((run_len >= 64u) ? 16u : 4u);
+                            if (run_len <= g_pre + g_post) return;
+                            const uint16_t usable = static_cast<uint16_t>(run_len - g_pre - g_post);
+                            if (usable > best_len) {
+                                best_len = usable;
+                                best_pos = static_cast<uint16_t>(run_pos + g_pre);
+                                best_val = cur_val;
+                            }
+                        };
+
+                        uint16_t addr = 0x0150u;
+                        while (addr < 0x4000u) {
+                            const size_t want = std::min<size_t>(tail.size(), 0x4000u - addr);
+                            if (std::fread(tail.data(), 1, want, fp) != want) break;
+                            for (size_t k = 0; k < want; ++k, ++addr) {
+                                const uint8_t b = tail[k];
+                                if (b == 0x00u || b == 0xFFu) {
+                                    if (run_len > 0 && b == cur_val) {
+                                        ++run_len;
+                                    } else {
+                                        finish_run(addr);
+                                        cur_val = b;
+                                        run_pos = addr;
+                                        run_len = 1;
+                                    }
+                                } else if (run_len > 0) {
+                                    finish_run(addr);
+                                    run_len = 0;
+                                }
+                            }
+                        }
+                        finish_run(addr);
+
+                        if (best_len >= static_cast<uint16_t>(7u + epi_len)) {
+                            cave_start = best_pos;
+                            cave_size  = best_len;
+                            cave_fill  = best_val;
+                        }
+                    }
+                }
+            }
+
+            if (cave_size >= static_cast<uint16_t>(7u + epi_len)) {
+                gb_hook_avail_         = true;
+                gb_hook_in_bios_       = false;
+                gb_hook_vec_addr_      = vec_addr;
+                gb_hook_vec_patch_len_ = 3u;
+                gb_hook_orig_vec_[0]   = rom0_low[vec_addr];
+                gb_hook_orig_vec_[1]   = rom0_low[vec_addr + 1u];
+                gb_hook_orig_vec_[2]   = rom0_low[vec_addr + 2u];
+                std::memcpy(gb_hook_epilogue_, epi, epi_len);
+                gb_hook_epilogue_len_  = epi_len;
+                gb_hook_cave_start_    = cave_start;
+                gb_hook_cave_size_     = cave_size;
+                gb_hook_fill_          = cave_fill;
+                gb_hook_chunks_[0]     = {cave_start, cave_size, cave_fill};
+                gb_hook_chunk_count_   = 1u;
+            } else {
+                // Fallback: if Bank 0 has no single cave (or vec requires 2-byte JR), reuse low-page scanner (0x0000..0x00FF)
+                std::vector<uint8_t> tmp_low(0x900u, 0);
+                std::memcpy(tmp_low.data(), rom0_low.data(), rom0_low.size());
+                const GbPhysicalHookInfo low_hook = inspect_gb_physical_hook(tmp_low.data(), false);
+                if (low_hook.available && !low_hook.use_sdram_shadow && low_hook.chunk_count > 0) {
+                    gb_hook_avail_         = true;
+                    gb_hook_in_bios_       = false;
+                    gb_hook_vec_addr_      = low_hook.vector_addr;
+                    gb_hook_vec_patch_len_ = low_hook.vec_patch_len;
+                    std::memcpy(gb_hook_orig_vec_, low_hook.orig_vec_bytes, 3);
+                    std::memcpy(gb_hook_epilogue_, low_hook.epilogue, low_hook.epilogue_len);
+                    gb_hook_epilogue_len_  = low_hook.epilogue_len;
+                    gb_hook_cave_start_    = low_hook.cave_start;
+                    gb_hook_cave_size_     = low_hook.cave_size;
+                    gb_hook_fill_          = low_hook.cave_fill;
+                    gb_hook_chunk_count_   = std::min<uint8_t>(low_hook.chunk_count,
+                                                               static_cast<uint8_t>(MAX_GB_CAVE_CHUNKS));
+                    for (uint8_t ci = 0; ci < gb_hook_chunk_count_; ++ci) {
+                        gb_hook_chunks_[ci] = low_hook.chunks[ci];
+                    }
+                } else if (vec_patch_len == 3u && 48u >= static_cast<uint16_t>(7u + epi_len)) {
+                    // Last-resort fallback for 100%-packed Bank 0 ROMs (zero 00/FF pad anywhere in 0x0000..0x3FFF):
+                    // GameBub's built-in DMG/CGB boot ROMs do not verify the 48-byte logo at 0x0104..0x0133.
                     gb_hook_avail_         = true;
                     gb_hook_in_bios_       = false;
                     gb_hook_vec_addr_      = vec_addr;
@@ -4534,54 +4578,16 @@ bool CheatEngine::load_for_rom(SystemType sys,
                     gb_hook_orig_vec_[2]   = rom0_low[vec_addr + 2u];
                     std::memcpy(gb_hook_epilogue_, epi, epi_len);
                     gb_hook_epilogue_len_  = epi_len;
-                    gb_hook_cave_start_    = cave_start;
-                    gb_hook_cave_size_     = cave_size;
-                    gb_hook_fill_          = cave_fill;
-                    gb_hook_chunks_[0]     = {cave_start, cave_size, cave_fill};
+                    gb_hook_cave_start_    = 0x0104u;
+                    gb_hook_cave_size_     = 48u;
+                    gb_hook_fill_          = 0x00u;
+                    gb_hook_chunks_[0]     = {0x0104u, 48u, 0x00u};
                     gb_hook_chunk_count_   = 1u;
-                } else {
-                    // Fallback: if Bank 0 has no single cave (or vec requires 2-byte JR), reuse low-page scanner (0x0000..0x00FF)
-                    uint8_t tmp_low[0x900]{};
-                    std::memcpy(tmp_low, rom0_low, sizeof(rom0_low));
-                    const GbPhysicalHookInfo low_hook = inspect_gb_physical_hook(tmp_low, false);
-                    if (low_hook.available && !low_hook.use_sdram_shadow && low_hook.chunk_count > 0) {
-                        gb_hook_avail_         = true;
-                        gb_hook_in_bios_       = false;
-                        gb_hook_vec_addr_      = low_hook.vector_addr;
-                        gb_hook_vec_patch_len_ = low_hook.vec_patch_len;
-                        std::memcpy(gb_hook_orig_vec_, low_hook.orig_vec_bytes, 3);
-                        std::memcpy(gb_hook_epilogue_, low_hook.epilogue, low_hook.epilogue_len);
-                        gb_hook_epilogue_len_  = low_hook.epilogue_len;
-                        gb_hook_cave_start_    = low_hook.cave_start;
-                        gb_hook_cave_size_     = low_hook.cave_size;
-                        gb_hook_fill_          = low_hook.cave_fill;
-                        gb_hook_chunk_count_   = std::min<uint8_t>(low_hook.chunk_count,
-                                                                   static_cast<uint8_t>(MAX_GB_CAVE_CHUNKS));
-                        for (uint8_t ci = 0; ci < gb_hook_chunk_count_; ++ci) {
-                            gb_hook_chunks_[ci] = low_hook.chunks[ci];
-                        }
-                    } else if (vec_patch_len == 3u && 48u >= static_cast<uint16_t>(7u + epi_len)) {
-                        // Last-resort fallback for 100%-packed Bank 0 ROMs (zero 00/FF pad anywhere in 0x0000..0x3FFF):
-                        // GameBub's built-in DMG/CGB boot ROMs do not verify the 48-byte logo at 0x0104..0x0133.
-                        gb_hook_avail_         = true;
-                        gb_hook_in_bios_       = false;
-                        gb_hook_vec_addr_      = vec_addr;
-                        gb_hook_vec_patch_len_ = 3u;
-                        gb_hook_orig_vec_[0]   = rom0_low[vec_addr];
-                        gb_hook_orig_vec_[1]   = rom0_low[vec_addr + 1u];
-                        gb_hook_orig_vec_[2]   = rom0_low[vec_addr + 2u];
-                        std::memcpy(gb_hook_epilogue_, epi, epi_len);
-                        gb_hook_epilogue_len_  = epi_len;
-                        gb_hook_cave_start_    = 0x0104u;
-                        gb_hook_cave_size_     = 48u;
-                        gb_hook_fill_          = 0x00u;
-                        gb_hook_chunks_[0]     = {0x0104u, 48u, 0x00u};
-                        gb_hook_chunk_count_   = 1u;
-                        ESP_LOGI(TAG, "GB/GBC Bank 0 100%% packed; using 48B boot-logo cave @ 0x0104");
-                    }
+                    ESP_LOGI(TAG, "GB/GBC Bank 0 100%% packed; using 48B boot-logo cave @ 0x0104");
                 }
             }
-        }
+        };
+        scan_sdram_gb_hook(rom_fp.get());
     }
 
     cheats_.reserve(std::min<size_t>(parsed.size(), MAX_CHEATS));

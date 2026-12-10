@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <ctime>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -190,7 +191,7 @@ static void trigger_auto_tz_fetch(bool force = false) {
     if (!g_tz_auto || !g_wifi.is_connected()) return;
     if (!force && g_tz_synced_once.load()) return;
     if (!g_tz_fetching.exchange(true)) {
-        if (xTaskCreatePinnedToCore(&tz_fetch_task, "tz_fetch", 4096, nullptr, 3, nullptr, 0) != pdPASS) {
+        if (xTaskCreatePinnedToCore(&tz_fetch_task, "tz_fetch", 6144, nullptr, 3, nullptr, 0) != pdPASS) {
             g_tz_fetching.store(false);
         }
     }
@@ -1073,7 +1074,8 @@ static void ui_task(void*) {
     // ROM / Physical Cartridge Options screen state
     bool        rom_opt_is_cart   = false;
     UiScreen    rom_opt_return_scr = UiScreen::Browser;
-    gamebub::core::PhysicalCartProbeResult cached_cart_probe{};
+    auto cached_cart_probe_ptr = std::make_unique<gamebub::core::PhysicalCartProbeResult>();
+    auto& cached_cart_probe    = *cached_cart_probe_ptr;
     std::string rom_opt_path;      // SD ROM path OR physical cart cheat session key
     std::string rom_opt_title;
     std::string rom_opt_sys_tag;
@@ -1087,8 +1089,10 @@ static void ui_task(void*) {
     std::string rom_opt_cheat_status;
     bool rom_opt_cheat_ready      = false;
     // Unified per-session cheat selections keyed by ROM path or physical cart cheat path (identical before launch & in-game)
-    std::unordered_map<std::string, std::vector<uint16_t>> session_cheats;
-    gamebub::core::CheatEngine rom_cheats_engine;
+    auto session_cheats_ptr    = std::make_unique<std::unordered_map<std::string, std::vector<uint16_t>>>();
+    auto& session_cheats       = *session_cheats_ptr;
+    auto rom_cheats_engine_ptr = std::make_unique<gamebub::core::CheatEngine>();
+    auto& rom_cheats_engine    = *rom_cheats_engine_ptr;
     std::vector<gamebub::ui::MenuRenderer::InGameMenuRow> rom_cheat_rows;
     int rom_cheat_sel             = 0;
     std::vector<gamebub::core::CheatCandidate> cheat_src_candidates;
@@ -1177,7 +1181,8 @@ static void ui_task(void*) {
     int64_t last_batt_us            = esp_timer_get_time();
     int64_t last_input_us           = esp_timer_get_time();
     int64_t last_imu_us             = esp_timer_get_time();
-    gamebub::hal::DockSnapshot dock_snap{};
+    auto dock_snap_ptr              = std::make_unique<gamebub::hal::DockSnapshot>();
+    auto& dock_snap                 = *dock_snap_ptr;
     gamebub::hal::InputState prev{};
     std::vector<gamebub::core::RomEntry> window;
 
@@ -1194,7 +1199,7 @@ static void ui_task(void*) {
         "ZXCVBNM<>?~ "
     };
 
-    auto build_settings_view = [&](gamebub::net::WifiState wifi_st) {
+    auto build_settings_view = [&](gamebub::net::WifiState wifi_st) __attribute__((noinline)) {
         gamebub::ui::SettingsViewState st{};
         st.volume           = g_dac.get_volume();
         st.brightness       = g_user_brightness;
@@ -1279,7 +1284,7 @@ static void ui_task(void*) {
         return false;
     };
 
-    auto refresh_rom_options = [&]() {
+    auto refresh_rom_options = [&]() __attribute__((noinline)) {
         rom_opt_actions.clear();
         rom_opt_rows.clear();
         rom_cheats_engine.clear();
@@ -1463,7 +1468,7 @@ static void ui_task(void*) {
         }
     };
 
-    auto open_cart_options = [&](UiScreen ret_scr, gamebub::hal::InputState& cur_in) {
+    auto open_cart_options = [&](UiScreen ret_scr, gamebub::hal::InputState& cur_in) __attribute__((noinline)) {
         if (!g_launcher) return;
         const bool is_gb = (gpio_get_level(gamebub::rev4::PIN_CART_SWITCH) == 1);
         const std::string slot_lbl = is_gb ? "Detected: GB / GBC Slot" : "Detected: GBA Slot";
@@ -1516,7 +1521,7 @@ static void ui_task(void*) {
     //                          and connect without leaving the current screen or game.
     auto ensure_wifi_ready_for_action = [&](const char* action_desc,
                                             bool in_game,
-                                            gamebub::hal::InputState& cur_in) -> bool {
+                                            gamebub::hal::InputState& cur_in) __attribute__((noinline)) -> bool {
         if (g_wifi.is_connected()) {
             g_wifi.touch_activity();
             return true;
@@ -1847,7 +1852,7 @@ static void ui_task(void*) {
         return ok;
     };
 
-    auto enter_flashgbx_mode = [&](UiScreen ret_scr, gamebub::hal::InputState& cur_in) -> bool {
+    auto enter_flashgbx_mode = [&](UiScreen ret_scr, gamebub::hal::InputState& cur_in) __attribute__((noinline)) -> bool {
         if (dock_snap.dock.docked) {
             g_ui.render_message(g_fpga, "UNDOCK FOR FLASHGBX", "Remove from Dock and connect to PC");
             vTaskDelay(pdMS_TO_TICKS(1800));
@@ -1886,7 +1891,7 @@ static void ui_task(void*) {
     };
 
     auto download_rom_opt_candidate = [&](const std::string& cand_name,
-                                          gamebub::hal::InputState& cur_in) {
+                                          gamebub::hal::InputState& cur_in) __attribute__((noinline)) {
         if (!ensure_wifi_ready_for_action("Download cheats for this game?", false, cur_in)) {
             cheat_src_candidates.clear();
             cheat_src_rows.clear();
@@ -5066,7 +5071,7 @@ extern "C" void app_main(void) {
         });
 
     // 8. Launch Core 1 real-time UI & game launcher task and wire USB/FPGA IRQ wakeups
-    xTaskCreatePinnedToCore(&ui_task, "ui_task", 12 * 1024, nullptr, 5, &g_ui_task_hdl, 1);
+    xTaskCreatePinnedToCore(&ui_task, "ui_task", 20 * 1024, nullptr, 5, &g_ui_task_hdl, 1);
     g_usb.set_notify_task(g_ui_task_hdl);
     esp_err_t isr_err = gpio_install_isr_service(0);
     if (isr_err == ESP_OK || isr_err == ESP_ERR_INVALID_STATE) {

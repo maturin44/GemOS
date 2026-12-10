@@ -790,7 +790,7 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
                     xSemaphoreGive(ast.empty_sem[0]);
                     xSemaphoreGive(ast.empty_sem[1]);
 
-                    if (xTaskCreatePinnedToCore(&async_reader_task, "rom_io", 4096, &ast, 4, nullptr, 0) == pdPASS) {
+                    if (xTaskCreatePinnedToCore(&async_reader_task, "rom_io", 5120, &ast, 4, nullptr, 0) == pdPASS) {
                         used_async = true;
                         int slot = 0;
                         while (true) {
@@ -1779,29 +1779,73 @@ bool CoreLauncher::boot_physical_gb_with_bios_hook(const uint8_t cart_low[0x900]
         return false;
     }
 
-    // Run authentic fast boot ROM (DMG ~2ms, CGB ~50ms) until SM83 parks inside HRAM 0xFF80
+    // Run authentic fast boot ROM until SM83 reaches 0x00FE -> kStage0 -> HRAM 0xFF80 spinloop.
+    // Exact measured execution times at 4.194304 MHz:
+    //   DMG (gameboy.bios-dmg.bin): 268,304 T-cycles =  63.97 ms (~537k 8.39 MHz statRegCycles)
+    //   CGB (gameboy.bios-cgb.bin): 925,404 T-cycles = 220.63 ms (~1.85M 8.39 MHz statRegCycles)
+    // Waiting >= 2.2x (DMG: ~145 ms, hidden inside the 200 ms LCD wake window) or >= 1.6x (CGB: ~360 ms)
+    // guarantees completion even if a flash cart briefly holds nRST (pin 30) low after power-on.
+    constexpr uint32_t kRegStatCycles = 0x0000'1004u;
+    fpga_.write_u32(kRegStatCycles, 0u);
+
     uint32_t setup_req[1] = {cmd::SETUP_COMPLETE};
     uint32_t run_req[1]   = {cmd::CORE_RUN};
     uint32_t focus_on[2]  = {cmd::NOTIFY_FOCUS, 1};
     uint32_t focus_off[2] = {cmd::NOTIFY_FOCUS, 0};
 
     bool ok = (run_cmd(setup_req, {}, 500) == ESP_OK &&
+               poll_status(cmd::STATUS_CORE_HALT, 500) == ESP_OK &&
                run_cmd(run_req, {}, 500) == ESP_OK &&
                run_cmd(focus_on, {}, 500) == ESP_OK);
     if (ok) {
-        vTaskDelay(pdMS_TO_TICKS(is_cgb ? 160 : 40));
-        ok = (run_cmd(focus_off, {}, 500) == ESP_OK);
+        const uint32_t target_cycles = is_cgb ? 3'000'000u : 1'200'000u; // ~358 ms CGB / ~143 ms DMG @ 8.39 MHz
+        const int64_t  min_wait_us   = is_cgb ? 350'000    : 140'000;
+        const int64_t  start_us      = esp_timer_get_time();
+        const int64_t  deadline_us   = start_us + (is_cgb ? 900'000 : 500'000);
+        uint32_t       cycles        = 0;
+        bool           boot_done     = false;
+
+        while (esp_timer_get_time() < deadline_us) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            if (fpga_.read_u32(kRegStatCycles, cycles) == ESP_OK &&
+                cycles >= target_cycles &&
+                (esp_timer_get_time() - start_us) >= min_wait_us) {
+                boot_done = true;
+                break;
+            }
+        }
+        if (!boot_done) {
+            ESP_LOGW(TAG, "Physical %s BIOS hook boot wait timed out (cycles=%lu/%lu)",
+                     is_cgb ? "GBC" : "GB",
+                     static_cast<unsigned long>(cycles),
+                     static_cast<unsigned long>(target_cycles));
+            ok = false;
+        }
+        if (run_cmd(focus_off, {}, 500) != ESP_OK) ok = false;
         vTaskDelay(pdMS_TO_TICKS(2));
     }
 
-    // Replace BIOS BRAM with the physical cartridge's real 0x0000..0x00FF (+0x0200..0x08FF for CGB)
+    // Replace BIOS BRAM with the physical cartridge's real 0x0000..0x00FF (+0x0200..0x08FF for CGB).
+    // Because cart_low[0x00FD] != sentinel, the parked HRAM loop exits immediately upon resume.
     if (ok) {
         std::memcpy(dma, cart_low, bios_len);
         ok = (fpga_.write_block(10'000'000, hal::WordSize::Bits8, fpga_base, {dma, bios_len}) == ESP_OK);
     }
 
+    // Step SM83 briefly (~300 us >> 23 us trampoline exit) so it pops AF/BC/DE/HL and jumps to 0x0100
+    // BEFORE any pre-enabled cheat stub can overwrite 0x00FD inside the low-page cave.
+    if (ok) {
+        ok = (run_cmd(focus_on, {}, 500) == ESP_OK);
+        if (ok) {
+            esp_rom_delay_us(300);
+            ok = (run_cmd(focus_off, {}, 500) == ESP_OK);
+            vTaskDelay(pdMS_TO_TICKS(1));
+        }
+    }
+
     heap_caps_free(dma);
     if (!ok) {
+        run_cmd(focus_off, {}, 500);
         uint32_t halt_req[1] = {cmd::CORE_HALT};
         run_cmd(halt_req, {}, 500);
         return false;
@@ -2879,7 +2923,7 @@ esp_err_t CoreLauncher::launch_physical_cart(
             fpga_.write_u32(0x0000'0000, gb_is_cgb_boot ? 1u : 0u);
             fpga_.write_u32(0x0000'0004, 0u); // Physical cartridge mode
             write_dmg_palette(dmg_palette_);
-            active_color_profile_ = color_profile_;
+            active_color_profile_ = gb_is_cgb_boot ? color_profile_ : 0;
             write_color_correction(0x5000'0000, active_color_profile_);
 
             // Step 3: Arm live BIOS-BRAM IRQ WRAM+HRAM cheat hook whenever cart has a hookable vector + cave
@@ -3158,16 +3202,16 @@ esp_err_t CoreLauncher::exit_game() {
 
     if (was_shadow) {
         if (boot_err == ESP_OK && shadow_sram_size > 0) {
+            std::vector<uint8_t> buf(1024u);
             uint32_t new_sram_crc = 0;
             bool     have_sav     = false;
             if (ScopedFile sf(std::fopen(kCartShadowSavPath, "rb")); sf) {
-                uint8_t buf[1024];
                 uint32_t total = 0;
                 while (total < shadow_sram_size) {
-                    const size_t want = std::min<size_t>(sizeof(buf), shadow_sram_size - total);
-                    const size_t got  = std::fread(buf, 1, want, sf.get());
+                    const size_t want = std::min<size_t>(buf.size(), shadow_sram_size - total);
+                    const size_t got  = std::fread(buf.data(), 1, want, sf.get());
                     if (got == 0) break;
-                    new_sram_crc = esp_rom_crc32_le(new_sram_crc, buf, static_cast<uint32_t>(got));
+                    new_sram_crc = esp_rom_crc32_le(new_sram_crc, buf.data(), static_cast<uint32_t>(got));
                     total += static_cast<uint32_t>(got);
                 }
                 have_sav = (total == shadow_sram_size);
@@ -3180,10 +3224,9 @@ esp_err_t CoreLauncher::exit_game() {
                               static_cast<unsigned long>(shadow_cart_crc));
                 if (ScopedFile in_f(std::fopen(kCartShadowSavPath, "rb")),
                                out_f(std::fopen(bak_path, "wb")); in_f && out_f) {
-                    uint8_t buf[1024];
                     size_t n = 0;
-                    while ((n = std::fread(buf, 1, sizeof(buf), in_f.get())) > 0) {
-                        std::fwrite(buf, 1, n, out_f.get());
+                    while ((n = std::fread(buf.data(), 1, buf.size(), in_f.get())) > 0) {
+                        std::fwrite(buf.data(), 1, n, out_f.get());
                     }
                     std::fflush(out_f.get());
                 }

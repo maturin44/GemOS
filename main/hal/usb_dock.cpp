@@ -179,14 +179,14 @@ int usb_log_vprintf(const char* fmt, va_list args) {
         return 0;
     }
 
-    char raw[384];
+    char raw[256];
     const int n = std::vsnprintf(raw, sizeof(raw), fmt, args);
     if (n <= 0) {
         return n;
     }
     const size_t raw_len = std::min<size_t>(static_cast<size_t>(n), sizeof(raw) - 1);
 
-    char out[448];
+    char out[288];
     size_t out_len = 0;
     ring_append_crlf(raw, raw_len, out, sizeof(out), out_len);
 
