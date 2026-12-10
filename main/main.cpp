@@ -954,6 +954,7 @@ static void ui_task(void*) {
     std::vector<gamebub::core::CheatCandidate> cheat_src_candidates;
     std::vector<gamebub::ui::MenuRenderer::InGameMenuRow> cheat_src_rows;
     std::string cheat_src_subtitle;
+    gamebub::core::SystemType cheat_src_catalog_sys{gamebub::core::SystemType::Unknown};
     int cheat_src_sel             = 0;
 
     // File Manager screen state
@@ -1004,6 +1005,7 @@ static void ui_task(void*) {
     int  ingame_cheat_sel         = 0;
     int  ingame_src_sel           = 0;
     std::vector<gamebub::core::CheatCandidate> ingame_src_candidates;
+    gamebub::core::SystemType ingame_src_catalog_sys{gamebub::core::SystemType::Unknown};
     std::string ingame_notice;
     bool ingame_boot_rtc          = false;
     bool ingame_needs_redraw      = false;
@@ -1243,7 +1245,8 @@ static void ui_task(void*) {
                 g_ui.render_message(g_fpga, "DOWNLOADING CHEATS...", status);
             },
             (eff == gamebub::core::SystemType::GBA) ? get_gba_bios_info() : nullptr,
-            snes_wram_direct_for_rom_opt());
+            snes_wram_direct_for_rom_opt(),
+            cheat_src_catalog_sys);
         g_wifi.set_power_save(true);
         if (res.ok) {
             session_cheats.erase(rom_opt_path);
@@ -2137,15 +2140,21 @@ static void ui_task(void*) {
                 };
                 gamebub::core::CheatDownloadResult res{};
                 if (g_launcher->is_physical_cart()) {
+                    const auto& pc = g_launcher->active_physical_cart();
+                    const auto& gh = g_launcher->active_gb_physical_hook();
                     res = gamebub::core::CheatEngine::download_candidate_for_physical_cart(
-                        g_launcher->active_physical_cart(), cand_name, prog, get_gba_bios_info());
+                        pc, cand_name, prog,
+                        (pc.sys == gamebub::core::SystemType::GBA) ? get_gba_bios_info() : nullptr,
+                        gh.available ? &gh : nullptr,
+                        ingame_src_catalog_sys);
                 } else {
                     const auto eff = gamebub::core::CheatEngine::infer_system(
                         g_launcher->active_system(), g_launcher->active_rom_path());
                     res = gamebub::core::CheatEngine::download_candidate_for_rom(
                         g_launcher->active_system(), g_launcher->active_rom_path(), cand_name, prog,
                         (eff == gamebub::core::SystemType::GBA) ? get_gba_bios_info() : nullptr,
-                        g_launcher->active_snes_wram_direct());
+                        g_launcher->active_snes_wram_direct(),
+                        ingame_src_catalog_sys);
                 }
                 g_wifi.set_power_save(true);
                 ingame_src_candidates.clear();
@@ -2201,6 +2210,8 @@ static void ui_task(void*) {
                     resync_ingame_input();
                     return;
                 }
+
+                ingame_src_catalog_sys = sr.catalog_sys;
 
                 // Auto-download on unambiguous exact CRC/serial match (or only 1 option);
                 // otherwise open the version/source picker so the player chooses the exact source.
@@ -2367,11 +2378,19 @@ static void ui_task(void*) {
                     ingame_cheat_sel = 0;
                     if (!g_launcher->has_cheats() && g_launcher->is_physical_cart()) {
                         const auto& pc = g_launcher->active_physical_cart();
-                        char cinfo[48];
-                        std::snprintf(cinfo, sizeof(cinfo), "Cart: %s (v%u) %s",
-                                      pc.code.empty() ? "GBA" : pc.code.c_str(),
-                                      static_cast<unsigned>(pc.rev),
-                                      pc.title.c_str());
+                        const char* stag = (pc.sys == gamebub::core::SystemType::GB)  ? "GB"
+                                         : (pc.sys == gamebub::core::SystemType::GBC) ? "GBC"
+                                                                                      : "GBA";
+                        char cinfo[64];
+                        if (pc.has_crc32) {
+                            std::snprintf(cinfo, sizeof(cinfo), "%s CRC:%08lX %s",
+                                          stag, static_cast<unsigned long>(pc.crc32), pc.title.c_str());
+                        } else {
+                            std::snprintf(cinfo, sizeof(cinfo), "Cart: %s (v%u) %s",
+                                          pc.code.empty() ? stag : pc.code.c_str(),
+                                          static_cast<unsigned>(pc.rev),
+                                          pc.title.c_str());
+                        }
                         ingame_notice = cinfo;
                     } else {
                         ingame_notice.clear();
@@ -2577,10 +2596,15 @@ static void ui_task(void*) {
             } else if (edge(cur.a, prev.a)) {
                 if (power_sel == 0 && g_launcher) {
                     bool is_gb = (gpio_get_level(gamebub::rev4::PIN_CART_SWITCH) == 1);
+                    const std::string slot_lbl = is_gb ? "Detected: GB / GBC Slot" : "Detected: GBA Slot";
                     g_scraper.disconnect_and_wait(1500);
-                    g_ui.render_message(g_fpga, "BOOTING CARTRIDGE...",
-                                        is_gb ? "Detected: GB / GBC Slot" : "Detected: GBA Slot");
-                    if (g_launcher->launch_physical_cart(is_gb) == ESP_OK) {
+                    g_ui.render_message(g_fpga, "BOOTING CARTRIDGE...", slot_lbl);
+                    g_launcher->set_progress_callback([slot_lbl](uint8_t pct, bool bar_only) {
+                        g_ui.render_loading_progress(g_fpga, "IDENTIFYING CARTRIDGE...", slot_lbl, pct, bar_only);
+                    });
+                    esp_err_t cerr = g_launcher->launch_physical_cart(is_gb);
+                    g_launcher->set_progress_callback(nullptr);
+                    if (cerr == ESP_OK) {
                         on_game_launched(cur, g_ui_classic ? UiScreen::Browser : UiScreen::Home);
                         continue;
                     }
@@ -2764,8 +2788,10 @@ static void ui_task(void*) {
                             cur = g_input.poll(g_fpga, &dock_snap);
                         } else if (sr.candidates.size() == 1 ||
                                    (!rom_opt_cheat_ready && sr.crc_matched && sr.exact_match)) {
+                            cheat_src_catalog_sys = sr.catalog_sys;
                             download_rom_opt_candidate(sr.candidates[0].name, cur);
                         } else {
+                            cheat_src_catalog_sys = sr.catalog_sys;
                             cheat_src_candidates = std::move(sr.candidates);
                             cheat_src_rows.clear();
                             cheat_src_rows.reserve(cheat_src_candidates.size());
@@ -3267,10 +3293,15 @@ static void ui_task(void*) {
                     case SI::BootCart:
                         if (edge(cur.a, prev.a) && g_launcher) {
                             bool is_gb = (gpio_get_level(gamebub::rev4::PIN_CART_SWITCH) == 1);
+                            const std::string slot_lbl = is_gb ? "Detected: GB / GBC Slot" : "Detected: GBA Slot";
                             g_scraper.disconnect_and_wait(1500);
-                            g_ui.render_message(g_fpga, "BOOTING CARTRIDGE...",
-                                                is_gb ? "Detected: GB / GBC Slot" : "Detected: GBA Slot");
-                            if (g_launcher->launch_physical_cart(is_gb) == ESP_OK) {
+                            g_ui.render_message(g_fpga, "BOOTING CARTRIDGE...", slot_lbl);
+                            g_launcher->set_progress_callback([slot_lbl](uint8_t pct, bool bar_only) {
+                                g_ui.render_loading_progress(g_fpga, "IDENTIFYING CARTRIDGE...", slot_lbl, pct, bar_only);
+                            });
+                            esp_err_t cerr = g_launcher->launch_physical_cart(is_gb);
+                            g_launcher->set_progress_callback(nullptr);
+                            if (cerr == ESP_OK) {
                                 on_game_launched(cur, UiScreen::SettingsCategory);
                                 continue;
                             }

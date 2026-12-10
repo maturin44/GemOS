@@ -1,4 +1,5 @@
 #include "core/core_launcher.hpp"
+#include "core/cart_crc_probes.hpp"
 #include "core/raii.hpp"
 #include "hal/board_rev4.hpp"
 
@@ -470,6 +471,8 @@ esp_err_t CoreLauncher::load_boot_menu() {
     active_cart_cfg_base_ = 0;
     active_is_physical_cart_ = false;
     active_phys_cart_ = {};
+    active_gb_phys_hook_ = {};
+    active_gb_phys_low_.clear();
     active_rom_path_.clear();
     active_rom_title_.clear();
     active_rom_size_ = 0;
@@ -555,7 +558,7 @@ esp_err_t CoreLauncher::poll_status(uint32_t expected, uint32_t timeout_ms) {
     return ESP_ERR_TIMEOUT;
 }
 
-esp_err_t CoreLauncher::start_core_execution(uint32_t setup_timeout_ms) {
+esp_err_t CoreLauncher::start_core_execution(uint32_t setup_timeout_ms, bool already_running) {
     // Clear stale IRQ latches and enable core IRQs before completing setup
     const uint32_t irq_mask = reg::irq::BUTTON | reg::irq::CORE_REQUEST
                             | (vblank_irq_enabled_ ? reg::irq::CORE_VBLANK : 0u);
@@ -563,17 +566,20 @@ esp_err_t CoreLauncher::start_core_execution(uint32_t setup_timeout_ms) {
     fpga_.write_u32(reg::CTRL_IRQ_ENABLE, irq_mask);
     has_prev_stats_ = false;
 
-    uint32_t setup_done[1] = {cmd::SETUP_COMPLETE};
-    esp_err_t err = run_cmd(setup_done, {}, setup_timeout_ms);
-    if (err != ESP_OK) return err;
-    if ((err = poll_status(cmd::STATUS_CORE_HALT, setup_timeout_ms)) != ESP_OK) return err;
+    esp_err_t err = ESP_OK;
+    if (!already_running) {
+        uint32_t setup_done[1] = {cmd::SETUP_COMPLETE};
+        err = run_cmd(setup_done, {}, setup_timeout_ms);
+        if (err != ESP_OK) return err;
+        if ((err = poll_status(cmd::STATUS_CORE_HALT, setup_timeout_ms)) != ESP_OK) return err;
 
-    // Cores with async post-upload ROM unpackers (e.g. jeremy.NES NesRomLoader) finish unpacking
-    // into live SDRAM (0x3000_0000) before STATUS_CORE_HALT is reported. Re-apply pre-enabled
-    // NES ROM patches now while the core is still held in reset so they are never overwritten.
-    if (cheats_.enabled_count() > 0 && cheats_.system() == SystemType::NES &&
-        active_rom_writes_supported_live()) {
-        cheats_.reapply_hardware_cheats(fpga_);
+        // Cores with async post-upload ROM unpackers (e.g. jeremy.NES NesRomLoader) finish unpacking
+        // into live SDRAM (0x3000_0000) before STATUS_CORE_HALT is reported. Re-apply pre-enabled
+        // NES ROM patches now while the core is still held in reset so they are never overwritten.
+        if (cheats_.enabled_count() > 0 && cheats_.system() == SystemType::NES &&
+            active_rom_writes_supported_live()) {
+            cheats_.reapply_hardware_cheats(fpga_);
+        }
     }
 
     // Clear the overlay cleanly before the core begins rendering frames
@@ -583,8 +589,10 @@ esp_err_t CoreLauncher::start_core_execution(uint32_t setup_timeout_ms) {
     fpga_.write_u32(reg::CTRL_VIDEO_FILTER, 0);
     fpga_.write_u32(reg::CTRL_VIBRATE, 1);
 
-    uint32_t run_req[1] = {cmd::CORE_RUN};
-    if ((err = run_cmd(run_req, {}, 500)) != ESP_OK) return err;
+    if (!already_running) {
+        uint32_t run_req[1] = {cmd::CORE_RUN};
+        if ((err = run_cmd(run_req, {}, 500)) != ESP_OK) return err;
+    }
     fpga_.write_u32(reg::CTRL_FOCUS, 1);
     uint32_t focus_req[2] = {cmd::NOTIFY_FOCUS, 1};
     if ((err = run_cmd(focus_req, {}, 500)) != ESP_OK) return err;
@@ -1008,64 +1016,241 @@ esp_err_t CoreLauncher::verify_rom_in_sdram(const std::string& rom_path, uint32_
     return res;
 }
 
-bool CoreLauncher::read_physical_gba_header(uint8_t out_hdr[192]) {
-    // Minimal 11-word ARMv4T BIOS stub: copies physical cart ROM header 0x0800_0000..0x0800_00BF
-    // into external EWRAM 0x0200_0000..0x0200_00BF (FPGA 0x4004_0000), writes 0x5A5AA5A5 sentinel
-    // at 0x0200_00C0, and halts in place. Runs in ~25 us before real gba.bios.bin is loaded.
-    static constexpr uint32_t kGbaHdrProbe[11] = {
-        0xE3A00408u, // MOV  r0, #0x08000000
-        0xE3A01402u, // MOV  r1, #0x02000000
-        0xE3A02030u, // MOV  r2, #48
-        0xE4903004u, // LDR  r3, [r0], #4
-        0xE4813004u, // STR  r3, [r1], #4
-        0xE2522001u, // SUBS r2, r2, #1
-        0x1AFFFFFBu, // BNE  -20 (back to LDR)
-        0xE59F3004u, // LDR  r3, [pc, #4]  (loads 0x5A5AA5A5 at +0x28)
-        0xE5813000u, // STR  r3, [r1]      (writes sentinel at 0x0200_00C0)
-        0xEAFFFFFEu, // B    .
-        0x5A5AA5A5u, // Completion magic
+bool CoreLauncher::read_physical_gb_cart(PhysicalCartInfo& out_cart, uint8_t out_low[0x900]) {
+    out_cart = {};
+    if (!out_low) return false;
+    std::memset(out_low, 0, 0x900);
+
+    // boot.bit.hs (HandheldBoot.scala) PicoRV32 memory map:
+    //   0x0400_0000: REG_CPU_RESET_N (0 = reset, 1 = run)
+    //   0x0400_0004: REG_CPU_TRAP    (1 when ebreak/halt)
+    //   0x0500_0000: 64 KiB dual-port BRAM (probe @ 0x0000, cart_low @ 0x2000, mailbox @ 0x3000)
+    constexpr uint32_t kRegCpuResetN = 0x0400'0000u;
+    constexpr uint32_t kMemBase      = 0x0500'0000u;
+    constexpr uint32_t kCartLowOff   = 0x0000'2000u;
+    constexpr uint32_t kMailboxOff   = 0x0000'3000u;
+
+    struct PicoMailbox {
+        uint32_t magic;
+        uint32_t crc32;
+        uint32_t rom_size;
+        uint32_t banks_done;
+        uint32_t banks_total;
+        uint32_t header_ok;
+        uint32_t cart_type;
+        uint32_t cgb_flag;
     };
 
+    constexpr size_t kProbeBytes = sizeof(cart_probes::kPicoGbCartProbe);
+    constexpr size_t kDmaSz      = 0x900u; // Large enough for probe (1256B), mailbox (32B), and cart_low (2304B)
     auto* dma = static_cast<uint8_t*>(
-        heap_caps_calloc(196, 1, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+        heap_caps_calloc(kDmaSz, 1, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
     if (!dma) return false;
 
-    // 1. Clear sentinel at EWRAM +0xC0 (FPGA 0x4004_00C0, 16-bit SRAM window)
-    fpga_.write_block(10'000'000, hal::WordSize::Bits16, 0x4004'00C0u, {dma, 4});
+    // 1. Hold PicoRV32 in reset, clear mailbox, and upload RV32IMC probe into BRAM
+    fpga_.write_u32(kRegCpuResetN, 0u);
+    gpio_set_level(PIN_CART_POWER, 0);
+    fpga_.write_block(8'000'000, hal::WordSize::Bits32, kMemBase + kMailboxOff, {dma, sizeof(PicoMailbox)});
 
-    // 2. Upload 44-byte probe stub into GBA BIOS BRAM (FPGA 0x1000_0000, 32-bit window)
-    std::memcpy(dma, kGbaHdrProbe, sizeof(kGbaHdrProbe));
-    if (fpga_.write_block(10'000'000, hal::WordSize::Bits32, 0x1000'0000u,
-                          {dma, sizeof(kGbaHdrProbe)}) != ESP_OK) {
+    std::memcpy(dma, cart_probes::kPicoGbCartProbe, kProbeBytes);
+    if (fpga_.write_block(8'000'000, hal::WordSize::Bits32, kMemBase, {dma, kProbeBytes}) != ESP_OK) {
         heap_caps_free(dma);
         return false;
     }
 
-    // 3. Briefly run ARM7TDMI without taking display focus (CTRL_FOCUS stays 0)
+    // 2. Power cartridge slot and release PicoRV32
+    gpio_set_level(PIN_CART_POWER, 1);
+    vTaskDelay(pdMS_TO_TICKS(25));
+    fpga_.write_u32(kRegCpuResetN, 1u);
+
+    PicoMailbox mb{};
+    bool done_ok = false;
+    int  last_pct = -1;
+    int64_t last_prog_us = 0;
+    const int64_t deadline = esp_timer_get_time() + 25'000'000; // Up to 25s (handles 8 MiB GBC carts)
+
+    while (esp_timer_get_time() < deadline) {
+        if (fpga_.read_block(4'000'000, hal::WordSize::Bits32, kMemBase + kMailboxOff,
+                             {dma, sizeof(PicoMailbox)}) == ESP_OK) {
+            std::memcpy(&mb, dma, sizeof(PicoMailbox));
+            if (mb.magic == 0x5A5AA5A5u) {
+                done_ok = (mb.header_ok != 0);
+                break;
+            }
+            if (mb.magic == 0xDEAD0001u) {
+                break;
+            }
+            if (progress_cb_ && mb.banks_total > 0) {
+                const uint8_t pct = static_cast<uint8_t>(
+                    std::min<uint32_t>(100u, (mb.banks_done * 100u) / mb.banks_total));
+                const int64_t now = esp_timer_get_time();
+                if (last_pct < 0) {
+                    progress_cb_(pct, false);
+                    drew_progress_ = true;
+                    last_pct = pct;
+                    last_prog_us = now;
+                } else if (pct != last_pct && (now - last_prog_us) >= 80'000) {
+                    progress_cb_(pct, true);
+                    last_pct = pct;
+                    last_prog_us = now;
+                }
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+
+    if (progress_cb_ && done_ok && last_pct >= 0 && last_pct < 100) {
+        progress_cb_(100, true);
+    }
+
+    // 3. Always stop PicoRV32 cleanly and power down cart slot before FPGA reprogramming
+    fpga_.write_u32(kRegCpuResetN, 0u);
+    gpio_set_level(PIN_CART_POWER, 0);
+
+    bool valid = false;
+    if (done_ok) {
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_RESP_UNDERFLOW);
+            if (fpga_.read_block(4'000'000, hal::WordSize::Bits32, kMemBase + kCartLowOff,
+                                 {dma, 0x900u}) != ESP_OK) {
+                continue;
+            }
+            uint32_t irq_p = 0;
+            if (fpga_.read_u32(reg::CTRL_IRQ_PENDING, irq_p) == ESP_OK &&
+                (irq_p & reg::irq::SPI_RESP_UNDERFLOW)) {
+                fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_RESP_UNDERFLOW);
+                continue;
+            }
+            std::memcpy(out_low, dma, 0x900u);
+            valid = true;
+            break;
+        }
+    }
+
+    heap_caps_free(dma);
+
+    if (!valid) {
+        ESP_LOGW(TAG, "Physical GB/GBC CRC32 probe did not detect a valid cart (magic=0x%08lX)",
+                 static_cast<unsigned long>(mb.magic));
+        return false;
+    }
+
+    const uint8_t cgb_flag = out_low[0x0143];
+    const bool is_cgb = (cgb_flag == 0x80u || cgb_flag == 0xC0u);
+    out_cart.sys       = is_cgb ? SystemType::GBC : SystemType::GB;
+    out_cart.cgb_flag  = cgb_flag;
+    out_cart.rev       = out_low[0x014C];
+    out_cart.crc32     = mb.crc32;
+    out_cart.rom_size  = mb.rom_size;
+    out_cart.has_crc32 = true;
+
+    // Parse GB/GBC ASCII title (0x0134..0x0142; CGB games with manufacturer code stop at 0x013E or 0x00)
+    const int title_end = is_cgb ? 0x0143 : 0x0144;
+    std::string t;
+    for (int i = 0x0134; i < title_end; ++i) {
+        uint8_t ch = out_low[i];
+        if (ch == 0) break;
+        if (ch >= 0x20u && ch <= 0x7Eu) t.push_back(static_cast<char>(ch));
+    }
+    while (!t.empty() && t.back() == ' ') t.pop_back();
+    out_cart.title = std::move(t);
+
+    ESP_LOGI(TAG, "Physical %s cart identified: title='%s' rev=%u size=%luKB crc32=%08lX (mbc=0x%02lX)",
+             is_cgb ? "GBC" : "GB",
+             out_cart.title.c_str(),
+             static_cast<unsigned>(out_cart.rev),
+             static_cast<unsigned long>(out_cart.rom_size / 1024u),
+             static_cast<unsigned long>(out_cart.crc32),
+             static_cast<unsigned long>(mb.cart_type));
+    return true;
+}
+
+bool CoreLauncher::read_physical_gba_cart(uint8_t out_hdr[192], PhysicalCartInfo& out_cart) {
+    out_cart = {};
+    if (!out_hdr) return false;
+    std::memset(out_hdr, 0, 192);
+
+    struct GbaMailbox {
+        uint32_t magic;
+        uint32_t rom_size;
+        uint32_t bytes_done;
+        uint32_t crc32_primary;
+        uint32_t crc32_trimmed;
+        uint32_t trimmed_size;
+    };
+
+    constexpr size_t kProbeBytes = sizeof(cart_probes::kGbaCartCrcProbe);
+    constexpr size_t kEwramClear = 192u + sizeof(GbaMailbox);
+    constexpr size_t kDmaSz      = (kProbeBytes > kEwramClear) ? kProbeBytes : kEwramClear;
+    auto* dma = static_cast<uint8_t*>(
+        heap_caps_calloc(kDmaSz, 1, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+    if (!dma) return false;
+
+    // 1. Clear EWRAM header + mailbox area (FPGA 0x4004_0000..0x4004_00D7, 16-bit SRAM window)
+    fpga_.write_block(10'000'000, hal::WordSize::Bits16, 0x4004'0000u, {dma, kEwramClear});
+
+    // 2. Upload ARM7TDMI full-ROM CRC32 + header probe into GBA BIOS BRAM (FPGA 0x1000_0000)
+    std::memcpy(dma, cart_probes::kGbaCartCrcProbe, kProbeBytes);
+    if (fpga_.write_block(10'000'000, hal::WordSize::Bits32, 0x1000'0000u, {dma, kProbeBytes}) != ESP_OK) {
+        heap_caps_free(dma);
+        return false;
+    }
+
+    // 3. Run ARM7TDMI probe without taking display focus (CTRL_FOCUS stays 0)
     uint32_t setup_req[1]   = {cmd::SETUP_COMPLETE};
     uint32_t run_req[1]     = {cmd::CORE_RUN};
     uint32_t focus_on[2]    = {cmd::NOTIFY_FOCUS, 1};
     uint32_t focus_off[2]   = {cmd::NOTIFY_FOCUS, 0};
     uint32_t halt_req[1]    = {cmd::CORE_HALT};
 
-    bool completed = false;
+    GbaMailbox mb{};
+    bool crc_ok   = false;
+    bool bad_hdr  = false;
+    int  last_pct = -1;
+    int64_t last_prog_us = 0;
+
     if (run_cmd(setup_req, {}, 500) == ESP_OK &&
         run_cmd(run_req, {}, 500) == ESP_OK &&
         run_cmd(focus_on, {}, 500) == ESP_OK) {
-        const int64_t deadline = esp_timer_get_time() + 20'000;
-        int polls = 0;
+        const int64_t deadline = esp_timer_get_time() + 25'000'000; // Up to 25s (handles 32 MiB carts)
         while (esp_timer_get_time() < deadline) {
-            if (fpga_.read_block(4'000'000, hal::WordSize::Bits16, 0x4004'00C0u, {dma, 4}) == ESP_OK) {
-                uint32_t magic = 0;
-                std::memcpy(&magic, dma, 4);
-                if (magic == 0x5A5AA5A5u) {
-                    completed = true;
+            if (fpga_.read_block(4'000'000, hal::WordSize::Bits16, 0x4004'00C0u,
+                                 {dma, sizeof(GbaMailbox)}) == ESP_OK) {
+                std::memcpy(&mb, dma, sizeof(GbaMailbox));
+                if (mb.magic == 0x5A5AA5A5u) {
+                    crc_ok = true;
                     break;
                 }
+                if (mb.magic == 0xDEAD0001u) {
+                    bad_hdr = true;
+                    break;
+                }
+                if (progress_cb_ && mb.magic == 0x5A5AA501u && mb.rom_size > 0) {
+                    const uint8_t pct = static_cast<uint8_t>(
+                        std::min<uint32_t>(100u, (mb.bytes_done * 100u) / mb.rom_size));
+                    const int64_t now = esp_timer_get_time();
+                    if (last_pct < 0) {
+                        progress_cb_(pct, false);
+                        if (backlight_deferred_) {
+                            ensure_lcd_backlight_ready();
+                            backlight_deferred_ = false;
+                        }
+                        drew_progress_ = true;
+                        last_pct = pct;
+                        last_prog_us = now;
+                    } else if (pct != last_pct && (now - last_prog_us) >= 80'000) {
+                        progress_cb_(pct, true);
+                        last_pct = pct;
+                        last_prog_us = now;
+                    }
+                }
             }
-            if (polls++ < 20) esp_rom_delay_us(100);
-            else vTaskDelay(pdMS_TO_TICKS(1));
+            vTaskDelay(pdMS_TO_TICKS(25));
         }
+    }
+
+    if (progress_cb_ && crc_ok && last_pct >= 0 && last_pct < 100) {
+        progress_cb_(100, true);
     }
 
     // 4. Always halt & reset GBA core cleanly before reading EWRAM and loading real BIOS
@@ -1074,7 +1259,7 @@ bool CoreLauncher::read_physical_gba_header(uint8_t out_hdr[192]) {
     vTaskDelay(pdMS_TO_TICKS(2));
 
     bool valid = false;
-    if (completed) {
+    if (!bad_hdr) {
         for (int attempt = 0; attempt < 2; ++attempt) {
             fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_RESP_UNDERFLOW);
             if (fpga_.read_block(4'000'000, hal::WordSize::Bits16, 0x4004'0000u, {dma, 192}) != ESP_OK) {
@@ -1087,7 +1272,6 @@ bool CoreLauncher::read_physical_gba_header(uint8_t out_hdr[192]) {
                 continue;
             }
             std::memcpy(out_hdr, dma, 192);
-            // Validate GBA fixed value (0x96 at 0xB2) and official header complement checksum (0xBD)
             if (out_hdr[0xB2] == 0x96u) {
                 uint8_t chk = 0;
                 for (int i = 0xA0; i <= 0xBC; ++i) {
@@ -1102,11 +1286,142 @@ bool CoreLauncher::read_physical_gba_header(uint8_t out_hdr[192]) {
         }
     }
 
-    // 5. Restore EWRAM 0x0200_0000..0x0200_00C3 to zero before real boot
-    std::memset(dma, 0, 196);
-    fpga_.write_block(10'000'000, hal::WordSize::Bits16, 0x4004'0000u, {dma, 196});
+    // 5. Restore EWRAM 0x0200_0000..0x0200_00D7 to zero before real boot
+    std::memset(dma, 0, kEwramClear);
+    fpga_.write_block(10'000'000, hal::WordSize::Bits16, 0x4004'0000u, {dma, kEwramClear});
     heap_caps_free(dma);
-    return valid;
+
+    if (!valid) return false;
+
+    out_cart.sys = SystemType::GBA;
+    out_cart.rev = out_hdr[0xBC];
+    std::string t;
+    for (int i = 0; i < 12; ++i) {
+        uint8_t ch = out_hdr[0xA0 + i];
+        if (ch == 0) break;
+        if (ch >= 0x20u && ch <= 0x7Eu) t.push_back(static_cast<char>(ch));
+    }
+    while (!t.empty() && t.back() == ' ') t.pop_back();
+    out_cart.title = std::move(t);
+
+    std::string code;
+    for (int i = 0; i < 4; ++i) {
+        unsigned char ch = out_hdr[0xAC + i];
+        if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) {
+            code.push_back(static_cast<char>(ch));
+        }
+    }
+    if (code.size() == 4) out_cart.code = std::move(code);
+
+    if (crc_ok && mb.rom_size > 0) {
+        out_cart.crc32     = mb.crc32_primary;
+        out_cart.rom_size  = mb.rom_size;
+        out_cart.has_crc32 = true;
+        if (mb.trimmed_size > 0) {
+            out_cart.crc32_fallback     = mb.crc32_trimmed;
+            out_cart.has_crc32_fallback = true;
+        }
+    }
+
+    ESP_LOGI(TAG, "Physical GBA cart identified: title='%s' code='%s' rev=%u size=%luKB crc32=%08lX (ok=%d)",
+             out_cart.title.c_str(), out_cart.code.c_str(),
+             static_cast<unsigned>(out_cart.rev),
+             static_cast<unsigned long>(out_cart.rom_size / 1024u),
+             static_cast<unsigned long>(out_cart.crc32),
+             out_cart.has_crc32 ? 1 : 0);
+    return true;
+}
+
+bool CoreLauncher::boot_physical_gb_with_bios_hook(const uint8_t cart_low[0x900], bool is_cgb) {
+    if (!cart_low) return false;
+    const std::string bios_path = resolve_system_file(is_cgb ? "gameboy.bios-cgb.bin" : "gameboy.bios-dmg.bin");
+    const size_t bios_len       = is_cgb ? 0x900u : 0x100u;
+    const uint32_t fpga_base    = is_cgb ? 0x1000'0100u : 0x1000'0000u;
+
+    auto* dma = static_cast<uint8_t*>(
+        heap_caps_malloc(bios_len, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+    if (!dma) return false;
+
+    bool loaded = false;
+    if (ScopedFile f(std::fopen(bios_path.c_str(), "rb")); f) {
+        loaded = (std::fread(dma, 1, bios_len, f.get()) == bios_len);
+    }
+    // Verify expected fast-boot ROM tail (0x00FE: LDH ($50), A) before patching
+    if (!loaded || dma[0x00FE] != 0xE0u || dma[0x00FF] != 0x50u) {
+        heap_caps_free(dma);
+        return false;
+    }
+
+    // Patch boot ROM so it keeps bootRomMapped=1, saves post-boot registers, jumps to HRAM 0xFF80,
+    // and waits until ESP32 replaces BIOS BRAM with the physical cartridge's own 0x0000..0x00FF (+0x0200..0x08FF).
+    const uint8_t sentinel = static_cast<uint8_t>(cart_low[0x00FD] ^ 0x5Au);
+    static constexpr uint8_t kStage0[20] = {
+        0xF5u,             // 00C0: PUSH AF
+        0xC5u,             // 00C1: PUSH BC
+        0xD5u,             // 00C2: PUSH DE
+        0xE5u,             // 00C3: PUSH HL
+        0x21u, 0xD8u, 0x00u, // 00C4: LD HL, 0x00D8
+        0x0Eu, 0x80u,      // 00C7: LD C, 0x80
+        0x06u, 0x0Eu,      // 00C9: LD B, 14
+        0x2Au,             // 00CB: LD A, (HL+)
+        0xE2u,             // 00CC: LD ($FF00+C), A
+        0x0Cu,             // 00CD: INC C
+        0x05u,             // 00CE: DEC B
+        0x20u, 0xFAu,      // 00CF: JR NZ, 0x00CB
+        0xC3u, 0x80u, 0xFFu, // 00D1: JP 0xFF80
+    };
+    const uint8_t kHramTramp[14] = {
+        0xFAu, 0xFDu, 0x00u, // FF80: LD A, (0x00FD)
+        0xFEu, sentinel,     // FF83: CP sentinel
+        0x28u, 0xF9u,        // FF85: JR Z, 0xFF80
+        0xE1u,               // FF87: POP HL
+        0xD1u,               // FF88: POP DE
+        0xC1u,               // FF89: POP BC
+        0xF1u,               // FF8A: POP AF
+        0xC3u, 0x00u, 0x01u, // FF8B: JP 0x0100
+    };
+
+    std::memcpy(dma + 0x00C0, kStage0, sizeof(kStage0));
+    std::memcpy(dma + 0x00D8, kHramTramp, sizeof(kHramTramp));
+    dma[0x00FD] = sentinel;
+    dma[0x00FE] = 0x18u; // JR 0x00C0 (skip LDH ($50), A so BIOS BRAM stays mapped for VBlank WRAM cheats)
+    dma[0x00FF] = 0xC0u;
+
+    if (fpga_.write_block(10'000'000, hal::WordSize::Bits8, fpga_base, {dma, bios_len}) != ESP_OK) {
+        heap_caps_free(dma);
+        return false;
+    }
+
+    // Run authentic fast boot ROM (DMG ~2ms, CGB ~50ms) until SM83 parks inside HRAM 0xFF80
+    uint32_t setup_req[1] = {cmd::SETUP_COMPLETE};
+    uint32_t run_req[1]   = {cmd::CORE_RUN};
+    uint32_t focus_on[2]  = {cmd::NOTIFY_FOCUS, 1};
+    uint32_t focus_off[2] = {cmd::NOTIFY_FOCUS, 0};
+
+    bool ok = (run_cmd(setup_req, {}, 500) == ESP_OK &&
+               run_cmd(run_req, {}, 500) == ESP_OK &&
+               run_cmd(focus_on, {}, 500) == ESP_OK);
+    if (ok) {
+        vTaskDelay(pdMS_TO_TICKS(is_cgb ? 160 : 40));
+        ok = (run_cmd(focus_off, {}, 500) == ESP_OK);
+        vTaskDelay(pdMS_TO_TICKS(2));
+    }
+
+    // Replace BIOS BRAM with the physical cartridge's real 0x0000..0x00FF (+0x0200..0x08FF for CGB)
+    if (ok) {
+        std::memcpy(dma, cart_low, bios_len);
+        ok = (fpga_.write_block(10'000'000, hal::WordSize::Bits8, fpga_base, {dma, bios_len}) == ESP_OK);
+    }
+
+    heap_caps_free(dma);
+    if (!ok) {
+        uint32_t halt_req[1] = {cmd::CORE_HALT};
+        run_cmd(halt_req, {}, 500);
+        return false;
+    }
+    ESP_LOGI(TAG, "Physical %s BIOS-BRAM VBlank hook armed (0x0040..0x%04X mirrored live)",
+             is_cgb ? "GBC" : "GB", static_cast<unsigned>(bios_len - 1));
+    return true;
 }
 
 void CoreLauncher::write_gb_rtc_from_save_or_localtime() {
@@ -1973,9 +2288,25 @@ esp_err_t CoreLauncher::launch_physical_cart(bool is_gb_cart) {
 
     esp_err_t err = ESP_OK;
     PhysicalCartInfo detected_cart{};
+    GbPhysicalHookInfo detected_gb_hook{};
+    std::vector<uint8_t> gb_cart_low;
+    bool gb_probe_ok        = false;
+    bool gb_is_cgb_boot     = true;
+    bool gb_already_running = false;
     std::string gba_bios_path;
 
     if (is_gb_cart) {
+        // Step 1: While boot.bit.hs (PicoRV32) is still active, read 0x0000..0x08FF & compute full-ROM CRC32
+        gb_cart_low.resize(0x900u);
+        gb_probe_ok = read_physical_gb_cart(detected_cart, gb_cart_low.data());
+        if (gb_probe_ok) {
+            gb_is_cgb_boot = (detected_cart.sys == SystemType::GBC);
+        } else {
+            gb_cart_low.clear();
+            gb_is_cgb_boot = true;
+        }
+
+        // Step 2: Load gameboy.bit.hs
         err = reprogram_with_lcd_guard(resolve_system_file("gameboy.bit.hs"), 8 * 1024 * 1024, true);
         if (err == ESP_OK) {
             err = poll_status(cmd::STATUS_SETUP, 2000);
@@ -1992,15 +2323,27 @@ esp_err_t CoreLauncher::launch_physical_cart(bool is_gb_cart) {
             sync_hw_sysclk_and_runtime_info();
             gpio_set_level(PIN_CART_POWER, 1);
             vTaskDelay(pdMS_TO_TICKS(50));
-            err = load_file_to_fpga(2, resolve_system_file("gameboy.bios-cgb.bin"), 0x1000'0100, 10'000'000, hal::WordSize::Bits8);
-        }
-        if (err == ESP_OK) err = load_file_to_fpga(3, resolve_system_file("gameboy.bios-dmg.bin"), 0x1000'0000, 10'000'000, hal::WordSize::Bits8);
-        if (err == ESP_OK) {
-            fpga_.write_u32(0x0000'0000, 1u);
-            fpga_.write_u32(0x0000'0004, 0u);
+
+            fpga_.write_u32(0x0000'0000, gb_is_cgb_boot ? 1u : 0u);
+            fpga_.write_u32(0x0000'0004, 0u); // Physical cartridge mode
             write_dmg_palette(dmg_palette_);
             active_color_profile_ = color_profile_;
             write_color_correction(0x5000'0000, active_color_profile_);
+
+            // Step 3: If cart has standard VBlank JP + BIOS-window cave, arm live BIOS-BRAM cheat hook
+            if (gb_probe_ok) {
+                detected_gb_hook = CheatEngine::inspect_gb_physical_hook(gb_cart_low.data(), gb_is_cgb_boot);
+            }
+            if (detected_gb_hook.available && boot_physical_gb_with_bios_hook(gb_cart_low.data(), gb_is_cgb_boot)) {
+                gb_already_running = true;
+            } else {
+                detected_gb_hook = {};
+                gb_cart_low.clear();
+                err = load_file_to_fpga(2, resolve_system_file("gameboy.bios-cgb.bin"), 0x1000'0100, 10'000'000, hal::WordSize::Bits8);
+                if (err == ESP_OK) {
+                    err = load_file_to_fpga(3, resolve_system_file("gameboy.bios-dmg.bin"), 0x1000'0000, 10'000'000, hal::WordSize::Bits8);
+                }
+            }
         }
     } else {
         err = reprogram_with_lcd_guard(resolve_system_file("gba.bit.hs"), 16 * 1024 * 1024, true);
@@ -2021,33 +2364,10 @@ esp_err_t CoreLauncher::launch_physical_cart(bool is_gb_cart) {
             vTaskDelay(pdMS_TO_TICKS(50));
             fpga_.write_u32(0x0000'0000, 0u); // Physical cartridge mode
 
-            // Identify inserted physical GBA cartridge via 11-word ARM7TDMI header probe (~25 us)
+            // Identify physical GBA cartridge via ARM7TDMI header + full-ROM CRC32 probe
             uint8_t cart_hdr[192]{};
-            if (read_physical_gba_header(cart_hdr)) {
-                detected_cart.sys = SystemType::GBA;
-                detected_cart.rev = cart_hdr[0xBC];
-                std::string t;
-                for (int i = 0; i < 12; ++i) {
-                    uint8_t ch = cart_hdr[0xA0 + i];
-                    if (ch == 0) break;
-                    if (ch >= 0x20u && ch <= 0x7Eu) t.push_back(static_cast<char>(ch));
-                }
-                while (!t.empty() && t.back() == ' ') t.pop_back();
-                detected_cart.title = std::move(t);
-
-                std::string code;
-                for (int i = 0; i < 4; ++i) {
-                    unsigned char ch = cart_hdr[0xAC + i];
-                    if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) {
-                        code.push_back(static_cast<char>(ch));
-                    }
-                }
-                if (code.size() == 4) detected_cart.code = std::move(code);
-                ESP_LOGI(TAG, "Physical GBA cart identified: title='%s' code='%s' rev=%u",
-                         detected_cart.title.c_str(), detected_cart.code.c_str(),
-                         static_cast<unsigned>(detected_cart.rev));
-            } else {
-                ESP_LOGW(TAG, "Physical GBA header probe did not detect a valid cartridge header");
+            if (!read_physical_gba_cart(cart_hdr, detected_cart)) {
+                ESP_LOGW(TAG, "Physical GBA CRC32 probe did not detect a valid cartridge header");
             }
 
             gba_bios_path = resolve_system_file("gba.bios.bin");
@@ -2062,30 +2382,36 @@ esp_err_t CoreLauncher::launch_physical_cart(bool is_gb_cart) {
     }
 
     cheats_.clear();
-    if (err == ESP_OK && !is_gb_cart && detected_cart.valid()) {
-        const std::string cart_cht = CheatEngine::physical_cart_cheat_path(detected_cart);
-        if (!cart_cht.empty() && file_exists(cart_cht)) {
-            const GbaBiosHookInfo gba_bios_info = CheatEngine::inspect_gba_bios(gba_bios_path);
-            cheats_.load_for_rom(SystemType::GBA, "", 0x3000'0000u, 0, 0, false,
-                                 &gba_bios_info, false, cart_cht);
+    if (err == ESP_OK && detected_cart.valid()) {
+        const std::string cart_cht = CheatEngine::resolve_physical_cart_cheat_path(detected_cart);
+        if (!cart_cht.empty()) {
+            if (!is_gb_cart) {
+                const GbaBiosHookInfo gba_bios_info = CheatEngine::inspect_gba_bios(gba_bios_path);
+                cheats_.load_for_rom(SystemType::GBA, "", 0x3000'0000u, 0, 0, false,
+                                     &gba_bios_info, false, cart_cht);
+            } else if (detected_gb_hook.available) {
+                cheats_.load_for_rom(detected_cart.sys, "", 0x3000'0000u, 0, 0, gb_is_cgb_boot,
+                                     nullptr, false, cart_cht, &detected_gb_hook);
+            }
         }
     }
 
-    if (err == ESP_OK) err = start_core_execution(1000);
+    if (err == ESP_OK) err = start_core_execution(1000, gb_already_running);
 
     if (err == ESP_OK) {
         active_rom_path_.clear();
-        active_phys_cart_        = detected_cart;
-        if (is_gb_cart) {
-            active_rom_title_ = "GB / GBC Cartridge";
-        } else if (!detected_cart.title.empty()) {
+        active_phys_cart_    = detected_cart;
+        active_gb_phys_hook_ = detected_gb_hook;
+        active_gb_phys_low_  = detected_gb_hook.available ? std::move(gb_cart_low) : std::vector<uint8_t>{};
+
+        if (!detected_cart.title.empty()) {
             active_rom_title_ = detected_cart.title;
         } else if (!detected_cart.code.empty()) {
             active_rom_title_ = "GBA: " + detected_cart.code;
         } else {
-            active_rom_title_ = "GBA Cartridge";
+            active_rom_title_ = is_gb_cart ? "GB / GBC Cartridge" : "GBA Cartridge";
         }
-        active_rom_size_         = 0;
+        active_rom_size_         = detected_cart.rom_size;
         active_is_physical_cart_ = true;
         active_cart_cfg_base_    = 0;
         active_has_rumble_       = false;
@@ -2095,7 +2421,7 @@ esp_err_t CoreLauncher::launch_physical_cart(bool is_gb_cart) {
         active_sav_path_.clear();
         active_sav_size_ = 0;
         running_ = true;
-        active_sys_ = is_gb_cart ? SystemType::GBC : SystemType::GBA;
+        active_sys_ = is_gb_cart ? (gb_is_cgb_boot ? SystemType::GBC : SystemType::GB) : SystemType::GBA;
         return ESP_OK;
     }
 
@@ -2500,9 +2826,12 @@ void CoreLauncher::set_pending_cheats(const std::string& rom_path, std::vector<u
 bool CoreLauncher::supports_cheats() const {
     if (!running_) return false;
     if (active_is_physical_cart_) {
-        // Physical GBA carts support live EWRAM (0x4004_0000) and BIOS VBlank IRQ IWRAM cheats.
-        // Physical GB/GBC carts cannot be patched on unmodified gameboy.bit (WRAM is internal BRAM).
-        return active_sys_ == SystemType::GBA && active_phys_cart_.valid();
+        if (!active_phys_cart_.valid()) return false;
+        if (active_sys_ == SystemType::GBA) return true;
+        if (active_sys_ == SystemType::GB || active_sys_ == SystemType::GBC) {
+            return active_gb_phys_hook_.available;
+        }
+        return false;
     }
     return CheatEngine::is_system_supported(active_sys_, active_rom_path_);
 }
@@ -2560,12 +2889,19 @@ bool CoreLauncher::reload_cheats_live() {
     cheats_.disable_all(fpga_ptr);
 
     if (active_is_physical_cart_) {
-        if (active_sys_ != SystemType::GBA || !active_phys_cart_.valid()) return false;
-        const std::string cart_cht = CheatEngine::physical_cart_cheat_path(active_phys_cart_);
+        if (!active_phys_cart_.valid()) return false;
+        const std::string cart_cht = CheatEngine::resolve_physical_cart_cheat_path(active_phys_cart_);
         if (cart_cht.empty()) return false;
-        const GbaBiosHookInfo gba_bios_info = CheatEngine::inspect_gba_bios(resolve_system_file("gba.bios.bin"));
-        return cheats_.load_for_rom(SystemType::GBA, "", 0x3000'0000u, 0, 0, false,
-                                    &gba_bios_info, false, cart_cht);
+        if (active_sys_ == SystemType::GBA) {
+            const GbaBiosHookInfo gba_bios_info = CheatEngine::inspect_gba_bios(resolve_system_file("gba.bios.bin"));
+            return cheats_.load_for_rom(SystemType::GBA, "", 0x3000'0000u, 0, 0, false,
+                                        &gba_bios_info, false, cart_cht);
+        }
+        if ((active_sys_ == SystemType::GB || active_sys_ == SystemType::GBC) && active_gb_phys_hook_.available) {
+            return cheats_.load_for_rom(active_sys_, "", 0x3000'0000u, 0, 0, active_gb_phys_hook_.is_cgb,
+                                        nullptr, false, cart_cht, &active_gb_phys_hook_);
+        }
+        return false;
     }
 
     const SystemType eff = CheatEngine::infer_system(active_sys_, active_rom_path_);
@@ -2740,14 +3076,26 @@ esp_err_t CoreLauncher::restart_core() {
 
     // Re-apply cartridge config, RTC, and any active session cheats while core is held in reset
     apply_active_cart_cfg_and_rtc(/*init_rtc=*/active_sys_ == SystemType::GBA);
+
+    bool already_running = false;
+    if (active_is_physical_cart_ &&
+        (active_sys_ == SystemType::GB || active_sys_ == SystemType::GBC) &&
+        active_gb_phys_hook_.available && active_gb_phys_low_.size() == 0x900u) {
+        if (boot_physical_gb_with_bios_hook(active_gb_phys_low_.data(), active_gb_phys_hook_.is_cgb)) {
+            already_running = true;
+        }
+    }
+
     if (active_rom_writes_supported_live() || active_is_physical_cart_) {
         cheats_.reapply_hardware_cheats(fpga_);
     }
     has_prev_stats_ = false;
 
-    uint32_t run_req[1] = {cmd::CORE_RUN};
-    err = run_cmd(run_req, {}, 500);
-    if (err != ESP_OK) return err;
+    if (!already_running) {
+        uint32_t run_req[1] = {cmd::CORE_RUN};
+        err = run_cmd(run_req, {}, 500);
+        if (err != ESP_OK) return err;
+    }
 
     fpga_.write_u32(reg::CTRL_VIBRATE, 1);
     fpga_.write_u32(reg::CTRL_FOCUS, 1);

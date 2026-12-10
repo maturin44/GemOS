@@ -2657,6 +2657,60 @@ GbaBiosHookInfo CheatEngine::inspect_gba_bios(const std::string& bios_path) {
     return info;
 }
 
+GbPhysicalHookInfo CheatEngine::inspect_gb_physical_hook(const uint8_t cart_low[0x900], bool is_cgb) {
+    GbPhysicalHookInfo info{};
+    if (!cart_low) return info;
+    if (cart_low[0x0040] != 0xC3u) return info; // Require standard JP xxxx VBlank vector
+
+    uint16_t best_start = 0;
+    uint16_t best_size  = 0;
+    uint8_t  best_fill  = 0x00;
+
+    auto scan_range = [&](uint16_t r_start, uint16_t r_end) {
+        uint16_t i = r_start;
+        while (i < r_end) {
+            const uint8_t v = cart_low[i];
+            if (v != 0x00u && v != 0xFFu) {
+                ++i;
+                continue;
+            }
+            uint16_t j = i;
+            while (j < r_end && cart_low[j] == v) ++j;
+
+            // Keep 4-byte guard margins away from adjacent code/data
+            uint16_t lo = i + 4u;
+            uint16_t hi = (j == r_end) ? j : static_cast<uint16_t>(j - 4u);
+            if (hi > lo) {
+                const uint16_t usable = static_cast<uint16_t>(hi - lo);
+                if (usable > best_size) {
+                    best_start = lo;
+                    best_size  = usable;
+                    best_fill  = v;
+                }
+            }
+            i = j;
+        }
+    };
+
+    // Standard interrupt-table tail 0x0064..0x00FB (leaves 0x00FD boot-handoff sentinel untouched on restart)
+    scan_range(0x0064u, 0x00FCu);
+    // On CGB, 0x0200..0x08FF is also shadowed by BIOS BRAM if the low cave was too small
+    if (is_cgb && best_size < 64u) {
+        scan_range(0x0200u, 0x0900u);
+    }
+
+    if (best_size < 24u) return info;
+
+    info.available      = true;
+    info.is_cgb         = is_cgb;
+    info.orig_vblank    = static_cast<uint16_t>(cart_low[0x0041] | (static_cast<uint16_t>(cart_low[0x0042]) << 8));
+    info.cave_start     = best_start;
+    info.cave_size      = best_size;
+    info.cave_fill      = best_fill;
+    info.bios_fpga_base = is_cgb ? 0x1000'0100u : 0x1000'0000u;
+    return info;
+}
+
 std::string CheatEngine::canonical_cheat_path(SystemType sys, const std::string& rom_path) {
     const SystemType eff = infer_system(sys, rom_path);
     const char* sdir = short_sys_dir(eff);
@@ -2664,9 +2718,9 @@ std::string CheatEngine::canonical_cheat_path(SystemType sys, const std::string&
     return std::string("/sdcard/cheats/") + sdir + "/" + rom_stem_from_path(rom_path) + ".cht";
 }
 
-std::string CheatEngine::physical_cart_cheat_path(const PhysicalCartInfo& cart) {
+static std::string physical_cart_legacy_cheat_path(const PhysicalCartInfo& cart) {
     const char* sdir = short_sys_dir(cart.sys);
-    if (!sdir || !cart.valid()) return {};
+    if (!sdir) return {};
     std::string key;
     const std::string& src = !cart.code.empty() ? cart.code : cart.title;
     key.reserve(src.size());
@@ -2680,6 +2734,38 @@ std::string CheatEngine::physical_cart_cheat_path(const PhysicalCartInfo& cart) 
     }
     if (key.empty()) return {};
     return std::string("/sdcard/cheats/") + sdir + "/_cart_" + key + "_v" + std::to_string(cart.rev) + ".cht";
+}
+
+std::string CheatEngine::physical_cart_cheat_path(const PhysicalCartInfo& cart) {
+    const char* sdir = short_sys_dir(cart.sys);
+    if (!sdir || !cart.valid()) return {};
+    if (cart.has_crc32) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "/sdcard/cheats/%s/_cart_%08lX.cht",
+                      sdir, static_cast<unsigned long>(cart.crc32));
+        return buf;
+    }
+    return physical_cart_legacy_cheat_path(cart);
+}
+
+std::string CheatEngine::resolve_physical_cart_cheat_path(const PhysicalCartInfo& cart) {
+    const std::string primary = physical_cart_cheat_path(cart);
+    if (!primary.empty() && file_exists_reg(primary)) return primary;
+    if (cart.has_crc32) {
+        // Also check fallback trimmed CRC path or legacy header-code path (from beta-5/6)
+        if (cart.has_crc32_fallback) {
+            const char* sdir = short_sys_dir(cart.sys);
+            if (sdir) {
+                char buf[64];
+                std::snprintf(buf, sizeof(buf), "/sdcard/cheats/%s/_cart_%08lX.cht",
+                              sdir, static_cast<unsigned long>(cart.crc32_fallback));
+                if (file_exists_reg(buf)) return buf;
+            }
+        }
+        const std::string legacy = physical_cart_legacy_cheat_path(cart);
+        if (!legacy.empty() && file_exists_reg(legacy)) return legacy;
+    }
+    return {};
 }
 
 std::string CheatEngine::resolve_cheat_file(SystemType sys, const std::string& rom_path) {
@@ -2817,32 +2903,42 @@ CheatSearchResult CheatEngine::search_for_rom(
     std::string query_title = rom_stem_from_path(rom_path);
     int         target_rev  = hdr_rev;
     bool        crc_matched = false;
+    SystemType  matched_sys = eff;
 
     if (progress_cb) progress_cb("Checking ROM CRC32...");
     uint32_t crc_pri = 0, crc_fb = 0;
     bool     has_fb  = false;
     if (compute_rom_crcs(eff, rom_path, crc_pri, has_fb, crc_fb)) {
-        std::string dat_path;
-        if (ensure_dat_index(eff, dat_path, progress_cb)) {
+        auto try_dat_crc = [&](SystemType dat_sys) -> bool {
+            std::string dat_path;
+            if (!ensure_dat_index(dat_sys, dat_path, progress_cb)) return false;
             std::string dat_name;
-            if (lookup_dat_by_crc(dat_path, crc_pri, has_fb, crc_fb, dat_name)) {
-                crc_matched = true;
-                query_title = dat_name;
-                bool explicit_rev = false;
-                const int dat_rev = extract_revision_tag(dat_name.data(), dat_name.size(), &explicit_rev);
-                if (explicit_rev) {
-                    target_rev = dat_rev;
-                } else if (hdr_rev >= 0 && (contains_ci(dat_name, "Collection") ||
-                                            contains_ci(dat_name, "Virtual Console") ||
-                                            contains_ci(dat_name, "Switch Online") ||
-                                            contains_ci(dat_name, "Town"))) {
-                    target_rev = hdr_rev;
-                } else {
-                    target_rev = 0;
-                }
-                ESP_LOGI(TAG, "CRC32 %08lX matched No-Intro '%s' (rev=%d, hdr_rev=%d)",
-                         static_cast<unsigned long>(crc_pri), dat_name.c_str(), target_rev, hdr_rev);
+            if (!lookup_dat_by_crc(dat_path, crc_pri, has_fb, crc_fb, dat_name)) return false;
+            crc_matched = true;
+            matched_sys = dat_sys;
+            query_title = dat_name;
+            bool explicit_rev = false;
+            const int dat_rev = extract_revision_tag(dat_name.data(), dat_name.size(), &explicit_rev);
+            if (explicit_rev) {
+                target_rev = dat_rev;
+            } else if (hdr_rev >= 0 && (contains_ci(dat_name, "Collection") ||
+                                        contains_ci(dat_name, "Virtual Console") ||
+                                        contains_ci(dat_name, "Switch Online") ||
+                                        contains_ci(dat_name, "Town"))) {
+                target_rev = hdr_rev;
+            } else {
+                target_rev = 0;
             }
+            ESP_LOGI(TAG, "CRC32 %08lX matched No-Intro (%s) '%s' (rev=%d, hdr_rev=%d)",
+                     static_cast<unsigned long>(crc_pri), short_sys_dir(dat_sys),
+                     dat_name.c_str(), target_rev, hdr_rev);
+            return true;
+        };
+
+        if (!try_dat_crc(eff)) {
+            // Dual-mode CGB-compatible games named .gb live in the GBC No-Intro DAT (and vice versa)
+            if (eff == SystemType::GB)       try_dat_crc(SystemType::GBC);
+            else if (eff == SystemType::GBC) try_dat_crc(SystemType::GB);
         }
     }
     if (!crc_matched) {
@@ -2851,22 +2947,41 @@ CheatSearchResult CheatEngine::search_for_rom(
         if (explicit_rev) target_rev = stem_rev;
     }
 
-    // Step 2: Fetch & match against libretro-database cheat catalog
-    std::string index_path;
-    if (!ensure_cheat_index(eff, index_path, progress_cb)) {
+    // Step 2: Fetch & match against libretro-database cheat catalog (try matched_sys first, then GB/GBC sibling)
+    auto try_catalog = [&](SystemType cat_sys) -> bool {
+        std::string index_path;
+        if (!ensure_cheat_index(cat_sys, index_path, progress_cb)) return false;
+        if (progress_cb) progress_cb("Searching cheat catalog...");
+        bool ok = find_cheat_candidates(cat_sys, index_path, query_title, target_rev, hdr_region,
+                                        prefer_snes_wram, MAX_CANDIDATES, res.candidates);
+        if (!ok) {
+            const std::string stem = rom_stem_from_path(rom_path);
+            if (crc_matched && stem != query_title) {
+                ok = find_cheat_candidates(cat_sys, index_path, stem, target_rev, hdr_region,
+                                           prefer_snes_wram, MAX_CANDIDATES, res.candidates);
+            }
+        }
+        if (ok && !res.candidates.empty()) {
+            res.catalog_sys = cat_sys;
+            return true;
+        }
+        return false;
+    };
+
+    bool catalog_ready = true;
+    std::string primary_idx;
+    if (!ensure_cheat_index(matched_sys, primary_idx, progress_cb)) {
+        catalog_ready = false;
+    }
+    if (!catalog_ready) {
         res.error_msg = "Catalog fetch failed";
         return res;
     }
 
-    if (progress_cb) progress_cb("Searching cheat catalog...");
-    bool found = find_cheat_candidates(eff, index_path, query_title, target_rev, hdr_region,
-                                       prefer_snes_wram, MAX_CANDIDATES, res.candidates);
-    if (!found) {
-        const std::string stem = rom_stem_from_path(rom_path);
-        if (crc_matched && stem != query_title) {
-            found = find_cheat_candidates(eff, index_path, stem, target_rev, hdr_region,
-                                          prefer_snes_wram, MAX_CANDIDATES, res.candidates);
-        }
+    bool found = try_catalog(matched_sys);
+    if (!found && (eff == SystemType::GB || eff == SystemType::GBC)) {
+        const SystemType alt_sys = (matched_sys == SystemType::GB) ? SystemType::GBC : SystemType::GB;
+        found = try_catalog(alt_sys);
     }
 
     res.ok              = true;
@@ -2884,51 +2999,102 @@ CheatSearchResult CheatEngine::search_for_physical_cart(
     const PhysicalCartInfo& cart,
     const std::function<void(const char*)>& progress_cb) {
     CheatSearchResult res{};
-    if (cart.sys != SystemType::GBA || !cart.valid()) {
-        res.error_msg = "Cartridge cheats require GBA cart";
+    if (!cart.valid()) {
+        res.error_msg = "Unrecognized physical cartridge";
         return res;
     }
 
     char region_hint = 0;
-    if (cart.code.size() == 4) {
+    if (cart.sys == SystemType::GBA && cart.code.size() == 4) {
         const char rc = static_cast<char>(std::toupper(static_cast<unsigned char>(cart.code[3])));
-        if (rc == 'E')                                         region_hint = 'U';
-        else if (rc == 'J')                                    region_hint = 'J';
+        if (rc == 'E')                                              region_hint = 'U';
+        else if (rc == 'J')                                         region_hint = 'J';
         else if (rc == 'P' || rc == 'D' || rc == 'F' ||
-                 rc == 'I' || rc == 'S' || rc == 'X' || rc == 'Y') region_hint = 'E';
+                 rc == 'I' || rc == 'S' || rc == 'X' || rc == 'Y')  region_hint = 'E';
     }
 
     std::string query_title = cart.title;
-    bool dat_hit = false;
-    if (cart.code.size() == 4) {
+    int         target_rev  = static_cast<int>(cart.rev);
+    bool        dat_hit     = false;
+    SystemType  matched_sys = cart.sys;
+
+    // Step 1 (PRIMARY for ALL physical cartridges: GB, GBC, GBA): Full-ROM CRC32 lookup in No-Intro DAT
+    if (cart.has_crc32) {
+        if (progress_cb) progress_cb("Matching cart CRC32...");
+        auto try_cart_crc = [&](SystemType dat_sys) -> bool {
+            std::string dat_path;
+            if (!ensure_dat_index(dat_sys, dat_path, progress_cb)) return false;
+            std::string dat_name;
+            if (!lookup_dat_by_crc(dat_path, cart.crc32, cart.has_crc32_fallback, cart.crc32_fallback, dat_name)) {
+                return false;
+            }
+            dat_hit     = true;
+            matched_sys = dat_sys;
+            query_title = dat_name;
+            bool explicit_rev = false;
+            const int dat_rev = extract_revision_tag(dat_name.data(), dat_name.size(), &explicit_rev);
+            target_rev = explicit_rev ? dat_rev : 0;
+            ESP_LOGI(TAG, "Physical cart CRC32 %08lX matched No-Intro (%s) '%s' (rev=%d)",
+                     static_cast<unsigned long>(cart.crc32), short_sys_dir(dat_sys),
+                     dat_name.c_str(), target_rev);
+            return true;
+        };
+
+        if (!try_cart_crc(cart.sys)) {
+            // Dual-mode GB/GBC carts (cgb_flag 0x80) can belong to either Nintendo - Game Boy or Game Boy Color DAT
+            if (cart.sys == SystemType::GB)       try_cart_crc(SystemType::GBC);
+            else if (cart.sys == SystemType::GBC) try_cart_crc(SystemType::GB);
+        }
+    }
+
+    // Step 2 (Fallback if CRC32 not in No-Intro DAT): GBA 4-char serial + revision lookup
+    if (!dat_hit && cart.sys == SystemType::GBA && cart.code.size() == 4) {
         std::string dat_path;
         if (ensure_dat_index(SystemType::GBA, dat_path, progress_cb)) {
             std::string dat_name;
             if (lookup_dat_by_serial(dat_path, cart.code, cart.rev, dat_name)) {
                 query_title = std::move(dat_name);
                 dat_hit     = true;
+                matched_sys = SystemType::GBA;
             }
         }
     }
+
     if (query_title.empty()) {
         res.error_msg = "Unrecognized cartridge header";
         return res;
     }
 
-    std::string index_path;
-    if (!ensure_cheat_index(SystemType::GBA, index_path, progress_cb)) {
+    // Step 3: Search libretro cheat catalog (with GB <-> GBC fallback for dual-mode cartridges)
+    std::string primary_idx;
+    if (!ensure_cheat_index(matched_sys, primary_idx, progress_cb)) {
         res.error_msg = "Catalog fetch failed";
         return res;
     }
 
-    if (progress_cb) progress_cb("Searching cheat catalog...");
-    bool found = find_cheat_candidates(SystemType::GBA, index_path, query_title,
+    auto try_cart_catalog = [&](SystemType cat_sys) -> bool {
+        std::string index_path;
+        if (!ensure_cheat_index(cat_sys, index_path, progress_cb)) return false;
+        if (progress_cb) progress_cb("Searching cheat catalog...");
+        bool ok = find_cheat_candidates(cat_sys, index_path, query_title,
+                                        target_rev, region_hint, false,
+                                        MAX_CANDIDATES, res.candidates);
+        if (!ok && dat_hit && !cart.title.empty() && cart.title != query_title) {
+            ok = find_cheat_candidates(cat_sys, index_path, cart.title,
                                        static_cast<int>(cart.rev), region_hint, false,
                                        MAX_CANDIDATES, res.candidates);
-    if (!found && dat_hit && !cart.title.empty() && cart.title != query_title) {
-        found = find_cheat_candidates(SystemType::GBA, index_path, cart.title,
-                                      static_cast<int>(cart.rev), region_hint, false,
-                                      MAX_CANDIDATES, res.candidates);
+        }
+        if (ok && !res.candidates.empty()) {
+            res.catalog_sys = cat_sys;
+            return true;
+        }
+        return false;
+    };
+
+    bool found = try_cart_catalog(matched_sys);
+    if (!found && (cart.sys == SystemType::GB || cart.sys == SystemType::GBC)) {
+        const SystemType alt_sys = (matched_sys == SystemType::GB) ? SystemType::GBC : SystemType::GB;
+        found = try_cart_catalog(alt_sys);
     }
 
     res.ok              = true;
@@ -2948,11 +3114,13 @@ CheatDownloadResult CheatEngine::download_candidate_for_rom(
     const std::string& candidate_name,
     const std::function<void(const char*)>& progress_cb,
     const GbaBiosHookInfo* gba_bios,
-    bool prefer_snes_wram) {
+    bool prefer_snes_wram,
+    SystemType catalog_sys) {
     CheatDownloadResult res{};
-    const SystemType eff = infer_system(sys, rom_path);
+    const SystemType eff  = infer_system(sys, rom_path);
+    const SystemType csys = (catalog_sys != SystemType::Unknown) ? catalog_sys : eff;
     const char* sdir = short_sys_dir(eff);
-    const char* ldir = libretro_cht_dir(eff);
+    const char* ldir = libretro_cht_dir(csys);
     if (!sdir || !ldir || candidate_name.empty()) {
         res.error_msg = "Cheats unsupported for system";
         return res;
@@ -2989,15 +3157,18 @@ CheatDownloadResult CheatEngine::download_candidate_for_physical_cart(
     const PhysicalCartInfo& cart,
     const std::string& candidate_name,
     const std::function<void(const char*)>& progress_cb,
-    const GbaBiosHookInfo* gba_bios) {
+    const GbaBiosHookInfo* gba_bios,
+    const GbPhysicalHookInfo* gb_phys_hook,
+    SystemType catalog_sys) {
     CheatDownloadResult res{};
-    if (cart.sys != SystemType::GBA || !cart.valid() || candidate_name.empty()) {
-        res.error_msg = "Cartridge cheats require GBA cart";
+    if (!cart.valid() || candidate_name.empty()) {
+        res.error_msg = "Invalid physical cartridge";
         return res;
     }
 
-    const char* sdir = short_sys_dir(SystemType::GBA);
-    const char* ldir = libretro_cht_dir(SystemType::GBA);
+    const SystemType csys = (catalog_sys != SystemType::Unknown) ? catalog_sys : cart.sys;
+    const char* sdir = short_sys_dir(cart.sys);
+    const char* ldir = libretro_cht_dir(csys);
     const std::string final_path = physical_cart_cheat_path(cart);
     if (!sdir || !ldir || final_path.empty()) {
         res.error_msg = "Invalid cartridge header";
@@ -3008,17 +3179,21 @@ CheatDownloadResult CheatEngine::download_candidate_for_physical_cart(
         return res;
     }
 
-    // Dry-run decode in physical-cart mode (EWRAM + BIOS IWRAM VBlank hook; no SDRAM ROM/Cart SRAM writes)
+    // Dry-run decode in physical-cart mode (GBA EWRAM+BIOS IWRAM hook, or GB/GBC BIOS-BRAM WRAM hook)
     CheatEngine probe;
-    probe.load_for_rom(SystemType::GBA, "", 0x3000'0000u, 0, 0, false, gba_bios, false, final_path);
+    const bool is_cgb = (cart.sys == SystemType::GBC);
+    probe.load_for_rom(cart.sys, "", 0x3000'0000u, 0, 0, is_cgb,
+                       (cart.sys == SystemType::GBA) ? gba_bios : nullptr,
+                       false, final_path,
+                       (cart.sys == SystemType::GB || cart.sys == SystemType::GBC) ? gb_phys_hook : nullptr);
 
     res.ok               = true;
     res.matched_name     = candidate_name;
     res.saved_path       = final_path;
     res.total_cheats     = probe.count();
     res.supported_cheats = probe.supported_count();
-    ESP_LOGI(TAG, "Saved physical GBA cart cheats: %s (%u/%u ready, source='%s')",
-             final_path.c_str(),
+    ESP_LOGI(TAG, "Saved physical %s cart cheats: %s (%u/%u ready, source='%s')",
+             sdir, final_path.c_str(),
              static_cast<unsigned>(res.supported_cheats),
              static_cast<unsigned>(res.total_cheats),
              candidate_name.c_str());
@@ -3039,13 +3214,14 @@ CheatDownloadResult CheatEngine::download_for_rom(
         return res;
     }
     return download_candidate_for_rom(sys, rom_path, sr.candidates[0].name,
-                                      progress_cb, gba_bios, prefer_snes_wram);
+                                      progress_cb, gba_bios, prefer_snes_wram, sr.catalog_sys);
 }
 
 CheatDownloadResult CheatEngine::download_for_physical_cart(
     const PhysicalCartInfo& cart,
     const std::function<void(const char*)>& progress_cb,
-    const GbaBiosHookInfo* gba_bios) {
+    const GbaBiosHookInfo* gba_bios,
+    const GbPhysicalHookInfo* gb_phys_hook) {
     CheatSearchResult sr = search_for_physical_cart(cart, progress_cb);
     if (!sr.ok || sr.candidates.empty()) {
         CheatDownloadResult res{};
@@ -3053,7 +3229,8 @@ CheatDownloadResult CheatEngine::download_for_physical_cart(
         res.error_msg = sr.error_msg.empty() ? "No matching cheat file found" : sr.error_msg;
         return res;
     }
-    return download_candidate_for_physical_cart(cart, sr.candidates[0].name, progress_cb, gba_bios);
+    return download_candidate_for_physical_cart(cart, sr.candidates[0].name, progress_cb,
+                                                gba_bios, gb_phys_hook, sr.catalog_sys);
 }
 
 bool CheatEngine::load_for_rom(SystemType sys,
@@ -3064,7 +3241,8 @@ bool CheatEngine::load_for_rom(SystemType sys,
                                bool is_cgb_mode,
                                const GbaBiosHookInfo* gba_bios,
                                bool snes_wram_direct,
-                               const std::string& explicit_cht_path) {
+                               const std::string& explicit_cht_path,
+                               const GbPhysicalHookInfo* gb_phys_hook) {
     clear();
     sys_              = infer_system(sys, rom_path);
     is_cgb_mode_      = is_cgb_mode || (sys_ == SystemType::GBC);
@@ -3094,8 +3272,16 @@ bool CheatEngine::load_for_rom(SystemType sys,
         gba_bios_ = *gba_bios;
     }
 
-    // Detect safe GB / GBC volatile SDRAM Bank 0 VBlank WRAM hook cave (read-only scan)
-    if ((sys_ == SystemType::GB || sys_ == SystemType::GBC) && rom_fp && rom_size >= 0x4000u) {
+    // Setup GB / GBC VBlank WRAM hook geometry (physical BIOS-BRAM hook OR SD-ROM volatile SDRAM Bank 0 hook)
+    if ((sys_ == SystemType::GB || sys_ == SystemType::GBC) && gb_phys_hook && gb_phys_hook->available) {
+        gb_hook_avail_       = true;
+        gb_hook_in_bios_     = true;
+        gb_hook_bios_base_   = gb_phys_hook->bios_fpga_base;
+        gb_hook_orig_vblank_ = gb_phys_hook->orig_vblank;
+        gb_hook_cave_start_  = gb_phys_hook->cave_start;
+        gb_hook_cave_size_   = gb_phys_hook->cave_size;
+        gb_hook_fill_        = gb_phys_hook->cave_fill;
+    } else if ((sys_ == SystemType::GB || sys_ == SystemType::GBC) && rom_fp && rom_size >= 0x4000u) {
         uint8_t vvec[3]{};
         if (std::fseek(rom_fp.get(), 0x0040, SEEK_SET) == 0 && std::fread(vvec, 1, 3, rom_fp.get()) == 3 &&
             vvec[0] == 0xC3u) {
@@ -3112,6 +3298,7 @@ bool CheatEngine::load_for_rom(SystemType sys,
                     if (run >= 96u) {
                         const uint16_t usable = static_cast<uint16_t>(run - 32u);
                         gb_hook_avail_       = true;
+                        gb_hook_in_bios_     = false;
                         gb_hook_orig_vblank_ = static_cast<uint16_t>(vvec[1] | (static_cast<uint16_t>(vvec[2]) << 8));
                         gb_hook_cave_start_  = static_cast<uint16_t>(0x4000u - usable);
                         gb_hook_cave_size_   = usable;
@@ -3152,12 +3339,13 @@ bool CheatEngine::load_for_rom(SystemType sys,
         cheats_.push_back(std::move(item));
     }
 
-    ESP_LOGI(TAG, "Loaded %u cheats (%u ready, snes_wram=%d, gba_bios_words=%lu, gb_cave=%uB) from %s",
+    ESP_LOGI(TAG, "Loaded %u cheats (%u ready, snes_wram=%d, gba_bios_words=%lu, gb_cave=%uB%s) from %s",
              static_cast<unsigned>(cheats_.size()),
              static_cast<unsigned>(supported_count()),
              snes_wram_direct_ ? 1 : 0,
              static_cast<unsigned long>(gba_bios_.available ? gba_bios_.cave_words : 0u),
              static_cast<unsigned>(gb_hook_avail_ ? gb_hook_cave_size_ : 0u),
+             gb_hook_in_bios_ ? "/BIOS" : "",
              cht_path_.c_str());
     return !cheats_.empty();
 }
@@ -3175,6 +3363,8 @@ void CheatEngine::clear() {
     gba_bios_            = {};
     gba_bios_hook_active_= false;
     gb_hook_avail_       = false;
+    gb_hook_in_bios_     = false;
+    gb_hook_bios_base_   = 0x1000'0000u;
     gb_hook_orig_vblank_ = 0;
     gb_hook_cave_start_  = 0;
     gb_hook_cave_size_   = 0;
@@ -3636,12 +3826,34 @@ bool CheatEngine::flush_gb_wram_hook(hal::FpgaBus& fpga) {
     std::vector<uint8_t> stub;
     if (!build_gb_wram_stub(stub)) return false;
 
+    auto write_hook_bytes = [&](uint16_t sm83_addr, const uint8_t* data, size_t len) -> bool {
+        if (len == 0) return true;
+        if (gb_hook_in_bios_) {
+            auto* dma = static_cast<uint8_t*>(
+                heap_caps_malloc(len, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+            if (!dma) return false;
+            std::memcpy(dma, data, len);
+            const esp_err_t err = fpga.write_block(
+                10'000'000, hal::WordSize::Bits8, gb_hook_bios_base_ + sm83_addr, {dma, len});
+            heap_caps_free(dma);
+            return err == ESP_OK;
+        }
+        for (size_t i = 0; i < len; ++i) {
+            if (!patch_sdram_byte(fpga, rom_sdram_base_ + sm83_addr + static_cast<uint32_t>(i), data[i])) {
+                return false;
+            }
+        }
+        return true;
+    };
+
     if (stub.empty()) {
         if (gb_hook_active_) {
-            // Restore original JP orig_vblank at 0x0040..0x0042 in volatile SDRAM
-            patch_sdram_byte(fpga, rom_sdram_base_ + 0x0040u, 0xC3u);
-            patch_sdram_byte(fpga, rom_sdram_base_ + 0x0041u, static_cast<uint8_t>(gb_hook_orig_vblank_ & 0xFFu));
-            patch_sdram_byte(fpga, rom_sdram_base_ + 0x0042u, static_cast<uint8_t>((gb_hook_orig_vblank_ >> 8) & 0xFFu));
+            const uint8_t orig_jp[3] = {
+                0xC3u,
+                static_cast<uint8_t>(gb_hook_orig_vblank_ & 0xFFu),
+                static_cast<uint8_t>((gb_hook_orig_vblank_ >> 8) & 0xFFu),
+            };
+            write_hook_bytes(0x0040u, orig_jp, 3);
             gb_hook_active_ = false;
             ESP_LOGI(TAG, "GB/GBC VBlank WRAM hook disabled (restored 0x0040 -> 0x%04X)", gb_hook_orig_vblank_);
         }
@@ -3656,20 +3868,24 @@ bool CheatEngine::flush_gb_wram_hook(hal::FpgaBus& fpga) {
         dest_addr = (gb_hook_slot_ == 0) ? gb_hook_cave_start_ : static_cast<uint16_t>(gb_hook_cave_start_ + half);
     }
 
-    for (size_t i = 0; i < stub.size(); ++i) {
-        if (!patch_sdram_byte(fpga, rom_sdram_base_ + dest_addr + static_cast<uint32_t>(i), stub[i])) {
-            return false;
-        }
+    if (!write_hook_bytes(dest_addr, stub.data(), stub.size())) {
+        return false;
     }
-    patch_sdram_byte(fpga, rom_sdram_base_ + 0x0040u, 0xC3u);
-    patch_sdram_byte(fpga, rom_sdram_base_ + 0x0041u, static_cast<uint8_t>(dest_addr & 0xFFu));
-    patch_sdram_byte(fpga, rom_sdram_base_ + 0x0042u, static_cast<uint8_t>((dest_addr >> 8) & 0xFFu));
+    const uint8_t hook_jp[3] = {
+        0xC3u,
+        static_cast<uint8_t>(dest_addr & 0xFFu),
+        static_cast<uint8_t>((dest_addr >> 8) & 0xFFu),
+    };
+    if (!write_hook_bytes(0x0040u, hook_jp, 3)) {
+        return false;
+    }
 
     gb_hook_active_ = true;
-    ESP_LOGI(TAG, "GB/GBC VBlank WRAM hook active (%u/%u B @ 0x%04X)",
+    ESP_LOGI(TAG, "GB/GBC VBlank WRAM hook active (%u/%u B @ 0x%04X%s)",
              static_cast<unsigned>(stub.size()),
              static_cast<unsigned>(gb_hook_cave_size_),
-             static_cast<unsigned>(dest_addr));
+             static_cast<unsigned>(dest_addr),
+             gb_hook_in_bios_ ? " BIOS" : "");
     return true;
 }
 
