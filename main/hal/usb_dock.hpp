@@ -15,6 +15,7 @@ enum class UsbMode : uint8_t {
     DockAndConsole,
     MassStorage,
     SerialJtag,
+    FlashGbx,
 };
 
 struct GamepadInput {
@@ -110,6 +111,12 @@ public:
     PendingUsbActions consume_pending_actions();
     bool              is_docked() const;
 
+    // FlashGBX secondary USB CDC ACM 1 stream helpers (valid when mode() == UsbMode::FlashGbx)
+    void   set_flashgbx_rx_task(TaskHandle_t task);
+    bool   is_flashgbx_connected() const;
+    size_t flashgbx_read(uint8_t* dst, size_t max_len);
+    size_t flashgbx_write(const uint8_t* src, size_t len, bool flush = true);
+
     // Internal hooks invoked by TinyUSB C callbacks (do not call directly)
     bool on_vendor_control_xfer(uint8_t rhport, uint8_t stage, const void* raw_request);
     void on_vendor_bulk_rx(uint8_t itf, const uint8_t* data, size_t len);
@@ -133,6 +140,7 @@ private:
     char         serial_str_[12]{"00000000"};
     TaskHandle_t notify_task_{nullptr};
     bool         cdc_initialized_{false};
+    bool         cdc1_initialized_{false};
     bool         console_initialized_{false};
 };
 

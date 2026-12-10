@@ -187,85 +187,221 @@ const char* map_roman_literal(const char* p, size_t len, uint8_t& out_len) {
     return nullptr;
 }
 
+// Fold 2-byte UTF-8 Latin-1 Supplement (0xC3 0x80..0xBF) to lowercase ASCII (e.g. "Pokémon" -> "pokemon")
+char fold_utf8_latin1(unsigned char b1) {
+    if ((b1 >= 0x80 && b1 <= 0x85) || (b1 >= 0xA0 && b1 <= 0xA5)) return 'a';
+    if (b1 == 0x87 || b1 == 0xA7) return 'c';
+    if ((b1 >= 0x88 && b1 <= 0x8B) || (b1 >= 0xA8 && b1 <= 0xAB)) return 'e';
+    if ((b1 >= 0x8C && b1 <= 0x8F) || (b1 >= 0xAC && b1 <= 0xAF)) return 'i';
+    if (b1 == 0x91 || b1 == 0xB1) return 'n';
+    if ((b1 >= 0x92 && b1 <= 0x96) || b1 == 0x98 ||
+        (b1 >= 0xB2 && b1 <= 0xB6) || b1 == 0xB8) return 'o';
+    if ((b1 >= 0x99 && b1 <= 0x9C) || (b1 >= 0xB9 && b1 <= 0xBC)) return 'u';
+    if (b1 == 0x9D || b1 == 0xBD || b1 == 0xBF) return 'y';
+    return 0;
+}
+
+bool is_dotted_version(const char* p, size_t len) {
+    size_t i = 0;
+    if (i < len && p[i] == 'v') ++i;
+    size_t d0 = i;
+    while (i < len && std::isdigit(static_cast<unsigned char>(p[i]))) ++i;
+    if (i == d0 || i >= len || p[i] != '.') return false;
+    int dots = 0;
+    while (i < len && p[i] == '.') {
+        ++i;
+        size_t dn = i;
+        while (i < len && std::isdigit(static_cast<unsigned char>(p[i]))) ++i;
+        if (i == dn) return false;
+        ++dots;
+    }
+    if (dots == 0) return false;
+    size_t tail = 0;
+    while (i < len && std::isalpha(static_cast<unsigned char>(p[i]))) { ++i; ++tail; }
+    return (i == len && tail <= 2);
+}
+
+bool is_prefixed_version(const char* p, size_t len) {
+    size_t i = 0;
+    if (len >= 2 && p[0] == 'v' && std::isdigit(static_cast<unsigned char>(p[1]))) {
+        i = 1;
+    } else if (len >= 4 && std::memcmp(p, "rev", 3) == 0 && std::isdigit(static_cast<unsigned char>(p[3]))) {
+        i = 3;
+    } else if (len >= 3 && std::memcmp(p, "rc", 2) == 0 && std::isdigit(static_cast<unsigned char>(p[2]))) {
+        i = 2;
+    } else {
+        return false;
+    }
+    while (i < len && std::isdigit(static_cast<unsigned char>(p[i]))) ++i;
+    size_t tail = 0;
+    while (i < len && std::isalpha(static_cast<unsigned char>(p[i]))) { ++i; ++tail; }
+    return (i == len && tail <= 1);
+}
+
+bool is_version_keyword(const TokSlice& t) {
+    return (t.len == 3 && (std::memcmp(t.ptr, "ver", 3) == 0 || std::memcmp(t.ptr, "rev", 3) == 0)) ||
+           (t.len == 5 && std::memcmp(t.ptr, "build", 5) == 0) ||
+           (t.len == 7 && std::memcmp(t.ptr, "version", 7) == 0) ||
+           (t.len == 8 && std::memcmp(t.ptr, "revision", 8) == 0);
+}
+
+bool is_filename_noise_word(const char* p, size_t len) {
+    return (len == 8 && std::memcmp(p, "modretro", 8) == 0) ||
+           (len == 7 && std::memcmp(p, "romhack", 7) == 0) ||
+           (len == 8 && std::memcmp(p, "homebrew", 8) == 0);
+}
+
 void tokenize_title_stack(const char* src, size_t len, StackTokens& out) {
     out.count = 0;
     out.compact_len = 0;
-    size_t buf_pos = 0;
-    size_t tok_start = 0;
+
+    char clean[220];
+    size_t clean_len = 0;
     int depth_p = 0, depth_b = 0;
 
-    auto append_tok = [&](const char* p, uint8_t tlen) {
-        if (tlen == 0 || out.count >= MAX_TOKENS) return;
-        out.toks[out.count++] = {p, tlen};
-        size_t copy_n = std::min<size_t>(tlen, sizeof(out.compact) - 1 - out.compact_len);
-        if (copy_n > 0) {
-            std::memcpy(out.compact + out.compact_len, p, copy_n);
-            out.compact_len += copy_n;
-        }
-    };
-
-    auto flush = [&]() {
-        size_t tlen = buf_pos - tok_start;
-        if (tlen == 0) return;
-        const char* p = out.buf + tok_start;
-        if ((tlen == 3 && (std::memcmp(p, "the", 3) == 0 || std::memcmp(p, "and", 3) == 0)) ||
-            (tlen == 1 && p[0] == 'a') ||
-            (tlen == 2 && std::memcmp(p, "an", 2) == 0)) {
-            buf_pos = tok_start;
-            return;
-        }
-        uint8_t rlen = 0;
-        if (const char* r = map_roman_literal(p, tlen, rlen)) {
-            append_tok(r, rlen);
-            buf_pos = tok_start;
-            return;
-        }
-        append_tok(p, static_cast<uint8_t>(std::min<size_t>(tlen, 255)));
-        tok_start = buf_pos;
-    };
-
-    for (size_t i = 0; i < len; ++i) {
+    for (size_t i = 0; i < len && clean_len + 1 < sizeof(clean); ++i) {
         unsigned char uc = static_cast<unsigned char>(src[i]);
-        if (uc == '(') { ++depth_p; flush(); continue; }
+        if (uc == '(') { ++depth_p; clean[clean_len++] = ' '; continue; }
         if (uc == ')') { if (depth_p > 0) --depth_p; continue; }
-        if (uc == '[') { ++depth_b; flush(); continue; }
+        if (uc == '[') { ++depth_b; clean[clean_len++] = ' '; continue; }
         if (uc == ']') { if (depth_b > 0) --depth_b; continue; }
         if (depth_p > 0 || depth_b > 0) continue;
 
         if (std::isalnum(uc)) {
-            if (buf_pos < sizeof(out.buf)) {
-                out.buf[buf_pos++] = static_cast<char>(std::tolower(uc));
-            }
+            clean[clean_len++] = static_cast<char>(std::tolower(uc));
+        } else if (uc == '.') {
+            clean[clean_len++] = '.';
         } else if (uc == '\'') {
             continue;
+        } else if (uc == 0xC3 && i + 1 < len) {
+            char folded = fold_utf8_latin1(static_cast<unsigned char>(src[i + 1]));
+            ++i;
+            clean[clean_len++] = folded ? folded : ' ';
+        } else if (uc == 0xC2 && i + 1 < len) {
+            ++i;
+            clean[clean_len++] = ' ';
         } else if (uc == 0xE2 && i + 2 < len &&
                    static_cast<unsigned char>(src[i + 1]) == 0x80 &&
                    (static_cast<unsigned char>(src[i + 2]) == 0x99 ||
                     static_cast<unsigned char>(src[i + 2]) == 0x98)) {
             i += 2;
             continue;
+        } else if (uc == 0xE2 && i + 2 < len &&
+                   static_cast<unsigned char>(src[i + 1]) == 0x84 &&
+                   static_cast<unsigned char>(src[i + 2]) == 0xA2) {
+            i += 2;
+            clean[clean_len++] = ' ';
         } else {
-            flush();
+            clean[clean_len++] = ' ';
         }
     }
-    flush();
+
+    size_t buf_pos = 0;
+
+    auto emit_subtok = [&](const char* p, size_t tlen) {
+        if (tlen == 0 || out.count >= MAX_TOKENS) return;
+        if ((tlen == 3 && (std::memcmp(p, "the", 3) == 0 || std::memcmp(p, "and", 3) == 0)) ||
+            (tlen == 1 && p[0] == 'a') ||
+            (tlen == 2 && std::memcmp(p, "an", 2) == 0)) {
+            return;
+        }
+        if (is_filename_noise_word(p, tlen)) {
+            return;
+        }
+        if (out.count > 0 && is_prefixed_version(p, tlen)) {
+            return;
+        }
+        if (out.count > 0 && std::isdigit(static_cast<unsigned char>(p[0])) &&
+            is_version_keyword(out.toks[out.count - 1])) {
+            --out.count;
+            return;
+        }
+        uint8_t rlen = 0;
+        if (const char* r = map_roman_literal(p, tlen, rlen)) {
+            out.toks[out.count++] = { r, rlen };
+            return;
+        }
+        size_t copy_n = std::min(tlen, sizeof(out.buf) - buf_pos);
+        if (copy_n == 0) return;
+        char* dst = out.buf + buf_pos;
+        std::memcpy(dst, p, copy_n);
+        buf_pos += copy_n;
+        out.toks[out.count++] = { dst, static_cast<uint8_t>(std::min<size_t>(copy_n, 255)) };
+    };
+
+    size_t i = 0;
+    while (i < clean_len) {
+        while (i < clean_len && clean[i] == ' ') ++i;
+        if (i >= clean_len) break;
+        size_t c_start = i;
+        while (i < clean_len && clean[i] != ' ') ++i;
+        const char* cp = clean + c_start;
+        size_t clen    = i - c_start;
+
+        while (clen > 0 && cp[0] == '.') { ++cp; --clen; }
+        while (clen > 0 && cp[clen - 1] == '.') { --clen; }
+        if (clen == 0) continue;
+
+        if (out.count > 0 && is_dotted_version(cp, clen)) {
+            if (is_version_keyword(out.toks[out.count - 1])) {
+                --out.count;
+            }
+            continue;
+        }
+
+        size_t s = 0;
+        while (s < clen) {
+            while (s < clen && cp[s] == '.') ++s;
+            size_t st = s;
+            while (s < clen && cp[s] != '.') ++s;
+            if (s > st) {
+                emit_subtok(cp + st, s - st);
+            }
+        }
+    }
 
     if (out.count == 0) {
         buf_pos = 0;
-        depth_p = depth_b = 0;
-        for (size_t i = 0; i < len; ++i) {
-            unsigned char uc = static_cast<unsigned char>(src[i]);
-            if (uc == '(') { ++depth_p; continue; }
-            if (uc == ')') { if (depth_p > 0) --depth_p; continue; }
-            if (uc == '[') { ++depth_b; continue; }
-            if (uc == ']') { if (depth_b > 0) --depth_b; continue; }
-            if (depth_p == 0 && depth_b == 0 && std::isalnum(uc) && buf_pos < sizeof(out.buf)) {
-                out.buf[buf_pos++] = static_cast<char>(std::tolower(uc));
+        for (size_t k = 0; k < clean_len && buf_pos < sizeof(out.buf); ++k) {
+            if (std::isalnum(static_cast<unsigned char>(clean[k]))) {
+                out.buf[buf_pos++] = clean[k];
             }
         }
-        if (buf_pos > 0) append_tok(out.buf, static_cast<uint8_t>(std::min<size_t>(buf_pos, 255)));
+        if (buf_pos > 0) {
+            out.toks[out.count++] = { out.buf, static_cast<uint8_t>(std::min<size_t>(buf_pos, 255)) };
+        }
+    }
+
+    out.compact_len = 0;
+    for (size_t k = 0; k < out.count; ++k) {
+        size_t copy_n = std::min<size_t>(out.toks[k].len, sizeof(out.compact) - 1 - out.compact_len);
+        if (copy_n > 0) {
+            std::memcpy(out.compact + out.compact_len, out.toks[k].ptr, copy_n);
+            out.compact_len += copy_n;
+        }
     }
     out.compact[out.compact_len] = '\0';
+}
+
+// Identify real Master / Enable codes without matching gameplay cheats like "Master Balls" or "Master Sword"
+bool is_master_cheat_desc(const std::string& desc) {
+    size_t a = 0, b = desc.size();
+    while (a < b && std::isspace(static_cast<unsigned char>(desc[a]))) ++a;
+    while (b > a && std::isspace(static_cast<unsigned char>(desc[b - 1]))) --b;
+    if (a >= b) return false;
+
+    const char* s = desc.data() + a;
+    const size_t n = b - a;
+    if (n == 6 && equals_ci_raw(s, "master", 6)) return true;
+    return contains_ci_raw(s, n, "master code") ||
+           contains_ci_raw(s, n, "master (") ||
+           contains_ci_raw(s, n, "master [") ||
+           contains_ci_raw(s, n, "master:") ||
+           contains_ci_raw(s, n, "master -") ||
+           contains_ci_raw(s, n, "(m)") ||
+           contains_ci_raw(s, n, "[m]") ||
+           contains_ci_raw(s, n, "must be on") ||
+           contains_ci_raw(s, n, "enable code");
 }
 
 bool tok_equal(const TokSlice& a, const TokSlice& b) {
@@ -2077,6 +2213,9 @@ void resolve_gba_cheat(CheatItem& item, const std::string& code_str,
 
     if (!item.live_ops.empty() || !item.iwram_ops.empty() || !item.rom_patches.empty()) {
         item.supported = true;
+        if (saw_master_only) {
+            item.is_master = true;
+        }
         const bool has_ram = !item.live_ops.empty() || !item.iwram_ops.empty();
         if (has_ram && !item.rom_patches.empty()) {
             std::snprintf(item.tag, sizeof(item.tag), "RAM+GG");
@@ -3609,9 +3748,9 @@ CheatDownloadResult CheatEngine::download_candidate_for_rom(
     res.ok               = true;
     res.matched_name     = candidate_name;
     res.saved_path       = final_path;
-    res.total_cheats     = probe.count();
-    res.supported_cheats = probe.supported_count();
-    ESP_LOGI(TAG, "Saved cheats: %s (%u/%u ready, source='%s')",
+    res.total_cheats     = probe.raw_parsed_count();
+    res.supported_cheats = probe.count();
+    ESP_LOGI(TAG, "Saved cheats: %s (%u ready / %u parsed, source='%s')",
              final_path.c_str(),
              static_cast<unsigned>(res.supported_cheats),
              static_cast<unsigned>(res.total_cheats),
@@ -3656,9 +3795,9 @@ CheatDownloadResult CheatEngine::download_candidate_for_physical_cart(
     res.ok               = true;
     res.matched_name     = candidate_name;
     res.saved_path       = final_path;
-    res.total_cheats     = probe.count();
-    res.supported_cheats = probe.supported_count();
-    ESP_LOGI(TAG, "Saved physical %s cart cheats: %s (%u/%u ready, source='%s')",
+    res.total_cheats     = probe.raw_parsed_count();
+    res.supported_cheats = probe.count();
+    ESP_LOGI(TAG, "Saved physical %s cart cheats: %s (%u ready / %u parsed, source='%s')",
              sdir, final_path.c_str(),
              static_cast<unsigned>(res.supported_cheats),
              static_cast<unsigned>(res.total_cheats),
@@ -3724,11 +3863,13 @@ bool CheatEngine::load_for_rom(SystemType sys,
         if (cht_path_.empty()) return false;
     }
 
-    auto parsed = parse_cht_file(cht_path_, MAX_CHEATS);
+    constexpr size_t kMaxRawParse = 256;
+    auto parsed = parse_cht_file(cht_path_, kMaxRawParse);
     if (parsed.empty()) {
         cht_path_.clear();
         return false;
     }
+    raw_parsed_count_ = parsed.size();
 
     // Always open ROM strictly read-only — original ROM files on SD are NEVER modified
     ScopedFile rom_fp(rom_path.empty() ? nullptr : std::fopen(rom_path.c_str(), "rb"));
@@ -3813,8 +3954,8 @@ bool CheatEngine::load_for_rom(SystemType sys,
         }
     }
 
-    cheats_.reserve(parsed.size());
-    for (size_t i = 0; i < parsed.size(); ++i) {
+    cheats_.reserve(std::min<size_t>(parsed.size(), MAX_CHEATS));
+    for (size_t i = 0; i < parsed.size() && cheats_.size() < MAX_CHEATS; ++i) {
         CheatItem item{};
         item.desc = parsed[i].desc.empty()
                         ? ("Cheat #" + std::to_string(i + 1))
@@ -3840,12 +3981,19 @@ bool CheatEngine::load_for_rom(SystemType sys,
             default:
                 break;
         }
+        // Only cache working cheats — never clutter the UI with N/A or dummy enabler-only rows
+        if (!item.supported) continue;
+
+        if (item.is_master || is_master_cheat_desc(item.desc)) {
+            item.is_master = true;
+            std::snprintf(item.tag, sizeof(item.tag), "MASTER");
+        }
         cheats_.push_back(std::move(item));
     }
 
-    ESP_LOGI(TAG, "Loaded %u cheats (%u ready, snes_wram=%d, gba_bios_words=%lu, gb_cave=%uB%s) from %s",
+    ESP_LOGI(TAG, "Loaded %u working cheats (filtered from %u raw, snes_wram=%d, gba_bios_words=%lu, gb_cave=%uB%s) from %s",
              static_cast<unsigned>(cheats_.size()),
-             static_cast<unsigned>(supported_count()),
+             static_cast<unsigned>(raw_parsed_count_),
              snes_wram_direct_ ? 1 : 0,
              static_cast<unsigned long>(gba_bios_.available ? gba_bios_.cave_words : 0u),
              static_cast<unsigned>(gb_hook_avail_ ? gb_hook_cave_size_ : 0u),
@@ -3862,6 +4010,7 @@ void CheatEngine::clear() {
     cht_path_.clear();
     last_error_.clear();
     cheats_.clear();
+    raw_parsed_count_     = 0;
     active_live_count_    = 0;
     active_live_keypad_   = false;
     gba_bios_             = {};
@@ -4405,6 +4554,75 @@ bool CheatEngine::flush_gb_wram_hook(hal::FpgaBus& fpga) {
     return true;
 }
 
+void CheatEngine::sync_master_cheats(hal::FpgaBus* fpga) {
+    bool any_non_master = false;
+    for (const auto& c : cheats_) {
+        if (c.supported && !c.is_master && c.enabled) {
+            any_non_master = true;
+            break;
+        }
+    }
+
+    bool need_gba_flush = false;
+    bool need_gb_flush  = false;
+    std::vector<const CheatRomPatch*> to_flush;
+
+    for (auto& c : cheats_) {
+        if (!c.supported || !c.is_master || c.enabled == any_non_master) continue;
+
+        if (any_non_master) {
+            c.enabled = true;
+            if (!c.iwram_ops.empty()) {
+                std::vector<uint32_t> test_stub;
+                if (!build_gba_iwram_stub(test_stub)) {
+                    c.enabled = false;
+                    continue;
+                }
+                need_gba_flush = true;
+            }
+            if (!c.gb_wram_ops.empty()) {
+                std::vector<uint8_t> test_stub;
+                if (!build_gb_wram_stub(test_stub)) {
+                    c.enabled = false;
+                    continue;
+                }
+                need_gb_flush = true;
+            }
+            if (fpga && !c.rom_patches.empty()) {
+                for (const auto& p : c.rom_patches) {
+                    to_flush.push_back(&p);
+                }
+                c.applied_rom = true;
+            }
+        } else {
+            if (!c.iwram_ops.empty())   need_gba_flush = true;
+            if (!c.gb_wram_ops.empty()) need_gb_flush  = true;
+            c.enabled = false;
+            if (fpga && !c.rom_patches.empty()) {
+                for (const auto& p : c.rom_patches) {
+                    to_flush.push_back(&p);
+                }
+                c.applied_rom = false;
+            }
+        }
+    }
+
+    if (fpga) {
+        for (size_t i = 0; i < to_flush.size(); ++i) {
+            const uint32_t aligned = to_flush[i]->sdram_addr & ~3u;
+            bool dup = false;
+            for (size_t k = 0; k < i; ++k) {
+                if ((to_flush[k]->sdram_addr & ~3u) == aligned) { dup = true; break; }
+            }
+            if (!dup) flush_rom_word(*fpga, *to_flush[i]);
+        }
+        if (need_gba_flush) flush_gba_iwram_hook(*fpga);
+        if (need_gb_flush)  flush_gb_wram_hook(*fpga);
+    }
+
+    recompute_active_live_count();
+}
+
 bool CheatEngine::set_enabled(hal::FpgaBus* fpga, size_t idx, bool enable) {
     last_error_.clear();
     if (idx >= cheats_.size()) {
@@ -4455,7 +4673,12 @@ bool CheatEngine::set_enabled(hal::FpgaBus* fpga, size_t idx, bool enable) {
         if (!c.gb_wram_ops.empty()) flush_gb_wram_hook(*fpga);
     }
 
-    recompute_active_live_count();
+    // Auto-manage MASTER codes: keep OFF by default, turn ON only while >=1 other cheat is enabled
+    if (!c.is_master) {
+        sync_master_cheats(fpga);
+    } else {
+        recompute_active_live_count();
+    }
     return true;
 }
 
@@ -4545,7 +4768,7 @@ size_t CheatEngine::apply_enabled_indices(hal::FpgaBus* fpga, const std::vector<
         if (need_gba_flush) flush_gba_iwram_hook(*fpga);
         if (need_gb_flush)  flush_gb_wram_hook(*fpga);
     }
-    recompute_active_live_count();
+    sync_master_cheats(fpga);
     return applied;
 }
 

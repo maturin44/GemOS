@@ -95,8 +95,9 @@ struct CheatItem {
     std::vector<GbWramOp>       gb_wram_ops; // Live GB/GBC WRAM/HRAM ops (executed in VBlank SDRAM/BIOS stub)
     bool                        enabled{false};
     bool                        supported{false};
+    bool                        is_master{false};
     bool                        applied_rom{false};
-    char                        tag[16]{};   // Short badge: "RAM", "GENIE", "RAM+GG", "MASTER", "VAR N/A", etc.
+    char                        tag[16]{};   // Short badge: "RAM", "GENIE", "RAM+GG", "MASTER"
 };
 
 struct CheatCandidate {
@@ -222,6 +223,7 @@ public:
     bool   snes_wram_direct() const { return snes_wram_direct_; }
     bool   has_cheats() const { return !cheats_.empty(); }
     size_t count() const { return cheats_.size(); }
+    size_t raw_parsed_count() const { return raw_parsed_count_; }
     size_t enabled_count() const;
     size_t supported_count() const;
     bool   has_active_live_ram() const { return active_live_count_ > 0; }
@@ -261,6 +263,7 @@ private:
     std::string            cht_path_;
     std::string            last_error_;
     std::vector<CheatItem> cheats_;
+    size_t                 raw_parsed_count_{0};
     size_t                 active_live_count_{0};
     bool                   active_live_keypad_{false};
 
@@ -296,6 +299,7 @@ private:
     bool build_gb_wram_stub(std::vector<uint8_t>& out_bytes) const;
     bool flush_gb_wram_hook(hal::FpgaBus& fpga);
 
+    void sync_master_cheats(hal::FpgaBus* fpga);
     void recompute_active_live_count();
 };
 

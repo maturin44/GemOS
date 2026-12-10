@@ -728,6 +728,72 @@ void MenuRenderer::render_diagnostics(hal::FpgaBus& fpga,
     }
 }
 
+void MenuRenderer::render_flashgbx(hal::FpgaBus& fpga,
+                                   bool is_gb_slot,
+                                   bool cart_powered,
+                                   bool usb_connected,
+                                   uint64_t tx_bytes,
+                                   uint64_t rx_bytes) {
+    if (!strip_) return;
+
+    auto fmt_bytes = [](uint64_t bytes, char* buf, size_t sz) {
+        if (bytes >= 1024ULL * 1024ULL) {
+            std::snprintf(buf, sz, "%.2f MB", static_cast<double>(bytes) / (1024.0 * 1024.0));
+        } else if (bytes >= 1024ULL) {
+            std::snprintf(buf, sz, "%.1f KB", static_cast<double>(bytes) / 1024.0);
+        } else {
+            std::snprintf(buf, sz, "%llu B", static_cast<unsigned long long>(bytes));
+        }
+    };
+
+    char rx_str[24], tx_str[24];
+    fmt_bytes(rx_bytes, rx_str, sizeof(rx_str));
+    fmt_bytes(tx_bytes, tx_str, sizeof(tx_str));
+
+    char l_usb[48], l_slot[48], l_pwr[48], l_rx[48], l_tx[48];
+    std::snprintf(l_usb,  sizeof(l_usb),  "USB Link    : %s",
+                  usb_connected ? "Connected (FlashGBX)" : "Waiting for PC...");
+    std::snprintf(l_slot, sizeof(l_slot), "Cart Slot   : %s",
+                  is_gb_slot ? "GB / GBC" : "GBA");
+    std::snprintf(l_pwr,  sizeof(l_pwr),  "Cart Power  : %s",
+                  cart_powered ? "ON (Active)" : "OFF (Standby)");
+    std::snprintf(l_rx,   sizeof(l_rx),   "PC -> Cart  : %s", rx_str);
+    std::snprintf(l_tx,   sizeof(l_tx),   "Cart -> PC  : %s", tx_str);
+
+    for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG_DARK);
+        draw_header_bar(sy, "FLASHGBX CARTRIDGE UTILITY", theme::ACCENT, 34);
+
+        // Live Bridge Status panel
+        fill_rect_in_strip(sy, 14, 30, 332, 102, theme::PANEL);
+        fill_rect_in_strip(sy, 14, 30, 332, 1, theme::BORDER);
+        fill_rect_in_strip(sy, 14, 131, 332, 1, theme::BORDER);
+        fill_rect_in_strip(sy, 14, 30, 3, 102, usb_connected ? theme::GREEN : theme::AMBER);
+
+        draw_text_in_strip(sy, 24,  38, "BRIDGE STATUS", theme::ACCENT, 24);
+        draw_text_in_strip(sy, 24,  54, l_usb,  usb_connected ? theme::GREEN : theme::AMBER, 40);
+        draw_text_in_strip(sy, 24,  70, l_slot, is_gb_slot ? theme::GBC : theme::ACCENT, 40);
+        draw_text_in_strip(sy, 24,  86, l_pwr,  cart_powered ? theme::GREEN : theme::DIM, 40);
+        draw_text_in_strip(sy, 24, 102, l_rx,   theme::TEXT, 40);
+        draw_text_in_strip(sy, 24, 116, l_tx,   theme::TEXT, 40);
+
+        // Quick usage panel
+        fill_rect_in_strip(sy, 14, 140, 332, 72, theme::PANEL);
+        fill_rect_in_strip(sy, 14, 140, 332, 1, theme::BORDER);
+        fill_rect_in_strip(sy, 14, 211, 332, 1, theme::BORDER);
+        fill_rect_in_strip(sy, 14, 140, 3, 72, theme::ACCENT2);
+
+        draw_text_in_strip(sy, 24, 148, "HOW TO USE", theme::ACCENT2, 24);
+        draw_text_in_strip(sy, 24, 164, "1. Connect USB-C cable to your PC", theme::TEXT, 40);
+        draw_text_in_strip(sy, 24, 178, "2. Open FlashGBX (v5.0+) -> Game Bub", theme::TEXT, 40);
+        draw_text_in_strip(sy, 24, 192, "3. Dump or flash ROMs and saves", theme::DIM, 40);
+
+        draw_footer_bar(sy, "B / HOME: Exit FlashGBX Mode");
+        draw_overlays_in_strip(sy);
+        flush_strip(fpga, sy);
+    }
+}
+
 void MenuRenderer::render_core_select(hal::FpgaBus& fpga,
                                       const std::string& rom_name,
                                       const std::vector<std::string>& core_names,
@@ -1335,6 +1401,10 @@ void MenuRenderer::draw_settings_row_in_strip(int sy, int ry, SettingsItem item,
         case SettingsItem::CartOptions:
             draw_text_in_strip(sy, 18, ry + 1, "Cartridge Cheats & Info...", theme::ACCENT, 28);
             break;
+        case SettingsItem::FlashGbx:
+            draw_text_in_strip(sy, 18, ry + 1, "FlashGBX Cart Utility...",
+                               st.docked ? theme::DIM : theme::GBC, 28);
+            break;
         case SettingsItem::BatchScrape:
             draw_text_in_strip(sy, 18, ry + 1, "Scrape Active Folder", theme::TEXT, 26);
             break;
@@ -1612,7 +1682,7 @@ void MenuRenderer::render_settings_hub(hal::FpgaBus& fpga, int selected_cat, con
     };
     const CatSpec cats[5] = {
         { "Display & Audio",      disp_sub,                                 theme::ACCENT  },
-        { "Emulation & Cores",    "DMG Palette, Color, GBP, Cart, Art",     theme::GBC     },
+        { "Emulation & Cores",    "Palette, GBP, Cart, FlashGBX, Art",      theme::GBC     },
         { "Dock & Controllers",   dock_sub,                                 theme::WIFI_ON },
         { "Network & Storage",    net_sub,                                  theme::AMBER   },
         { "System & Maintenance", "Power Hold, Diagnostics, About, Reset",  theme::ACCENT2 },

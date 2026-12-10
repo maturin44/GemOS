@@ -40,6 +40,7 @@ enum class SettingsItem : int {
     FileManager,
     BootCart,
     CartOptions,
+    FlashGbx,
     BatchScrape,
     UsbMsc,
     Diagnostics,
@@ -194,6 +195,12 @@ public:
                             uint32_t uptime_sec, const std::string& wifi_ip,
                             const std::string& dock_status = "Not docked",
                             const std::string& hw_serial = "");
+    void render_flashgbx(hal::FpgaBus& fpga,
+                         bool is_gb_slot,
+                         bool cart_powered,
+                         bool usb_connected,
+                         uint64_t tx_bytes,
+                         uint64_t rx_bytes);
     void render_core_select(hal::FpgaBus& fpga,
                             const std::string& rom_name,
                             const std::vector<std::string>& core_names,

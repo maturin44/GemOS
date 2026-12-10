@@ -71,7 +71,9 @@ private:
 
     std::unordered_set<std::string>          attempted_;
     std::unordered_map<uint8_t, int64_t>     index_retry_after_us_;
+    std::unordered_map<uint8_t, int64_t>     lb_retry_after_us_;
     esp_http_client_handle_t                 http_client_{nullptr};
+    std::string                              http_host_;
 
     struct DownloadCtx {
         FILE*  fp{nullptr};
@@ -88,13 +90,18 @@ private:
     ScrapeOutcome process_job(const ScrapeJob& job);
     DownloadStatus download_to_file(const std::string& url, const char* tmp_path);
     bool ensure_system_index(core::SystemType sys, const std::string& gh_repo, std::string& out_index_path);
+    bool ensure_launchbox_index(core::SystemType sys, std::string& out_index_path);
     bool find_best_index_match(const std::string& index_path, const char* rom_stem,
                                std::string& out_name) const;
-    bool stream_decode_resize_save(const char* tmp_png_path, const std::string& out_path);
+    bool find_best_launchbox_match(const std::string& index_path, const char* rom_stem,
+                                   std::string& out_primary, std::string& out_fallback,
+                                   std::string& out_matched_title) const;
+    bool stream_decode_resize_save(const char* tmp_img_path, const std::string& out_path);
 
     static const char* libretro_system_dir(core::SystemType sys);
     static const char* short_system_dir(core::SystemType sys);
     static std::string index_path_for(core::SystemType sys);
+    static std::string launchbox_index_path_for(core::SystemType sys);
     static std::string sanitize_libretro_name(const std::string& name);
     static std::string strip_tags(const std::string& name);
     static std::string shift_leading_article(const std::string& name);

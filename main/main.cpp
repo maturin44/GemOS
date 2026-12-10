@@ -2,6 +2,7 @@
 #include "hal/board_rev4.hpp"
 #include "hal/dac.hpp"
 #include "hal/deep_sleep.hpp"
+#include "hal/flashgbx.hpp"
 #include "hal/fpga_bus.hpp"
 #include "hal/input.hpp"
 #include "hal/lcd_ili9806e.hpp"
@@ -63,6 +64,7 @@ static gamebub::hal::Pcf8563Rtc        g_rtc;
 static gamebub::hal::FuelGaugeBq27427  g_fuel_gauge;
 static gamebub::hal::ImuLsm6ds3trc     g_imu;
 static gamebub::hal::UsbDock           g_usb;
+static gamebub::hal::FlashGbxBridge    g_flashgbx;
 static TaskHandle_t                    g_ui_task_hdl = nullptr;
 static int   g_batt_pct      = -1;
 static float g_batt_volts    = 0.0f;
@@ -206,6 +208,7 @@ enum class UiScreen {
     WifiScan,
     TextOsk,
     UsbMsc,
+    FlashGbx,
     BatchScrape,
     FactoryResetChoice,
     FactoryResetPin,
@@ -223,26 +226,111 @@ enum class OskMode {
 };
 
 static std::string clean_title_for_cheat_search(const std::string& raw) {
-    std::string out;
-    out.reserve(raw.size());
+    std::string cleaned;
+    cleaned.reserve(raw.size());
     int dp = 0, db = 0;
     bool prev_space = true;
-    for (char c : raw) {
-        if (c == '(') { ++dp; continue; }
-        if (c == ')') { if (dp > 0) --dp; continue; }
-        if (c == '[') { ++db; continue; }
-        if (c == ']') { if (db > 0) --db; continue; }
+    for (size_t i = 0; i < raw.size(); ++i) {
+        unsigned char uc = static_cast<unsigned char>(raw[i]);
+        if (uc == '(') { ++dp; continue; }
+        if (uc == ')') { if (dp > 0) --dp; continue; }
+        if (uc == '[') { ++db; continue; }
+        if (uc == ']') { if (db > 0) --db; continue; }
         if (dp > 0 || db > 0) continue;
-        unsigned char uc = static_cast<unsigned char>(c);
-        if (c == '_' || std::isspace(uc)) {
+        if (uc == '_' || std::isspace(uc)) {
             if (!prev_space) {
-                out.push_back(' ');
+                cleaned.push_back(' ');
                 prev_space = true;
             }
+        } else if (uc == 0xC3 && i + 1 < raw.size()) {
+            // Fold accented Latin-1 characters (e.g. "Pokémon" -> "Pokemon") for ASCII OSK input
+            unsigned char b1 = static_cast<unsigned char>(raw[++i]);
+            char f = 0;
+            if ((b1 >= 0x80 && b1 <= 0x85) || (b1 >= 0xA0 && b1 <= 0xA5)) f = 'a';
+            else if (b1 == 0x87 || b1 == 0xA7) f = 'c';
+            else if ((b1 >= 0x88 && b1 <= 0x8B) || (b1 >= 0xA8 && b1 <= 0xAB)) f = 'e';
+            else if ((b1 >= 0x8C && b1 <= 0x8F) || (b1 >= 0xAC && b1 <= 0xAF)) f = 'i';
+            else if (b1 == 0x91 || b1 == 0xB1) f = 'n';
+            else if ((b1 >= 0x92 && b1 <= 0x96) || b1 == 0x98 ||
+                     (b1 >= 0xB2 && b1 <= 0xB6) || b1 == 0xB8) f = 'o';
+            else if ((b1 >= 0x99 && b1 <= 0x9C) || (b1 >= 0xB9 && b1 <= 0xBC)) f = 'u';
+            else if (b1 == 0x9D || b1 == 0xBD || b1 == 0xBF) f = 'y';
+            if (f) {
+                cleaned.push_back(f);
+                prev_space = false;
+            }
         } else if (uc >= 0x20u && uc < 0x7Fu) {
-            out.push_back(c);
+            cleaned.push_back(static_cast<char>(uc));
             prev_space = false;
         }
+    }
+
+    auto is_ver_tok = [](const std::string& w) -> bool {
+        if (w.empty()) return false;
+        std::string lw = w;
+        for (char& ch : lw) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (lw == "modretro" || lw == "romhack" || lw == "homebrew") return true;
+        // Dotted version (2.1.1, v4.0.2, 1.0b)
+        size_t i = (!lw.empty() && lw[0] == 'v') ? 1 : 0;
+        size_t d0 = i;
+        while (i < lw.size() && std::isdigit(static_cast<unsigned char>(lw[i]))) ++i;
+        if (i > d0 && i < lw.size() && lw[i] == '.') {
+            int dots = 0;
+            while (i < lw.size() && lw[i] == '.') {
+                ++i;
+                size_t dn = i;
+                while (i < lw.size() && std::isdigit(static_cast<unsigned char>(lw[i]))) ++i;
+                if (i == dn) { dots = 0; break; }
+                ++dots;
+            }
+            size_t tail = 0;
+            while (i < lw.size() && std::isalpha(static_cast<unsigned char>(lw[i]))) { ++i; ++tail; }
+            if (dots > 0 && i == lw.size() && tail <= 2) return true;
+        }
+        // Prefixed version (v2, rev1, rc2)
+        size_t p = 0;
+        if (lw.size() >= 2 && lw[0] == 'v' && std::isdigit(static_cast<unsigned char>(lw[1]))) p = 1;
+        else if (lw.size() >= 4 && lw.compare(0, 3, "rev") == 0 && std::isdigit(static_cast<unsigned char>(lw[3]))) p = 3;
+        else if (lw.size() >= 3 && lw.compare(0, 2, "rc") == 0 && std::isdigit(static_cast<unsigned char>(lw[2]))) p = 2;
+        if (p > 0) {
+            while (p < lw.size() && std::isdigit(static_cast<unsigned char>(lw[p]))) ++p;
+            size_t tail = 0;
+            while (p < lw.size() && std::isalpha(static_cast<unsigned char>(lw[p]))) { ++p; ++tail; }
+            if (p == lw.size() && tail <= 1) return true;
+        }
+        return false;
+    };
+
+    auto is_ver_kw = [](const std::string& w) -> bool {
+        std::string lw = w;
+        for (char& ch : lw) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        return lw == "ver" || lw == "rev" || lw == "version" || lw == "revision" || lw == "build";
+    };
+
+    std::vector<std::string> words;
+    size_t pos = 0;
+    while (pos < cleaned.size()) {
+        while (pos < cleaned.size() && cleaned[pos] == ' ') ++pos;
+        size_t end = pos;
+        while (end < cleaned.size() && cleaned[end] != ' ') ++end;
+        if (end > pos) {
+            std::string w = cleaned.substr(pos, end - pos);
+            if (!words.empty() && is_ver_tok(w)) {
+                if (!words.empty() && is_ver_kw(words.back())) words.pop_back();
+            } else if (!words.empty() && !w.empty() &&
+                       std::isdigit(static_cast<unsigned char>(w[0])) && is_ver_kw(words.back())) {
+                words.pop_back();
+            } else {
+                words.push_back(std::move(w));
+            }
+        }
+        pos = end;
+    }
+
+    std::string out;
+    for (const auto& w : words) {
+        if (!out.empty()) out.push_back(' ');
+        out += w;
     }
     while (!out.empty() && (out.back() == ' ' || out.back() == '-')) out.pop_back();
     if (out.size() > 36) out.resize(36);
@@ -534,7 +622,7 @@ static std::vector<gamebub::ui::SettingsItem> settings_items_for_category(gamebu
         case gamebub::ui::SettingsCategory::DisplayAudio:
             return { SI::Volume, SI::Brightness, SI::AutoDim, SI::PerfHudConfig, SI::HomeStyle };
         case gamebub::ui::SettingsCategory::Emulation:
-            return { SI::DmgPalette, SI::ColorProfile, SI::GbaGbp, SI::BootCart, SI::CartOptions, SI::BatchScrape };
+            return { SI::DmgPalette, SI::ColorProfile, SI::GbaGbp, SI::BootCart, SI::CartOptions, SI::FlashGbx, SI::BatchScrape };
         case gamebub::ui::SettingsCategory::DockInput:
             return { SI::DockScreen, SI::DockSwapAbxy };
         case gamebub::ui::SettingsCategory::NetworkStorage:
@@ -767,6 +855,9 @@ static void read_cpu_usage(int& out_cpu0, int& out_cpu1) {
 }
 
 static void prepare_peripherals_for_reboot() {
+    if (g_flashgbx.is_active()) {
+        g_flashgbx.end(g_fpga, g_usb);
+    }
     if (g_launcher && g_launcher->is_running()) {
         g_launcher->exit_game();
     }
@@ -792,6 +883,9 @@ static void clean_reboot(bool to_dfu = false) {
 
 static void clean_power_off() {
     ESP_LOGI(TAG, "Powering off cleanly (hold_mode=%d)", g_power_on_hold ? 1 : 0);
+    if (g_flashgbx.is_active()) {
+        g_flashgbx.end(g_fpga, g_usb);
+    }
     if (g_launcher && g_launcher->is_running()) {
         g_launcher->exit_game();
     }
@@ -956,6 +1050,13 @@ static void ui_task(void*) {
     int about_scroll              = 0;
     int about_max_scroll          = 0;
     int64_t last_diag_us          = 0;
+    int64_t flashgbx_last_btn_us  = 0;
+    int64_t flashgbx_last_draw_us = 0;
+    bool    flashgbx_ui_gb        = false;
+    bool    flashgbx_ui_pwr       = false;
+    bool    flashgbx_ui_usb       = false;
+    uint64_t flashgbx_ui_tx       = 0;
+    uint64_t flashgbx_ui_rx       = 0;
 
     std::string cs_rom_path;
     std::string cs_rom_name;
@@ -1137,9 +1238,7 @@ static void ui_task(void*) {
         const auto& list = rom_cheats_engine.items();
         rom_cheat_rows.reserve(list.size());
         for (const auto& c : list) {
-            std::string val = c.supported
-                                  ? (c.enabled ? "[ ON ]" : "[OFF ]")
-                                  : (std::string("[") + (c.tag[0] ? c.tag : "N/A") + "]");
+            std::string val = c.enabled ? "[ ON ]" : (c.is_master ? "[AUTO]" : "[OFF ]");
             rom_cheat_rows.push_back({c.desc, std::move(val), false, c.enabled});
         }
         if (rom_cheat_sel >= static_cast<int>(rom_cheat_rows.size())) {
@@ -1210,14 +1309,15 @@ static void ui_task(void*) {
 
                 char cb[64];
                 const size_t en = rom_cheats_engine.enabled_count();
-                const size_t rd = rom_cheats_engine.supported_count();
-                const size_t tt = rom_cheats_engine.count();
-                if (en > 0) {
-                    std::snprintf(cb, sizeof(cb), "Cheats: %u ON / %u ready (%u total)",
-                                  static_cast<unsigned>(en), static_cast<unsigned>(rd), static_cast<unsigned>(tt));
+                const size_t rd = rom_cheats_engine.count();
+                if (rd == 0) {
+                    std::snprintf(cb, sizeof(cb), "Cheats: 0 compatible (change source)");
+                } else if (en > 0) {
+                    std::snprintf(cb, sizeof(cb), "Cheats: %u / %u ON",
+                                  static_cast<unsigned>(en), static_cast<unsigned>(rd));
                 } else {
-                    std::snprintf(cb, sizeof(cb), "Cheats: %u ready (%u total)",
-                                  static_cast<unsigned>(rd), static_cast<unsigned>(tt));
+                    std::snprintf(cb, sizeof(cb), "Cheats: %u ready",
+                                  static_cast<unsigned>(rd));
                 }
                 rom_opt_cheat_status = cb;
             } else {
@@ -1239,7 +1339,7 @@ static void ui_task(void*) {
                     char cval[24];
                     std::snprintf(cval, sizeof(cval), "%u/%u On",
                                   static_cast<unsigned>(rom_cheats_engine.enabled_count()),
-                                  static_cast<unsigned>(rom_cheats_engine.supported_count()));
+                                  static_cast<unsigned>(rom_cheats_engine.count()));
                     rom_opt_actions.push_back(RomOptAction::ManageCheats);
                     rom_opt_rows.push_back({"Manage Cheats...", cval, false, true});
                 }
@@ -1286,14 +1386,15 @@ static void ui_task(void*) {
 
             char cb[64];
             const size_t en = rom_cheats_engine.enabled_count();
-            const size_t rd = rom_cheats_engine.supported_count();
-            const size_t tt = rom_cheats_engine.count();
-            if (en > 0) {
-                std::snprintf(cb, sizeof(cb), "Cheats: %u ON / %u ready (%u total)",
-                              static_cast<unsigned>(en), static_cast<unsigned>(rd), static_cast<unsigned>(tt));
+            const size_t rd = rom_cheats_engine.count();
+            if (rd == 0) {
+                std::snprintf(cb, sizeof(cb), "Cheats: 0 compatible (change source)");
+            } else if (en > 0) {
+                std::snprintf(cb, sizeof(cb), "Cheats: %u / %u ON",
+                              static_cast<unsigned>(en), static_cast<unsigned>(rd));
             } else {
-                std::snprintf(cb, sizeof(cb), "Cheats: %u ready (%u total)",
-                              static_cast<unsigned>(rd), static_cast<unsigned>(tt));
+                std::snprintf(cb, sizeof(cb), "Cheats: %u ready",
+                              static_cast<unsigned>(rd));
             }
             rom_opt_cheat_status = cb;
         } else {
@@ -1308,7 +1409,7 @@ static void ui_task(void*) {
                 char cval[24];
                 std::snprintf(cval, sizeof(cval), "%u/%u On",
                               static_cast<unsigned>(rom_cheats_engine.enabled_count()),
-                              static_cast<unsigned>(rom_cheats_engine.supported_count()));
+                              static_cast<unsigned>(rom_cheats_engine.count()));
                 rom_opt_actions.push_back(RomOptAction::ManageCheats);
                 rom_opt_rows.push_back({"Manage Cheats...", cval, false, true});
             }
@@ -1435,9 +1536,12 @@ static void ui_task(void*) {
         if (res.ok) {
             session_cheats.erase(rom_opt_path);
             char sub[64];
-            std::snprintf(sub, sizeof(sub), "%u/%u cheats ready to use",
-                          static_cast<unsigned>(res.supported_cheats),
-                          static_cast<unsigned>(res.total_cheats));
+            if (res.supported_cheats == 0) {
+                std::snprintf(sub, sizeof(sub), "0 compatible cheats (try other source)");
+            } else {
+                std::snprintf(sub, sizeof(sub), "%u working cheats ready",
+                              static_cast<unsigned>(res.supported_cheats));
+            }
             g_ui.render_message(g_fpga, "CHEATS DOWNLOADED!", sub);
         } else {
             g_ui.render_message(g_fpga, res.not_found ? "NO CHEATS FOUND" : "CHEAT DOWNLOAD FAILED",
@@ -1735,6 +1839,11 @@ static void ui_task(void*) {
             g_ui.render_osk(g_fpga, osk_title, osk_text, osk_row, osk_col, osk_shift, osk_submit_lbl);
         } else if (screen == UiScreen::UsbMsc) {
             g_ui.render_message(g_fpga, "USB SD CARD MOUNTED", "Eject drive on PC, then press B");
+        } else if (screen == UiScreen::FlashGbx) {
+            const bool is_gb = (gpio_get_level(gamebub::rev4::PIN_CART_SWITCH) == 1);
+            g_ui.render_flashgbx(g_fpga, is_gb, g_flashgbx.is_cart_powered(),
+                                 g_usb.is_flashgbx_connected(),
+                                 g_flashgbx.tx_bytes(), g_flashgbx.rx_bytes());
         } else if (screen == UiScreen::FactoryResetChoice) {
             g_ui.render_factory_reset_choice(g_fpga, reset_choice);
         } else if (screen == UiScreen::FactoryResetPin) {
@@ -1782,6 +1891,7 @@ static void ui_task(void*) {
     auto take_menu_screenshot = [&]() {
         if ((g_launcher && g_launcher->is_running()) ||
             screen == UiScreen::UsbMsc ||
+            screen == UiScreen::FlashGbx ||
             screen == UiScreen::BatchScrape) {
             return;
         }
@@ -1920,9 +2030,9 @@ static void ui_task(void*) {
             take_menu_screenshot();
         }
 
-        // 2. Power button sleep / wake toggle
+        // 2. Power button sleep / wake toggle (disabled during active FlashGBX USB transfer mode)
         bool pwr_now = (gpio_get_level(gamebub::rev4::PIN_BTN_POWER) == 0);
-        if (pwr_now && !prev_pwr) {
+        if (pwr_now && !prev_pwr && screen != UiScreen::FlashGbx) {
             if (g_sleeping) {
                 exit_sleep(needs_redraw);
                 if (g_launcher && g_launcher->is_running() && !g_ingame_menu) {
@@ -1987,6 +2097,7 @@ static void ui_task(void*) {
             const bool external_disp  = (g_launcher && g_launcher->is_external_display());
             if (!external_disp && dim_timeout > 0 && !g_screen_dimmed &&
                 screen != UiScreen::BatchScrape &&
+                screen != UiScreen::FlashGbx &&
                 (now_us - last_input_us >= dim_timeout)) {
                 g_screen_dimmed = true;
                 g_backlight.set_brightness(std::min(0.10f, g_user_brightness));
@@ -2264,9 +2375,7 @@ static void ui_task(void*) {
                         const auto& list = g_launcher->cheats().items();
                         rows.reserve(list.size());
                         for (const auto& c : list) {
-                            std::string val = c.supported
-                                                  ? (c.enabled ? "[ ON ]" : "[OFF ]")
-                                                  : (std::string("[") + (c.tag[0] ? c.tag : "N/A") + "]");
+                            std::string val = c.enabled ? "[ ON ]" : (c.is_master ? "[AUTO]" : "[OFF ]");
                             rows.push_back({c.desc, std::move(val), false, c.enabled});
                         }
                     } else {
@@ -2463,9 +2572,12 @@ static void ui_task(void*) {
                     g_launcher->reload_cheats_live();
                     ingame_cheat_sel = 0;
                     char nbuf[48];
-                    std::snprintf(nbuf, sizeof(nbuf), "Loaded %u/%u cheats ready",
-                                  static_cast<unsigned>(res.supported_cheats),
-                                  static_cast<unsigned>(res.total_cheats));
+                    if (res.supported_cheats == 0) {
+                        std::snprintf(nbuf, sizeof(nbuf), "0 compatible cheats - try another");
+                    } else {
+                        std::snprintf(nbuf, sizeof(nbuf), "Loaded %u working cheats",
+                                      static_cast<unsigned>(res.supported_cheats));
+                    }
                     ingame_notice = nbuf;
                 } else {
                     ingame_notice = res.error_msg.empty() ? "Cheat download failed" : res.error_msg;
@@ -2909,6 +3021,64 @@ static void ui_task(void*) {
             prev_phys_home = phys_home;
             prev_dock_home = dock_home;
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(25));
+            continue;
+        }
+
+        // Dedicated low-latency FlashGBX FIFO <-> USB CDC1 bridge loop (zero menu sleep latency)
+        if (screen == UiScreen::FlashGbx) {
+            bool any_moved = false;
+            for (int burst = 0; burst < 16; ++burst) {
+                if (!g_flashgbx.poll(g_fpga, g_usb)) break;
+                any_moved = true;
+            }
+            if (any_moved) {
+                last_input_us = now_us;
+            }
+
+            if (now_us - flashgbx_last_btn_us >= 25'000) {
+                flashgbx_last_btn_us = now_us;
+                auto cur = g_input.poll(g_fpga, &dock_snap);
+                if ((cur.b && !prev.b) || (cur.home && !prev.home)) {
+                    g_ui.render_message(g_fpga, "EXITING FLASHGBX...", "Restoring USB & cartridge power");
+                    g_flashgbx.end(g_fpga, g_usb);
+                    cached_cart_probe.valid = false;
+                    screen = UiScreen::SettingsCategory;
+                    needs_redraw = true;
+                    g_usb.get_snapshot(dock_snap);
+                    prev = g_input.poll(g_fpga, &dock_snap);
+                    prev.b = true;
+                    prev.home = true;
+                    continue;
+                }
+                prev = cur;
+            }
+
+            const bool is_gb_now  = (gpio_get_level(gamebub::rev4::PIN_CART_SWITCH) == 1);
+            const bool pwr_now_fb = g_flashgbx.is_cart_powered();
+            const bool usb_now_fb = g_flashgbx.is_active() && g_usb.is_flashgbx_connected();
+            const uint64_t tx_now = g_flashgbx.tx_bytes();
+            const uint64_t rx_now = g_flashgbx.rx_bytes();
+            const bool state_changed = (is_gb_now != flashgbx_ui_gb) ||
+                                       (pwr_now_fb != flashgbx_ui_pwr) ||
+                                       (usb_now_fb != flashgbx_ui_usb);
+            const bool bytes_changed = (tx_now != flashgbx_ui_tx || rx_now != flashgbx_ui_rx);
+
+            if (needs_redraw || state_changed ||
+                (bytes_changed && !any_moved && (now_us - flashgbx_last_draw_us >= 350'000)) ||
+                (bytes_changed && (now_us - flashgbx_last_draw_us >= 1'000'000))) {
+                needs_redraw          = false;
+                flashgbx_ui_gb        = is_gb_now;
+                flashgbx_ui_pwr       = pwr_now_fb;
+                flashgbx_ui_usb       = usb_now_fb;
+                flashgbx_ui_tx        = tx_now;
+                flashgbx_ui_rx        = rx_now;
+                flashgbx_last_draw_us = now_us;
+                g_ui.render_flashgbx(g_fpga, is_gb_now, pwr_now_fb, usb_now_fb, tx_now, rx_now);
+            }
+
+            if (!any_moved) {
+                ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1));
+            }
             continue;
         }
 
@@ -3773,6 +3943,37 @@ static void ui_task(void*) {
                     case SI::CartOptions:
                         if (edge(cur.a, prev.a) && g_launcher) {
                             open_cart_options(UiScreen::SettingsCategory, cur);
+                        }
+                        break;
+                    case SI::FlashGbx:
+                        if (edge(cur.a, prev.a)) {
+                            if (dock_snap.dock.docked) {
+                                g_ui.render_message(g_fpga, "UNDOCK FOR FLASHGBX", "Remove from Dock and connect to PC");
+                                vTaskDelay(pdMS_TO_TICKS(1800));
+                                needs_redraw = true;
+                            } else {
+                                g_ui.render_message(g_fpga, "STARTING FLASHGBX...", "Loading cartridge utility firmware");
+                                g_scraper.disconnect_and_wait();
+                                const std::string fw_path =
+                                    gamebub::core::CoreLauncher::resolve_system_file("fw_cart_backup.bin");
+                                if (g_flashgbx.begin(g_fpga, g_usb, fw_path) == ESP_OK) {
+                                    flashgbx_last_btn_us  = esp_timer_get_time();
+                                    flashgbx_last_draw_us = 0;
+                                    flashgbx_ui_gb        = (gpio_get_level(gamebub::rev4::PIN_CART_SWITCH) == 1);
+                                    flashgbx_ui_pwr       = g_flashgbx.is_cart_powered();
+                                    flashgbx_ui_usb       = g_usb.is_flashgbx_connected();
+                                    flashgbx_ui_tx        = 0;
+                                    flashgbx_ui_rx        = 0;
+                                    screen = UiScreen::FlashGbx;
+                                    needs_redraw = true;
+                                    prev = cur;
+                                    continue;
+                                } else {
+                                    g_ui.render_message(g_fpga, "FLASHGBX FAILED", "Missing fw_cart_backup.bin or USB err");
+                                    vTaskDelay(pdMS_TO_TICKS(1800));
+                                    needs_redraw = true;
+                                }
+                            }
                         }
                         break;
                     case SI::BatchScrape:

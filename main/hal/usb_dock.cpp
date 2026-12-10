@@ -63,7 +63,7 @@ constexpr int64_t kSuspendUndockUs     = 1'000'000;
 
 // Static descriptor & control storage kept alive and 4-byte aligned for TinyUSB
 alignas(4) tusb_desc_device_t s_desc_device{};
-alignas(4) uint8_t            s_desc_config[160]{};
+alignas(4) uint8_t            s_desc_config[192]{};
 const char*                   s_desc_strings[7]{};
 alignas(4) uint8_t            s_ctrl_buf[256]{};
 
@@ -84,6 +84,7 @@ std::atomic<bool>    s_cdc_dtr{false};
 std::atomic<bool>         s_cdc_replay_pending{false};
 std::atomic<int64_t>      s_cdc_dtr_settle_us{0};
 std::atomic<TaskHandle_t> s_tx_owner{nullptr};
+std::atomic<TaskHandle_t> s_flashgbx_rx_task{nullptr};
 
 bool is_tinyusb_task_context() {
     const char* name = pcTaskGetName(nullptr);
@@ -194,7 +195,7 @@ int usb_log_vprintf(const char* fmt, va_list args) {
     }
 
     const UsbMode cur = s_active_mode.load(std::memory_order_acquire);
-    if (cur == UsbMode::DockAndConsole || cur == UsbMode::MassStorage) {
+    if (cur == UsbMode::DockAndConsole || cur == UsbMode::MassStorage || cur == UsbMode::FlashGbx) {
         if (s_cdc_ready_for_tx.load(std::memory_order_acquire) && tud_cdc_n_ready(TINYUSB_CDC_ACM_0)) {
             const bool allow_wait = tud_cdc_n_connected(TINYUSB_CDC_ACM_0) && !is_tinyusb_task_context();
             cdc_write_bytes(out, out_len, allow_wait);
@@ -291,6 +292,16 @@ void cdc_line_state_cb(int itf, cdcacm_event_t* event) {
         }
     } else {
         s_cdc_replay_pending.store(false, std::memory_order_release);
+    }
+}
+
+void cdc1_rx_cb(int itf, cdcacm_event_t* event) {
+    if (itf != TINYUSB_CDC_ACM_1 || !event || event->type != CDC_EVENT_RX) {
+        return;
+    }
+    TaskHandle_t t = s_flashgbx_rx_task.load(std::memory_order_acquire);
+    if (t) {
+        xTaskNotifyGive(t);
     }
 }
 
@@ -442,7 +453,8 @@ void UsbDock::build_descriptors(UsbMode target_mode) {
 
     const uint8_t hw_major = static_cast<uint8_t>((efuse_hw_ver_ >> 16) & 0xFFu);
     const uint8_t hw_minor = static_cast<uint8_t>((efuse_hw_ver_ >> 8) & 0xFFu);
-    const uint16_t mode_id = 2u; // Matches stock ConsoleAndVendor & ConsoleAndMassStorage
+    // Match stock firmware mode_id: 2 = ConsoleAndVendor / ConsoleAndMassStorage, 3 = ConsoleAndSerial (FlashGBX)
+    const uint16_t mode_id = (target_mode == UsbMode::FlashGbx) ? 3u : 2u;
     const uint16_t bcd_dev = static_cast<uint16_t>(
         (static_cast<uint16_t>(hw_major) << 8) |
         ((static_cast<uint16_t>(hw_minor) & 0x0Fu) << 4) |
@@ -474,27 +486,7 @@ void UsbDock::build_descriptors(UsbMode target_mode) {
         pos += n;
     };
 
-    // Interface 0: Game Bub Vendor Control (2 Bulk EPs in DockAndConsole, 0 EPs in MassStorage)
-    if (target_mode == UsbMode::DockAndConsole) {
-        const uint8_t itf = itf_count++;
-        const uint8_t ep_out = ++ep_num;
-        const uint8_t ep_in  = static_cast<uint8_t>(0x80u | ep_out);
-        const uint8_t desc[] = {
-            9, TUSB_DESC_INTERFACE, itf, 0, 2, TUSB_CLASS_VENDOR_SPECIFIC, 0x01, 0x00, 6,
-            7, TUSB_DESC_ENDPOINT, ep_out, TUSB_XFER_BULK, 64, 0, 0,
-            7, TUSB_DESC_ENDPOINT, ep_in,  TUSB_XFER_BULK, 64, 0, 0,
-        };
-        append(desc, sizeof(desc));
-    } else {
-        const uint8_t itf = itf_count++;
-        const uint8_t desc[] = {
-            9, TUSB_DESC_INTERFACE, itf, 0, 0, TUSB_CLASS_VENDOR_SPECIFIC, 0x01, 0x00, 6,
-        };
-        append(desc, sizeof(desc));
-    }
-
-    // Interfaces 1 & 2: CDC ACM serial console (relayed by dock & usable on PC)
-    {
+    auto append_cdc = [&]() {
         const uint8_t itf = itf_count;
         itf_count = static_cast<uint8_t>(itf_count + 2);
         const uint8_t ep_notif = static_cast<uint8_t>(0x80u | (++ep_num));
@@ -524,7 +516,29 @@ void UsbDock::build_descriptors(UsbMode target_mode) {
             7, TUSB_DESC_ENDPOINT, ep_in,  TUSB_XFER_BULK, 64, 0, 0,
         };
         append(desc, sizeof(desc));
+    };
+
+    // Interface 0: Game Bub Vendor Control (2 Bulk EPs in DockAndConsole, 0 EPs in MassStorage / FlashGbx)
+    if (target_mode == UsbMode::DockAndConsole) {
+        const uint8_t itf = itf_count++;
+        const uint8_t ep_out = ++ep_num;
+        const uint8_t ep_in  = static_cast<uint8_t>(0x80u | ep_out);
+        const uint8_t desc[] = {
+            9, TUSB_DESC_INTERFACE, itf, 0, 2, TUSB_CLASS_VENDOR_SPECIFIC, 0x01, 0x00, 6,
+            7, TUSB_DESC_ENDPOINT, ep_out, TUSB_XFER_BULK, 64, 0, 0,
+            7, TUSB_DESC_ENDPOINT, ep_in,  TUSB_XFER_BULK, 64, 0, 0,
+        };
+        append(desc, sizeof(desc));
+    } else {
+        const uint8_t itf = itf_count++;
+        const uint8_t desc[] = {
+            9, TUSB_DESC_INTERFACE, itf, 0, 0, TUSB_CLASS_VENDOR_SPECIFIC, 0x01, 0x00, 6,
+        };
+        append(desc, sizeof(desc));
     }
+
+    // Interfaces 1 & 2: CDC ACM 0 serial console (relayed by dock & usable on PC)
+    append_cdc();
 
     // Interface 3: Mass Storage (only in MassStorage mode)
     if (target_mode == UsbMode::MassStorage) {
@@ -537,6 +551,9 @@ void UsbDock::build_descriptors(UsbMode target_mode) {
             7, TUSB_DESC_ENDPOINT, ep_in,  TUSB_XFER_BULK, 64, 0, 0,
         };
         append(desc, sizeof(desc));
+    } else if (target_mode == UsbMode::FlashGbx) {
+        // Interfaces 3 & 4: CDC ACM 1 serial data bridge for FlashGBX (matches stock ConsoleAndSerial)
+        append_cdc();
     }
 
     // Finalize 9-byte Configuration Descriptor header
@@ -559,14 +576,21 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
 
     install_log_hook();
 
+    auto is_tusb_mode = [](UsbMode m) {
+        return m == UsbMode::DockAndConsole || m == UsbMode::MassStorage || m == UsbMode::FlashGbx;
+    };
+
     // Stop live USB log emission before switching PHYs/drivers (logs stay buffered in ring)
     s_active_mode.store(UsbMode::Off, std::memory_order_release);
     s_cdc_ready_for_tx.store(false, std::memory_order_release);
     s_cdc_replay_pending.store(false, std::memory_order_release);
     s_cdc_dtr.store(false, std::memory_order_release);
+    if (new_mode != UsbMode::FlashGbx) {
+        s_flashgbx_rx_task.store(nullptr, std::memory_order_release);
+    }
 
     // 1. Tear down previous TinyUSB or Serial/JTAG session cleanly
-    if (mode_ == UsbMode::DockAndConsole || mode_ == UsbMode::MassStorage) {
+    if (is_tusb_mode(mode_)) {
         if (tud_inited()) {
             tud_disconnect();
         }
@@ -587,7 +611,11 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
 
         tinyusb_driver_uninstall();
 
-        // Deinit CDC-ACM AFTER TinyUSB task has stopped so callbacks can never race
+        // Deinit CDC-ACM ports AFTER TinyUSB task has stopped so callbacks can never race
+        if (cdc1_initialized_) {
+            tinyusb_cdcacm_deinit(TINYUSB_CDC_ACM_1);
+            cdc1_initialized_ = false;
+        }
         if (cdc_initialized_) {
             tinyusb_cdcacm_deinit(TINYUSB_CDC_ACM_0);
             cdc_initialized_ = false;
@@ -600,11 +628,7 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
             }
             xSemaphoreGive(s_mutex);
         }
-    } else if (mode_ == UsbMode::SerialJtag &&
-               (new_mode == UsbMode::DockAndConsole || new_mode == UsbMode::MassStorage)) {
-        usb_serial_jtag_prepare_for_otg();
-    } else if (mode_ == UsbMode::Off &&
-               (new_mode == UsbMode::DockAndConsole || new_mode == UsbMode::MassStorage)) {
+    } else if ((mode_ == UsbMode::SerialJtag || mode_ == UsbMode::Off) && is_tusb_mode(new_mode)) {
         // Ensure ROM/bootloader USB Serial/JTAG isn't holding the internal PHY
         usb_serial_jtag_prepare_for_otg();
     }
@@ -628,12 +652,28 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
     build_descriptors(new_mode);
 
     tinyusb_config_cdcacm_t acm_cfg{};
-    acm_cfg.cdc_port                   = TINYUSB_CDC_ACM_0;
+    acm_cfg.cdc_port                    = TINYUSB_CDC_ACM_0;
     acm_cfg.callback_line_state_changed = &cdc_line_state_cb;
     if (tinyusb_cdcacm_init(&acm_cfg) == ESP_OK) {
         cdc_initialized_ = true;
     } else {
-        ESP_LOGW(TAG, "tinyusb_cdcacm_init failed");
+        ESP_LOGW(TAG, "tinyusb_cdcacm_init(0) failed");
+    }
+
+    if (new_mode == UsbMode::FlashGbx) {
+        tinyusb_config_cdcacm_t acm1_cfg{};
+        acm1_cfg.cdc_port    = TINYUSB_CDC_ACM_1;
+        acm1_cfg.callback_rx = &cdc1_rx_cb;
+        if (tinyusb_cdcacm_init(&acm1_cfg) == ESP_OK) {
+            cdc1_initialized_ = true;
+        } else {
+            ESP_LOGE(TAG, "tinyusb_cdcacm_init(1) failed");
+            if (cdc_initialized_) {
+                tinyusb_cdcacm_deinit(TINYUSB_CDC_ACM_0);
+                cdc_initialized_ = false;
+            }
+            return ESP_FAIL;
+        }
     }
 
     tinyusb_config_t cfg{};
@@ -656,6 +696,10 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
 
     esp_err_t err = tinyusb_driver_install(&cfg);
     if (err != ESP_OK) {
+        if (cdc1_initialized_) {
+            tinyusb_cdcacm_deinit(TINYUSB_CDC_ACM_1);
+            cdc1_initialized_ = false;
+        }
         if (cdc_initialized_) {
             tinyusb_cdcacm_deinit(TINYUSB_CDC_ACM_0);
             cdc_initialized_ = false;
@@ -676,9 +720,49 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
 
     mode_ = new_mode;
     s_active_mode.store(new_mode, std::memory_order_release);
-    ESP_LOGI(TAG, "USB mode=%u ready (VID=1209 PID=B010 SN=%s, Slave DCD, CDC+Dock)",
-             static_cast<unsigned>(new_mode), serial_str_);
+    ESP_LOGI(TAG, "USB mode=%u ready (VID=1209 PID=B010 SN=%s, Slave DCD, %s)",
+             static_cast<unsigned>(new_mode), serial_str_,
+             (new_mode == UsbMode::FlashGbx) ? "CDC0+FlashGBX CDC1" : "CDC+Dock");
     return ESP_OK;
+}
+
+void UsbDock::set_flashgbx_rx_task(TaskHandle_t task) {
+    s_flashgbx_rx_task.store(task, std::memory_order_release);
+}
+
+bool UsbDock::is_flashgbx_connected() const {
+    return mode_ == UsbMode::FlashGbx && cdc1_initialized_ && tud_cdc_n_connected(TINYUSB_CDC_ACM_1);
+}
+
+size_t UsbDock::flashgbx_read(uint8_t* dst, size_t max_len) {
+    if (mode_ != UsbMode::FlashGbx || !cdc1_initialized_ || !dst || max_len == 0) return 0;
+    size_t got = 0;
+    if (tinyusb_cdcacm_read(TINYUSB_CDC_ACM_1, dst, max_len, &got) != ESP_OK) {
+        return 0;
+    }
+    return got;
+}
+
+size_t UsbDock::flashgbx_write(const uint8_t* src, size_t len, bool flush) {
+    if (mode_ != UsbMode::FlashGbx || !cdc1_initialized_ || !src || len == 0) return 0;
+    size_t off = 0;
+    const int64_t deadline = esp_timer_get_time() + 1'500'000;
+    while (off < len && mode_ == UsbMode::FlashGbx) {
+        const size_t queued = tinyusb_cdcacm_write_queue(TINYUSB_CDC_ACM_1, src + off, len - off);
+        if (queued > 0) {
+            off += queued;
+        } else {
+            tinyusb_cdcacm_write_flush(TINYUSB_CDC_ACM_1, pdMS_TO_TICKS(50));
+            if (!tud_cdc_n_ready(TINYUSB_CDC_ACM_1) || esp_timer_get_time() >= deadline) {
+                break;
+            }
+            vTaskDelay(1);
+        }
+    }
+    if (flush && off > 0) {
+        tinyusb_cdcacm_write_flush(TINYUSB_CDC_ACM_1, pdMS_TO_TICKS(200));
+    }
+    return off;
 }
 
 void UsbDock::handle_dock_end_locked() {
@@ -744,7 +828,7 @@ void UsbDock::poll_vbus_undock() {
     }
 
     // Replay buffered boot/recent logs once a host serial monitor connects and settles
-    if ((mode_ == UsbMode::DockAndConsole || mode_ == UsbMode::MassStorage) &&
+    if ((mode_ == UsbMode::DockAndConsole || mode_ == UsbMode::MassStorage || mode_ == UsbMode::FlashGbx) &&
         s_cdc_replay_pending.load(std::memory_order_acquire)) {
         const int64_t settle = s_cdc_dtr_settle_us.load(std::memory_order_acquire);
         if ((t - settle) >= kCdcReplaySettleUs) {
