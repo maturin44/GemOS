@@ -73,12 +73,15 @@ struct GbaBiosHookInfo {
     uint32_t cave_words{0};      // Number of free 32-bit words available at cave_start..0x3FFC
 };
 
-// Geometry of the host-writable gameboy.bit.hs BIOS BRAM VBlank hook for physical GB/GBC cartridges
+// Geometry of the host-writable gameboy.bit.hs BIOS BRAM interrupt hook for physical GB/GBC cartridges
 struct GbPhysicalHookInfo {
     bool     available{false};
     bool     is_cgb{false};
-    uint16_t orig_vblank{0};                  // Original JP target at cart 0x0040
-    uint16_t cave_start{0};                   // SM83 address inside shadowed BIOS window (0x0064..0x00FF or 0x0200..0x08FF)
+    uint16_t vector_addr{0x0040u};            // Hooked interrupt vector (0x0040 VBlank, fallback 0x0050 Timer / 0x0048 STAT)
+    uint8_t  orig_vec_bytes[3]{};             // Exact original 3 bytes at vector_addr..vector_addr+2 (for clean restore)
+    uint8_t  epilogue[16]{};                  // Exact relocated SM83 epilogue bytes to run original handler after POP AF
+    uint8_t  epilogue_len{0};                 // Byte length of epilogue (1..16)
+    uint16_t cave_start{0};                   // SM83 address inside shadowed BIOS window (0x0000..0x00FF or 0x0200..0x08FF)
     uint16_t cave_size{0};                    // Available free bytes in cave
     uint8_t  cave_fill{0x00};
     uint32_t bios_fpga_base{0x1000'0000u};    // 0x1000_0000 (DMG) or 0x1000_0100 (CGB)
@@ -89,7 +92,7 @@ struct CheatItem {
     std::vector<CheatRomPatch>  rom_patches; // Volatile FPGA SDRAM Game Genie / Cart-bus codes
     std::vector<CheatLiveOp>    live_ops;    // Live ESP32-ticked GBA EWRAM / Cart SRAM / SNES WRAM ops
     std::vector<CheatLiveOp>    iwram_ops;   // Live GBA IWRAM ops (executed in GBA BIOS VBlank IRQ)
-    std::vector<GbWramOp>       gb_wram_ops; // Live GB/GBC WRAM ops (executed in VBlank SDRAM/BIOS stub)
+    std::vector<GbWramOp>       gb_wram_ops; // Live GB/GBC WRAM/HRAM ops (executed in VBlank SDRAM/BIOS stub)
     bool                        enabled{false};
     bool                        supported{false};
     bool                        applied_rom{false};
@@ -135,13 +138,14 @@ public:
 
     // Inspect a 16 KiB GBA BIOS file (read-only) to locate trailing zero space for IWRAM VBlank cheats
     static GbaBiosHookInfo    inspect_gba_bios(const std::string& bios_path);
-    // Inspect a physical GB/GBC cartridge's 0x0000..0x08FF region for BIOS-BRAM VBlank WRAM hook geometry
+    // Inspect a physical GB/GBC cartridge's 0x0000..0x08FF region for BIOS-BRAM VBlank/IRQ WRAM+HRAM hook geometry
     static GbPhysicalHookInfo inspect_gb_physical_hook(const uint8_t cart_low[0x900], bool is_cgb);
 
     // Canonical path (/sdcard/cheats/<sys>/<stem>.cht) and lookup (also checks sidecar <rom_dir>/<stem>.cht)
     static std::string canonical_cheat_path(SystemType sys, const std::string& rom_path);
     static std::string physical_cart_cheat_path(const PhysicalCartInfo& cart);
     static std::string resolve_physical_cart_cheat_path(const PhysicalCartInfo& cart);
+    static bool        delete_physical_cart_cheat_file(const PhysicalCartInfo& cart);
     static std::string resolve_cheat_file(SystemType sys, const std::string& rom_path);
     static bool        has_cheat_file(SystemType sys, const std::string& rom_path);
     static bool        delete_cheat_file(SystemType sys, const std::string& rom_path);
@@ -164,7 +168,8 @@ public:
         SystemType sys,
         const std::string& custom_query,
         const std::function<void(const char*)>& progress_cb = {},
-        bool prefer_snes_wram = true);
+        bool prefer_snes_wram = true,
+        bool prefer_physical_ram = false);
 
     // Download a specific candidate .cht file chosen from search_for_rom / search_for_physical_cart.
     static CheatDownloadResult download_candidate_for_rom(
@@ -263,11 +268,14 @@ private:
     GbaBiosHookInfo        gba_bios_{};
     bool                   gba_bios_hook_active_{false};
 
-    // GB / GBC VBlank WRAM hook state (volatile SDRAM Bank 0 on SD ROMs, or BIOS BRAM on physical carts)
+    // GB / GBC VBlank/IRQ WRAM+HRAM hook state (volatile SDRAM Bank 0 on SD ROMs, or BIOS BRAM on physical carts)
     bool                   gb_hook_avail_{false};
     bool                   gb_hook_in_bios_{false};
     uint32_t               gb_hook_bios_base_{0x1000'0000u};
-    uint16_t               gb_hook_orig_vblank_{0};
+    uint16_t               gb_hook_vec_addr_{0x0040u};
+    uint8_t                gb_hook_orig_vec_[3]{};
+    uint8_t                gb_hook_epilogue_[16]{};
+    uint8_t                gb_hook_epilogue_len_{0};
     uint16_t               gb_hook_cave_start_{0};
     uint16_t               gb_hook_cave_size_{0};
     uint8_t                gb_hook_fill_{0xFF};

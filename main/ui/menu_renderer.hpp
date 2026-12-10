@@ -39,6 +39,7 @@ enum class SettingsItem : int {
     WifiScan,
     FileManager,
     BootCart,
+    CartOptions,
     BatchScrape,
     UsbMsc,
     Diagnostics,
@@ -225,14 +226,15 @@ public:
                             const std::string& notice = "",
                             const std::string& footer_hint = "");
 
-    // Per-ROM Options screen (Launch, Manage/Download/Delete Cheats, RTC Override, Core, Hide)
+    // Per-ROM / Physical Cartridge Options screen (Launch, Manage/Download/Delete Cheats, RTC Override, Core, Hide)
     void render_rom_options(hal::FpgaBus& fpga,
                             const std::string& rom_title,
                             const std::string& sys_tag,
                             const std::string& cheat_status,
                             bool cheat_ready,
                             const std::vector<InGameMenuRow>& rows,
-                            int selected_idx);
+                            int selected_idx,
+                            const char* header_title = "ROM OPTIONS");
 
     // Pre-game Cheat Manager screen (same toggles & badges as In-Game Home Menu Cheats)
     void render_rom_cheats(hal::FpgaBus& fpga,

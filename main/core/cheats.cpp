@@ -1141,7 +1141,8 @@ bool find_cheat_candidates(SystemType sys, const std::string& index_path,
                            bool prefer_snes_wram,
                            size_t max_candidates,
                            std::vector<CheatCandidate>& out_candidates,
-                           bool allow_relaxed_substring = false) {
+                           bool allow_relaxed_substring = false,
+                           bool prefer_physical_ram = false) {
     out_candidates.clear();
     ScopedFile f(std::fopen(index_path.c_str(), "rb"));
     if (!f) return false;
@@ -1315,9 +1316,17 @@ bool find_cheat_candidates(SystemType sys, const std::string& index_path,
             else if (is_gs) score += 35;
             else if (is_ar) score += 30;
         } else if (sys == SystemType::GB || sys == SystemType::GBC) {
-            if (is_gs)      score += 40;
-            else if (is_gg) score += 36;
-            else if (is_ar) score += 25;
+            if (prefer_physical_ram) {
+                // Physical GB/GBC carts cannot patch mask ROM pins (Game Genie); prioritize GameShark/RAM files
+                if (is_gs)               score += 140;
+                else if (is_plain_master) score += 70;
+                else if (is_ar)          score += 35;
+                else if (is_gg)          score -= 250;
+            } else {
+                if (is_gs)      score += 40;
+                else if (is_gg) score += 36;
+                else if (is_ar) score += 25;
+            }
         } else if (sys == SystemType::SNES) {
             if (prefer_snes_wram) {
                 if (is_plain_master) score += 115;
@@ -1512,6 +1521,7 @@ void resolve_gb_cheat(CheatItem& item, const std::string& code_str,
     }
 
     bool saw_wram_unavail = false;
+    bool saw_rom_phys_na  = false;
     bool saw_unmatched    = false;
 
     for (const auto& c : codes) {
@@ -1524,7 +1534,11 @@ void resolve_gb_cheat(CheatItem& item, const std::string& code_str,
         bool     has_cmp = false;
 
         if (decode_gb_gg(c, addr, val, has_cmp, cmp)) {
-            if (addr >= 0x8000u || !rom_fp || rom_size == 0) {
+            if (!rom_fp || rom_size == 0) {
+                saw_rom_phys_na = true;
+                continue;
+            }
+            if (addr >= 0x8000u) {
                 saw_unmatched = true;
                 continue;
             }
@@ -1568,7 +1582,10 @@ void resolve_gb_cheat(CheatItem& item, const std::string& code_str,
             if (parse_hex_u32(c, w)) {
                 const uint8_t  bank    = static_cast<uint8_t>((w >> 24) & 0xFFu);
                 const uint8_t  gs_val  = static_cast<uint8_t>((w >> 16) & 0xFFu);
-                const uint16_t gs_addr = static_cast<uint16_t>(((w & 0xFFu) << 8) | ((w >> 8) & 0xFFu));
+                uint16_t       gs_addr = static_cast<uint16_t>(((w & 0xFFu) << 8) | ((w >> 8) & 0xFFu));
+                if (gs_addr >= 0xE000u && gs_addr < 0xFE00u) {
+                    gs_addr = static_cast<uint16_t>(gs_addr - 0x2000u); // Echo RAM -> WRAM mirror
+                }
                 if (gs_addr >= 0xA000u && gs_addr < 0xC000u && sram_size > 0) {
                     const uint32_t sram_off = static_cast<uint32_t>(bank & 0x0Fu) * 0x2000u + (gs_addr - 0xA000u);
                     if (sram_off < sram_size) {
@@ -1591,6 +1608,13 @@ void resolve_gb_cheat(CheatItem& item, const std::string& code_str,
                     } else {
                         saw_wram_unavail = true;
                     }
+                } else if (gs_addr >= 0xFF80u && gs_addr <= 0xFFFEu) {
+                    // HRAM (0xFF80..0xFFFE) — heavily used by games like Donkey Kong Land III
+                    if (gb_hook_avail) {
+                        item.gb_wram_ops.push_back({gs_addr, gs_val, 0});
+                    } else {
+                        saw_wram_unavail = true;
+                    }
                 }
             }
         }
@@ -1604,6 +1628,8 @@ void resolve_gb_cheat(CheatItem& item, const std::string& code_str,
         std::snprintf(item.tag, sizeof(item.tag), "VAR N/A");
     } else if (saw_wram_unavail) {
         std::snprintf(item.tag, sizeof(item.tag), "WRAM N/A");
+    } else if (saw_rom_phys_na) {
+        std::snprintf(item.tag, sizeof(item.tag), "ROM N/A");
     } else if (saw_unmatched) {
         std::snprintf(item.tag, sizeof(item.tag), "REV N/A");
     } else {
@@ -2739,57 +2765,310 @@ GbaBiosHookInfo CheatEngine::inspect_gba_bios(const std::string& bios_path) {
     return info;
 }
 
+namespace {
+
+// Exact SM83 instruction byte length table (0 = illegal or unsafe to relocate inside a 3-byte vector prefix)
+uint8_t sm83_reloc_insn_len(uint8_t op) {
+    // Illegal opcodes, STOP (0x10), HALT (0x76), and RST (xx111 -> may consume inline return-address bytes)
+    if (op == 0x10u || op == 0x76u || (op >= 0xC7u && (op & 0x07u) == 0x07u)) return 0;
+    switch (op) {
+        case 0xD3u: case 0xDBu: case 0xDDu: case 0xE3u: case 0xE4u:
+        case 0xEBu: case 0xECu: case 0xEDu: case 0xF4u: case 0xFCu: case 0xFDu:
+            return 0;
+        // 3-byte instructions
+        case 0x01u: case 0x08u: case 0x11u: case 0x21u: case 0x31u:
+        case 0xC2u: case 0xC3u: case 0xC4u: case 0xCAu: case 0xCCu: case 0xCDu:
+        case 0xD2u: case 0xD4u: case 0xDAu: case 0xDCu: case 0xEAu: case 0xFAu:
+            return 3;
+        // 2-byte instructions (including 0xCB prefix and PC-relative JR / JR cc)
+        case 0x06u: case 0x0Eu: case 0x16u: case 0x18u: case 0x1Eu: case 0x20u:
+        case 0x26u: case 0x28u: case 0x2Eu: case 0x30u: case 0x36u: case 0x38u: case 0x3Eu:
+        case 0xC6u: case 0xCBu: case 0xCEu: case 0xD6u: case 0xDEu:
+        case 0xE0u: case 0xE6u: case 0xE8u: case 0xEEu: case 0xF0u: case 0xF6u: case 0xF8u: case 0xFEu:
+            return 2;
+        default:
+            return 1;
+    }
+}
+
+bool is_sm83_vec_pad(uint8_t b) {
+    return b == 0x00u || b == 0xFFu || b == 0xC9u || b == 0xD9u;
+}
+
+// Analyze an SM83 interrupt vector slot (vec..vec+7) and build a position-independent epilogue
+// that executes the exact original handler after our cheat stub runs PUSH AF / <writes> / POP AF.
+bool build_sm83_vector_epilogue(const uint8_t* rom, size_t rom_len, uint16_t vec,
+                                uint8_t out_epilogue[16], uint8_t& out_len, bool& out_is_trivial) {
+    out_len        = 0;
+    out_is_trivial = false;
+    if (!rom || static_cast<size_t>(vec) + 8u > rom_len) return false;
+
+    const uint8_t op0 = rom[vec];
+    // Blank / unimplemented interrupt vector
+    if (op0 == 0x00u || op0 == 0xFFu) return false;
+
+    // Bare RETI (0xD9) or RET (0xC9) — e.g., HALT-wakeup VBlank handler
+    if (op0 == 0xD9u || op0 == 0xC9u) {
+        if (!is_sm83_vec_pad(rom[vec + 1u]) || !is_sm83_vec_pad(rom[vec + 2u])) return false;
+        out_epilogue[0] = op0;
+        out_len         = 1;
+        out_is_trivial  = true;
+        return true;
+    }
+
+    // Standard JP nn (0xC3 lo hi)
+    if (op0 == 0xC3u) {
+        const uint16_t target = static_cast<uint16_t>(rom[vec + 1u] | (static_cast<uint16_t>(rom[vec + 2u]) << 8));
+        if (target >= vec && target < vec + 3u) return false;
+        out_epilogue[0] = 0xC3u;
+        out_epilogue[1] = rom[vec + 1u];
+        out_epilogue[2] = rom[vec + 2u];
+        out_len         = 3;
+        return true;
+    }
+
+    // General inline handler (including JR, PUSH AF; JP, CALL; RETI, LDH ...; RETI, etc.)
+    uint16_t pc        = vec;
+    uint8_t  out       = 0;
+    bool     terminated = false;
+
+    while (pc < vec + 3u) {
+        const uint8_t op  = rom[pc];
+        const uint8_t len = sm83_reloc_insn_len(op);
+        if (len == 0 || static_cast<uint16_t>(pc + len) > static_cast<uint16_t>(vec + 8u)) return false;
+
+        if (op == 0x18u) {
+            // Unconditional JR e8 -> JP abs16
+            const uint16_t target = static_cast<uint16_t>((pc + 2u) + static_cast<int8_t>(rom[pc + 1u]));
+            if (target >= vec && target < vec + 3u) return false;
+            if (pc + 2u < vec + 3u && !is_sm83_vec_pad(rom[pc + 2u])) return false;
+            if (out + 3u > 16u) return false;
+            out_epilogue[out++] = 0xC3u;
+            out_epilogue[out++] = static_cast<uint8_t>(target & 0xFFu);
+            out_epilogue[out++] = static_cast<uint8_t>((target >> 8) & 0xFFu);
+            terminated = true;
+            break;
+        }
+        if (op == 0x20u || op == 0x28u || op == 0x30u || op == 0x38u) {
+            // Conditional JR cc, e8 -> JP cc, abs16
+            const uint16_t target = static_cast<uint16_t>((pc + 2u) + static_cast<int8_t>(rom[pc + 1u]));
+            if (target >= vec && target < vec + 3u) return false;
+            if (out + 3u > 16u) return false;
+            const uint8_t jp_cc = (op == 0x20u) ? 0xC2u : (op == 0x28u) ? 0xCAu : (op == 0x30u) ? 0xD2u : 0xDAu;
+            out_epilogue[out++] = jp_cc;
+            out_epilogue[out++] = static_cast<uint8_t>(target & 0xFFu);
+            out_epilogue[out++] = static_cast<uint8_t>((target >> 8) & 0xFFu);
+            pc = static_cast<uint16_t>(pc + 2u);
+            continue;
+        }
+
+        if (out + len > 16u) return false;
+        for (uint8_t k = 0; k < len; ++k) {
+            out_epilogue[out++] = rom[pc + k];
+        }
+        pc = static_cast<uint16_t>(pc + len);
+
+        if (op == 0xC3u || op == 0xD9u || op == 0xC9u || op == 0xE9u) {
+            for (uint16_t k = pc; k < vec + 3u; ++k) {
+                if (!is_sm83_vec_pad(rom[k])) return false;
+            }
+            terminated = true;
+            break;
+        }
+    }
+
+    // Compact optimization: if the very next byte after our relocated prefix is RETI/RET (e.g. CALL xxxx; RETI),
+    // fold it directly into the epilogue to save 2 bytes and avoid returning through the vector slot.
+    if (!terminated && pc < static_cast<uint16_t>(vec + 8u) &&
+        (rom[pc] == 0xD9u || rom[pc] == 0xC9u) && out + 1u <= 16u) {
+        out_epilogue[out++] = rom[pc];
+        terminated = true;
+    }
+
+    if (!terminated) {
+        if (out + 3u > 16u) return false;
+        out_epilogue[out++] = 0xC3u;
+        out_epilogue[out++] = static_cast<uint8_t>(pc & 0xFFu);
+        out_epilogue[out++] = static_cast<uint8_t>((pc >> 8) & 0xFFu);
+    }
+
+    out_len = out;
+    return out > 0;
+}
+
+// Pick the best active GB/GBC interrupt vector:
+//   1) Non-trivial VBlank (0x0040)
+//   2) Non-trivial Timer (0x0050) if VBlank is bare RETI/blank
+//   3) Bare RETI/RET VBlank (0x0040) (HALT-wakeup games)
+//   4) Non-trivial STAT (0x0048) fallback if VBlank & Timer are both blank/unhookable
+bool select_gb_hook_vector(const uint8_t* rom, size_t rom_len,
+                           uint16_t& out_vec, uint8_t out_epilogue[16], uint8_t& out_len) {
+    uint8_t epi[16]{};
+    uint8_t len = 0;
+    bool    trivial = false;
+
+    bool    has_vb_trivial = false;
+    uint8_t vb_epi[16]{};
+    uint8_t vb_len = 0;
+
+    if (build_sm83_vector_epilogue(rom, rom_len, 0x0040u, epi, len, trivial)) {
+        if (!trivial) {
+            out_vec = 0x0040u;
+            std::memcpy(out_epilogue, epi, len);
+            out_len = len;
+            return true;
+        }
+        has_vb_trivial = true;
+        std::memcpy(vb_epi, epi, len);
+        vb_len = len;
+    }
+    if (build_sm83_vector_epilogue(rom, rom_len, 0x0050u, epi, len, trivial) && !trivial) {
+        out_vec = 0x0050u;
+        std::memcpy(out_epilogue, epi, len);
+        out_len = len;
+        return true;
+    }
+    if (has_vb_trivial) {
+        out_vec = 0x0040u;
+        std::memcpy(out_epilogue, vb_epi, vb_len);
+        out_len = vb_len;
+        return true;
+    }
+    if (build_sm83_vector_epilogue(rom, rom_len, 0x0048u, epi, len, trivial) && !trivial) {
+        out_vec = 0x0048u;
+        std::memcpy(out_epilogue, epi, len);
+        out_len = len;
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
 GbPhysicalHookInfo CheatEngine::inspect_gb_physical_hook(const uint8_t cart_low[0x900], bool is_cgb) {
     GbPhysicalHookInfo info{};
     if (!cart_low) return info;
-    if (cart_low[0x0040] != 0xC3u) return info; // Require standard JP xxxx VBlank vector
 
-    uint16_t best_start = 0;
-    uint16_t best_size  = 0;
-    uint8_t  best_fill  = 0x00;
+    uint16_t vec_addr = 0x0040u;
+    uint8_t  epi[16]{};
+    uint8_t  epi_len = 0;
+    if (!select_gb_hook_vector(cart_low, 0x900u, vec_addr, epi, epi_len)) {
+        ESP_LOGW(TAG, "GB phys hook: no hookable IRQ vector (0040: %02X %02X %02X %02X %02X %02X %02X %02X)",
+                 cart_low[0x40], cart_low[0x41], cart_low[0x42], cart_low[0x43],
+                 cart_low[0x44], cart_low[0x45], cart_low[0x46], cart_low[0x47]);
+        return info;
+    }
 
-    auto scan_range = [&](uint16_t r_start, uint16_t r_end) {
+    struct CaveCand {
+        uint16_t start{0};
+        uint16_t size{0};
+        uint8_t  fill{0};
+        int      priority{0}; // Higher = safer preferred region (0x0200+ / 0x0064+ > 0x0048+ > 0x0000+)
+    };
+    CaveCand best{};
+
+    auto consider = [&](uint16_t lo, uint16_t hi, uint8_t fill, int prio) {
+        if (hi <= lo) return;
+        const uint16_t usable = static_cast<uint16_t>(hi - lo);
+        // Prefer primary regions (0x0064..0x00FF or CGB 0x0200..0x08FF) once they have ample space (>=48B),
+        // otherwise pick whichever safe cave gives the most bytes for cheats.
+        bool take = false;
+        if (best.size == 0) {
+            take = true;
+        } else if (usable >= 48u && best.size >= 48u) {
+            take = (prio > best.priority) || (prio == best.priority && usable > best.size);
+        } else if (usable > best.size) {
+            take = true;
+        } else if (usable == best.size && prio > best.priority) {
+            take = true;
+        }
+        if (take) {
+            best = {lo, usable, fill, prio};
+        }
+    };
+
+    auto scan_range = [&](uint16_t r_start, uint16_t r_end, int prio, bool rst_region) {
         uint16_t i = r_start;
         while (i < r_end) {
             const uint8_t v = cart_low[i];
-            if (v != 0x00u && v != 0xFFu) {
+            if (v != 0x00u && v != 0xFFu && v != 0xC9u && v != 0xD9u) {
                 ++i;
                 continue;
             }
             uint16_t j = i;
             while (j < r_end && cart_low[j] == v) ++j;
+            const uint16_t raw_len = static_cast<uint16_t>(j - i);
 
-            // Keep 4-byte guard margins away from adjacent code/data
-            uint16_t lo = i + 4u;
-            uint16_t hi = (j == r_end) ? j : static_cast<uint16_t>(j - 4u);
-            if (hi > lo) {
-                const uint16_t usable = static_cast<uint16_t>(hi - lo);
-                if (usable > best_size) {
-                    best_start = lo;
-                    best_size  = usable;
-                    best_fill  = v;
-                }
+            // Only treat repeated RET/RETI (0xC9/0xD9) as unused ROM fill when >= 16 consecutive identical bytes
+            if ((v == 0xC9u || v == 0xD9u) && raw_len < 16u) {
+                i = j;
+                continue;
             }
+
+            // Keep 2-byte safety guard away from adjacent code/tables (protects 16-bit 0x0000/0xFFFF operands & single RETI)
+            uint16_t lo = i;
+            if (i > r_start || (r_start > 0u && cart_low[r_start - 1u] != v)) {
+                lo = static_cast<uint16_t>(i + 2u);
+            }
+            if (rst_region && i > 0u) {
+                // Never graze into an active 8-byte RST slot; align start up to the next unused RST boundary
+                const uint16_t aligned = static_cast<uint16_t>((lo + 7u) & ~7u);
+                if (aligned > lo) lo = aligned;
+            }
+            uint16_t hi = (j == r_end && (r_end == 0x0100u || r_end == 0x0900u))
+                              ? j
+                              : static_cast<uint16_t>((j >= 2u) ? (j - 2u) : 0u);
+            consider(lo, hi, v, prio);
             i = j;
         }
     };
 
-    // Standard interrupt-table tail 0x0064..0x00FB (leaves 0x00FD boot-handoff sentinel untouched on restart)
-    scan_range(0x0064u, 0x00FCu);
-    // On CGB, 0x0200..0x08FF is also shadowed by BIOS BRAM if the low cave was too small
-    if (is_cgb && best_size < 64u) {
-        scan_range(0x0200u, 0x0900u);
+    // 1. Primary interrupt-table tail 0x0064..0x00FF (0x00FD handoff sentinel is only used pre-boot)
+    scan_range(0x0064u, 0x0100u, /*prio=*/3, /*rst_region=*/false);
+
+    // 2. Unused IRQ slots between hooked vector and 0x0100 (e.g. Serial 0x0058 / Joypad 0x0060 extending to 0x00FF)
+    const uint16_t post_vec = static_cast<uint16_t>(vec_addr + 8u);
+    if (post_vec < 0x0064u) {
+        scan_range(post_vec, 0x0100u, /*prio=*/2, /*rst_region=*/false);
     }
 
-    if (best_size < 24u) return info;
+    // 3. Unused RST vector slots 0x0000..0x003F (64 bytes, often blank on carts with packed 0x0064..0x00FF)
+    scan_range(0x0000u, 0x0040u, /*prio=*/1, /*rst_region=*/true);
+
+    // 4. On CGB, 0x0200..0x08FF (1,792 bytes) is ALSO shadowed live by BIOS BRAM — always scan for max capacity
+    if (is_cgb) {
+        scan_range(0x0200u, 0x0900u, /*prio=*/4, /*rst_region=*/false);
+    }
+
+    // Minimum viable stub: PUSH AF (1) + 1 write (4..5) + POP AF (1) + epilogue_len
+    const uint16_t min_cave = static_cast<uint16_t>(7u + epi_len);
+    if (best.size < min_cave) {
+        ESP_LOGW(TAG, "GB phys hook: no cave >= %uB found (best=%uB @ 0x%04X, vec=0x%04X, 0040: %02X %02X %02X %02X)",
+                 static_cast<unsigned>(min_cave), static_cast<unsigned>(best.size),
+                 static_cast<unsigned>(best.start), static_cast<unsigned>(vec_addr),
+                 cart_low[0x40], cart_low[0x41], cart_low[0x42], cart_low[0x43]);
+        return info;
+    }
 
     info.available      = true;
     info.is_cgb         = is_cgb;
-    info.orig_vblank    = static_cast<uint16_t>(cart_low[0x0041] | (static_cast<uint16_t>(cart_low[0x0042]) << 8));
-    info.cave_start     = best_start;
-    info.cave_size      = best_size;
-    info.cave_fill      = best_fill;
+    info.vector_addr    = vec_addr;
+    info.orig_vec_bytes[0] = cart_low[vec_addr];
+    info.orig_vec_bytes[1] = cart_low[vec_addr + 1u];
+    info.orig_vec_bytes[2] = cart_low[vec_addr + 2u];
+    std::memcpy(info.epilogue, epi, epi_len);
+    info.epilogue_len   = epi_len;
+    info.cave_start     = best.start;
+    info.cave_size      = best.size;
+    info.cave_fill      = best.fill;
     info.bios_fpga_base = is_cgb ? 0x1000'0100u : 0x1000'0000u;
+
+    ESP_LOGI(TAG, "GB phys hook ready: vec=0x%04X (%02X %02X %02X, epi=%uB) cave=0x%04X (%uB, fill=0x%02X, %s)",
+             static_cast<unsigned>(vec_addr),
+             info.orig_vec_bytes[0], info.orig_vec_bytes[1], info.orig_vec_bytes[2],
+             static_cast<unsigned>(epi_len),
+             static_cast<unsigned>(best.start), static_cast<unsigned>(best.size),
+             static_cast<unsigned>(best.fill), is_cgb ? "CGB" : "DMG");
     return info;
 }
 
@@ -2848,6 +3127,28 @@ std::string CheatEngine::resolve_physical_cart_cheat_path(const PhysicalCartInfo
         if (!legacy.empty() && file_exists_reg(legacy)) return legacy;
     }
     return {};
+}
+
+bool CheatEngine::delete_physical_cart_cheat_file(const PhysicalCartInfo& cart) {
+    bool removed = false;
+    const std::string primary = physical_cart_cheat_path(cart);
+    if (!primary.empty() && file_exists_reg(primary)) {
+        if (std::remove(primary.c_str()) == 0) removed = true;
+    }
+    if (cart.has_crc32 && cart.has_crc32_fallback) {
+        const char* sdir = short_sys_dir(cart.sys);
+        if (sdir) {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "/sdcard/cheats/%s/_cart_%08lX.cht",
+                          sdir, static_cast<unsigned long>(cart.crc32_fallback));
+            if (file_exists_reg(buf) && std::remove(buf) == 0) removed = true;
+        }
+    }
+    const std::string legacy = physical_cart_legacy_cheat_path(cart);
+    if (!legacy.empty() && legacy != primary && file_exists_reg(legacy)) {
+        if (std::remove(legacy.c_str()) == 0) removed = true;
+    }
+    return removed;
 }
 
 std::string CheatEngine::resolve_cheat_file(SystemType sys, const std::string& rom_path) {
@@ -3165,17 +3466,22 @@ CheatSearchResult CheatEngine::search_for_physical_cart(
         return res;
     }
 
+    const bool is_gb_phys = (cart.sys == SystemType::GB || cart.sys == SystemType::GBC);
     auto try_cart_catalog = [&](SystemType cat_sys) -> bool {
         std::string index_path;
         if (!ensure_cheat_index(cat_sys, index_path, progress_cb)) return false;
         if (progress_cb) progress_cb("Searching cheat catalog...");
         bool ok = find_cheat_candidates(cat_sys, index_path, query_title,
                                         target_rev, region_hint, false,
-                                        MAX_CANDIDATES, res.candidates);
+                                        MAX_CANDIDATES, res.candidates,
+                                        /*allow_relaxed_substring=*/false,
+                                        /*prefer_physical_ram=*/is_gb_phys);
         if (!ok && dat_hit && !cart.title.empty() && cart.title != query_title) {
             ok = find_cheat_candidates(cat_sys, index_path, cart.title,
                                        static_cast<int>(cart.rev), region_hint, false,
-                                       MAX_CANDIDATES, res.candidates);
+                                       MAX_CANDIDATES, res.candidates,
+                                       /*allow_relaxed_substring=*/false,
+                                       /*prefer_physical_ram=*/is_gb_phys);
         }
         if (ok && !res.candidates.empty()) {
             res.catalog_sys = cat_sys;
@@ -3185,7 +3491,7 @@ CheatSearchResult CheatEngine::search_for_physical_cart(
     };
 
     bool found = try_cart_catalog(matched_sys);
-    if (!found && (cart.sys == SystemType::GB || cart.sys == SystemType::GBC)) {
+    if (!found && is_gb_phys) {
         const SystemType alt_sys = (matched_sys == SystemType::GB) ? SystemType::GBC : SystemType::GB;
         found = try_cart_catalog(alt_sys);
     }
@@ -3197,7 +3503,14 @@ CheatSearchResult CheatEngine::search_for_physical_cart(
         res.error_msg = "No matching cheat file found";
         return res;
     }
-    res.exact_match = dat_hit && is_exact_version_match(res.candidates[0].name, query_title);
+    const bool top_is_gg = contains_ci(res.candidates[0].name, "(Game Genie)");
+    if (is_gb_phys) {
+        // On physical GB/GBC carts, never auto-grab a Game Genie-only file; if multiple files exist
+        // (e.g. GameShark vs SGB Enhanced vs Rev 1), open the source picker with the top RAM file highlighted first.
+        res.exact_match = !top_is_gg && (res.candidates.size() == 1);
+    } else {
+        res.exact_match = dat_hit && is_exact_version_match(res.candidates[0].name, query_title);
+    }
     return res;
 }
 
@@ -3205,7 +3518,8 @@ CheatSearchResult CheatEngine::search_catalog_by_query(
     SystemType sys,
     const std::string& custom_query,
     const std::function<void(const char*)>& progress_cb,
-    bool prefer_snes_wram) {
+    bool prefer_snes_wram,
+    bool prefer_physical_ram) {
     CheatSearchResult res{};
     if (!short_sys_dir(sys) || !libretro_cht_dir(sys)) {
         res.error_msg = "Cheats unsupported for system";
@@ -3235,7 +3549,8 @@ CheatSearchResult CheatEngine::search_catalog_by_query(
         if (progress_cb) progress_cb("Searching cheat catalog...");
         bool ok = find_cheat_candidates(cat_sys, index_path, query, -1, 0,
                                         prefer_snes_wram, MAX_CANDIDATES, res.candidates,
-                                        /*allow_relaxed_substring=*/true);
+                                        /*allow_relaxed_substring=*/true,
+                                        /*prefer_physical_ram=*/prefer_physical_ram);
         if (ok && !res.candidates.empty()) {
             res.catalog_sys = cat_sys;
             return true;
@@ -3423,38 +3738,76 @@ bool CheatEngine::load_for_rom(SystemType sys,
         gba_bios_ = *gba_bios;
     }
 
-    // Setup GB / GBC VBlank WRAM hook geometry (physical BIOS-BRAM hook OR SD-ROM volatile SDRAM Bank 0 hook)
+    // Setup GB / GBC VBlank/IRQ WRAM+HRAM hook geometry (physical BIOS-BRAM hook OR SD-ROM volatile SDRAM Bank 0 hook)
     if ((sys_ == SystemType::GB || sys_ == SystemType::GBC) && gb_phys_hook && gb_phys_hook->available) {
-        gb_hook_avail_       = true;
-        gb_hook_in_bios_     = true;
-        gb_hook_bios_base_   = gb_phys_hook->bios_fpga_base;
-        gb_hook_orig_vblank_ = gb_phys_hook->orig_vblank;
-        gb_hook_cave_start_  = gb_phys_hook->cave_start;
-        gb_hook_cave_size_   = gb_phys_hook->cave_size;
-        gb_hook_fill_        = gb_phys_hook->cave_fill;
+        gb_hook_avail_        = true;
+        gb_hook_in_bios_      = true;
+        gb_hook_bios_base_    = gb_phys_hook->bios_fpga_base;
+        gb_hook_vec_addr_     = gb_phys_hook->vector_addr;
+        std::memcpy(gb_hook_orig_vec_, gb_phys_hook->orig_vec_bytes, 3);
+        std::memcpy(gb_hook_epilogue_, gb_phys_hook->epilogue, gb_phys_hook->epilogue_len);
+        gb_hook_epilogue_len_ = gb_phys_hook->epilogue_len;
+        gb_hook_cave_start_   = gb_phys_hook->cave_start;
+        gb_hook_cave_size_    = gb_phys_hook->cave_size;
+        gb_hook_fill_         = gb_phys_hook->cave_fill;
     } else if ((sys_ == SystemType::GB || sys_ == SystemType::GBC) && rom_fp && rom_size >= 0x4000u) {
-        uint8_t vvec[3]{};
-        if (std::fseek(rom_fp.get(), 0x0040, SEEK_SET) == 0 && std::fread(vvec, 1, 3, rom_fp.get()) == 3 &&
-            vvec[0] == 0xC3u) {
-            uint8_t tail[1024]{};
-            if (std::fseek(rom_fp.get(), 0x3C00, SEEK_SET) == 0 &&
-                std::fread(tail, 1, sizeof(tail), rom_fp.get()) == sizeof(tail)) {
-                const uint8_t fill = tail[sizeof(tail) - 1];
-                if (fill == 0x00u || fill == 0xFFu) {
-                    size_t run = 0;
-                    while (run < sizeof(tail) && tail[sizeof(tail) - 1 - run] == fill) {
-                        ++run;
+        uint8_t rom0_low[0x100]{};
+        if (std::fseek(rom_fp.get(), 0, SEEK_SET) == 0 &&
+            std::fread(rom0_low, 1, sizeof(rom0_low), rom_fp.get()) == sizeof(rom0_low)) {
+            uint16_t vec_addr = 0x0040u;
+            uint8_t  epi[16]{};
+            uint8_t  epi_len = 0;
+            if (select_gb_hook_vector(rom0_low, sizeof(rom0_low), vec_addr, epi, epi_len)) {
+                uint16_t cave_start = 0;
+                uint16_t cave_size  = 0;
+                uint8_t  cave_fill  = 0xFF;
+
+                uint8_t tail[1024]{};
+                if (std::fseek(rom_fp.get(), 0x3C00, SEEK_SET) == 0 &&
+                    std::fread(tail, 1, sizeof(tail), rom_fp.get()) == sizeof(tail)) {
+                    const uint8_t fill = tail[sizeof(tail) - 1];
+                    if (fill == 0x00u || fill == 0xFFu || fill == 0xC9u || fill == 0xD9u) {
+                        size_t run = 0;
+                        while (run < sizeof(tail) && tail[sizeof(tail) - 1 - run] == fill) {
+                            ++run;
+                        }
+                        if (run >= 48u) {
+                            const uint16_t guard  = (run >= 96u) ? 32u : 16u;
+                            const uint16_t usable = static_cast<uint16_t>(run - guard);
+                            cave_start = static_cast<uint16_t>(0x4000u - usable);
+                            cave_size  = usable;
+                            cave_fill  = fill;
+                        }
                     }
-                    // Require >= 96 bytes of uniform trailing padding (keep 32-byte guard -> >= 64B usable)
-                    if (run >= 96u) {
-                        const uint16_t usable = static_cast<uint16_t>(run - 32u);
-                        gb_hook_avail_       = true;
-                        gb_hook_in_bios_     = false;
-                        gb_hook_orig_vblank_ = static_cast<uint16_t>(vvec[1] | (static_cast<uint16_t>(vvec[2]) << 8));
-                        gb_hook_cave_start_  = static_cast<uint16_t>(0x4000u - usable);
-                        gb_hook_cave_size_   = usable;
-                        gb_hook_fill_        = fill;
+                }
+
+                // Fallback: if Bank 0 tail is packed, reuse the low-page cave scanner (0x0000..0x00FF)
+                if (cave_size < static_cast<uint16_t>(7u + epi_len)) {
+                    uint8_t tmp_low[0x900]{};
+                    std::memcpy(tmp_low, rom0_low, sizeof(rom0_low));
+                    const GbPhysicalHookInfo low_hook = inspect_gb_physical_hook(tmp_low, false);
+                    if (low_hook.available && low_hook.cave_size > cave_size) {
+                        vec_addr = low_hook.vector_addr;
+                        std::memcpy(epi, low_hook.epilogue, low_hook.epilogue_len);
+                        epi_len    = low_hook.epilogue_len;
+                        cave_start = low_hook.cave_start;
+                        cave_size  = low_hook.cave_size;
+                        cave_fill  = low_hook.cave_fill;
                     }
+                }
+
+                if (cave_size >= static_cast<uint16_t>(7u + epi_len)) {
+                    gb_hook_avail_        = true;
+                    gb_hook_in_bios_      = false;
+                    gb_hook_vec_addr_     = vec_addr;
+                    gb_hook_orig_vec_[0]  = rom0_low[vec_addr];
+                    gb_hook_orig_vec_[1]  = rom0_low[vec_addr + 1u];
+                    gb_hook_orig_vec_[2]  = rom0_low[vec_addr + 2u];
+                    std::memcpy(gb_hook_epilogue_, epi, epi_len);
+                    gb_hook_epilogue_len_ = epi_len;
+                    gb_hook_cave_start_   = cave_start;
+                    gb_hook_cave_size_    = cave_size;
+                    gb_hook_fill_         = cave_fill;
                 }
             }
         }
@@ -3502,26 +3855,29 @@ bool CheatEngine::load_for_rom(SystemType sys,
 }
 
 void CheatEngine::clear() {
-    sys_                 = SystemType::Unknown;
-    is_cgb_mode_         = false;
-    snes_wram_direct_    = false;
-    rom_sdram_base_      = 0x3000'0000u;
+    sys_                  = SystemType::Unknown;
+    is_cgb_mode_          = false;
+    snes_wram_direct_     = false;
+    rom_sdram_base_       = 0x3000'0000u;
     cht_path_.clear();
     last_error_.clear();
     cheats_.clear();
-    active_live_count_   = 0;
-    active_live_keypad_  = false;
-    gba_bios_            = {};
-    gba_bios_hook_active_= false;
-    gb_hook_avail_       = false;
-    gb_hook_in_bios_     = false;
-    gb_hook_bios_base_   = 0x1000'0000u;
-    gb_hook_orig_vblank_ = 0;
-    gb_hook_cave_start_  = 0;
-    gb_hook_cave_size_   = 0;
-    gb_hook_fill_        = 0xFF;
-    gb_hook_active_      = false;
-    gb_hook_slot_        = 0;
+    active_live_count_    = 0;
+    active_live_keypad_   = false;
+    gba_bios_             = {};
+    gba_bios_hook_active_ = false;
+    gb_hook_avail_        = false;
+    gb_hook_in_bios_      = false;
+    gb_hook_bios_base_    = 0x1000'0000u;
+    gb_hook_vec_addr_     = 0x0040u;
+    std::memset(gb_hook_orig_vec_, 0, sizeof(gb_hook_orig_vec_));
+    std::memset(gb_hook_epilogue_, 0, sizeof(gb_hook_epilogue_));
+    gb_hook_epilogue_len_ = 0;
+    gb_hook_cave_start_   = 0;
+    gb_hook_cave_size_    = 0;
+    gb_hook_fill_         = 0xFF;
+    gb_hook_active_       = false;
+    gb_hook_slot_         = 0;
 }
 
 size_t CheatEngine::enabled_count() const {
@@ -3908,10 +4264,10 @@ bool CheatEngine::flush_gba_iwram_hook(hal::FpgaBus& fpga) {
     return true;
 }
 
-// --- GB / GBC Volatile SDRAM Bank 0 VBlank WRAM Hook (SM83 Codegen) ---
+// --- GB / GBC VBlank/IRQ WRAM+HRAM Hook (Compact SM83 Codegen) ---
 bool CheatEngine::build_gb_wram_stub(std::vector<uint8_t>& out_bytes) const {
     out_bytes.clear();
-    if (!gb_hook_avail_) return false;
+    if (!gb_hook_avail_ || gb_hook_epilogue_len_ == 0) return false;
 
     std::vector<GbWramOp> fixed_ops;
     std::array<std::vector<GbWramOp>, 8> banked_ops;
@@ -3920,7 +4276,7 @@ bool CheatEngine::build_gb_wram_stub(std::vector<uint8_t>& out_bytes) const {
     for (const auto& c : cheats_) {
         if (!c.enabled || c.gb_wram_ops.empty()) continue;
         for (const auto& op : c.gb_wram_ops) {
-            if (!is_cgb_mode_ || op.addr < 0xD000u || op.wram_bank == 0) {
+            if (!is_cgb_mode_ || op.addr < 0xD000u || op.addr >= 0xFF80u || op.wram_bank == 0) {
                 fixed_ops.push_back(op);
             } else {
                 banked_ops[op.wram_bank & 7u].push_back(op);
@@ -3931,20 +4287,30 @@ bool CheatEngine::build_gb_wram_stub(std::vector<uint8_t>& out_bytes) const {
 
     if (fixed_ops.empty() && !any_banked) return true; // Empty stub = disable hook
 
+    const size_t tail_bytes = 1u + static_cast<size_t>(gb_hook_epilogue_len_); // POP AF + epilogue
     out_bytes.reserve(gb_hook_cave_size_);
     out_bytes.push_back(0xF5u); // PUSH AF
 
+    int last_a = -1;
     auto emit_write = [&](const GbWramOp& op) {
-        out_bytes.push_back(0x3Eu); // LD A, imm8
-        out_bytes.push_back(op.value);
-        out_bytes.push_back(0xEAu); // LD (nn), A
-        out_bytes.push_back(static_cast<uint8_t>(op.addr & 0xFFu));
-        out_bytes.push_back(static_cast<uint8_t>((op.addr >> 8) & 0xFFu));
+        if (last_a != static_cast<int>(op.value)) {
+            out_bytes.push_back(0x3Eu); // LD A, imm8
+            out_bytes.push_back(op.value);
+            last_a = op.value;
+        }
+        if (op.addr >= 0xFF80u && op.addr <= 0xFFFEu) {
+            out_bytes.push_back(0xE0u); // LDH (a8), A (2 bytes for HRAM)
+            out_bytes.push_back(static_cast<uint8_t>(op.addr & 0xFFu));
+        } else {
+            out_bytes.push_back(0xEAu); // LD (nn), A (3 bytes for WRAM)
+            out_bytes.push_back(static_cast<uint8_t>(op.addr & 0xFFu));
+            out_bytes.push_back(static_cast<uint8_t>((op.addr >> 8) & 0xFFu));
+        }
     };
 
     for (const auto& op : fixed_ops) {
         emit_write(op);
-        if (out_bytes.size() + 4u > gb_hook_cave_size_) return false;
+        if (out_bytes.size() + tail_bytes > gb_hook_cave_size_) return false;
     }
 
     if (any_banked) {
@@ -3954,9 +4320,10 @@ bool CheatEngine::build_gb_wram_stub(std::vector<uint8_t>& out_bytes) const {
             if (banked_ops[b].empty()) continue;
             out_bytes.push_back(0x3Eu); out_bytes.push_back(b);     // LD A, bank
             out_bytes.push_back(0xE0u); out_bytes.push_back(0x70u); // LDH (0x70), A
+            last_a = -1;
             for (const auto& op : banked_ops[b]) {
                 emit_write(op);
-                if (out_bytes.size() + 7u > gb_hook_cave_size_) return false;
+                if (out_bytes.size() + 3u + tail_bytes > gb_hook_cave_size_) return false;
             }
         }
         out_bytes.push_back(0xF1u);                             // POP AF
@@ -3964,9 +4331,9 @@ bool CheatEngine::build_gb_wram_stub(std::vector<uint8_t>& out_bytes) const {
     }
 
     out_bytes.push_back(0xF1u); // POP AF
-    out_bytes.push_back(0xC3u); // JP orig_vblank
-    out_bytes.push_back(static_cast<uint8_t>(gb_hook_orig_vblank_ & 0xFFu));
-    out_bytes.push_back(static_cast<uint8_t>((gb_hook_orig_vblank_ >> 8) & 0xFFu));
+    for (uint8_t k = 0; k < gb_hook_epilogue_len_; ++k) {
+        out_bytes.push_back(gb_hook_epilogue_[k]);
+    }
 
     return out_bytes.size() <= gb_hook_cave_size_;
 }
@@ -3999,14 +4366,11 @@ bool CheatEngine::flush_gb_wram_hook(hal::FpgaBus& fpga) {
 
     if (stub.empty()) {
         if (gb_hook_active_) {
-            const uint8_t orig_jp[3] = {
-                0xC3u,
-                static_cast<uint8_t>(gb_hook_orig_vblank_ & 0xFFu),
-                static_cast<uint8_t>((gb_hook_orig_vblank_ >> 8) & 0xFFu),
-            };
-            write_hook_bytes(0x0040u, orig_jp, 3);
+            write_hook_bytes(gb_hook_vec_addr_, gb_hook_orig_vec_, 3);
             gb_hook_active_ = false;
-            ESP_LOGI(TAG, "GB/GBC VBlank WRAM hook disabled (restored 0x0040 -> 0x%04X)", gb_hook_orig_vblank_);
+            ESP_LOGI(TAG, "GB/GBC IRQ WRAM hook disabled (restored 0x%04X: %02X %02X %02X)",
+                     static_cast<unsigned>(gb_hook_vec_addr_),
+                     gb_hook_orig_vec_[0], gb_hook_orig_vec_[1], gb_hook_orig_vec_[2]);
         }
         return true;
     }
@@ -4027,15 +4391,16 @@ bool CheatEngine::flush_gb_wram_hook(hal::FpgaBus& fpga) {
         static_cast<uint8_t>(dest_addr & 0xFFu),
         static_cast<uint8_t>((dest_addr >> 8) & 0xFFu),
     };
-    if (!write_hook_bytes(0x0040u, hook_jp, 3)) {
+    if (!write_hook_bytes(gb_hook_vec_addr_, hook_jp, 3)) {
         return false;
     }
 
     gb_hook_active_ = true;
-    ESP_LOGI(TAG, "GB/GBC VBlank WRAM hook active (%u/%u B @ 0x%04X%s)",
+    ESP_LOGI(TAG, "GB/GBC IRQ WRAM hook active (vec=0x%04X -> 0x%04X, %u/%u B%s)",
+             static_cast<unsigned>(gb_hook_vec_addr_),
+             static_cast<unsigned>(dest_addr),
              static_cast<unsigned>(stub.size()),
              static_cast<unsigned>(gb_hook_cave_size_),
-             static_cast<unsigned>(dest_addr),
              gb_hook_in_bios_ ? " BIOS" : "");
     return true;
 }

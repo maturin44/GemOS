@@ -2279,9 +2279,66 @@ esp_err_t CoreLauncher::launch_rom(SystemType sys, const std::string& rom_path) 
 }
 
 
-esp_err_t CoreLauncher::launch_physical_cart(bool is_gb_cart) {
+bool CoreLauncher::probe_physical_cart(bool is_gb_cart, PhysicalCartProbeResult& out) {
+    out = {};
+    out.is_gb_slot = is_gb_cart;
+    if (running_) return false;
+
+    gpio_set_level(PIN_CART_POWER, 0);
+
+    if (is_gb_cart) {
+        // boot.bit.hs (PicoRV32) is already running in OS menu — no FPGA reload needed!
+        out.gb_cart_low.resize(0x900u);
+        const bool ok = read_physical_gb_cart(out.cart, out.gb_cart_low.data());
+        gpio_set_level(PIN_CART_POWER, 0);
+        if (ok && out.cart.valid()) {
+            const bool is_cgb = (out.cart.sys == SystemType::GBC);
+            out.gb_hook = CheatEngine::inspect_gb_physical_hook(out.gb_cart_low.data(), is_cgb);
+            out.valid   = true;
+            return true;
+        }
+        out.gb_cart_low.clear();
+        return false;
+    }
+
+    // GBA probe runs on gba.bit.hs ARM7TDMI, then restores boot.bit.hs so the OS menu stays interactive
+    esp_err_t err = reprogram_with_lcd_guard(resolve_system_file("gba.bit.hs"), 16 * 1024 * 1024, false);
+    if (err == ESP_OK) {
+        err = poll_status(cmd::STATUS_SETUP, 2000);
+        if (err != ESP_OK) {
+            uint32_t req[1] = {cmd::GET_STATUS};
+            uint32_t st[1]  = {0};
+            if (run_cmd(req, st, 250) == ESP_OK &&
+                (st[0] == cmd::STATUS_CORE_HALT || st[0] == cmd::STATUS_SETUP)) {
+                err = ESP_OK;
+            }
+        }
+    }
+    if (err == ESP_OK) {
+        sync_hw_sysclk_and_runtime_info();
+        gpio_set_level(PIN_CART_POWER, 1);
+        vTaskDelay(pdMS_TO_TICKS(50));
+        fpga_.write_u32(0x0000'0000, 0u); // Physical cartridge mode
+
+        uint8_t cart_hdr[192]{};
+        if (read_physical_gba_cart(cart_hdr, out.cart) && out.cart.valid()) {
+            out.valid = true;
+        }
+    }
+
+    gpio_set_level(PIN_CART_POWER, 0);
+    load_boot_menu();
+    return out.valid;
+}
+
+esp_err_t CoreLauncher::launch_physical_cart(
+    bool is_gb_cart,
+    const PhysicalCartProbeResult* preprobed,
+    const std::function<std::vector<uint16_t>(const std::string&)>& session_lookup) {
     if (running_) exit_game();
-    ESP_LOGI(TAG, "Launching physical cartridge (%s)", is_gb_cart ? "GB/GBC" : "GBA");
+    ESP_LOGI(TAG, "Launching physical cartridge (%s, preprobed=%d)",
+             is_gb_cart ? "GB/GBC" : "GBA",
+             (preprobed && preprobed->valid) ? 1 : 0);
 
     // Ensure cartridge slot power stays off while FPGA bitstream loads
     gpio_set_level(PIN_CART_POWER, 0);
@@ -2296,14 +2353,23 @@ esp_err_t CoreLauncher::launch_physical_cart(bool is_gb_cart) {
     std::string gba_bios_path;
 
     if (is_gb_cart) {
-        // Step 1: While boot.bit.hs (PicoRV32) is still active, read 0x0000..0x08FF & compute full-ROM CRC32
-        gb_cart_low.resize(0x900u);
-        gb_probe_ok = read_physical_gb_cart(detected_cart, gb_cart_low.data());
-        if (gb_probe_ok) {
-            gb_is_cgb_boot = (detected_cart.sys == SystemType::GBC);
+        // Step 1: Reuse cached pre-launch probe if available, otherwise run PicoRV32 full-ROM CRC32 probe
+        if (preprobed && preprobed->valid && preprobed->is_gb_slot &&
+            preprobed->gb_cart_low.size() == 0x900u) {
+            detected_cart    = preprobed->cart;
+            gb_cart_low      = preprobed->gb_cart_low;
+            detected_gb_hook = preprobed->gb_hook;
+            gb_probe_ok      = true;
+            gb_is_cgb_boot   = (detected_cart.sys == SystemType::GBC);
         } else {
-            gb_cart_low.clear();
-            gb_is_cgb_boot = true;
+            gb_cart_low.resize(0x900u);
+            gb_probe_ok = read_physical_gb_cart(detected_cart, gb_cart_low.data());
+            if (gb_probe_ok) {
+                gb_is_cgb_boot = (detected_cart.sys == SystemType::GBC);
+            } else {
+                gb_cart_low.clear();
+                gb_is_cgb_boot = true;
+            }
         }
 
         // Step 2: Load gameboy.bit.hs
@@ -2330,13 +2396,16 @@ esp_err_t CoreLauncher::launch_physical_cart(bool is_gb_cart) {
             active_color_profile_ = color_profile_;
             write_color_correction(0x5000'0000, active_color_profile_);
 
-            // Step 3: If cart has standard VBlank JP + BIOS-window cave, arm live BIOS-BRAM cheat hook
-            if (gb_probe_ok) {
+            // Step 3: Arm live BIOS-BRAM IRQ WRAM+HRAM cheat hook whenever cart has a hookable vector + cave
+            if (gb_probe_ok && !detected_gb_hook.available) {
                 detected_gb_hook = CheatEngine::inspect_gb_physical_hook(gb_cart_low.data(), gb_is_cgb_boot);
             }
             if (detected_gb_hook.available && boot_physical_gb_with_bios_hook(gb_cart_low.data(), gb_is_cgb_boot)) {
                 gb_already_running = true;
             } else {
+                if (detected_gb_hook.available) {
+                    ESP_LOGW(TAG, "Physical GB/GBC BIOS hook boot handoff failed; falling back to standard BIOS");
+                }
                 detected_gb_hook = {};
                 gb_cart_low.clear();
                 err = load_file_to_fpga(2, resolve_system_file("gameboy.bios-cgb.bin"), 0x1000'0100, 10'000'000, hal::WordSize::Bits8);
@@ -2364,10 +2433,14 @@ esp_err_t CoreLauncher::launch_physical_cart(bool is_gb_cart) {
             vTaskDelay(pdMS_TO_TICKS(50));
             fpga_.write_u32(0x0000'0000, 0u); // Physical cartridge mode
 
-            // Identify physical GBA cartridge via ARM7TDMI header + full-ROM CRC32 probe
-            uint8_t cart_hdr[192]{};
-            if (!read_physical_gba_cart(cart_hdr, detected_cart)) {
-                ESP_LOGW(TAG, "Physical GBA CRC32 probe did not detect a valid cartridge header");
+            // Reuse cached pre-launch GBA probe if available, otherwise run ARM7TDMI header + CRC32 probe
+            if (preprobed && preprobed->valid && !preprobed->is_gb_slot) {
+                detected_cart = preprobed->cart;
+            } else {
+                uint8_t cart_hdr[192]{};
+                if (!read_physical_gba_cart(cart_hdr, detected_cart)) {
+                    ESP_LOGW(TAG, "Physical GBA CRC32 probe did not detect a valid cartridge header");
+                }
             }
 
             gba_bios_path = resolve_system_file("gba.bios.bin");
@@ -2383,6 +2456,7 @@ esp_err_t CoreLauncher::launch_physical_cart(bool is_gb_cart) {
 
     cheats_.clear();
     if (err == ESP_OK && detected_cart.valid()) {
+        const std::string cart_key = CheatEngine::physical_cart_cheat_path(detected_cart);
         const std::string cart_cht = CheatEngine::resolve_physical_cart_cheat_path(detected_cart);
         if (!cart_cht.empty()) {
             if (!is_gb_cart) {
@@ -2393,6 +2467,28 @@ esp_err_t CoreLauncher::launch_physical_cart(bool is_gb_cart) {
                 cheats_.load_for_rom(detected_cart.sys, "", 0x3000'0000u, 0, 0, gb_is_cgb_boot,
                                      nullptr, false, cart_cht, &detected_gb_hook);
             }
+            if (cheats_.has_cheats()) {
+                if (pending_cheat_rom_ == cart_key && !pending_cheat_indices_.empty()) {
+                    apply_pending_cheats_before_start(cart_key);
+                } else if (session_lookup) {
+                    auto indices = session_lookup(cart_key);
+                    if (!indices.empty()) {
+                        const size_t applied = cheats_.apply_enabled_indices(&fpga_, indices);
+                        if (applied > 0) {
+                            ESP_LOGI(TAG, "Applied %u pre-enabled physical cart session cheats before boot",
+                                     static_cast<unsigned>(applied));
+                        }
+                    }
+                    pending_cheat_rom_.clear();
+                    pending_cheat_indices_.clear();
+                } else {
+                    pending_cheat_rom_.clear();
+                    pending_cheat_indices_.clear();
+                }
+            }
+        } else {
+            pending_cheat_rom_.clear();
+            pending_cheat_indices_.clear();
         }
     }
 
@@ -2827,13 +2923,20 @@ bool CoreLauncher::supports_cheats() const {
     if (!running_) return false;
     if (active_is_physical_cart_) {
         if (!active_phys_cart_.valid()) return false;
-        if (active_sys_ == SystemType::GBA) return true;
-        if (active_sys_ == SystemType::GB || active_sys_ == SystemType::GBC) {
-            return active_gb_phys_hook_.available;
-        }
-        return false;
+        return active_sys_ == SystemType::GBA ||
+               active_sys_ == SystemType::GB ||
+               active_sys_ == SystemType::GBC;
     }
     return CheatEngine::is_system_supported(active_sys_, active_rom_path_);
+}
+
+bool CoreLauncher::physical_cart_hook_ready() const {
+    if (!active_is_physical_cart_) return true;
+    if (active_sys_ == SystemType::GBA) return active_phys_cart_.valid();
+    if (active_sys_ == SystemType::GB || active_sys_ == SystemType::GBC) {
+        return active_phys_cart_.valid() && active_gb_phys_hook_.available;
+    }
+    return false;
 }
 
 bool CoreLauncher::active_snes_wram_direct() const {

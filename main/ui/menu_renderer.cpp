@@ -1332,6 +1332,9 @@ void MenuRenderer::draw_settings_row_in_strip(int sy, int ry, SettingsItem item,
         case SettingsItem::BootCart:
             draw_text_in_strip(sy, 18, ry + 1, "Boot Physical Cartridge", theme::TEXT, 26);
             break;
+        case SettingsItem::CartOptions:
+            draw_text_in_strip(sy, 18, ry + 1, "Cartridge Cheats & Info...", theme::ACCENT, 28);
+            break;
         case SettingsItem::BatchScrape:
             draw_text_in_strip(sy, 18, ry + 1, "Scrape Active Folder", theme::TEXT, 26);
             break;
@@ -1542,11 +1545,12 @@ void MenuRenderer::render_power_menu(hal::FpgaBus& fpga, int selected_row, bool 
         const char* desc;
         uint16_t    accent;
     };
-    const PowerOpt opts[4] = {
-        { "Boot Physical Cartridge", is_gb_cart ? "Slot Switch: GB / GBC Mode" : "Slot Switch: GBA Mode", theme::ACCENT  },
-        { "Sleep Mode",              "Low-power standby (Wake: POWER)",                                      theme::GBC     },
-        { "Reboot System",           "Clean restart of GemOS firmware",                                      theme::AMBER   },
-        { "Power Off",               "Clean shutdown (Hold POWER to boot)",                                  theme::ACCENT2 },
+    const PowerOpt opts[5] = {
+        { "Boot Physical Cartridge", is_gb_cart ? "Slot: GB/GBC Mode  (X: Cheats)" : "Slot: GBA Mode  (X: Cheats)", theme::ACCENT  },
+        { "Cartridge Cheats & Info", "Identify cart, download & toggle cheats",                                        theme::WIFI_ON },
+        { "Sleep Mode",              "Low-power standby (Wake: POWER)",                                                 theme::GBC     },
+        { "Reboot System",           "Clean restart of GemOS firmware",                                                 theme::AMBER   },
+        { "Power Off",               "Clean shutdown (Hold POWER to boot)",                                             theme::ACCENT2 },
     };
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
@@ -1556,20 +1560,20 @@ void MenuRenderer::render_power_menu(hal::FpgaBus& fpga, int selected_row, bool 
         fill_rect_in_strip(sy, WIDTH / 2, 21, WIDTH - WIDTH / 2, 1, theme::ACCENT2);
         draw_text_in_strip(sy, 8, 7, "POWER & CARTRIDGE", theme::ACCENT2, 28);
 
-        for (int i = 0; i < 4; ++i) {
-            const int cy = 34 + i * 42;
+        for (int i = 0; i < 5; ++i) {
+            const int cy = 29 + i * 36;
             const bool sel = (i == selected_row);
-            fill_rect_in_strip(sy, 16, cy, 328, 34, sel ? theme::SEL_DK : theme::PANEL);
-            fill_rect_in_strip(sy, 16, cy, 328, sel ? 2 : 1, sel ? opts[i].accent : theme::BORDER);
-            fill_rect_in_strip(sy, 16, cy + 33, 328, 1, sel ? opts[i].accent : theme::BORDER);
-            fill_rect_in_strip(sy, 16, cy, sel ? 4 : 2, 34, opts[i].accent);
-            fill_rect_in_strip(sy, 343, cy, 1, 34, sel ? opts[i].accent : theme::BORDER);
+            fill_rect_in_strip(sy, 14, cy, 332, 30, sel ? theme::SEL_DK : theme::PANEL);
+            fill_rect_in_strip(sy, 14, cy, 332, sel ? 2 : 1, sel ? opts[i].accent : theme::BORDER);
+            fill_rect_in_strip(sy, 14, cy + 29, 332, 1, sel ? opts[i].accent : theme::BORDER);
+            fill_rect_in_strip(sy, 14, cy, sel ? 4 : 2, 30, opts[i].accent);
+            fill_rect_in_strip(sy, 345, cy, 1, 30, sel ? opts[i].accent : theme::BORDER);
 
-            draw_text_in_strip(sy, 28, cy + 7,  opts[i].title, sel ? theme::TEXT : opts[i].accent, 34);
-            draw_text_in_strip(sy, 28, cy + 20, opts[i].desc,  sel ? theme::TEXT : theme::DIM, 38);
+            draw_text_in_strip(sy, 26, cy + 5,  opts[i].title, sel ? theme::TEXT : opts[i].accent, 34);
+            draw_text_in_strip(sy, 26, cy + 17, opts[i].desc,  sel ? theme::TEXT : theme::DIM, 39);
         }
 
-        draw_footer_bar(sy, "A:Confirm   B:Home");
+        draw_footer_bar(sy, "A:Confirm   X:Cart Cheats   B:Home");
         draw_overlays_in_strip(sy);
         flush_strip(fpga, sy);
     }
@@ -1930,7 +1934,8 @@ void MenuRenderer::render_rom_options(hal::FpgaBus& fpga,
                                       const std::string& cheat_status,
                                       bool cheat_ready,
                                       const std::vector<InGameMenuRow>& rows,
-                                      int selected_idx) {
+                                      int selected_idx,
+                                      const char* header_title) {
     if (!strip_) return;
 
     constexpr int kVis = 7;
@@ -1944,7 +1949,7 @@ void MenuRenderer::render_rom_options(hal::FpgaBus& fpga,
         fill_rect_in_strip(sy, 0, 0, WIDTH, 21, theme::BAR_DK);
         fill_rect_in_strip(sy, 0, 21, WIDTH / 2, 1, theme::ACCENT);
         fill_rect_in_strip(sy, WIDTH / 2, 21, WIDTH - WIDTH / 2, 1, theme::ACCENT2);
-        draw_text_in_strip(sy, 8, 7, "ROM OPTIONS", theme::ACCENT, 14);
+        draw_text_in_strip(sy, 8, 7, (header_title && header_title[0]) ? header_title : "ROM OPTIONS", theme::ACCENT, 24);
         draw_text_in_strip(sy, WIDTH - 44, 7, sys_tag.c_str(), theme::ACCENT2, 4);
 
         // ROM Title & Cheat status header card

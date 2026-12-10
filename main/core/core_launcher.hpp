@@ -26,6 +26,14 @@ enum class DisplayMode : uint8_t {
     External,
 };
 
+struct PhysicalCartProbeResult {
+    bool                 valid{false};
+    bool                 is_gb_slot{false};
+    PhysicalCartInfo     cart{};
+    GbPhysicalHookInfo   gb_hook{};
+    std::vector<uint8_t> gb_cart_low; // 0x900 bytes when is_gb_slot && valid
+};
+
 // Launches GB/GBC/GBA/external cores on the FPGA, manages .sav load/persist,
 // dock HDMI/built-in display switching, on-demand core file I/O, and boot.bit.hs.
 class CoreLauncher {
@@ -43,7 +51,13 @@ public:
     // Launches a GB/GBC or GBA ROM from SD card
     esp_err_t launch_rom(SystemType sys, const std::string& rom_path);
     esp_err_t launch_external_core(const ExternalCoreInfo& core, const std::string& rom_path);
-    esp_err_t launch_physical_cart(bool is_gb_cart);
+
+    // Identifies a physical GB/GBC/GBA cartridge (header + full-ROM CRC32 + GB hook geometry) without booting it
+    bool      probe_physical_cart(bool is_gb_cart, PhysicalCartProbeResult& out);
+    esp_err_t launch_physical_cart(
+        bool is_gb_cart,
+        const PhysicalCartProbeResult* preprobed = nullptr,
+        const std::function<std::vector<uint16_t>(const std::string&)>& session_lookup = {});
 
     // Halts active core, saves .sav & external settings back to SD card, and reloads boot.bit.hs
     esp_err_t exit_game();
@@ -94,6 +108,7 @@ public:
     // Session cheats (unified pre-launch, in-game live download/toggle, and physical GB/GBC/GBA cart support)
     void                      set_pending_cheats(const std::string& rom_path, std::vector<uint16_t> indices);
     bool                      supports_cheats() const;
+    bool                      physical_cart_hook_ready() const;
     bool                      active_snes_wram_direct() const;
     bool                      active_rom_writes_supported_live() const;
     bool                      has_cheats() const { return cheats_.has_cheats(); }
