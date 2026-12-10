@@ -658,6 +658,7 @@ bool find_best_cheat_match(SystemType sys, const std::string& index_path,
         if (!q_wants_proto && contains_ci_raw(line, len, "(Proto")) score -= 60;
         if (!q_wants_demo  && contains_ci_raw(line, len, "(Demo"))  score -= 60;
         if (!q_wants_unl   && (contains_ci_raw(line, len, "(Unl)") || contains_ci_raw(line, len, "Hack"))) score -= 60;
+        if (contains_ci_raw(line, len, "(Rumbles)"))                score -= 400;
 
         if (score > best_score) {
             best_score = score;
@@ -729,6 +730,26 @@ std::vector<std::string> split_delim(const std::string& s, const char* delims) {
         if (i > start) out.push_back(s.substr(start, i - start));
     }
     return out;
+}
+
+CheatRomPatch make_rom_patch(FILE* rom_fp, uint32_t rom_size,
+                             uint32_t file_off, uint32_t sdram_addr,
+                             uint8_t orig_byte, uint8_t new_byte) {
+    CheatRomPatch p{};
+    p.sdram_addr = sdram_addr;
+    p.orig_byte  = orig_byte;
+    p.new_byte   = new_byte;
+    if (rom_fp && (file_off & 3u) == (sdram_addr & 3u)) {
+        const uint32_t word_off = file_off & ~3u;
+        if (word_off < rom_size && std::fseek(rom_fp, static_cast<long>(word_off), SEEK_SET) == 0) {
+            const size_t avail = std::min<size_t>(4u, static_cast<size_t>(rom_size - word_off));
+            if (std::fread(p.orig_word, 1, avail, rom_fp) == avail) {
+                p.orig_word[file_off & 3u] = orig_byte;
+                p.has_orig_word = true;
+            }
+        }
+    }
+    return p;
 }
 
 // --- GB / GBC Game Genie & GameShark (WRAM VBlank Hook + Cart SRAM) ---
@@ -804,7 +825,8 @@ void resolve_gb_cheat(CheatItem& item, const std::string& code_str,
                 if (addr < rom_size && std::fseek(rom_fp, static_cast<long>(addr), SEEK_SET) == 0) {
                     int b = std::fgetc(rom_fp);
                     if (b >= 0 && (!has_cmp || static_cast<uint8_t>(b) == cmp)) {
-                        item.rom_patches.push_back({rom_sdram_base + addr, static_cast<uint8_t>(b), val});
+                        item.rom_patches.push_back(make_rom_patch(
+                            rom_fp, rom_size, addr, rom_sdram_base + addr, static_cast<uint8_t>(b), val));
                     } else {
                         saw_unmatched = true;
                     }
@@ -821,11 +843,13 @@ void resolve_gb_cheat(CheatItem& item, const std::string& code_str,
                     if (b < 0) break;
                     if (has_cmp) {
                         if (static_cast<uint8_t>(b) == cmp) {
-                            item.rom_patches.push_back({rom_sdram_base + off, static_cast<uint8_t>(b), val});
+                            item.rom_patches.push_back(make_rom_patch(
+                                rom_fp, rom_size, off, rom_sdram_base + off, static_cast<uint8_t>(b), val));
                             ++hits;
                         }
                     } else if (num_banks <= 2) {
-                        item.rom_patches.push_back({rom_sdram_base + off, static_cast<uint8_t>(b), val});
+                        item.rom_patches.push_back(make_rom_patch(
+                            rom_fp, rom_size, off, rom_sdram_base + off, static_cast<uint8_t>(b), val));
                         ++hits;
                     }
                 }
@@ -1267,18 +1291,22 @@ void resolve_gba_cheat(CheatItem& item, const std::string& code_str,
                     if (std::fseek(rom_fp, static_cast<long>(rom_off), SEEK_SET) == 0) {
                         int b = std::fgetc(rom_fp);
                         if (b >= 0) {
-                            item.rom_patches.push_back({rom_sdram_base + rom_off, static_cast<uint8_t>(b),
-                                                        static_cast<uint8_t>(v & 0xFFu)});
+                            item.rom_patches.push_back(make_rom_patch(
+                                rom_fp, rom_size, rom_off, rom_sdram_base + rom_off,
+                                static_cast<uint8_t>(b), static_cast<uint8_t>(v & 0xFFu)));
                         }
                     }
                 } else if ((type == 0x8u || type == 0x1u) && (rom_off + 1u) < rom_size) {
-                    if (std::fseek(rom_fp, static_cast<long>(rom_off & ~1u), SEEK_SET) == 0) {
+                    const uint32_t aligned16 = rom_off & ~1u;
+                    if (std::fseek(rom_fp, static_cast<long>(aligned16), SEEK_SET) == 0) {
                         uint8_t orig[2]{};
                         if (std::fread(orig, 1, 2, rom_fp) == 2) {
-                            item.rom_patches.push_back({rom_sdram_base + (rom_off & ~1u), orig[0],
-                                                        static_cast<uint8_t>(v & 0xFFu)});
-                            item.rom_patches.push_back({rom_sdram_base + (rom_off & ~1u) + 1u, orig[1],
-                                                        static_cast<uint8_t>((v >> 8) & 0xFFu)});
+                            item.rom_patches.push_back(make_rom_patch(
+                                rom_fp, rom_size, aligned16, rom_sdram_base + aligned16,
+                                orig[0], static_cast<uint8_t>(v & 0xFFu)));
+                            item.rom_patches.push_back(make_rom_patch(
+                                rom_fp, rom_size, aligned16 + 1u, rom_sdram_base + aligned16 + 1u,
+                                orig[1], static_cast<uint8_t>((v >> 8) & 0xFFu)));
                         }
                     }
                 }
@@ -1345,52 +1373,163 @@ void resolve_nes_cheat(CheatItem& item, const std::string& code_str,
         std::snprintf(item.tag, sizeof(item.tag), "HDR N/A");
         return;
     }
+    const bool     is_nes20 = ((hdr[7] & 0x0Cu) == 0x08u);
     const uint32_t prg_off  = 16u + ((hdr[6] & 0x04u) ? 512u : 0u);
-    uint32_t       prg_size = static_cast<uint32_t>(hdr[4]) * 16384u;
+    uint32_t       prg_size = 0;
+    if (is_nes20 && (hdr[9] & 0x0Fu) != 0x0Fu) {
+        prg_size = ((static_cast<uint32_t>(hdr[9] & 0x0Fu) << 8) | hdr[4]) * 16384u;
+    } else if (!is_nes20) {
+        prg_size = static_cast<uint32_t>(hdr[4]) * 16384u;
+    }
     if (prg_size == 0 || prg_off + prg_size > rom_size) {
         prg_size = (rom_size > prg_off) ? (rom_size - prg_off) : 0;
     }
+    if (prg_size == 0) {
+        std::snprintf(item.tag, sizeof(item.tag), "HDR N/A");
+        return;
+    }
+
+    uint16_t mapper = static_cast<uint16_t>(((hdr[6] >> 4) & 0x0Fu) | (hdr[7] & 0xF0u));
+    if (is_nes20) {
+        mapper |= static_cast<uint16_t>((hdr[8] & 0x0Fu) << 8);
+    }
+
+    const bool fixed_last_16k = (mapper == 1u || mapper == 2u || mapper == 10u ||
+                                 mapper == 71u || mapper == 94u);
+    const bool fixed_last_8k  = (mapper == 4u || mapper == 19u ||
+                                 (mapper >= 21u && mapper <= 26u) ||
+                                 mapper == 64u || mapper == 69u ||
+                                 mapper == 118u || mapper == 119u || mapper == 206u);
+    const bool bank_32k       = (mapper == 7u || mapper == 11u || mapper == 34u || mapper == 66u);
+    const bool bank_16k       = fixed_last_16k || (mapper == 180u);
+
+    auto try_add_prg = [&](uint32_t prg_byte_off, bool has_cmp, uint8_t cmp, uint8_t val) -> bool {
+        const uint32_t file_off = prg_off + prg_byte_off;
+        if (prg_byte_off >= prg_size || file_off >= rom_size) return false;
+        if (std::fseek(rom_fp, static_cast<long>(file_off), SEEK_SET) != 0) return false;
+        int b = std::fgetc(rom_fp);
+        if (b < 0) return false;
+        if (has_cmp && static_cast<uint8_t>(b) != cmp) return false;
+        // jeremy.NES's GameLoader strips the 16-byte iNES header and places PRG byte 0 at rom_sdram_base (0x3000_0000).
+        item.rom_patches.push_back(make_rom_patch(
+            rom_fp, rom_size, file_off, rom_sdram_base + prg_byte_off, static_cast<uint8_t>(b), val));
+        return true;
+    };
+
+    bool saw_ram       = false;
+    bool saw_var       = false;
+    bool saw_bank      = false;
+    bool saw_unmatched = false;
+    bool all_ok        = true;
 
     auto toks = split_delim(code_str, "+;, \t\r\n");
+    if (toks.empty()) all_ok = false;
+
     for (const auto& t : toks) {
+        if (t.find('*') != std::string::npos || t.find('?') != std::string::npos ||
+            t == "N/A" || t == "n/a") {
+            saw_var = true;
+            all_ok  = false;
+            break;
+        }
+
         uint16_t addr = 0;
         uint8_t  val = 0, cmp = 0;
         bool     has_cmp = false;
-        if (!decode_nes_gg(t, addr, val, has_cmp, cmp)) continue;
-        if (prg_size == 0) continue;
+        bool     decoded = decode_nes_gg(t, addr, val, has_cmp, cmp);
 
-        if (prg_size <= 0x8000u) {
-            const uint32_t off = prg_off + (static_cast<uint32_t>(addr - 0x8000u) % prg_size);
-            if (off < rom_size && std::fseek(rom_fp, static_cast<long>(off), SEEK_SET) == 0) {
-                int b = std::fgetc(rom_fp);
-                if (b >= 0 && (!has_cmp || static_cast<uint8_t>(b) == cmp)) {
-                    item.rom_patches.push_back({rom_sdram_base + off, static_cast<uint8_t>(b), val});
-                }
-            }
-        } else if (has_cmp) {
-            const uint32_t bank_off = addr & 0x1FFFu;
-            size_t hits = 0;
-            for (uint32_t base = 0; base + bank_off < prg_size && hits < 16; base += 0x2000u) {
-                const uint32_t off = prg_off + base + bank_off;
-                if (std::fseek(rom_fp, static_cast<long>(off), SEEK_SET) != 0) break;
-                int b = std::fgetc(rom_fp);
-                if (b >= 0 && static_cast<uint8_t>(b) == cmp) {
-                    item.rom_patches.push_back({rom_sdram_base + off, static_cast<uint8_t>(b), val});
-                    ++hits;
+        if (!decoded) {
+            // RetroArch raw NES format: AAAA:VV or AAAA:VV:CC (RAM if < 0x8000, ROM if >= 0x8000)
+            const size_t c1 = t.find(':');
+            if (c1 != std::string::npos) {
+                const size_t c2 = t.find(':', c1 + 1);
+                std::string s_addr = t.substr(0, c1);
+                std::string s_val  = (c2 == std::string::npos) ? t.substr(c1 + 1) : t.substr(c1 + 1, c2 - c1 - 1);
+                std::string s_cmp  = (c2 == std::string::npos) ? std::string{}    : t.substr(c2 + 1);
+                uint32_t a32 = 0, v32 = 0, c32 = 0;
+                if (s_addr.size() == 4 && s_val.size() == 2 &&
+                    parse_hex_u32(s_addr, a32) && parse_hex_u32(s_val, v32) &&
+                    (s_cmp.empty() || (s_cmp.size() == 2 && parse_hex_u32(s_cmp, c32)))) {
+                    if (a32 < 0x8000u) {
+                        saw_ram = true;
+                        all_ok  = false;
+                        break;
+                    }
+                    addr    = static_cast<uint16_t>(a32);
+                    val     = static_cast<uint8_t>(v32);
+                    has_cmp = !s_cmp.empty();
+                    cmp     = static_cast<uint8_t>(c32);
+                    decoded = true;
                 }
             }
         }
+        if (!decoded) {
+            all_ok = false;
+            break;
+        }
+
+        size_t hits = 0;
+        if (prg_size <= 0x8000u) {
+            if (try_add_prg(static_cast<uint32_t>(addr - 0x8000u) % prg_size, has_cmp, cmp, val)) {
+                hits = 1;
+            }
+        } else if (fixed_last_16k && addr >= 0xC000u && prg_size >= 0x4000u) {
+            if (try_add_prg(prg_size - 0x4000u + static_cast<uint32_t>(addr - 0xC000u), has_cmp, cmp, val)) {
+                hits = 1;
+            } else if (mapper == 1u && has_cmp) {
+                // MMC1 mode 2 / 32 KiB bank fallback when fixed last-bank compare did not match
+                const uint32_t boff = addr & 0x3FFFu;
+                for (uint32_t base = 0; base + boff < prg_size && hits < 16; base += 0x4000u) {
+                    if (try_add_prg(base + boff, true, cmp, val)) ++hits;
+                }
+            }
+        } else if (mapper == 180u && addr < 0xC000u && prg_size >= 0x4000u) {
+            if (try_add_prg(static_cast<uint32_t>(addr - 0x8000u), has_cmp, cmp, val)) {
+                hits = 1;
+            }
+        } else if (fixed_last_8k && addr >= 0xE000u && prg_size >= 0x2000u) {
+            if (try_add_prg(prg_size - 0x2000u + static_cast<uint32_t>(addr - 0xE000u), has_cmp, cmp, val)) {
+                hits = 1;
+            }
+        } else if (mapper == 9u && addr >= 0xA000u && prg_size >= 0x6000u) {
+            if (try_add_prg(prg_size - 0x6000u + static_cast<uint32_t>(addr - 0xA000u), has_cmp, cmp, val)) {
+                hits = 1;
+            }
+        } else if (has_cmp) {
+            const uint32_t stride   = bank_32k ? 0x8000u : (bank_16k ? 0x4000u : 0x2000u);
+            const uint32_t bank_off = static_cast<uint32_t>(addr) & (stride - 1u);
+            for (uint32_t base = 0; base + bank_off < prg_size && hits < 16; base += stride) {
+                if (try_add_prg(base + bank_off, true, cmp, val)) ++hits;
+            }
+        } else {
+            saw_bank = true;
+            all_ok   = false;
+            break;
+        }
+
+        if (hits == 0) {
+            saw_unmatched = true;
+            all_ok        = false;
+            break;
+        }
     }
 
-    if (!item.rom_patches.empty()) {
+    if (all_ok && !item.rom_patches.empty()) {
         item.supported = true;
         std::snprintf(item.tag, sizeof(item.tag), "GENIE");
     } else {
-        std::snprintf(item.tag, sizeof(item.tag), "RAM N/A");
+        item.rom_patches.clear();
+        if (saw_var)            std::snprintf(item.tag, sizeof(item.tag), "VAR N/A");
+        else if (saw_ram)       std::snprintf(item.tag, sizeof(item.tag), "RAM N/A");
+        else if (saw_bank)      std::snprintf(item.tag, sizeof(item.tag), "BANK N/A");
+        else if (saw_unmatched) std::snprintf(item.tag, sizeof(item.tag), "ROM DIFF");
+        else                    std::snprintf(item.tag, sizeof(item.tag), "N/A");
     }
 }
 
 // --- SNES Game Genie (verified snes9x bit transposition) & ROM PAR ---
+enum class SnesMap : uint8_t { LoRom = 0, HiRom = 1, ExHiRom = 2 };
+
 bool decode_snes_gg(const std::string& raw, uint32_t& addr, uint8_t& val) {
     static constexpr const char* kGenie = "DF4709156BC8A23E";
     uint32_t data = 0;
@@ -1415,48 +1554,106 @@ bool decode_snes_gg(const std::string& raw, uint32_t& addr, uint8_t& val) {
     return true;
 }
 
-bool detect_snes_hirom(FILE* rom_fp, uint32_t smc_off, uint32_t rom_size) {
-    auto score_header = [&](uint32_t hdr_off, bool expect_hi) -> int {
-        if (hdr_off + 32 > rom_size) return -1;
-        uint8_t h[32]{};
-        if (std::fseek(rom_fp, static_cast<long>(hdr_off), SEEK_SET) != 0 ||
-            std::fread(h, 1, 32, rom_fp) != 32) return -1;
+// Mirrors jeremy.SNES RomHeaderAnalyzer.scala scoring (LoROM 0x7FC0, HiROM 0xFFC0, ExHiROM 0x40FFC0)
+SnesMap detect_snes_mapping(FILE* rom_fp, uint32_t smc_off, uint32_t payload_size) {
+    static constexpr uint32_t kCandOff[3] = {0x007FC0u, 0x00FFC0u, 0x40FFC0u};
+    int best_score = 0;
+    SnesMap best_map = SnesMap::LoRom;
+
+    for (int ci = 0; ci < 3; ++ci) {
+        const uint32_t cand = kCandOff[ci];
+        if (cand + 64u > payload_size) continue;
+        uint8_t h[64]{};
+        if (std::fseek(rom_fp, static_cast<long>(smc_off + cand), SEEK_SET) != 0 ||
+            std::fread(h, 1, 64, rom_fp) != 64) continue;
+
+        const uint16_t reset_vec = static_cast<uint16_t>(h[0x3C] | (h[0x3D] << 8));
+        if (reset_vec < 0x8000u) continue;
+
+        const uint32_t op_off = smc_off + ((cand & ~0x7FFFu) | (reset_vec & 0x7FFFu));
+        uint8_t op = 0x00u;
+        if (std::fseek(rom_fp, static_cast<long>(op_off), SEEK_SET) == 0) {
+            int b = std::fgetc(rom_fp);
+            if (b >= 0) op = static_cast<uint8_t>(b);
+        }
+
         int s = 0;
+        if (op == 0x78u || op == 0x18u || op == 0x38u || op == 0x9Cu || op == 0x4Cu || op == 0x5Cu) {
+            s += 8;
+        } else if (op == 0xC2u || op == 0xE2u || op == 0xADu || op == 0xAEu || op == 0xACu ||
+                   op == 0xAFu || op == 0xA9u || op == 0xA2u || op == 0xA0u || op == 0x20u || op == 0x22u) {
+            s += 4;
+        } else if (op == 0x40u || op == 0x60u || op == 0x6Bu || op == 0xCDu || op == 0xECu || op == 0xCCu) {
+            s -= 4;
+        } else if (op == 0x00u || op == 0x02u || op == 0xDBu || op == 0x42u || op == 0xFFu) {
+            s -= 8;
+        }
+
         const uint16_t comp = static_cast<uint16_t>(h[0x1C] | (h[0x1D] << 8));
         const uint16_t sum  = static_cast<uint16_t>(h[0x1E] | (h[0x1F] << 8));
-        if (static_cast<uint16_t>(comp + sum) == 0xFFFFu) s += 8;
-        const uint8_t map_mode = h[0x15];
-        if (expect_hi == ((map_mode & 1u) != 0)) s += 4;
-        if ((map_mode & 0xE0u) == 0x20u) s += 2;
-        return s;
-    };
-    int lo = score_header(smc_off + 0x7FC0u, false);
-    int hi = score_header(smc_off + 0xFFC0u, true);
-    return hi > lo;
+        if (static_cast<uint16_t>(comp + sum) == 0xFFFFu && sum != 0u && comp != 0u) s += 4;
+
+        const uint8_t mapper = static_cast<uint8_t>(h[0x15] & ~0x10u);
+        if (ci == 0 && (mapper == 0x20u || mapper == 0x22u)) s += 2;
+        if (ci == 1 && mapper == 0x21u)                      s += 2;
+        if (ci == 2 && mapper == 0x25u)                      s += 2;
+        if (h[0x1A] == 0x33u) s += 2;
+        if (h[0x16] < 0x08u)  s += 1;
+        if (h[0x17] < 0x10u)  s += 1;
+        if (h[0x18] < 0x08u)  s += 1;
+        if (h[0x19] < 14u)    s += 1;
+
+        if (s < 0) s = 0;
+        if (ci == 2 && s > 0) s += 4;
+
+        if (s > best_score) {
+            best_score = s;
+            best_map   = static_cast<SnesMap>(ci);
+        }
+    }
+    return best_map;
 }
 
-bool snes_cpu_to_rom_offset(uint32_t cpu_addr, bool is_hirom, uint32_t payload_size, uint32_t& out_off) {
+// Non-power-of-two cartridge address mirroring matching jeremy.SNES RomMirrorTable.scala
+uint32_t snes_mirror_address(uint32_t addr, uint32_t size) {
+    if (size == 0) return 0;
+    uint32_t base = 0;
+    while (addr >= size) {
+        uint32_t mask = 0x8000'0000u;
+        while ((addr & mask) == 0u && mask > 1u) mask >>= 1;
+        addr -= mask;
+        if (size > mask) {
+            size -= mask;
+            base += mask;
+        }
+    }
+    return base + addr;
+}
+
+bool snes_cpu_to_rom_offset(uint32_t cpu_addr, SnesMap map, uint32_t payload_size, uint32_t& out_off) {
+    if (payload_size == 0) return false;
     const uint8_t  bank = static_cast<uint8_t>((cpu_addr >> 16) & 0xFFu);
     const uint16_t off  = static_cast<uint16_t>(cpu_addr & 0xFFFFu);
     if (bank == 0x7Eu || bank == 0x7Fu) return false; // SNES WRAM
 
     uint32_t rom_off = 0;
-    if (is_hirom) {
-        if ((bank >= 0xC0u) || (bank >= 0x40u && bank <= 0x7Du)) {
-            rom_off = ((static_cast<uint32_t>(bank & 0x3Fu) << 16) | off);
-        } else if (off >= 0x8000u) {
-            rom_off = ((static_cast<uint32_t>(bank & 0x3Fu) << 16) | off);
-        } else {
-            return false;
+    if (map == SnesMap::LoRom) {
+        if (off < 0x8000u) return false; // WRAM mirror, PPU/CPU I/O, or BSRAM
+        rom_off = ((static_cast<uint32_t>(bank & 0x7Fu) << 15) | (off & 0x7FFFu));
+        if (payload_size > 0x40'0000u && (bank & 0x80u) == 0u) {
+            rom_off |= 0x40'0000u; // ExLoROM upper 4 MiB in banks $00-$7D
         }
     } else {
-        if (off < 0x8000u) return false;
-        rom_off = ((static_cast<uint32_t>(bank & 0x7Fu) << 15) | (off & 0x7FFFu));
+        const bool full_bank = (bank >= 0xC0u) || (bank >= 0x40u && bank <= 0x7Du);
+        if (!full_bank && off < 0x8000u) return false; // WRAM mirror, I/O, or BSRAM/DSP
+        rom_off = ((static_cast<uint32_t>(bank & 0x3Fu) << 16) | off);
+        if (map == SnesMap::ExHiRom && payload_size > 0x40'0000u && (bank & 0x80u) == 0u) {
+            rom_off |= 0x40'0000u; // ExHiROM upper half in banks $00-$7D
+        }
     }
-    if (payload_size == 0) return false;
-    if (rom_off >= payload_size) rom_off %= payload_size;
-    out_off = rom_off;
-    return true;
+
+    out_off = snes_mirror_address(rom_off, payload_size);
+    return out_off < payload_size;
 }
 
 void resolve_snes_cheat(CheatItem& item, const std::string& code_str,
@@ -1467,15 +1664,20 @@ void resolve_snes_cheat(CheatItem& item, const std::string& code_str,
     }
     const uint32_t smc_off = ((rom_size % 1024u) == 512u) ? 512u : 0u;
     const uint32_t payload = rom_size - smc_off;
-    const bool     hirom   = detect_snes_hirom(rom_fp, smc_off, rom_size);
+    const SnesMap  map     = detect_snes_mapping(rom_fp, smc_off, payload);
     bool saw_wram = false;
     bool saw_var  = false;
+    bool all_ok   = true;
 
     auto toks = split_delim(code_str, "+;, \t\r\n");
+    if (toks.empty()) all_ok = false;
+
     for (const auto& t : toks) {
-        if (t.size() >= 6 && !is_all_hex(t) && t.find('-') == std::string::npos && has_placeholder_chars(t)) {
+        if (has_placeholder_chars(t) || t.find('*') != std::string::npos ||
+            t == "N/A" || t == "n/a") {
             saw_var = true;
-            continue;
+            all_ok  = false;
+            break;
         }
         uint32_t addr = 0;
         uint8_t  val = 0;
@@ -1483,39 +1685,57 @@ void resolve_snes_cheat(CheatItem& item, const std::string& code_str,
 
         if (t.size() == 9 && t[4] == '-') {
             decoded = decode_snes_gg(t, addr, val);
+        } else if (t.size() == 9 && t[6] == ':') {
+            uint32_t a24 = 0, v8 = 0;
+            if (parse_hex_u32(t.substr(0, 6), a24) && parse_hex_u32(t.substr(7, 2), v8)) {
+                addr    = a24 & 0x00FF'FFFFu;
+                val     = static_cast<uint8_t>(v8 & 0xFFu);
+                decoded = true;
+            }
         } else if (t.size() == 8 && is_all_hex(t)) {
             uint32_t w = 0;
             if (parse_hex_u32(t, w)) {
-                addr = (w >> 8) & 0x00FF'FFFFu;
-                val  = static_cast<uint8_t>(w & 0xFFu);
+                addr    = (w >> 8) & 0x00FF'FFFFu;
+                val     = static_cast<uint8_t>(w & 0xFFu);
                 decoded = true;
             }
         }
-        if (!decoded) continue;
+        if (!decoded) {
+            all_ok = false;
+            break;
+        }
 
         uint32_t mapped = 0;
-        if (!snes_cpu_to_rom_offset(addr, hirom, payload, mapped)) {
-            if (((addr >> 16) & 0xFEu) == 0x7Eu) saw_wram = true;
-            continue;
+        if (!snes_cpu_to_rom_offset(addr, map, payload, mapped)) {
+            const uint8_t  bank = static_cast<uint8_t>((addr >> 16) & 0xFFu);
+            const uint16_t off  = static_cast<uint16_t>(addr & 0xFFFFu);
+            if (((bank & 0xFEu) == 0x7Eu) || (((bank & 0x40u) == 0u) && off < 0x2000u)) {
+                saw_wram = true;
+            }
+            all_ok = false;
+            break;
         }
         const uint32_t file_off = smc_off + mapped;
         if (file_off < rom_size && std::fseek(rom_fp, static_cast<long>(file_off), SEEK_SET) == 0) {
             int b = std::fgetc(rom_fp);
             if (b >= 0) {
-                item.rom_patches.push_back({rom_sdram_base + file_off, static_cast<uint8_t>(b), val});
+                item.rom_patches.push_back(make_rom_patch(
+                    rom_fp, rom_size, file_off, rom_sdram_base + file_off, static_cast<uint8_t>(b), val));
+                continue;
             }
         }
+        all_ok = false;
+        break;
     }
 
-    if (!item.rom_patches.empty()) {
+    if (all_ok && !item.rom_patches.empty()) {
         item.supported = true;
         std::snprintf(item.tag, sizeof(item.tag), "GENIE");
-    } else if (saw_var) {
-        std::snprintf(item.tag, sizeof(item.tag), "VAR N/A");
-    } else if (saw_wram) {
-        std::snprintf(item.tag, sizeof(item.tag), "WRAM N/A");
     } else {
-        std::snprintf(item.tag, sizeof(item.tag), "N/A");
+        item.rom_patches.clear();
+        if (saw_var)       std::snprintf(item.tag, sizeof(item.tag), "VAR N/A");
+        else if (saw_wram) std::snprintf(item.tag, sizeof(item.tag), "WRAM N/A");
+        else               std::snprintf(item.tag, sizeof(item.tag), "N/A");
     }
 }
 
@@ -2021,13 +2241,54 @@ void CheatEngine::recompute_active_live_count() {
     active_live_keypad_ = need_key;
 }
 
+bool CheatEngine::flush_rom_word(hal::FpgaBus& fpga, const CheatRomPatch& ref) const {
+    const uint32_t aligned = ref.sdram_addr & ~3u;
+    alignas(4) uint8_t word[4]{};
+    if (ref.has_orig_word) {
+        std::memcpy(word, ref.orig_word, 4);
+    } else {
+        fpga.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_RESP_UNDERFLOW);
+        if (fpga.read_block(4'000'000, hal::WordSize::Bits32, aligned, {word, 4}) != ESP_OK) {
+            return false;
+        }
+        uint32_t irq_p = 0;
+        if (fpga.read_u32(reg::CTRL_IRQ_PENDING, irq_p) == ESP_OK &&
+            (irq_p & reg::irq::SPI_RESP_UNDERFLOW)) {
+            fpga.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_RESP_UNDERFLOW);
+            return false;
+        }
+    }
+    for (const auto& c : cheats_) {
+        if (!c.enabled || c.rom_patches.empty()) continue;
+        for (const auto& p : c.rom_patches) {
+            if ((p.sdram_addr & ~3u) == aligned) {
+                word[p.sdram_addr & 3u] = p.new_byte;
+            }
+        }
+    }
+    return fpga.write_block(10'000'000, hal::WordSize::Bits32, aligned, {word, 4}) == ESP_OK;
+}
+
 bool CheatEngine::patch_sdram_byte(hal::FpgaBus& fpga, uint32_t sdram_addr, uint8_t value) {
     const uint32_t aligned = sdram_addr & ~3u;
     const uint32_t lane    = sdram_addr & 3u;
     alignas(4) uint8_t word[4]{};
-    if (fpga.read_block(4'000'000, hal::WordSize::Bits32, aligned, {word, 4}) != ESP_OK) {
-        return false;
+    bool read_ok = false;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        fpga.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_RESP_UNDERFLOW);
+        if (fpga.read_block(4'000'000, hal::WordSize::Bits32, aligned, {word, 4}) != ESP_OK) {
+            continue;
+        }
+        uint32_t irq_p = 0;
+        if (fpga.read_u32(reg::CTRL_IRQ_PENDING, irq_p) == ESP_OK &&
+            (irq_p & reg::irq::SPI_RESP_UNDERFLOW)) {
+            fpga.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_RESP_UNDERFLOW);
+            continue;
+        }
+        read_ok = true;
+        break;
     }
+    if (!read_ok) return false;
     word[lane] = value;
     return fpga.write_block(10'000'000, hal::WordSize::Bits32, aligned, {word, 4}) == ESP_OK;
 }
@@ -2409,33 +2670,17 @@ bool CheatEngine::set_enabled(hal::FpgaBus* fpga, size_t idx, bool enable) {
     }
 
     if (fpga) {
-        // Apply or restore volatile SDRAM cart-bus overrides (SD ROM file is never modified)
+        // Apply or restore volatile SDRAM cart-bus overrides (pure 32-bit writes, SD ROM untouched)
         if (!c.rom_patches.empty()) {
-            if (enable) {
-                for (const auto& p : c.rom_patches) {
-                    patch_sdram_byte(*fpga, p.sdram_addr, p.new_byte);
+            for (size_t i = 0; i < c.rom_patches.size(); ++i) {
+                const uint32_t aligned = c.rom_patches[i].sdram_addr & ~3u;
+                bool dup = false;
+                for (size_t k = 0; k < i; ++k) {
+                    if ((c.rom_patches[k].sdram_addr & ~3u) == aligned) { dup = true; break; }
                 }
-                c.applied_rom = true;
-            } else {
-                for (const auto& p : c.rom_patches) {
-                    bool still_active = false;
-                    for (size_t j = 0; j < cheats_.size(); ++j) {
-                        if (j == idx || !cheats_[j].enabled) continue;
-                        for (const auto& op : cheats_[j].rom_patches) {
-                            if (op.sdram_addr == p.sdram_addr) {
-                                patch_sdram_byte(*fpga, op.sdram_addr, op.new_byte);
-                                still_active = true;
-                                break;
-                            }
-                        }
-                        if (still_active) break;
-                    }
-                    if (!still_active) {
-                        patch_sdram_byte(*fpga, p.sdram_addr, p.orig_byte);
-                    }
-                }
-                c.applied_rom = false;
+                if (!dup) flush_rom_word(*fpga, c.rom_patches[i]);
             }
+            c.applied_rom = enable;
         }
         if (!c.iwram_ops.empty())   flush_gba_iwram_hook(*fpga);
         if (!c.gb_wram_ops.empty()) flush_gb_wram_hook(*fpga);
@@ -2453,6 +2698,7 @@ bool CheatEngine::toggle(hal::FpgaBus* fpga, size_t idx) {
 void CheatEngine::disable_all(hal::FpgaBus* fpga) {
     bool had_iwram = false;
     bool had_wram  = false;
+    std::vector<const CheatRomPatch*> to_restore;
     for (size_t i = 0; i < cheats_.size(); ++i) {
         if (!cheats_[i].enabled) continue;
         if (!cheats_[i].iwram_ops.empty())   had_iwram = true;
@@ -2460,12 +2706,20 @@ void CheatEngine::disable_all(hal::FpgaBus* fpga) {
         cheats_[i].enabled = false;
         if (fpga && !cheats_[i].rom_patches.empty()) {
             for (const auto& p : cheats_[i].rom_patches) {
-                patch_sdram_byte(*fpga, p.sdram_addr, p.orig_byte);
+                to_restore.push_back(&p);
             }
             cheats_[i].applied_rom = false;
         }
     }
     if (fpga) {
+        for (size_t i = 0; i < to_restore.size(); ++i) {
+            const uint32_t aligned = to_restore[i]->sdram_addr & ~3u;
+            bool dup = false;
+            for (size_t k = 0; k < i; ++k) {
+                if ((to_restore[k]->sdram_addr & ~3u) == aligned) { dup = true; break; }
+            }
+            if (!dup) flush_rom_word(*fpga, *to_restore[i]);
+        }
         if (had_iwram || gba_bios_hook_active_) flush_gba_iwram_hook(*fpga);
         if (had_wram  || gb_hook_active_)       flush_gb_wram_hook(*fpga);
     }
@@ -2478,6 +2732,7 @@ size_t CheatEngine::apply_enabled_indices(hal::FpgaBus* fpga, const std::vector<
     size_t applied = 0;
     bool need_gba_flush = false;
     bool need_gb_flush  = false;
+    std::vector<const CheatRomPatch*> to_flush;
 
     for (uint16_t raw_idx : indices) {
         const size_t idx = raw_idx;
@@ -2502,7 +2757,7 @@ size_t CheatEngine::apply_enabled_indices(hal::FpgaBus* fpga, const std::vector<
         }
         if (fpga && !cheats_[idx].rom_patches.empty()) {
             for (const auto& p : cheats_[idx].rom_patches) {
-                patch_sdram_byte(*fpga, p.sdram_addr, p.new_byte);
+                to_flush.push_back(&p);
             }
             cheats_[idx].applied_rom = true;
         }
@@ -2510,6 +2765,14 @@ size_t CheatEngine::apply_enabled_indices(hal::FpgaBus* fpga, const std::vector<
     }
 
     if (fpga) {
+        for (size_t i = 0; i < to_flush.size(); ++i) {
+            const uint32_t aligned = to_flush[i]->sdram_addr & ~3u;
+            bool dup = false;
+            for (size_t k = 0; k < i; ++k) {
+                if ((to_flush[k]->sdram_addr & ~3u) == aligned) { dup = true; break; }
+            }
+            if (!dup) flush_rom_word(*fpga, *to_flush[i]);
+        }
         if (need_gba_flush) flush_gba_iwram_hook(*fpga);
         if (need_gb_flush)  flush_gb_wram_hook(*fpga);
     }
@@ -2518,13 +2781,22 @@ size_t CheatEngine::apply_enabled_indices(hal::FpgaBus* fpga, const std::vector<
 }
 
 void CheatEngine::reapply_hardware_cheats(hal::FpgaBus& fpga) {
+    std::vector<const CheatRomPatch*> to_flush;
     for (auto& c : cheats_) {
         if (c.enabled && !c.rom_patches.empty()) {
             for (const auto& p : c.rom_patches) {
-                patch_sdram_byte(fpga, p.sdram_addr, p.new_byte);
+                to_flush.push_back(&p);
             }
             c.applied_rom = true;
         }
+    }
+    for (size_t i = 0; i < to_flush.size(); ++i) {
+        const uint32_t aligned = to_flush[i]->sdram_addr & ~3u;
+        bool dup = false;
+        for (size_t k = 0; k < i; ++k) {
+            if ((to_flush[k]->sdram_addr & ~3u) == aligned) { dup = true; break; }
+        }
+        if (!dup) flush_rom_word(fpga, *to_flush[i]);
     }
     if (sys_ == SystemType::GBA && gba_bios_.available) {
         flush_gba_iwram_hook(fpga);

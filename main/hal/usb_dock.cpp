@@ -51,6 +51,12 @@ int64_t           s_deferred_reboot_us = 0;
 bool              s_deferred_reboot_dfu = false;
 int64_t           s_deferred_debug_us  = 0;
 volatile bool     s_vbus_lost_flag     = false;
+// VBUS edge tracking (stock interrupt.rs: DockEnd only on a PGOOD good->lost transition)
+bool              s_vbus_prev          = false;
+int64_t           s_vbus_fall_us       = 0;  // time VBUS was seen going good->lost (0 = none pending)
+int64_t           s_susp_since_us      = 0;  // fallback: USB suspended while docked without VBUS
+constexpr int64_t kVbusLostDebounceUs  = 50'000;
+constexpr int64_t kSuspendUndockUs     = 1'000'000;
 
 // Static descriptor storage kept alive for the lifetime of TinyUSB
 tusb_desc_device_t s_desc_device{};
@@ -138,14 +144,16 @@ esp_err_t UsbDock::init() {
     efuse_serial_ = esp_efuse_read_reg(EFUSE_BLK_USER_DATA, 2);
     std::snprintf(serial_str_, sizeof(serial_str_), "%08lX", static_cast<unsigned long>(efuse_serial_));
 
-    // Configure VBUS_PGOOD (active-low input w/ pull-up, rising edge = VBUS removed) & BATT_CHG
+    // Configure VBUS_PGOOD (active-low input w/ pull-up) & BATT_CHG. Any edge wakes the UI task so
+    // poll_vbus_undock() can track transitions exactly like stock interrupt.rs (ANYEDGE + prev state).
     gpio_config_t vbus_cfg{};
     vbus_cfg.pin_bit_mask = (1ULL << PIN_VBUS_PGOOD);
     vbus_cfg.mode         = GPIO_MODE_INPUT;
     vbus_cfg.pull_up_en   = GPIO_PULLUP_ENABLE;
     vbus_cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
-    vbus_cfg.intr_type    = GPIO_INTR_POSEDGE;
+    vbus_cfg.intr_type    = GPIO_INTR_ANYEDGE;
     ESP_ERROR_CHECK(gpio_config(&vbus_cfg));
+    s_vbus_prev = is_vbus_present();
 
     gpio_config_t chg_cfg{};
     chg_cfg.pin_bit_mask = (1ULL << PIN_BATT_CHG);
@@ -414,33 +422,50 @@ void UsbDock::handle_dock_end_locked() {
 }
 
 void UsbDock::on_usb_detached() {
-    if (!s_mutex) return;
-    bool changed = false;
-    if (xSemaphoreTake(s_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-        if (s_snap.dock.docked || s_snap.gamepad_count > 0) {
-            handle_dock_end_locked();
-            changed = true;
-        }
-        xSemaphoreGive(s_mutex);
-    }
-    if (changed) {
-        ESP_LOGI(TAG, "USB detached: ending dock session");
-        notify_ui();
-    }
+    // Stock firmware registers no TinyUSB event callback, so a USB "detach" never ends the dock
+    // session there. On ESP32-S3 TINYUSB_EVENT_DETACHED is raised by SetConfiguration(0) or the DWC2
+    // DMA SETUP recovery path (never by a physical unplug), so ending the session here caused
+    // spurious "Undocked" events. Undock is driven by the VBUS edge / suspend fallback instead.
+    ESP_LOGI(TAG, "USB detached (dock session kept; VBUS edge decides undock)");
+    notify_ui();
 }
 
 void UsbDock::poll_vbus_undock() {
-    const bool vbus = is_vbus_present();
-    if (!s_vbus_lost_flag && vbus) return;
     s_vbus_lost_flag = false;
+    const bool    vbus = is_vbus_present();
+    const int64_t t    = esp_timer_get_time();
 
-    if (!vbus && s_mutex && xSemaphoreTake(s_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-        if (s_snap.dock.docked || s_snap.gamepad_count > 0) {
-            handle_dock_end_locked();
-            ESP_LOGI(TAG, "VBUS lost: undocked");
-        }
-        xSemaphoreGive(s_mutex);
+    if (!s_mutex || xSemaphoreTake(s_mutex, pdMS_TO_TICKS(50)) != pdTRUE) return;
+
+    // Edge semantics (stock interrupt.rs): only a good->lost transition counts. When hot-docking,
+    // DOCK_BEGIN can arrive before the charger qualifies VBUS (PGOOD still high), so a plain level
+    // check would immediately "undock" again (no HDMI + bogus "Undocked" toast).
+    if (s_vbus_prev && !vbus) s_vbus_fall_us = t;
+    if (vbus) s_vbus_fall_us = 0;
+    s_vbus_prev = vbus;
+
+    bool lost = false;
+    if (s_vbus_fall_us != 0 && (t - s_vbus_fall_us) >= kVbusLostDebounceUs) {
+        s_vbus_fall_us = 0;
+        lost = true;
     }
+
+    // Fallback: the dock's USB host keeps the bus active while docked; a suspended bus with no VBUS
+    // for >1s means the handheld was pulled out even if the PGOOD edge was missed.
+    const bool susp_no_vbus = !vbus && mode_ == UsbMode::DockAndConsole && tud_suspended();
+    if (!susp_no_vbus) s_susp_since_us = 0;
+
+    const bool active = s_snap.dock.docked || s_snap.gamepad_count > 0;
+    if (active && !lost && susp_no_vbus) {
+        if (s_susp_since_us == 0) s_susp_since_us = t;
+        else if ((t - s_susp_since_us) >= kSuspendUndockUs) lost = true;
+    }
+    if (active && lost) {
+        handle_dock_end_locked();
+        s_susp_since_us = 0;
+        ESP_LOGI(TAG, "VBUS lost: undocked");
+    }
+    xSemaphoreGive(s_mutex);
 }
 
 bool UsbDock::is_docked() const {
@@ -567,6 +592,8 @@ bool UsbDock::handle_control_out(uint8_t req, uint16_t wValue, const uint8_t* da
 
                 s_pending.dock_changed = true;
                 s_pending.now_docked   = true;
+                s_vbus_fall_us         = 0;
+                s_susp_since_us        = 0;
                 xSemaphoreGive(s_mutex);
             }
             ESP_LOGI(TAG, "Dock connected: serial=%08lX hw=%08lX fw=%s",

@@ -12,9 +12,11 @@ namespace gamebub::core {
 
 // Volatile cartridge-bus override applied only in FPGA SDRAM (never modifies ROM files on SD)
 struct CheatRomPatch {
-    uint32_t sdram_addr{0}; // Absolute FPGA SDRAM byte address (e.g., 0x3000_0000 + offset)
+    uint32_t sdram_addr{0};  // Absolute FPGA SDRAM byte address (e.g., 0x3000_0000 + offset)
     uint8_t  orig_byte{0};
     uint8_t  new_byte{0};
+    uint8_t  orig_word[4]{}; // Original 4-byte aligned word at (sdram_addr & ~3) from SD ROM
+    bool     has_orig_word{false};
 };
 
 enum class LiveCheatOpKind : uint8_t {
@@ -114,6 +116,7 @@ public:
 
     void clear();
 
+    SystemType system() const { return sys_; }
     bool   has_cheats() const { return !cheats_.empty(); }
     size_t count() const { return cheats_.size(); }
     size_t enabled_count() const;
@@ -162,6 +165,7 @@ private:
     bool                   gb_hook_active_{false};
     uint8_t                gb_hook_slot_{0}; // Ping-pong slot when cave >= 2 * stub size
 
+    bool        flush_rom_word(hal::FpgaBus& fpga, const CheatRomPatch& ref) const;
     static bool patch_sdram_byte(hal::FpgaBus& fpga, uint32_t sdram_addr, uint8_t value);
     static bool read_sram16(hal::FpgaBus& fpga, uint32_t fpga_addr, uint16_t& out_val);
     static bool write_sram16(hal::FpgaBus& fpga, uint32_t fpga_addr, uint16_t val);

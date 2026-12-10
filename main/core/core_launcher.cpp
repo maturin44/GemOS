@@ -567,6 +567,13 @@ esp_err_t CoreLauncher::start_core_execution(uint32_t setup_timeout_ms) {
     if (err != ESP_OK) return err;
     if ((err = poll_status(cmd::STATUS_CORE_HALT, setup_timeout_ms)) != ESP_OK) return err;
 
+    // Cores with async post-upload ROM unpackers (e.g. jeremy.NES NesRomLoader) finish unpacking
+    // into live SDRAM (0x3000_0000) before STATUS_CORE_HALT is reported. Re-apply pre-enabled
+    // NES ROM patches now while the core is still held in reset so they are never overwritten.
+    if (cheats_.enabled_count() > 0 && cheats_.system() == SystemType::NES) {
+        cheats_.reapply_hardware_cheats(fpga_);
+    }
+
     // Clear the overlay cleanly before the core begins rendering frames
     clear_overlay_fast();
     drew_progress_ = false;
@@ -1527,7 +1534,8 @@ esp_err_t CoreLauncher::launch_nes(const std::string& rom_path) {
     fpga_.write_u32(0x0000'0028, 0x0000'0026u);
     fpga_.write_u32(0x0000'002C, 0u);
 
-    active_rom_sdram_base_ = 0x3040'0000u;
+    // jeremy.NES stages the raw iNES file at 0x3040_0000 and unpacks PRG-ROM to 0x3000_0000
+    active_rom_sdram_base_ = 0x3000'0000u;
     active_rom_size_       = loaded_rom_size;
     cheats_.load_for_rom(SystemType::NES, rom_path, active_rom_sdram_base_, active_rom_size_, 0);
     apply_pending_cheats_before_start(rom_path);
@@ -1578,8 +1586,8 @@ esp_err_t CoreLauncher::launch_snes(const std::string& rom_path) {
         if ((err = clear_file_slot(1, 0x4000'0000, active_sav_size_, 10'000'000, hal::WordSize::Bits32)) != ESP_OK) return err;
     }
 
-    // Apply jeremy.SNES defaults (Region Auto=0x8000, CRT defaults=0x26, Aspect 4:3=0)
-    fpga_.write_u32(0x0000'0000, 0x0000'8000u);
+    // Apply jeremy.SNES defaults (Region Auto=0x8000 | reset bits 0x1804, CRT=0x26, Aspect 4:3=0)
+    fpga_.write_u32(0x0000'0000, 0x0000'9804u);
     fpga_.write_u32(0x0000'0018, 0u);
     fpga_.write_u32(0x0000'0028, 0x0000'0026u);
     fpga_.write_u32(0x0000'002C, 0u);
@@ -1678,7 +1686,14 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core, const
                 load_boot_menu();
                 return err;
             }
-            active_rom_sdram_base_ = slot.address;
+            if (core.id == "jeremy.NES" ||
+                (CheatEngine::infer_system(SystemType::External, rom_path) == SystemType::NES &&
+                 slot.address == 0x3040'0000u)) {
+                // jeremy.NES stages the raw iNES file at 0x3040_0000 and unpacks PRG-ROM to 0x3000_0000
+                active_rom_sdram_base_ = 0x3000'0000u;
+            } else {
+                active_rom_sdram_base_ = slot.address;
+            }
             active_rom_size_       = loaded_sz;
         } else if (!slot.filename.empty()) {
             if (file_exists(resolved_path)) {
@@ -1741,7 +1756,7 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core, const
         fpga_.write_u32(0x0000'0028, 0x0000'0026u);
         fpga_.write_u32(0x0000'002C, 0u);
     } else if (core.id == "jeremy.SNES") {
-        fpga_.write_u32(0x0000'0000, 0x0000'8000u);
+        fpga_.write_u32(0x0000'0000, 0x0000'9804u);
         fpga_.write_u32(0x0000'0018, 0u);
         fpga_.write_u32(0x0000'0028, 0x0000'0026u);
         fpga_.write_u32(0x0000'002C, 0u);

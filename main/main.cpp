@@ -1995,7 +1995,11 @@ static void ui_task(void*) {
                     if (g_launcher->toggle_cheat(cidx)) {
                         sync_active_cheats_to_session();
                         const auto& ci = g_launcher->cheats().items()[cidx];
-                        ingame_notice = ci.enabled ? "Cheat enabled" : "Cheat disabled";
+                        if (g_launcher->cheats().system() == gamebub::core::SystemType::SNES) {
+                            ingame_notice = ci.enabled ? "SNES ON (best set pre-game)" : "SNES OFF (relaunch if cached)";
+                        } else {
+                            ingame_notice = ci.enabled ? "Cheat enabled" : "Cheat disabled";
+                        }
                     } else {
                         const auto& err = g_launcher->cheats().last_error();
                         ingame_notice = err.empty() ? "Cheat unavailable" : err;
