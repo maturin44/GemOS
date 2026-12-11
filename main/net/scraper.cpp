@@ -769,7 +769,11 @@ bool BoxArtScraper::enqueue(core::SystemType sys, const char* rom_stem, bool hig
 
     ScrapeJob job{};
     job.system = sys;
-    std::strncpy(job.rom_stem, rom_stem, sizeof(job.rom_stem) - 1);
+    {
+        const size_t n = strnlen(rom_stem, sizeof(job.rom_stem) - 1);
+        std::memcpy(job.rom_stem, rom_stem, n);
+        job.rom_stem[n] = '\0';
+    }
 
     auto same_job = [](const ScrapeJob& a, const ScrapeJob& b) {
         return a.system == b.system && std::strcmp(a.rom_stem, b.rom_stem) == 0;
@@ -820,7 +824,11 @@ bool BoxArtScraper::scrape_sync(core::SystemType sys, const char* rom_stem) {
     if (is_cached(sys, rom_stem)) return true;
     ScrapeJob job{};
     job.system = sys;
-    std::strncpy(job.rom_stem, rom_stem, sizeof(job.rom_stem) - 1);
+    {
+        const size_t n = strnlen(rom_stem, sizeof(job.rom_stem) - 1);
+        std::memcpy(job.rom_stem, rom_stem, n);
+        job.rom_stem[n] = '\0';
+    }
 
     ScrapeOutcome outcome = ScrapeOutcome::NotFound;
     {
@@ -905,7 +913,7 @@ void BoxArtScraper::worker_task(void* arg) {
         if (do_disconnect) {
             ScopedLock lock(self->scrape_mtx_);
             if (self->http_client_) {
-                ESP_LOGI(TAG, "Closing TLS keep-alive on sleep/launch");
+                ESP_LOGD(TAG, "Closing TLS keep-alive on sleep/launch");
                 self->reset_http_client();
             }
             set_boost(false);
@@ -951,7 +959,7 @@ void BoxArtScraper::worker_task(void* arg) {
             if (self->http_client_ && idle_ms >= 14800) {
                 ScopedLock lock(self->scrape_mtx_);
                 if (self->http_client_) {
-                    ESP_LOGI(TAG, "Scraper idle 15s, closing TLS keep-alive");
+                    ESP_LOGD(TAG, "Scraper idle 15s, closing TLS keep-alive");
                     self->reset_http_client();
                 }
             }
@@ -1052,7 +1060,7 @@ BoxArtScraper::DownloadStatus BoxArtScraper::download_to_file(const std::string&
                                       std::memcmp(head, kPngMagic, sizeof(kPngMagic)) == 0);
                 const bool is_jpeg = (head_n >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF);
                 if ((is_png || is_jpeg) && dl_ctx_.total > 64) {
-                    ESP_LOGI(TAG, "HTTP 200 (%u B %s): %s", static_cast<unsigned>(dl_ctx_.total),
+                    ESP_LOGD(TAG, "HTTP 200 (%u B %s): %s", static_cast<unsigned>(dl_ctx_.total),
                              is_png ? "PNG" : "JPEG", cur_url.c_str());
                     return DownloadStatus::Ok;
                 }
@@ -1084,7 +1092,7 @@ BoxArtScraper::DownloadStatus BoxArtScraper::download_to_file(const std::string&
                     if (safe_target && slash != std::string::npos) {
                         std::string next_url = cur_url.substr(0, slash + 1) + url_encode(target);
                         if (next_url != cur_url) {
-                            ESP_LOGI(TAG, "Following boxart symlink -> %s", target.c_str());
+                            ESP_LOGD(TAG, "Following boxart symlink -> %s", target.c_str());
                             std::remove(tmp_path);
                             cur_url          = std::move(next_url);
                             followed_symlink = true;
@@ -1172,7 +1180,7 @@ bool BoxArtScraper::ensure_system_index(core::SystemType sys, const std::string&
     cfg.max_redirection_count = 3;
     cfg.user_agent            = "GemOS/" GEM_OS_VERSION;
 
-    ESP_LOGI(TAG, "Fetching gzipped Named_Boxarts index for %s (free=%u, largest=%u)...",
+    ESP_LOGD(TAG, "Fetching gzipped Named_Boxarts index for %s (free=%u, largest=%u)...",
              gh_repo.c_str(),
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
              static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
@@ -1237,7 +1245,7 @@ bool BoxArtScraper::ensure_system_index(core::SystemType sys, const std::string&
     if (ok) {
         std::remove(out_index_path.c_str());
         if (std::rename(tmp_idx.c_str(), out_index_path.c_str()) == 0) {
-            ESP_LOGI(TAG, "Cached %u boxart entries for %s (%u B %s)",
+            ESP_LOGD(TAG, "Cached %u boxart entries for %s (%u B %s)",
                      static_cast<unsigned>(parsed_count), gh_repo.c_str(),
                      static_cast<unsigned>(dl.rx_bytes), was_gzip ? "gzip" : "raw");
             ScopedLock lock(state_mtx_);
@@ -1423,7 +1431,7 @@ bool BoxArtScraper::find_best_index_match(const std::string& index_path, const c
 
     if (best_score < 760 || best_name.empty()) return false;
     out_name = std::move(best_name);
-    ESP_LOGI(TAG, "Index match '%s' -> '%s' (score=%d, scanned=%lu)",
+    ESP_LOGD(TAG, "Index match '%s' -> '%s' (score=%d, scanned=%lu)",
              query_raw.c_str(), out_name.c_str(), best_score, static_cast<unsigned long>(line_num));
     return true;
 }
@@ -1484,7 +1492,7 @@ bool BoxArtScraper::ensure_launchbox_index(core::SystemType sys, std::string& ou
         cfg.max_redirection_count = 3;
         cfg.user_agent            = "GemOS/" GEM_OS_VERSION;
 
-        ESP_LOGI(TAG, "Fetching LaunchBox index (%s/%s)...", branches[bi], short_system_dir(sys));
+        ESP_LOGD(TAG, "Fetching LaunchBox index (%s/%s)...", branches[bi], short_system_dir(sys));
 
         int status = 0;
         esp_err_t err = ESP_FAIL;
@@ -1524,7 +1532,7 @@ bool BoxArtScraper::ensure_launchbox_index(core::SystemType sys, std::string& ou
     if (ok) {
         std::remove(out_index_path.c_str());
         if (std::rename(tmp_idx.c_str(), out_index_path.c_str()) == 0) {
-            ESP_LOGI(TAG, "Cached LaunchBox boxart index for %s (%u B gz)",
+            ESP_LOGD(TAG, "Cached LaunchBox boxart index for %s (%u B gz)",
                      short_system_dir(sys), static_cast<unsigned>(rx_bytes));
             ScopedLock lock(state_mtx_);
             lb_retry_after_us_.erase(static_cast<uint8_t>(sys));
@@ -1696,7 +1704,7 @@ bool BoxArtScraper::find_best_launchbox_match(const std::string& index_path, con
     out_primary       = std::move(best_primary);
     out_fallback      = std::move(best_fallback);
     out_matched_title = std::move(best_title);
-    ESP_LOGI(TAG, "LaunchBox match '%s' -> '%s' (score=%d, scanned=%lu)",
+    ESP_LOGD(TAG, "LaunchBox match '%s' -> '%s' (score=%d, scanned=%lu)",
              query_raw.c_str(), out_matched_title.c_str(), best_score, static_cast<unsigned long>(line_num));
     return true;
 }
@@ -1721,7 +1729,7 @@ bool BoxArtScraper::stream_decode_resize_save(const char* tmp_img_path, const st
         std::remove(tmp_out.c_str());
         return false;
     }
-    ESP_LOGI(TAG, "Cached box art: %s (%ux%u)", out_path.c_str(), dst_w, dst_h);
+    ESP_LOGD(TAG, "Cached box art: %s (%ux%u)", out_path.c_str(), dst_w, dst_h);
     return true;
 }
 
@@ -1733,7 +1741,7 @@ BoxArtScraper::ScrapeOutcome BoxArtScraper::process_job(const ScrapeJob& job) {
     struct stat st{};
     if (stat(out_path.c_str(), &st) == 0) return ScrapeOutcome::Found;
 
-    ESP_LOGI(TAG, "Scraping '%s' (%s)", job.rom_stem, short_system_dir(job.system));
+    ESP_LOGD(TAG, "Scraping '%s' (%s)", job.rom_stem, short_system_dir(job.system));
 
     std::string gh_repo = sys_dir;
     for (char& c : gh_repo) if (c == ' ') c = '_';
@@ -1869,7 +1877,7 @@ BoxArtScraper::ScrapeOutcome BoxArtScraper::process_job(const ScrapeJob& job) {
                 return ScrapeOutcome::Found;
             }
             if (!saw_transport_err && !fallback_png.empty() && fallback_png != primary_file) {
-                ESP_LOGI(TAG, "Trying LaunchBox PNG fallback for '%s'", matched_title.c_str());
+                ESP_LOGD(TAG, "Trying LaunchBox PNG fallback for '%s'", matched_title.c_str());
                 if (try_lb_image(fallback_png)) {
                     return ScrapeOutcome::Found;
                 }
@@ -1882,7 +1890,7 @@ BoxArtScraper::ScrapeOutcome BoxArtScraper::process_job(const ScrapeJob& job) {
         ESP_LOGW(TAG, "Network error scraping '%s' (will retry later)", job.rom_stem);
         return ScrapeOutcome::NetworkError;
     }
-    ESP_LOGI(TAG, "No box art match found for '%s'", job.rom_stem);
+    ESP_LOGD(TAG, "No box art match found for '%s'", job.rom_stem);
     return ScrapeOutcome::NotFound;
 }
 

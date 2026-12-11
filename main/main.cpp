@@ -1,6 +1,5 @@
 #include "hal/backlight.hpp"
 #include "hal/board_rev4.hpp"
-#include "hal/crash_log.hpp"
 #include "hal/dac.hpp"
 #include "hal/deep_sleep.hpp"
 #include "hal/flashgbx.hpp"
@@ -12,7 +11,6 @@
 #include "hal/perf_osd.hpp"
 #include "hal/rtc.hpp"
 #include "hal/sdcard.hpp"
-#include "hal/usb_console.hpp"
 #include "hal/usb_dock.hpp"
 #include "core/cheats.hpp"
 #include "core/core_launcher.hpp"
@@ -1451,7 +1449,7 @@ static void ui_task(void*) {
     bool prev_phys_home             = false;
     bool prev_dock_home             = false;
     bool home_combo_used            = false;
-    uint32_t hp_poll_tick           = 0;
+    int64_t last_hp_poll_us         = esp_timer_get_time();
     uint32_t last_dock_seq          = 0;
     int64_t last_batt_us            = esp_timer_get_time();
     int64_t last_input_us           = esp_timer_get_time();
@@ -3018,6 +3016,7 @@ static void ui_task(void*) {
         prev_pwr = pwr_now;
 
         if (g_sleeping) {
+            poll_battery_if_due(last_batt_us, screen, needs_redraw);
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
             continue;
         }
@@ -3027,12 +3026,12 @@ static void ui_task(void*) {
             g_rtc.write_unix_time(static_cast<time_t>(g_sntp_pending_ts.load()));
         }
 
-        if (screen != UiScreen::FlashGbx && ++hp_poll_tick >= 10) {
-            hp_poll_tick = 0;
+        const int64_t now_us = esp_timer_get_time();
+
+        if (screen != UiScreen::FlashGbx && (now_us - last_hp_poll_us) >= 500'000) {
+            last_hp_poll_us = now_us;
             update_audio_routing(false);
         }
-
-        const int64_t now_us = esp_timer_get_time();
 
         // Auto-hide Volume / Brightness OSD after timeout
         if (g_osd_visible && now_us >= g_osd_until_us) {
@@ -3247,7 +3246,9 @@ static void ui_task(void*) {
                 prev.home      = phys_home || dock_home;
                 prev.vol_up    = vup_now;
                 prev.vol_down  = vdn_now;
-                ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(16));
+                const bool need_60hz = g_launcher->has_active_imu() ||
+                                       g_launcher->cheats().has_active_live_ram();
+                ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(need_60hz ? 16 : 40));
                 continue;
             }
 
@@ -5167,9 +5168,7 @@ static void ui_task(void*) {
                                 needs_redraw = true;
                             } else {
                                 g_ui.render_message(g_fpga, "MOUNTING USB SD...", "Please wait");
-                                gamebub::hal::crash_log_set_stage("msc:scraper_stop");
                                 g_scraper.disconnect_and_wait();
-                                gamebub::hal::crash_log_set_stage("msc:wifi_park");
                                 g_wifi.park_now();
                                 if (g_sd.begin_usb_msc(g_usb) == ESP_OK) {
                                     usb_msc_ui_state = -1;
@@ -5774,8 +5773,9 @@ static void ui_task(void*) {
         }
 
         prev = cur;
-        const bool idle = (screen == UiScreen::Home || screen == UiScreen::Browser ||
-                           screen == UiScreen::Settings || screen == UiScreen::FileManager) &&
+        const bool idle = (screen != UiScreen::BatchScrape &&
+                           screen != UiScreen::FlashGbx &&
+                           screen != UiScreen::WifiScan) &&
                           !g_osd_visible && !g_toast_visible &&
                           (esp_timer_get_time() - last_input_us > 5'000'000);
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(idle ? 100 : 30));
@@ -5840,10 +5840,6 @@ extern "C" void app_main(void) {
     // Install shared GPIO ISR service once before UsbDock and FPGA IRQ handlers register
     ESP_ERROR_CHECK(gpio_install_isr_service(0));
 
-    // Read and log any captured panic/WDT crash from the previous boot BEFORE g_usb.init()
-    // writes new stage breadcrumbs (install_log_hook() is already buffering into the USB log ring).
-    gamebub::hal::crash_log_boot_report();
-
     // Start Game Bub USB Dock + CDC ACM Console stack early so dock handshake & serial logs are live
     g_usb.init();
 
@@ -5853,7 +5849,6 @@ extern "C" void app_main(void) {
     // 1. Mount internal stock 'system_data' FAT partition (/system) & SD card (/sdcard)
     gamebub::hal::SdCard::mount_system_data("/system");
     g_sd.mount("/sdcard");
-    gamebub::hal::crash_log_flush_to_sd("/sdcard/gemos_last_crash.txt");
     gamebub::core::CoreLauncher::cleanup_ephemeral_cart_shadow();
     ESP_LOGI(TAG, "Built-in cores: GB, GBC, GBA (/system)");
     g_cores.scan("/sdcard/cores");

@@ -96,8 +96,9 @@ SystemType RomIndex::detect_system(const char* filename) {
 void RomIndex::make_display_name(const char* filename, char* out, size_t out_len) {
     if (!out || out_len == 0) return;
     if (!filename) { out[0] = '\0'; return; }
-    std::strncpy(out, filename, out_len - 1);
-    out[out_len - 1] = '\0';
+    const size_t n = strnlen(filename, out_len - 1);
+    std::memcpy(out, filename, n);
+    out[n] = '\0';
     if (char* dot = std::strrchr(out, '.')) *dot = '\0';
 }
 
@@ -195,7 +196,7 @@ esp_err_t RomIndex::open_directory(const std::string& dir_path, bool force_rebui
                                        static_cast<uint64_t>(hdr.entry_count) * sizeof(RomEntry);
                 if (file_sz >= 0 && static_cast<uint64_t>(file_sz) >= expected_sz) {
                     total_entries_ = hdr.entry_count;
-                    ESP_LOGI(TAG, "Loaded cached .gbidx (%lu entries)", static_cast<unsigned long>(total_entries_));
+                    ESP_LOGD(TAG, "Loaded cached .gbidx (%lu entries)", static_cast<unsigned long>(total_entries_));
                     return ESP_OK;
                 }
                 ESP_LOGW(TAG, "Cached .gbidx truncated (%ld < %llu), rebuilding",
@@ -286,9 +287,13 @@ esp_err_t RomIndex::rebuild_index(uint32_t fingerprint) {
         if (!is_dir && sys == SystemType::Unknown) continue;
 
         RomEntry rec{};
-        std::strncpy(rec.filename, ent->d_name, sizeof(rec.filename) - 1);
+        const size_t fn_len = strnlen(ent->d_name, sizeof(rec.filename) - 1);
+        std::memcpy(rec.filename, ent->d_name, fn_len);
+        rec.filename[fn_len] = '\0';
         if (is_dir) {
-            std::strncpy(rec.display_name, ent->d_name, sizeof(rec.display_name) - 1);
+            const size_t dn_len = std::min(fn_len, sizeof(rec.display_name) - 1);
+            std::memcpy(rec.display_name, ent->d_name, dn_len);
+            rec.display_name[dn_len] = '\0';
             rec.flags = 0x01;
         } else {
             make_display_name(ent->d_name, rec.display_name, sizeof(rec.display_name));

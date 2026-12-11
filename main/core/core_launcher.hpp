@@ -129,6 +129,7 @@ public:
     void set_gba_gbp(bool en)          { gba_gbp_ = en; }
     void set_progress_callback(LoadProgressCallback cb) { progress_cb_ = std::move(cb); }
     void poll_imu();
+    bool has_active_imu() const { return running_ && imu_ && imu_->is_ready() && (active_has_accel_ || active_has_gyro_); }
 
     // Enable/disable FPGA CORE_VBLANK IRQ for real hardware FPS measurement in the minimal HUD
     void set_vblank_irq_enabled(bool enabled);

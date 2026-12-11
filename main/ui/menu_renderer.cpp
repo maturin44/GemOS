@@ -1979,7 +1979,7 @@ void MenuRenderer::render_file_manager(hal::FpgaBus& fpga,
                 if (e.is_dir) {
                     draw_text_in_strip(sy, 304, ry + 1, "[DIR]", theme::ACCENT, 5);
                 } else {
-                    char sbuf[12];
+                    char sbuf[24];
                     format_file_size(e.size_bytes, sbuf, sizeof(sbuf));
                     int sx = 348 - static_cast<int>(std::strlen(sbuf)) * 8;
                     draw_text_in_strip(sy, sx, ry + 1, sbuf, sel ? theme::TEXT : theme::DIM, 8);

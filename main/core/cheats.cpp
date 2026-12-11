@@ -975,7 +975,7 @@ bool lookup_dat_by_serial(const std::string& dat_path, const std::string& serial
 
     if (best_name.empty()) return false;
     out_name = std::move(best_name);
-    ESP_LOGI(TAG, "DAT serial '%s' (rev %u) -> '%s'", want, static_cast<unsigned>(target_rev), out_name.c_str());
+    ESP_LOGD(TAG, "DAT serial '%s' (rev %u) -> '%s'", want, static_cast<unsigned>(target_rev), out_name.c_str());
     return true;
 }
 
@@ -1246,7 +1246,7 @@ bool find_cheat_candidates(SystemType sys, const std::string& index_path,
             out_candidates.push_back({c.name, c.score});
         }
     }
-    ESP_LOGI(TAG, "Cheat search '%s' (rev=%d, reg=%c, relaxed=%d) -> %u candidates (top='%s', score=%d)",
+    ESP_LOGD(TAG, "Cheat search '%s' (rev=%d, reg=%c, relaxed=%d) -> %u candidates (top='%s', score=%d)",
              query_title.c_str(), target_rev, region_hint ? region_hint : '-',
              allow_relaxed_substring ? 1 : 0,
              static_cast<unsigned>(out_candidates.size()),
@@ -3686,7 +3686,7 @@ CheatSearchResult CheatEngine::search_for_rom(
             } else {
                 target_rev = 0;
             }
-            ESP_LOGI(TAG, "CRC32 %08lX matched No-Intro (%s) '%s' (rev=%d, hdr_rev=%d)",
+            ESP_LOGD(TAG, "CRC32 %08lX matched No-Intro (%s) '%s' (rev=%d, hdr_rev=%d)",
                      static_cast<unsigned long>(crc_pri), short_sys_dir(dat_sys),
                      dat_name.c_str(), target_rev, hdr_rev);
             return true;
@@ -3803,7 +3803,7 @@ bool CheatEngine::identify_physical_cart_nointro(
             }
             out_name        = std::move(dat_name);
             out_matched_sys = dat_sys;
-            ESP_LOGI(TAG, "Physical %s cart CRC32 %08lX matched No-Intro '%s'",
+            ESP_LOGD(TAG, "Physical %s cart CRC32 %08lX matched No-Intro '%s'",
                      short_sys_dir(dat_sys), static_cast<unsigned long>(cart.crc32),
                      out_name.c_str());
             return true;
@@ -4346,7 +4346,7 @@ bool CheatEngine::load_for_rom(SystemType sys,
         return false;
     }
 
-    ESP_LOGI(TAG, "Loaded %u working cheats (filtered from %u raw, snes_wram=%d, gba_bios_words=%lu, gb_cave=%uB/%u) from %s",
+    ESP_LOGD(TAG, "Loaded %u working cheats (filtered from %u raw, snes_wram=%d, gba_bios_words=%lu, gb_cave=%uB/%u) from %s",
              static_cast<unsigned>(cheats_.size()),
              static_cast<unsigned>(raw_parsed_count_),
              snes_wram_direct_ ? 1 : 0,
@@ -4365,6 +4365,8 @@ void CheatEngine::clear() {
     cht_path_.clear();
     last_error_.clear();
     cheats_.clear();
+    snes_words_buf_.clear();
+    snes_words_buf_.shrink_to_fit();
     raw_parsed_count_      = 0;
     active_live_count_     = 0;
     active_live_keypad_    = false;
@@ -4877,7 +4879,7 @@ bool CheatEngine::flush_gba_iwram_hook(hal::FpgaBus& fpga) {
             fpga.write_block(10'000'000, hal::WordSize::Bits32, 0x1000'0018u,
                              {reinterpret_cast<const uint8_t*>(&vec6), 4});
             gba_bios_hook_active_ = false;
-            ESP_LOGI(TAG, "GBA BIOS IWRAM VBlank hook disabled (restored vec6=0x%08lX)",
+            ESP_LOGD(TAG, "GBA BIOS IWRAM VBlank hook disabled (restored vec6=0x%08lX)",
                      static_cast<unsigned long>(vec6));
         }
         return true;
@@ -4895,7 +4897,7 @@ bool CheatEngine::flush_gba_iwram_hook(hal::FpgaBus& fpga) {
         return false;
     }
     gba_bios_hook_active_ = true;
-    ESP_LOGI(TAG, "GBA BIOS IWRAM VBlank hook active (%u/%lu words @ 0x%04lX)",
+    ESP_LOGD(TAG, "GBA BIOS IWRAM VBlank hook active (%u/%lu words @ 0x%04lX)",
              static_cast<unsigned>(stub.size()),
              static_cast<unsigned long>(gba_bios_.cave_words),
              static_cast<unsigned long>(gba_bios_.cave_start));
@@ -5382,7 +5384,7 @@ bool CheatEngine::flush_gb_wram_hook(hal::FpgaBus& fpga) {
         if (gb_hook_active_) {
             write_hook_bytes(gb_hook_vec_addr_, gb_hook_orig_vec_, patch_len);
             gb_hook_active_ = false;
-            ESP_LOGI(TAG, "GB/GBC IRQ WRAM hook disabled (restored 0x%04X: %02X %02X %02X)",
+            ESP_LOGD(TAG, "GB/GBC IRQ WRAM hook disabled (restored 0x%04X: %02X %02X %02X)",
                      static_cast<unsigned>(gb_hook_vec_addr_),
                      gb_hook_orig_vec_[0], gb_hook_orig_vec_[1], gb_hook_orig_vec_[2]);
         }
@@ -5436,7 +5438,7 @@ bool CheatEngine::flush_gb_wram_hook(hal::FpgaBus& fpga) {
     }
 
     gb_hook_active_ = true;
-    ESP_LOGI(TAG, "GB/GBC IRQ WRAM hook active (vec=0x%04X -> 0x%04X, %u/%u B across %u/%u chunks)",
+    ESP_LOGD(TAG, "GB/GBC IRQ WRAM hook active (vec=0x%04X -> 0x%04X, %u/%u B across %u/%u chunks)",
              static_cast<unsigned>(gb_hook_vec_addr_),
              static_cast<unsigned>(dest_entry),
              static_cast<unsigned>(total_written),
@@ -5703,13 +5705,8 @@ void CheatEngine::tick_live_ram(hal::FpgaBus& fpga,
     // verify unpaused first (0 us overhead when already matching), and only briefly pause the
     // 65816/APU (NOTIFY_FOCUS=0) for an atomic RMW on frames where at least one byte changed.
     if (sys_ == SystemType::SNES) {
-        struct WordPatch {
-            uint32_t aligned{0};
-            uint8_t  mask{0};
-            uint8_t  val[4]{};
-            bool     dirty{false};
-        };
-        std::vector<WordPatch> words;
+        auto& words = snes_words_buf_;
+        words.clear();
         for (const auto& c : cheats_) {
             if (!c.enabled || c.live_ops.empty()) continue;
             for (const auto& op : c.live_ops) {
@@ -5717,7 +5714,7 @@ void CheatEngine::tick_live_ram(hal::FpgaBus& fpga,
                 const uint32_t aligned = op.fpga_addr & ~3u;
                 const uint32_t lane    = op.fpga_addr & 3u;
                 const uint8_t  byte_v  = static_cast<uint8_t>(op.value & 0xFFu);
-                WordPatch* wp = nullptr;
+                SnesWordPatch* wp = nullptr;
                 for (auto& existing : words) {
                     if (existing.aligned == aligned) { wp = &existing; break; }
                 }

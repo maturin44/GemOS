@@ -1,6 +1,5 @@
 #include "hal/usb_dock.hpp"
 #include "hal/board_rev4.hpp"
-#include "hal/crash_log.hpp"
 #include "hal/usb_console.hpp"
 #include "version.hpp"
 
@@ -61,7 +60,6 @@ PendingUsbActions s_pending{};
 int64_t           s_deferred_reboot_us = 0;
 bool              s_deferred_reboot_dfu = false;
 int64_t           s_deferred_debug_us  = 0;
-volatile bool     s_vbus_lost_flag     = false;
 // VBUS edge tracking (stock interrupt.rs: DockEnd only on a PGOOD good->lost transition)
 bool              s_vbus_prev          = false;
 int64_t           s_vbus_fall_us       = 0;  // time VBUS was seen going good->lost (0 = none pending)
@@ -717,7 +715,6 @@ void UsbDock::notify_ui() {
 }
 
 void IRAM_ATTR UsbDock::on_vbus_lost_isr() {
-    s_vbus_lost_flag = true;
     TaskHandle_t t = notify_task_.load(std::memory_order_acquire);
     if (t) {
         BaseType_t woken = pdFALSE;
@@ -914,7 +911,6 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
 
     // 1. Tear down previous TinyUSB or Serial/JTAG session cleanly
     if (is_tusb_mode(mode_)) {
-        crash_log_set_stage("usb:wake_clk");
         // Ensure USB Wrap / DWC2 clocks are enabled FIRST in case the host suspended USB
         PERIPH_RCC_ATOMIC() {
             usb_wrap_ll_enable_bus_clock(true);
@@ -926,7 +922,6 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
         USB_DWC.pcgcctl_reg.pwrclmp        = 0;
         USB_DWC.pcgcctl_reg.rstpdwnmodule  = 0;
 
-        crash_log_set_stage("usb:disconnect");
         if (tud_inited()) {
             tud_disconnect();
         }
@@ -944,15 +939,12 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
         // Mask DWC2 global interrupts while holding the remainder of SE0 so no new USB IRQs
         // can push events into _usbd_q, allowing Core 0's TinyUSB task (prio 6) to finish
         // draining any pending events and park cleanly in xQueueReceive before vTaskDelete().
-        crash_log_set_stage("usb:mask_irq");
         USB_DWC.gahbcfg_reg.glbllntrmsk = 0;
         vTaskDelay(pdMS_TO_TICKS(350));
 
-        crash_log_set_stage("usb:uninstall");
         run_tusb_op_core0(nullptr);
 
         // Deinit CDC-ACM ports AFTER TinyUSB task has stopped so callbacks can never race
-        crash_log_set_stage("usb:cdc_deinit");
         if (cdc1_initialized_) {
             tinyusb_cdcacm_deinit(TINYUSB_CDC_ACM_1);
             cdc1_initialized_ = false;
@@ -963,7 +955,6 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
         }
 
         // Any previous dock session ends when TinyUSB tears down
-        crash_log_set_stage("usb:dock_end");
         if (s_mutex && xSemaphoreTake(s_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
             if (s_snap.dock.docked) {
                 handle_dock_end_locked();
@@ -972,11 +963,9 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
         }
     } else if (mode_ == UsbMode::SerialJtag) {
         // Electrically detach native USB Serial/JTAG (200 ms SE0) whenever leaving SerialJtag
-        crash_log_set_stage("usb:usj_prep");
         usb_serial_jtag_prepare_for_otg();
     } else if (mode_ == UsbMode::Off && is_tusb_mode(new_mode) && !usb_serial_jtag_needs_restore()) {
         // Cold-boot transition: ROM/bootloader USB Serial/JTAG still owns the internal PHY
-        crash_log_set_stage("usb:usj_prep");
         usb_serial_jtag_prepare_for_otg();
     }
 
@@ -988,12 +977,10 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
     }
 
     if (new_mode == UsbMode::SerialJtag) {
-        crash_log_set_stage("usb:usj_rest");
         s_usj_sticky_magic = kUsjStickyMagic;
         usb_serial_jtag_restore(/*only_if_needed=*/false);
         mode_ = UsbMode::SerialJtag;
         s_active_mode.store(UsbMode::SerialJtag, std::memory_order_release);
-        crash_log_clear_stage();
         ESP_LOGI(TAG, "USB mode=Serial/JTAG active (native COM / JTAG; Dock disabled until reboot or switch)");
         return ESP_OK;
     }
@@ -1003,7 +990,6 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
     // 2. Build custom Game Bub descriptors and pre-register CDC-ACM callbacks BEFORE
     //    tinyusb_driver_install() so fast hosts never miss initial SET_LINE_CODING /
     //    SET_CONTROL_LINE_STATE control transfers during enumeration.
-    crash_log_set_stage("usb:desc");
     build_descriptors(new_mode);
 
     auto cleanup_cdc = [&]() {
@@ -1017,7 +1003,6 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
         }
     };
 
-    crash_log_set_stage("usb:cdc_init");
     if (new_mode == UsbMode::DockAndConsole || new_mode == UsbMode::FlashGbx) {
         tinyusb_config_cdcacm_t acm_cfg{};
         acm_cfg.cdc_port = TINYUSB_CDC_ACM_0;
@@ -1042,7 +1027,6 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
         } else {
             ESP_LOGE(TAG, "tinyusb_cdcacm_init(1) failed");
             cleanup_cdc();
-            crash_log_clear_stage();
             return ESP_FAIL;
         }
     }
@@ -1065,14 +1049,10 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
     s_tusb_cfg.event_cb       = &tinyusb_event_handler;
     s_tusb_cfg.event_arg      = this;
 
-    crash_log_set_stage("usb:install");
     esp_err_t err = run_tusb_op_core0(&s_tusb_cfg);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "tinyusb_driver_install failed: %s", esp_err_to_name(err));
         cleanup_cdc();
-        if (new_mode != UsbMode::MassStorage) {
-            crash_log_clear_stage();
-        }
         return err;
     }
 
@@ -1082,23 +1062,15 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
 
     mode_ = new_mode;
     s_active_mode.store(new_mode, std::memory_order_release);
-    if (new_mode != UsbMode::MassStorage) {
-        crash_log_clear_stage();
-    }
     const char* mode_desc = (new_mode == UsbMode::FlashGbx)    ? "CDC0+FlashGBX CDC1"
                           : (new_mode == UsbMode::MassStorage) ? "Pure MSC"
                                                                : "Dock+CDC0";
-#if defined(CFG_TUD_DWC2_DMA_ENABLE) && CFG_TUD_DWC2_DMA_ENABLE
-    constexpr const char* dcd_desc = "DMA DCD";
-#else
-    constexpr const char* dcd_desc = "Slave DCD";
-#endif
-    ESP_LOGI(TAG, "USB mode=%u ready (VID=%04X PID=%04X REV=%04X SN=%s, %s, %s)",
+    ESP_LOGI(TAG, "USB mode=%u ready (VID=%04X PID=%04X REV=%04X SN=%s, %s)",
              static_cast<unsigned>(new_mode),
              static_cast<unsigned>(s_desc_device.idVendor),
              static_cast<unsigned>(s_desc_device.idProduct),
              static_cast<unsigned>(s_desc_device.bcdDevice),
-             s_mode_serial_str, dcd_desc, mode_desc);
+             s_mode_serial_str, mode_desc);
     return ESP_OK;
 }
 
@@ -1177,7 +1149,7 @@ void UsbDock::on_usb_detached() {
     s_cdc_host_active.store(false, std::memory_order_release);
     s_cdc_replay_pending.store(false, std::memory_order_release);
     s_cdc_tx_backoff_until_us.store(0, std::memory_order_release);
-    ESP_LOGI(TAG, "USB detached (dock session kept; VBUS edge decides undock)");
+    ESP_LOGD(TAG, "USB detached (dock session kept; VBUS edge decides undock)");
     notify_ui();
 }
 
@@ -1186,7 +1158,6 @@ void UsbDock::on_cdc_state_changed() {
 }
 
 void UsbDock::poll_vbus_undock() {
-    s_vbus_lost_flag = false;
     const bool    vbus = is_vbus_present();
     const int64_t t    = esp_timer_get_time();
 
@@ -1363,8 +1334,7 @@ bool UsbDock::handle_control_out(uint8_t req, uint16_t wValue, const uint8_t* da
                 s_dock_active.store(true, std::memory_order_release);
                 s_snap.dock.serial           = serial;
                 s_snap.dock.hardware_version = hw_ver;
-                std::strncpy(s_snap.dock.firmware_version, fw_str, sizeof(s_snap.dock.firmware_version) - 1);
-                s_snap.dock.firmware_version[sizeof(s_snap.dock.firmware_version) - 1] = '\0';
+                std::memcpy(s_snap.dock.firmware_version, fw_str, sizeof(s_snap.dock.firmware_version));
 
                 s_pending.dock_changed = true;
                 s_pending.now_docked   = true;
@@ -1404,7 +1374,7 @@ bool UsbDock::handle_control_out(uint8_t req, uint16_t wValue, const uint8_t* da
                             gp.id         = id;
                             gp.connected  = true;
                             gp.has_analog = has_analog;
-                            std::strncpy(gp.model, model, sizeof(gp.model) - 1);
+                            std::memcpy(gp.model, model, mlen + 1);
                             ++s_snap.gamepad_count;
                             added = true;
                             break;

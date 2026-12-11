@@ -335,7 +335,7 @@ void CoreLauncher::set_dock_state(bool docked, bool use_builtin_screen) {
         return;
     }
 
-    ESP_LOGI(TAG, "Display mode: %s (docked=%d builtin=%d)",
+    ESP_LOGD(TAG, "Display mode: %s (docked=%d builtin=%d)",
              target == DisplayMode::External ? "External (HDMI)" : "Internal (LCD)",
              docked_ ? 1 : 0, dock_use_builtin_screen_ ? 1 : 0);
 
@@ -2203,7 +2203,7 @@ esp_err_t CoreLauncher::launch_physical_cart(
                 uint32_t req[1] = {cmd::GET_STATUS};
                 uint32_t st[1]  = {0};
                 if (run_cmd(req, st, 250) == ESP_OK) {
-                    ESP_LOGI(TAG, "Post-program status=%lu", static_cast<unsigned long>(st[0]));
+                    ESP_LOGD(TAG, "Post-program status=%lu", static_cast<unsigned long>(st[0]));
                     if (st[0] == cmd::STATUS_CORE_HALT || st[0] == cmd::STATUS_SETUP) err = ESP_OK;
                 }
             }
@@ -2239,7 +2239,7 @@ esp_err_t CoreLauncher::launch_physical_cart(
                 uint32_t req[1] = {cmd::GET_STATUS};
                 uint32_t st[1]  = {0};
                 if (run_cmd(req, st, 250) == ESP_OK) {
-                    ESP_LOGI(TAG, "Post-program status=%lu", static_cast<unsigned long>(st[0]));
+                    ESP_LOGD(TAG, "Post-program status=%lu", static_cast<unsigned long>(st[0]));
                     if (st[0] == cmd::STATUS_CORE_HALT || st[0] == cmd::STATUS_SETUP) err = ESP_OK;
                 }
             }

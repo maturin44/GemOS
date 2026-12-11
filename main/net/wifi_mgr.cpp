@@ -363,10 +363,8 @@ void WifiManager::acquire_network() {
 }
 
 void WifiManager::release_network() {
-    int prev = active_leases_.fetch_sub(1);
-    if (prev <= 1) {
-        active_leases_.store(0);
-    }
+    int cur = active_leases_.load(std::memory_order_relaxed);
+    while (cur > 0 && !active_leases_.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel)) {}
     last_activity_us_.store(esp_timer_get_time());
 }
 

@@ -259,6 +259,15 @@ private:
     GbaBiosHookInfo        gba_bios_{};
     bool                   gba_bios_hook_active_{false};
 
+    // Reusable scratch buffer for 60 Hz SNES WRAM word batching (avoids per-frame heap churn)
+    struct SnesWordPatch {
+        uint32_t aligned{0};
+        uint8_t  mask{0};
+        uint8_t  val[4]{};
+        bool     dirty{false};
+    };
+    std::vector<SnesWordPatch> snes_words_buf_;
+
     // GB / GBC VBlank/IRQ WRAM+HRAM hook state (volatile SDRAM Bank 0 on SD ROMs)
     struct GbPackedChunk {
         uint16_t             start{0};
