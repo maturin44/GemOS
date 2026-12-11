@@ -198,7 +198,8 @@ public:
                      int batt_pct,
                      bool batt_charging,
                      bool docked = false,
-                     uint32_t dock_gamepads = 0);
+                     uint32_t dock_gamepads = 0,
+                     const char* art_placeholder = nullptr);
 
     void render_splash(hal::FpgaBus& fpga);
     void render_about(hal::FpgaBus& fpga, int scroll_offset, int& out_max_scroll);

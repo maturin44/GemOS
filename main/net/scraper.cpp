@@ -819,6 +819,32 @@ bool BoxArtScraper::is_cached(core::SystemType sys, const char* rom_stem) const 
     return stat(art_path_for(sys, rom_stem).c_str(), &st) == 0;
 }
 
+bool BoxArtScraper::needs_scrape(core::SystemType sys, const char* rom_stem) const {
+    if (!state_mtx_ || !libretro_system_dir(sys) || !rom_stem || !rom_stem[0]) return false;
+    std::string path = art_path_for(sys, rom_stem);
+    struct stat st{};
+    if (stat(path.c_str(), &st) == 0) return false;
+    ScopedLock lock(state_mtx_);
+    return attempted_.count(path) == 0;
+}
+
+bool BoxArtScraper::is_pending_or_active(core::SystemType sys, const char* rom_stem) const {
+    if (!state_mtx_ || !libretro_system_dir(sys) || !rom_stem || !rom_stem[0]) return false;
+    std::string path = art_path_for(sys, rom_stem);
+    ScopedLock lock(state_mtx_);
+    if (active_path_ == path) return true;
+    if (has_priority_job_ && priority_job_.system == sys &&
+        std::strcmp(priority_job_.rom_stem, rom_stem) == 0) {
+        return true;
+    }
+    for (const auto& queued : prefetch_queue_) {
+        if (queued.system == sys && std::strcmp(queued.rom_stem, rom_stem) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool BoxArtScraper::scrape_sync(core::SystemType sys, const char* rom_stem) {
     if (!libretro_system_dir(sys) || !rom_stem || !rom_stem[0]) return false;
     if (is_cached(sys, rom_stem)) return true;
@@ -1123,6 +1149,9 @@ BoxArtScraper::DownloadStatus BoxArtScraper::download_to_file(const std::string&
                      esp_err_to_name(err),
                      static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
             reset_http_client();
+            if (attempt == 0 && !abort_active_.load(std::memory_order_relaxed)) {
+                vTaskDelay(pdMS_TO_TICKS(250));
+            }
         }
 
         if (!followed_symlink) break;

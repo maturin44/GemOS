@@ -1150,8 +1150,18 @@ void MenuRenderer::render_menu(hal::FpgaBus& fpga,
                                int batt_pct,
                                bool batt_charging,
                                bool docked,
-                               uint32_t dock_gamepads) {
+                               uint32_t dock_gamepads,
+                               const char* art_placeholder) {
     if (!strip_) return;
+
+    const char* ph_txt = (art_placeholder && art_placeholder[0]) ? art_placeholder : "NO ART";
+    const int ph_len   = static_cast<int>(std::min<size_t>(std::strlen(ph_txt), 14));
+    const int ph_box_w = std::max(80, ph_len * 8 + 20);
+    const int ph_box_x = 206 + (148 - ph_box_w) / 2;
+    const int ph_txt_x = ph_box_x + (ph_box_w - ph_len * 8) / 2;
+    uint16_t  ph_col   = theme::DIM;
+    if (std::strcmp(ph_txt, "WAKING...") == 0)       ph_col = theme::AMBER;
+    else if (std::strcmp(ph_txt, "LOADING...") == 0) ph_col = theme::ACCENT;
 
     core::ScopedFile art_file;
     net::ArtHeader art_hdr{};
@@ -1338,10 +1348,10 @@ void MenuRenderer::render_menu(hal::FpgaBus& fpga,
                     }
                 }
             } else {
-                fill_rect_in_strip(sy, 240, 108, 80, 24, theme::TRACK_D);
-                fill_rect_in_strip(sy, 240, 108, 80, 1, theme::BORDER);
-                fill_rect_in_strip(sy, 240, 131, 80, 1, theme::BORDER);
-                draw_text_in_strip(sy, 256, 116, "NO ART", theme::DIM, 6);
+                fill_rect_in_strip(sy, ph_box_x, 108, ph_box_w, 24, theme::TRACK_D);
+                fill_rect_in_strip(sy, ph_box_x, 108, ph_box_w, 1, theme::BORDER);
+                fill_rect_in_strip(sy, ph_box_x, 131, ph_box_w, 1, theme::BORDER);
+                draw_text_in_strip(sy, ph_txt_x, 116, ph_txt, ph_col, ph_len);
             }
         }
 

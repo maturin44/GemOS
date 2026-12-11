@@ -42,6 +42,8 @@ public:
     void disconnect_and_wait(uint32_t timeout_ms = 2500);
     void clear_attempted_cache();
     bool is_cached(core::SystemType sys, const char* rom_stem) const;
+    bool needs_scrape(core::SystemType sys, const char* rom_stem) const;
+    bool is_pending_or_active(core::SystemType sys, const char* rom_stem) const;
     bool scrape_sync(core::SystemType sys, const char* rom_stem);
 
     static bool is_supported(core::SystemType sys) { return libretro_system_dir(sys) != nullptr; }
