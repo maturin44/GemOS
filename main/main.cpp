@@ -1404,10 +1404,8 @@ static void ui_task(void*) {
 
         if (rom_opt_is_cart) {
             const auto& pc = cached_cart_probe.cart;
-            const bool gb_cart = (pc.sys == gamebub::core::SystemType::GB ||
-                                  pc.sys == gamebub::core::SystemType::GBC);
-            const bool hook_ok = pc.valid() && (!gb_cart || cached_cart_probe.gb_hook.available);
-            const bool shadow  = gb_cart && cached_cart_probe.gb_hook.use_sdram_shadow;
+            const bool gba_cart = (pc.sys == gamebub::core::SystemType::GBA);
+            const bool hook_ok  = pc.valid() && gba_cart;
             const std::string cht_file = hook_ok
                                              ? gamebub::core::CheatEngine::resolve_physical_cart_cheat_path(pc)
                                              : std::string{};
@@ -1415,24 +1413,16 @@ static void ui_task(void*) {
 
             if (!pc.valid()) {
                 rom_opt_cheat_status = "No valid cartridge detected in slot";
-            } else if (!hook_ok) {
-                const char* reason = (cached_cart_probe.gb_hook.fail_reason[0] != '\0')
-                                         ? cached_cart_probe.gb_hook.fail_reason
-                                         : "No hook cave in 00-FF";
-                char cb[80];
-                if (pc.has_crc32) {
-                    std::snprintf(cb, sizeof(cb), "CRC:%08lX | %s",
-                                  static_cast<unsigned long>(pc.crc32), reason);
-                } else {
-                    std::snprintf(cb, sizeof(cb), "%s", reason);
-                }
+            } else if (!gba_cart) {
+                char cb[64];
+                std::snprintf(cb, sizeof(cb), "Direct Hardware Mode (%lu KB)",
+                              static_cast<unsigned long>(pc.rom_size / 1024u));
                 rom_opt_cheat_status = cb;
             } else if (rom_opt_cheat_ready) {
                 rom_cheats_engine.load_for_rom(
-                    pc.sys, "", 0x3000'0000u, 0, 0, pc.sys == gamebub::core::SystemType::GBC,
-                    (pc.sys == gamebub::core::SystemType::GBA) ? get_gba_bios_info() : nullptr,
-                    false, cht_file,
-                    gb_cart ? &cached_cart_probe.gb_hook : nullptr);
+                    pc.sys, "", 0x3000'0000u, 0, 0, false,
+                    get_gba_bios_info(),
+                    false, cht_file, nullptr);
                 if (auto it = session_cheats.find(rom_opt_path); it != session_cheats.end()) {
                     rom_cheats_engine.apply_enabled_indices(nullptr, it->second);
                 }
@@ -1444,22 +1434,20 @@ static void ui_task(void*) {
                 if (rd == 0) {
                     std::snprintf(cb, sizeof(cb), "Cheats: 0 compatible (change source)");
                 } else if (en > 0) {
-                    std::snprintf(cb, sizeof(cb), shadow ? "Cheats: %u/%u ON (Shadow)" : "Cheats: %u / %u ON",
+                    std::snprintf(cb, sizeof(cb), "Cheats: %u / %u ON",
                                   static_cast<unsigned>(en), static_cast<unsigned>(rd));
                 } else {
-                    std::snprintf(cb, sizeof(cb), shadow ? "Cheats: %u ready (Shadow)" : "Cheats: %u ready",
+                    std::snprintf(cb, sizeof(cb), "Cheats: %u ready",
                                   static_cast<unsigned>(rd));
                 }
                 rom_opt_cheat_status = cb;
             } else {
                 char cb[64];
                 if (pc.has_crc32) {
-                    std::snprintf(cb, sizeof(cb), shadow ? "CRC:%08lX | Shadow Cheats Ready"
-                                                         : "CRC:%08lX | Cheats: None saved",
+                    std::snprintf(cb, sizeof(cb), "CRC:%08lX | Cheats: None saved",
                                   static_cast<unsigned long>(pc.crc32));
                 } else {
-                    std::snprintf(cb, sizeof(cb), shadow ? "Shadow Cheats Ready (download below)"
-                                                         : "Cheats: None saved (download below)");
+                    std::snprintf(cb, sizeof(cb), "Cheats: None saved (download below)");
                 }
                 rom_opt_cheat_status = cb;
             }
@@ -2018,14 +2006,13 @@ static void ui_task(void*) {
         gamebub::core::CheatDownloadResult res{};
         if (rom_opt_is_cart) {
             const auto& pc = cached_cart_probe.cart;
-            const auto& gh = cached_cart_probe.gb_hook;
             res = gamebub::core::CheatEngine::download_candidate_for_physical_cart(
                 pc, cand_name,
                 [&](const char* status) {
                     g_ui.render_message(g_fpga, "DOWNLOADING CHEATS...", status);
                 },
                 (pc.sys == gamebub::core::SystemType::GBA) ? get_gba_bios_info() : nullptr,
-                gh.available ? &gh : nullptr,
+                nullptr,
                 cheat_src_catalog_sys);
         } else {
             const auto eff = gamebub::core::CheatEngine::infer_system(rom_opt_sys, rom_opt_path);
@@ -2118,22 +2105,20 @@ static void ui_task(void*) {
                                    const gamebub::hal::InputState& cur_in,
                                    UiScreen ret_scr) -> bool {
         if (!g_launcher) return false;
+        rom_cheats_engine.clear();
         const std::string slot_lbl = (preprobed && preprobed->valid && !preprobed->cart.title.empty())
                                          ? preprobed->cart.title
                                          : (is_gb ? "Detected: GB / GBC Slot" : "Detected: GBA Slot");
         g_scraper.disconnect_and_wait(1500);
         g_wifi.park_now();
         g_ui.render_message(g_fpga, "BOOTING CARTRIDGE...", slot_lbl);
-        g_launcher->set_progress_callback([slot_lbl](uint8_t pct, bool bar_only) {
-            g_ui.render_loading_progress(g_fpga, "IDENTIFYING CARTRIDGE...", slot_lbl, pct, bar_only);
-        });
         auto lookup_cb = [&](const std::string& cart_key) -> std::vector<uint16_t> {
             if (auto it = session_cheats.find(cart_key); it != session_cheats.end()) {
                 return it->second;
             }
             return {};
         };
-        if (preprobed && preprobed->valid) {
+        if (preprobed && preprobed->valid && !is_gb) {
             stage_pending_cheats(gamebub::core::CheatEngine::physical_cart_cheat_path(preprobed->cart));
         } else {
             g_launcher->set_pending_cheats({}, {});
@@ -2158,6 +2143,7 @@ static void ui_task(void*) {
                                   const std::string& rom_title, const std::string& folder_for_core_pref,
                                   const gamebub::hal::InputState& cur_in, UiScreen ret_scr) -> bool {
         if (!g_launcher) return false;
+        rom_cheats_engine.clear();
         if (sys == gamebub::core::SystemType::GB ||
             sys == gamebub::core::SystemType::GBC ||
             sys == gamebub::core::SystemType::GBA) {
@@ -2909,11 +2895,7 @@ static void ui_task(void*) {
                     rows.push_back({"FPGA Stall %",  g_perf_osd.has_metric(perf_metric::STALL)   ? "[ ON ]" : "[OFF ]", false, false});
                 } else if (ingame_page == InGamePage::Cheats) {
                     if (!g_launcher->physical_cart_hook_ready()) {
-                        const auto& gh = g_launcher->active_gb_physical_hook();
-                        const char* reason = (gh.fail_reason[0] != '\0')
-                                                 ? gh.fail_reason
-                                                 : "No free hook cave in cart 00-FF";
-                        rows.push_back({reason, "", false, false});
+                        rows.push_back({"Cheats unavailable on direct cart", "", false, false});
                     } else if (g_launcher->has_cheats()) {
                         const auto& list = g_launcher->cheats().items();
                         rows.reserve(list.size());
@@ -3092,11 +3074,10 @@ static void ui_task(void*) {
                 gamebub::core::CheatDownloadResult res{};
                 if (g_launcher->is_physical_cart()) {
                     const auto& pc = g_launcher->active_physical_cart();
-                    const auto& gh = g_launcher->active_gb_physical_hook();
                     res = gamebub::core::CheatEngine::download_candidate_for_physical_cart(
                         pc, cand_name, prog,
                         (pc.sys == gamebub::core::SystemType::GBA) ? get_gba_bios_info() : nullptr,
-                        gh.available ? &gh : nullptr,
+                        nullptr,
                         ingame_src_catalog_sys);
                 } else {
                     const auto eff = gamebub::core::CheatEngine::infer_system(

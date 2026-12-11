@@ -27,11 +27,9 @@ enum class DisplayMode : uint8_t {
 };
 
 struct PhysicalCartProbeResult {
-    bool                 valid{false};
-    bool                 is_gb_slot{false};
-    PhysicalCartInfo     cart{};
-    GbPhysicalHookInfo   gb_hook{};
-    std::vector<uint8_t> gb_cart_low; // 0x900 bytes when is_gb_slot && valid
+    bool             valid{false};
+    bool             is_gb_slot{false};
+    PhysicalCartInfo cart{};
 };
 
 // Launches GB/GBC/GBA/external cores on the FPGA, manages .sav load/persist,
@@ -52,7 +50,7 @@ public:
     esp_err_t launch_rom(SystemType sys, const std::string& rom_path);
     esp_err_t launch_external_core(const ExternalCoreInfo& core, const std::string& rom_path);
 
-    // Identifies a physical GB/GBC/GBA cartridge (header + full-ROM CRC32 + GB hook geometry) without booting it
+    // Identifies a physical GB/GBC/GBA cartridge safely (read-only header/CRC probe) without dumping or booting it
     bool      probe_physical_cart(bool is_gb_cart, PhysicalCartProbeResult& out);
     esp_err_t launch_physical_cart(
         bool is_gb_cart,
@@ -105,20 +103,19 @@ public:
     // Fast-path poll (checks PIN_IRQ GPIO first) for on-demand core file requests, button IRQ & VBlank IRQ
     void poll_core_requests(bool* out_button_activity = nullptr, uint32_t* out_vblank_count = nullptr);
 
-    // Session cheats (unified pre-launch, in-game live download/toggle, and physical GB/GBC/GBA cart support)
-    void                      set_pending_cheats(const std::string& rom_path, std::vector<uint16_t> indices);
-    bool                      supports_cheats() const;
-    bool                      physical_cart_hook_ready() const;
-    bool                      active_snes_wram_direct() const;
-    bool                      active_rom_writes_supported_live() const;
-    bool                      has_cheats() const { return cheats_.has_cheats(); }
-    const CheatEngine&        cheats() const { return cheats_; }
-    const PhysicalCartInfo&   active_physical_cart() const { return active_phys_cart_; }
-    const GbPhysicalHookInfo& active_gb_physical_hook() const { return active_gb_phys_hook_; }
-    bool                      reload_cheats_live();
-    bool                      toggle_cheat(size_t idx);
-    void                      disable_all_cheats();
-    void                      tick_live_cheats(int32_t merged_gba_keyinput = -1);
+    // Session cheats (SD ROMs + native physical GBA EWRAM/BIOS cheats; physical GB/GBC runs pure stock hardware)
+    void                    set_pending_cheats(const std::string& rom_path, std::vector<uint16_t> indices);
+    bool                    supports_cheats() const;
+    bool                    physical_cart_hook_ready() const;
+    bool                    active_snes_wram_direct() const;
+    bool                    active_rom_writes_supported_live() const;
+    bool                    has_cheats() const { return cheats_.has_cheats(); }
+    const CheatEngine&      cheats() const { return cheats_; }
+    const PhysicalCartInfo& active_physical_cart() const { return active_phys_cart_; }
+    bool                    reload_cheats_live();
+    bool                    toggle_cheat(size_t idx);
+    void                    disable_all_cheats();
+    void                    tick_live_cheats(int32_t merged_gba_keyinput = -1);
 
     bool is_running() const { return running_; }
     SystemType active_system() const { return active_sys_; }
@@ -178,12 +175,7 @@ private:
     std::string   active_rom_path_;
     std::string   active_rom_title_;
     bool          active_is_physical_cart_{false};
-    bool          active_gb_shadow_mode_{false};
-    uint32_t      active_gb_shadow_hdr_crc_{0};
-    uint32_t      active_gb_shadow_init_sram_crc_{0};
-    uint32_t      active_gb_shadow_sram_size_{0};
-    PhysicalCartInfo     active_phys_cart_{};
-    GbPhysicalHookInfo   active_gb_phys_hook_{};
+    PhysicalCartInfo active_phys_cart_{};
     std::string   active_sav_path_;
     uint32_t      active_sav_size_{0};
     uint16_t      active_sav_file_id_{1};
@@ -256,14 +248,8 @@ private:
                               uint32_t max_hz, hal::WordSize ws);
     void      sync_hw_sysclk_and_runtime_info();
     esp_err_t verify_rom_in_sdram(const std::string& rom_path, uint32_t rom_size);
-    bool      read_physical_gb_cart(PhysicalCartInfo& out_cart, uint8_t out_low[0x900]);
-    bool      dump_physical_gb_cart_rom(const std::string& dst_path, uint32_t expected_crc32,
-                                        uint32_t& out_rom_size, uint32_t& out_sram_size);
-    bool      read_physical_gb_cart_sram(const std::string& dst_path, uint32_t expected_sram_size,
-                                         uint32_t& out_sram_crc);
-    bool      write_physical_gb_cart_sram(const std::string& src_path, uint32_t expected_hdr_crc,
-                                          uint32_t expected_sram_size);
-    bool      read_physical_gba_cart(uint8_t out_hdr[192], PhysicalCartInfo& out_cart);
+    bool      read_physical_gb_cart_header(PhysicalCartInfo& out_cart);
+    bool      read_physical_gba_cart(uint8_t out_hdr[192], PhysicalCartInfo& out_cart, bool compute_crc32);
     esp_err_t write_dmg_palette(int palette_idx);
     esp_err_t write_color_correction(uint32_t base_addr, int profile_idx);
     void      write_gb_rtc_from_save_or_localtime();

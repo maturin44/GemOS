@@ -73,7 +73,7 @@ struct GbaBiosHookInfo {
     uint32_t cave_words{0};      // Number of free 32-bit words available at cave_start..0x3FFC
 };
 
-static constexpr size_t MAX_GB_CAVE_CHUNKS = 16;
+static constexpr size_t MAX_GB_CAVE_CHUNKS = 32;
 
 struct GbCaveChunk {
     uint16_t start{0};
@@ -81,11 +81,10 @@ struct GbCaveChunk {
     uint8_t  fill{0};
 };
 
-// Geometry of the host-writable gameboy.bit.hs BIOS BRAM interrupt hook for physical GB/GBC cartridges
+// Geometry of low-page (0x0000..0x00FF) SM83 VBlank/IRQ WRAM+HRAM hook caves
 struct GbPhysicalHookInfo {
     bool        available{false};
     bool        is_cgb{false};
-    bool        use_sdram_shadow{false};         // True when 00-FF is packed and cart uses verified SDRAM shadow mode
     uint16_t    vector_addr{0x0040u};            // Hooked interrupt vector (0x0040 VBlank, fallback 0x0050 Timer / 0x0048 STAT)
     uint8_t     vec_patch_len{3};                // 3 (JP abs16) or 2 (JR rel8 when vec+2 holds non-pad code)
     uint8_t     orig_vec_bytes[3]{};             // Exact original bytes at vector_addr..vector_addr+2 (for clean restore)
@@ -105,7 +104,7 @@ struct CheatItem {
     std::vector<CheatRomPatch>  rom_patches; // Volatile FPGA SDRAM Game Genie / Cart-bus codes
     std::vector<CheatLiveOp>    live_ops;    // Live ESP32-ticked GBA EWRAM / Cart SRAM / SNES WRAM ops
     std::vector<CheatLiveOp>    iwram_ops;   // Live GBA IWRAM ops (executed in GBA BIOS VBlank IRQ)
-    std::vector<GbWramOp>       gb_wram_ops; // Live GB/GBC WRAM/HRAM ops (executed in VBlank SDRAM/BIOS stub)
+    std::vector<GbWramOp>       gb_wram_ops; // Live GB/GBC WRAM/HRAM ops (executed in VBlank SDRAM stub)
     bool                        enabled{false};
     bool                        supported{false};
     bool                        is_master{false};
@@ -143,7 +142,7 @@ struct CheatDownloadResult {
 // Works identically whether cheats are enabled before gameplay (ROM Options) or during gameplay.
 class CheatEngine {
 public:
-    static constexpr size_t MAX_CHEATS     = 128;
+    static constexpr size_t MAX_CHEATS     = 256;
     static constexpr size_t MAX_CANDIDATES = 24;
 
     // Infer cheat-capable system from SystemType + ROM filename extension (handles External NES/SNES cores)
@@ -152,9 +151,8 @@ public:
 
     // Inspect a 16 KiB GBA BIOS file (read-only) to locate trailing zero space for IWRAM VBlank cheats
     static GbaBiosHookInfo    inspect_gba_bios(const std::string& bios_path);
-    // Inspect a physical GB/GBC cartridge's 0x0000..0x08FF region (standard non-RTC MBCs use verified SDRAM shadow mode)
-    static GbPhysicalHookInfo inspect_gb_physical_hook(const uint8_t cart_low[0x900], bool is_cgb,
-                                                       bool allow_shadow = true);
+    // Inspect a GB/GBC ROM's 0x0000..0x08FF region to harvest dead RST/IRQ vector tails & low-page caves
+    static GbPhysicalHookInfo inspect_gb_physical_hook(const uint8_t cart_low[0x900], bool is_cgb);
 
     // Canonical path (/sdcard/cheats/<sys>/<stem>.cht) and lookup (also checks sidecar <rom_dir>/<stem>.cht)
     static std::string canonical_cheat_path(SystemType sys, const std::string& rom_path);

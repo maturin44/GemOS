@@ -15,11 +15,12 @@
 
 struct GbaCartMailbox {
     uint32_t magic;          // 0x5A5AA501 busy, 0x5A5AA5A5 done ok, 0xDEAD0001 invalid header
-    uint32_t rom_size;       // Detected ROM size in bytes (1..32 MiB)
+    uint32_t rom_size;       // Detected ROM size in bytes (1..32 MiB; 0 in header-only mode)
     uint32_t bytes_done;     // Progress in bytes (updated every 256 KiB)
     uint32_t crc32_primary;  // IEEE 802.3 CRC32 over [0 .. rom_size)
     uint32_t crc32_trimmed;  // Optional fallback CRC32 if upper region is all-0xFF/all-0x00
     uint32_t trimmed_size;   // Byte size of crc32_trimmed (0 if unused)
+    uint32_t cmd;            // 0 = fast header+contact check only, 1 = full ROM CRC32 scan
 };
 
 __attribute__((used, noinline)) static void probe_main(void);
@@ -61,12 +62,21 @@ __attribute__((used, noinline)) static void probe_main(void) {
     volatile const uint32_t *rom0 = (volatile const uint32_t *)CART_ROM_ADDR;
     uint32_t *tbl = (uint32_t *)IWRAM_TBL_ADDR;
 
-    // 1. Copy 192-byte cartridge header to EWRAM 0x02000000 (and keep local copy in IWRAM stack)
+    const uint32_t cmd = mb->cmd;
+
+    // 1. Copy 192-byte cartridge header to EWRAM 0x02000000 and verify contact stability via double-read
     uint32_t local_hdr[48];
     for (uint32_t i = 0; i < 48u; ++i) {
         uint32_t w = rom0[i];
         hdr_w[i] = w;
         local_hdr[i] = w;
+    }
+    uint32_t hdr_stable = 1u;
+    for (uint32_t i = 0; i < 48u; ++i) {
+        if (rom0[i] != local_hdr[i]) {
+            hdr_stable = 0u;
+            break;
+        }
     }
 
     mb->rom_size      = 0;
@@ -81,8 +91,14 @@ __attribute__((used, noinline)) static void probe_main(void) {
         chk = (uint8_t)(chk - hdr_b[i]);
     }
     chk = (uint8_t)(chk - 0x19u);
-    if (hdr_b[0xB2u] != 0x96u || chk != hdr_b[0xBDu]) {
+    if (!hdr_stable || hdr_b[0xB2u] != 0x96u || chk != hdr_b[0xBDu]) {
         mb->magic = 0xDEAD0001u;
+        return;
+    }
+
+    // Fast header-only mode (cmd == 0): instant stock-speed direct boot after seating verification
+    if (cmd == 0u) {
+        mb->magic = 0x5A5AA5A5u;
         return;
     }
 
