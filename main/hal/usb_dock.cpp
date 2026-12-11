@@ -1,5 +1,6 @@
 #include "hal/usb_dock.hpp"
 #include "hal/board_rev4.hpp"
+#include "hal/crash_log.hpp"
 #include "hal/usb_console.hpp"
 #include "version.hpp"
 
@@ -502,56 +503,66 @@ void tinyusb_event_handler(tinyusb_event_t* event, void* arg) {
     }
 }
 
-struct TusbInstallReq {
-    const tinyusb_config_t* cfg{nullptr};
+struct TusbOpReq {
+    const tinyusb_config_t* cfg{nullptr}; // non-null => install, null => uninstall
     SemaphoreHandle_t       done{nullptr};
     esp_err_t               err{ESP_FAIL};
 };
 
-void tusb_install_worker(void* arg) {
-    auto* req = static_cast<TusbInstallReq*>(arg);
-    req->err  = tinyusb_driver_install(req->cfg);
+void tusb_core0_worker(void* arg) {
+    auto* req = static_cast<TusbOpReq*>(arg);
+    if (req->cfg) {
+        req->err = tinyusb_driver_install(req->cfg);
+    } else {
+        req->err = tinyusb_driver_uninstall();
+    }
     xSemaphoreGive(req->done);
     vTaskDelete(nullptr);
 }
 
-esp_err_t install_tinyusb_isolated(const tinyusb_config_t* cfg) {
-    // esp_tinyusb's tinyusb_task_start() synchronizes with Core 0 tinyusb_device_task via
-    // ulTaskNotifyTake() on the calling task. Running tinyusb_driver_install() on a private
-    // short-lived task (and waiting on a binary semaphore) makes it 100% immune to unrelated
-    // task notifications targeting ui_task (fpga_irq_isr, vbus_pgood_isr, on_usb_detached).
+esp_err_t run_tusb_op_core0(const tinyusb_config_t* cfg) {
+    // Run tinyusb_driver_install() and tinyusb_driver_uninstall() on a private short-lived
+    // task pinned to Core 0 (same core as the TinyUSB task and DWC2 IRQ) at priority 7
+    // (above TinyUSB's priority 6) with a 6 KB stack:
+    // - Install: isolates tinyusb_task_start()'s ulTaskNotifyTake() from unrelated ui_task
+    //   notifications (FPGA/VBUS/USB ISRs) and gives ample stack headroom for esp_log_vprintf().
+    // - Uninstall: guarantees Core 0 TinyUSB (prio 6) cannot be mid-execution on either core
+    //   when tinyusb_task_stop() calls vTaskDelete(), and frees the Core 0 DWC2 IRQ locally
+    //   without cross-core IPC or task-teardown races.
     SemaphoreHandle_t done = xSemaphoreCreateBinary();
     if (done) {
-        TusbInstallReq req{cfg, done, ESP_FAIL};
+        TusbOpReq req{cfg, done, ESP_FAIL};
         TaskHandle_t helper = nullptr;
         const BaseType_t ok = xTaskCreatePinnedToCore(
-            &tusb_install_worker, "tusb_init", 4096, &req,
-            uxTaskPriorityGet(nullptr), &helper, xPortGetCoreID());
+            &tusb_core0_worker, cfg ? "tusb_init" : "tusb_deinit", 6144, &req,
+            7, &helper, 0);
         if (ok == pdPASS) {
             xSemaphoreTake(done, portMAX_DELAY);
             vSemaphoreDelete(done);
-            // Allow local IDLE task to reclaim the 4 KB helper stack immediately
-            vTaskDelay(pdMS_TO_TICKS(10));
+            // Allow Core 0 IDLE task to reclaim the short-lived helper (and deleted TinyUSB) stack
+            vTaskDelay(pdMS_TO_TICKS(25));
             return req.err;
         }
         vSemaphoreDelete(done);
     }
 
-    // Fallback if helper task creation failed under extreme heap pressure:
-    // drain any pending task notifications and verify tud_inited() after install.
-    (void)ulTaskNotifyTake(pdTRUE, 0);
-    esp_err_t err = tinyusb_driver_install(cfg);
-    if (err == ESP_OK) {
-        const int64_t deadline = esp_timer_get_time() + 3'000'000;
-        while (!tud_inited() && esp_timer_get_time() < deadline) {
-            vTaskDelay(pdMS_TO_TICKS(5));
+    // Fallback under extreme heap pressure
+    if (cfg) {
+        (void)ulTaskNotifyTake(pdTRUE, 0);
+        esp_err_t err = tinyusb_driver_install(cfg);
+        if (err == ESP_OK) {
+            const int64_t deadline = esp_timer_get_time() + 3'000'000;
+            while (!tud_inited() && esp_timer_get_time() < deadline) {
+                vTaskDelay(pdMS_TO_TICKS(5));
+            }
+            if (!tud_inited()) {
+                return ESP_ERR_TIMEOUT;
+            }
+            vTaskDelay(pdMS_TO_TICKS(20));
         }
-        if (!tud_inited()) {
-            return ESP_ERR_TIMEOUT;
-        }
-        vTaskDelay(pdMS_TO_TICKS(20));
+        return err;
     }
-    return err;
+    return tinyusb_driver_uninstall();
 }
 
 } // namespace
@@ -880,7 +891,11 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
 
     // 1. Tear down previous TinyUSB or Serial/JTAG session cleanly
     if (is_tusb_mode(mode_)) {
-        // Wake USB Wrap / DWC2 clocks FIRST in case the host suspended USB before detach/eject
+        crash_log_set_stage("usb:wake_clk");
+        // Ensure USB Wrap / DWC2 clocks are enabled FIRST in case the host suspended USB
+        PERIPH_RCC_ATOMIC() {
+            usb_wrap_ll_enable_bus_clock(true);
+        }
         USB_WRAP.otg_conf.ahb_clk_force_on = 1;
         USB_WRAP.otg_conf.phy_clk_force_on = 1;
         USB_DWC.pcgcctl_reg.stoppclk       = 0;
@@ -888,6 +903,7 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
         USB_DWC.pcgcctl_reg.pwrclmp        = 0;
         USB_DWC.pcgcctl_reg.rstpdwnmodule  = 0;
 
+        crash_log_set_stage("usb:disconnect");
         if (tud_inited()) {
             tud_disconnect();
         }
@@ -900,13 +916,20 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
             .dm_pd = true,
         };
         usb_wrap_ll_phy_enable_pull_override(&USB_WRAP, &se0);
-        vTaskDelay(pdMS_TO_TICKS(400));
+        vTaskDelay(pdMS_TO_TICKS(50));
 
-        tinyusb_driver_uninstall();
-        // Give Core 0 IDLE task a moment to reclaim the deleted 6 KB TinyUSB task stack
-        vTaskDelay(pdMS_TO_TICKS(20));
+        // Mask DWC2 global interrupts while holding the remainder of SE0 so no new USB IRQs
+        // can push events into _usbd_q, allowing Core 0's TinyUSB task (prio 6) to finish
+        // draining any pending events and park cleanly in xQueueReceive before vTaskDelete().
+        crash_log_set_stage("usb:mask_irq");
+        USB_DWC.gahbcfg_reg.glbllntrmsk = 0;
+        vTaskDelay(pdMS_TO_TICKS(350));
+
+        crash_log_set_stage("usb:uninstall");
+        run_tusb_op_core0(nullptr);
 
         // Deinit CDC-ACM ports AFTER TinyUSB task has stopped so callbacks can never race
+        crash_log_set_stage("usb:cdc_deinit");
         if (cdc1_initialized_) {
             tinyusb_cdcacm_deinit(TINYUSB_CDC_ACM_1);
             cdc1_initialized_ = false;
@@ -917,6 +940,7 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
         }
 
         // Any previous dock session ends when TinyUSB tears down
+        crash_log_set_stage("usb:dock_end");
         if (s_mutex && xSemaphoreTake(s_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
             if (s_snap.dock.docked) {
                 handle_dock_end_locked();
@@ -925,9 +949,11 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
         }
     } else if (mode_ == UsbMode::SerialJtag) {
         // Electrically detach native USB Serial/JTAG (200 ms SE0) whenever leaving SerialJtag
+        crash_log_set_stage("usb:usj_prep");
         usb_serial_jtag_prepare_for_otg();
     } else if (mode_ == UsbMode::Off && is_tusb_mode(new_mode) && !usb_serial_jtag_needs_restore()) {
         // Cold-boot transition: ROM/bootloader USB Serial/JTAG still owns the internal PHY
+        crash_log_set_stage("usb:usj_prep");
         usb_serial_jtag_prepare_for_otg();
     }
 
@@ -939,10 +965,12 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
     }
 
     if (new_mode == UsbMode::SerialJtag) {
+        crash_log_set_stage("usb:usj_rest");
         s_usj_sticky_magic = kUsjStickyMagic;
         usb_serial_jtag_restore(/*only_if_needed=*/false);
         mode_ = UsbMode::SerialJtag;
         s_active_mode.store(UsbMode::SerialJtag, std::memory_order_release);
+        crash_log_clear_stage();
         ESP_LOGI(TAG, "USB mode=Serial/JTAG active (native COM / JTAG; Dock disabled until reboot or switch)");
         return ESP_OK;
     }
@@ -952,6 +980,7 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
     // 2. Build custom Game Bub descriptors and pre-register CDC-ACM callbacks BEFORE
     //    tinyusb_driver_install() so fast hosts never miss initial SET_LINE_CODING /
     //    SET_CONTROL_LINE_STATE control transfers during enumeration.
+    crash_log_set_stage("usb:desc");
     build_descriptors(new_mode);
 
     auto cleanup_cdc = [&]() {
@@ -965,6 +994,7 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
         }
     };
 
+    crash_log_set_stage("usb:cdc_init");
     if (new_mode == UsbMode::DockAndConsole || new_mode == UsbMode::FlashGbx) {
         tinyusb_config_cdcacm_t acm_cfg{};
         acm_cfg.cdc_port = TINYUSB_CDC_ACM_0;
@@ -989,6 +1019,7 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
         } else {
             ESP_LOGE(TAG, "tinyusb_cdcacm_init(1) failed");
             cleanup_cdc();
+            crash_log_clear_stage();
             return ESP_FAIL;
         }
     }
@@ -1011,10 +1042,14 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
     s_tusb_cfg.event_cb       = &tinyusb_event_handler;
     s_tusb_cfg.event_arg      = this;
 
-    esp_err_t err = install_tinyusb_isolated(&s_tusb_cfg);
+    crash_log_set_stage("usb:install");
+    esp_err_t err = run_tusb_op_core0(&s_tusb_cfg);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "tinyusb_driver_install failed: %s", esp_err_to_name(err));
         cleanup_cdc();
+        if (new_mode != UsbMode::MassStorage) {
+            crash_log_clear_stage();
+        }
         return err;
     }
 
@@ -1024,6 +1059,9 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
 
     mode_ = new_mode;
     s_active_mode.store(new_mode, std::memory_order_release);
+    if (new_mode != UsbMode::MassStorage) {
+        crash_log_clear_stage();
+    }
     const char* mode_desc = (new_mode == UsbMode::FlashGbx)    ? "CDC0+FlashGBX CDC1"
                           : (new_mode == UsbMode::MassStorage) ? "Pure MSC"
                                                                : "Dock+CDC0";

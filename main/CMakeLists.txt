@@ -12,6 +12,7 @@ idf_component_register(
         "hal/imu.cpp"
         "hal/usb_console.cpp"
         "hal/usb_dock.cpp"
+        "hal/crash_log.cpp"
         "hal/flashgbx.cpp"
         "hal/lk_cart_client.cpp"
         "hal/deep_sleep.cpp"
@@ -50,3 +51,10 @@ idf_component_register(
 
 target_compile_options(${COMPONENT_LIB} PRIVATE -std=gnu++20 -Wall -Wextra -Wno-missing-field-initializers)
 target_compile_definitions(${COMPONENT_LIB} PRIVATE GEM_OS_VERSION="${PROJECT_VER}")
+target_link_libraries(${COMPONENT_LIB} INTERFACE
+    "-Wl,--wrap=esp_panic_handler"
+    "-Wl,--wrap=panic_print_char"
+    "-Wl,--wrap=panic_print_str"
+    "-Wl,--wrap=panic_print_hex"
+    "-Wl,--wrap=panic_print_dec"
+)

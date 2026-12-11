@@ -1,5 +1,6 @@
 #include "hal/backlight.hpp"
 #include "hal/board_rev4.hpp"
+#include "hal/crash_log.hpp"
 #include "hal/dac.hpp"
 #include "hal/deep_sleep.hpp"
 #include "hal/flashgbx.hpp"
@@ -5166,7 +5167,9 @@ static void ui_task(void*) {
                                 needs_redraw = true;
                             } else {
                                 g_ui.render_message(g_fpga, "MOUNTING USB SD...", "Please wait");
+                                gamebub::hal::crash_log_set_stage("msc:scraper_stop");
                                 g_scraper.disconnect_and_wait();
+                                gamebub::hal::crash_log_set_stage("msc:wifi_park");
                                 g_wifi.park_now();
                                 if (g_sd.begin_usb_msc(g_usb) == ESP_OK) {
                                     usb_msc_ui_state = -1;
@@ -5834,6 +5837,10 @@ extern "C" void app_main(void) {
     irq_cfg.intr_type    = GPIO_INTR_NEGEDGE;
     ESP_ERROR_CHECK(gpio_config(&irq_cfg));
 
+    // Read and log any captured panic/WDT crash from the previous boot BEFORE g_usb.init()
+    // writes new stage breadcrumbs (install_log_hook() is already buffering into the USB log ring).
+    gamebub::hal::crash_log_boot_report();
+
     // Start Game Bub USB Dock + CDC ACM Console stack early so dock handshake & serial logs are live
     g_usb.init();
 
@@ -5843,6 +5850,7 @@ extern "C" void app_main(void) {
     // 1. Mount internal stock 'system_data' FAT partition (/system) & SD card (/sdcard)
     gamebub::hal::SdCard::mount_system_data("/system");
     g_sd.mount("/sdcard");
+    gamebub::hal::crash_log_flush_to_sd("/sdcard/gemos_last_crash.txt");
     gamebub::core::CoreLauncher::cleanup_ephemeral_cart_shadow();
     ESP_LOGI(TAG, "Built-in cores: GB, GBC, GBA (/system)");
     g_cores.scan("/sdcard/cores");
