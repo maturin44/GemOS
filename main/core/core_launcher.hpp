@@ -9,6 +9,7 @@
 #include "hal/fpga_bus.hpp"
 #include "hal/imu.hpp"
 #include "hal/lcd_ili9806e.hpp"
+#include "hal/lk_cart_client.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -26,10 +27,22 @@ enum class DisplayMode : uint8_t {
     External,
 };
 
+enum class CartSyncStatus : uint8_t {
+    None = 0,
+    Unchanged,
+    Synced,
+    Failed,
+};
+
 struct PhysicalCartProbeResult {
-    bool             valid{false};
-    bool             is_gb_slot{false};
-    PhysicalCartInfo cart{};
+    bool                  valid{false};
+    bool                  is_gb_slot{false};
+    bool                  shadow_ready{false};
+    bool                  shadow_supported{false};
+    PhysicalCartInfo      cart{};
+    hal::GbCartHeaderInfo gb_hdr{};
+    std::string           shadow_rom_path;
+    std::string           shadow_error;
 };
 
 // Launches GB/GBC/GBA/external cores on the FPGA, manages .sav load/persist,
@@ -50,12 +63,25 @@ public:
     esp_err_t launch_rom(SystemType sys, const std::string& rom_path);
     esp_err_t launch_external_core(const ExternalCoreInfo& core, const std::string& rom_path);
 
-    // Identifies a physical GB/GBC/GBA cartridge safely (read-only header/CRC probe) without dumping or booting it
+    // Physical cartridge direct-hardware check/boot (stock-faithful) & GBA native-cheat probe
     bool      probe_physical_cart(bool is_gb_cart, PhysicalCartProbeResult& out);
     esp_err_t launch_physical_cart(
         bool is_gb_cart,
         const PhysicalCartProbeResult* preprobed = nullptr,
         const std::function<std::vector<uint16_t>(const std::string&)>& session_lookup = {});
+
+    // Opt-in GB/GBC Cartridge Cheat Mode via official Lesserkuma fw_cart_backup.bin:
+    // dumps ROM to an ephemeral SD temp file + computes full CRC32, syncs SRAM before launch,
+    // runs with full SD-ROM cheat engine, and atomically writes & verifies changed SRAM on exit.
+    bool      prepare_gb_cart_cheat_mode(PhysicalCartProbeResult& out);
+    esp_err_t launch_gb_cart_cheat_mode(
+        const PhysicalCartProbeResult& prepared,
+        const std::function<std::vector<uint16_t>(const std::string&)>& session_lookup = {});
+    bool               retry_shadow_save_sync(std::string& out_err);
+    void               clear_pending_shadow_sync();
+    CartSyncStatus     last_cart_sync_status() const { return last_cart_sync_status_; }
+    const std::string& last_cart_sync_error() const { return last_cart_sync_error_; }
+    const std::string& last_cart_backup_path() const { return pending_sync_sav_path_; }
 
     // Halts active core, saves .sav & external settings back to SD card, and reloads boot.bit.hs
     esp_err_t exit_game();
@@ -121,6 +147,7 @@ public:
     bool is_running() const { return running_; }
     SystemType active_system() const { return active_sys_; }
     bool is_physical_cart() const { return active_is_physical_cart_; }
+    bool is_gb_cart_shadow() const { return active_gb_cart_shadow_; }
     bool has_save_file() const { return active_sav_size_ > 0 && !active_sav_path_.empty(); }
     bool supports_color_correction() const {
         return active_sys_ == SystemType::GB || active_sys_ == SystemType::GBC || active_sys_ == SystemType::GBA;
@@ -181,7 +208,17 @@ private:
     std::string   active_rom_path_;
     std::string   active_rom_title_;
     bool          active_is_physical_cart_{false};
+    bool          active_gb_cart_shadow_{false};
     PhysicalCartInfo active_phys_cart_{};
+    hal::GbCartHeaderInfo shadow_gb_hdr_{};
+    uint32_t      shadow_pre_sav_crc32_{0};
+    std::string   shadow_backup_sav_path_;
+    CartSyncStatus last_cart_sync_status_{CartSyncStatus::None};
+    std::string   last_cart_sync_error_;
+    bool          pending_sync_valid_{false};
+    hal::GbCartHeaderInfo pending_sync_hdr_{};
+    std::string   pending_sync_sav_path_;
+    uint32_t      pending_sync_crc32_{0};
     std::string   active_sav_path_;
     uint32_t      active_sav_size_{0};
     uint16_t      active_sav_file_id_{1};
@@ -262,7 +299,10 @@ private:
     void      write_gba_rtc_from_save_or_localtime();
     void      apply_active_cart_cfg_and_rtc(bool init_rtc);
 
-    esp_err_t launch_gb(const std::string& rom_path, bool is_dmg);
+    esp_err_t launch_gb(const std::string& rom_path,
+                        bool is_dmg,
+                        const std::string* explicit_cht_path = nullptr,
+                        const std::string& cheat_key = {});
     esp_err_t launch_gba(const std::string& rom_path);
     esp_err_t launch_nes(const std::string& rom_path);
     esp_err_t launch_snes(const std::string& rom_path);

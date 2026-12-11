@@ -151,7 +151,7 @@ public:
         const std::function<void(const char*)>& progress_cb = {},
         bool prefer_snes_wram = true);
 
-    // Search libretro-database for ranked matching .cht files for an identified physical GBA cart.
+    // Search libretro-database for ranked matching .cht files for an identified physical GB/GBC/GBA cart.
     static CheatSearchResult search_for_physical_cart(
         const PhysicalCartInfo& cart,
         const std::function<void(const char*)>& progress_cb = {});
@@ -178,9 +178,10 @@ public:
         const std::string& candidate_name,
         const std::function<void(const char*)>& progress_cb = {},
         const GbaBiosHookInfo* gba_bios = nullptr,
-        SystemType catalog_sys = SystemType::Unknown);
+        SystemType catalog_sys = SystemType::Unknown,
+        const std::string& shadow_rom_path = {});
 
-    // Load matching .cht for a ROM (opens ROM strictly read-only) or an explicit .cht path (physical GBA cart).
+    // Load matching .cht for a ROM (opens ROM strictly read-only) or an explicit .cht path (physical cart).
     // Works both pre-game (fpga=nullptr) and during active gameplay. All cheats start OFF until enabled.
     bool load_for_rom(SystemType sys,
                       const std::string& rom_path,

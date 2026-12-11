@@ -1200,7 +1200,7 @@ static void ui_task(void*) {
     bool rom_opt_hidden           = false;
     int  rom_opt_sel              = 0;
     std::vector<const gamebub::core::ExternalCoreInfo*> rom_opt_ext_matches;
-    enum class RomOptAction { Launch, GbCartMode, DmgPalette, ManageCheats, DownloadCheats, SearchCheatsManual, DeleteCheats, RescanCart, RtcOverride, ChooseCore, ToggleHide };
+    enum class RomOptAction { Launch, EnterGbCheatMode, LaunchDirectCart, GbCartMode, DmgPalette, ManageCheats, DownloadCheats, SearchCheatsManual, DeleteCheats, RescanCart, RtcOverride, ChooseCore, ToggleHide };
     std::vector<RomOptAction> rom_opt_actions;
     std::vector<gamebub::ui::MenuRenderer::InGameMenuRow> rom_opt_rows;
     std::string rom_opt_cheat_status;
@@ -1407,24 +1407,36 @@ static void ui_task(void*) {
         rom_cheats_engine.clear();
 
         if (rom_opt_is_cart) {
-            const auto& pc      = cached_cart_probe.cart;
-            const bool  is_gb   = cached_cart_probe.is_gb_slot;
-            const bool  gba_ok  = !is_gb && pc.valid() && (pc.sys == gamebub::core::SystemType::GBA);
-            const std::string cht_file = gba_ok
+            const auto& pc           = cached_cart_probe.cart;
+            const bool  is_gb        = cached_cart_probe.is_gb_slot;
+            const bool  gb_shadow    = is_gb && cached_cart_probe.shadow_ready && pc.valid();
+            const bool  gba_ok       = !is_gb && pc.valid() && (pc.sys == gamebub::core::SystemType::GBA);
+            const bool  cheats_avail = gb_shadow || gba_ok;
+            const std::string cht_file = cheats_avail
                                              ? gamebub::core::CheatEngine::resolve_physical_cart_cheat_path(pc)
                                              : std::string{};
             rom_opt_cheat_ready = !cht_file.empty();
 
             if (is_gb) {
-                rom_opt_sys_tag      = g_gb_cart_dmg ? "GB" : "GBC";
+                rom_opt_sys_tag = g_gb_cart_dmg ? "GB" : "GBC";
+            }
+
+            if (is_gb && !gb_shadow) {
                 rom_opt_cheat_status = "Direct Hardware Mode (Stock)";
-            } else if (!gba_ok) {
+            } else if (!cheats_avail) {
                 rom_opt_cheat_status = "No valid cartridge detected in slot";
             } else if (rom_opt_cheat_ready) {
-                rom_cheats_engine.load_for_rom(
-                    pc.sys, "", 0x3000'0000u, 0, 0, false,
-                    get_gba_bios_info(),
-                    false, cht_file);
+                if (gb_shadow) {
+                    rom_cheats_engine.load_for_rom(
+                        pc.sys, cached_cart_probe.shadow_rom_path, 0x3000'0000u,
+                        pc.rom_size, cached_cart_probe.gb_hdr.sram_size, !g_gb_cart_dmg,
+                        nullptr, false, cht_file);
+                } else {
+                    rom_cheats_engine.load_for_rom(
+                        pc.sys, "", 0x3000'0000u, 0, 0, false,
+                        get_gba_bios_info(),
+                        false, cht_file);
+                }
                 if (auto it = session_cheats.find(rom_opt_path); it != session_cheats.end()) {
                     rom_cheats_engine.apply_enabled_indices(nullptr, it->second);
                 }
@@ -1436,10 +1448,12 @@ static void ui_task(void*) {
                 if (rd == 0) {
                     std::snprintf(cb, sizeof(cb), "Cheats: 0 compatible (change source)");
                 } else if (en > 0) {
-                    std::snprintf(cb, sizeof(cb), "Cheats: %u / %u ON",
+                    std::snprintf(cb, sizeof(cb), "%sCheats: %u/%u ON",
+                                  gb_shadow ? "Cheat Mode | " : "",
                                   static_cast<unsigned>(en), static_cast<unsigned>(rd));
                 } else {
-                    std::snprintf(cb, sizeof(cb), "Cheats: %u ready",
+                    std::snprintf(cb, sizeof(cb), "%sCheats: %u ready",
+                                  gb_shadow ? "Cheat Mode | " : "",
                                   static_cast<unsigned>(rd));
                 }
                 rom_opt_cheat_status = cb;
@@ -1455,16 +1469,20 @@ static void ui_task(void*) {
             }
 
             rom_opt_actions.push_back(RomOptAction::Launch);
-            rom_opt_rows.push_back({"Launch Cartridge", "", false, true});
+            rom_opt_rows.push_back({gb_shadow ? "Launch with Cheats"
+                                              : (is_gb ? "Launch Cartridge (Direct)" : "Launch Cartridge"),
+                                    "", false, true});
 
-            if (is_gb) {
+            if (is_gb && !gb_shadow) {
+                rom_opt_actions.push_back(RomOptAction::EnterGbCheatMode);
+                rom_opt_rows.push_back({"Cheat Mode (Dump & Sync Saves)...", "", false, false});
                 rom_opt_actions.push_back(RomOptAction::GbCartMode);
                 rom_opt_rows.push_back({"GB Cart Mode", g_gb_cart_dmg ? "< DMG >" : "< GBC / Auto >", false, false});
                 if (g_gb_cart_dmg) {
                     rom_opt_actions.push_back(RomOptAction::DmgPalette);
                     rom_opt_rows.push_back({"DMG Palette", std::string("< ") + dmg_palette_label(g_dmg_palette) + " >", false, false});
                 }
-            } else if (gba_ok) {
+            } else if (cheats_avail) {
                 if (rom_opt_cheat_ready && rom_cheats_engine.has_cheats()) {
                     char cval[24];
                     std::snprintf(cval, sizeof(cval), "%u/%u On",
@@ -1481,6 +1499,16 @@ static void ui_task(void*) {
                 if (rom_opt_cheat_ready) {
                     rom_opt_actions.push_back(RomOptAction::DeleteCheats);
                     rom_opt_rows.push_back({"Delete Saved Cheat File", "", true, false});
+                }
+                if (gb_shadow) {
+                    rom_opt_actions.push_back(RomOptAction::GbCartMode);
+                    rom_opt_rows.push_back({"GB Cart Mode", g_gb_cart_dmg ? "< DMG >" : "< GBC / Auto >", false, false});
+                    if (g_gb_cart_dmg) {
+                        rom_opt_actions.push_back(RomOptAction::DmgPalette);
+                        rom_opt_rows.push_back({"DMG Palette", std::string("< ") + dmg_palette_label(g_dmg_palette) + " >", false, false});
+                    }
+                    rom_opt_actions.push_back(RomOptAction::LaunchDirectCart);
+                    rom_opt_rows.push_back({"Launch Direct Hardware (No Cheats)", "", false, false});
                 }
             }
 
@@ -1580,6 +1608,7 @@ static void ui_task(void*) {
 
     auto open_cart_options = [&](UiScreen ret_scr, gamebub::hal::InputState& cur_in) __attribute__((noinline)) {
         if (!g_launcher) return;
+        gamebub::core::CoreLauncher::cleanup_ephemeral_cart_shadow();
         const bool is_gb = (gpio_get_level(gamebub::rev4::PIN_CART_SWITCH) == 1);
         bool ok = false;
         if (is_gb) {
@@ -1626,6 +1655,90 @@ static void ui_task(void*) {
         needs_redraw = true;
         g_usb.get_snapshot(dock_snap);
         cur_in = g_input.poll(g_fpga, &dock_snap);
+    };
+
+    auto enter_gb_cart_cheat_mode = [&](gamebub::hal::InputState& cur_in) __attribute__((noinline)) {
+        if (!g_launcher) return;
+
+        // Clear on-screen Save Sync notice before dumping cartridge
+        auto poll_btn = [&]() -> gamebub::hal::InputState {
+            g_usb.get_snapshot(dock_snap);
+            return g_input.poll(g_fpga, &dock_snap);
+        };
+        const int64_t rel_dl = esp_timer_get_time() + 240'000;
+        while (esp_timer_get_time() < rel_dl) {
+            auto s = poll_btn();
+            if (!s.a && !s.b) break;
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+
+        bool confirm_sel = true;
+        bool proceed     = false;
+        auto prev_d      = poll_btn();
+        bool dlg_dirty   = true;
+        while (true) {
+            if (dlg_dirty) {
+                g_ui.render_confirm_dialog(
+                    g_fpga,
+                    "GB/GBC CHEAT MODE",
+                    "Dumps temp ROM copy; saves sync on Exit.",
+                    "Always use Home->Save & Sync (no power cut!)",
+                    "Dump & Continue",
+                    confirm_sel,
+                    /*is_danger=*/true);
+                dlg_dirty = false;
+            }
+            vTaskDelay(pdMS_TO_TICKS(16));
+            auto s = poll_btn();
+            if ((s.left && !prev_d.left) || (s.right && !prev_d.right)) {
+                confirm_sel = !confirm_sel;
+                dlg_dirty   = true;
+            } else if (s.b && !prev_d.b) {
+                proceed = false;
+                break;
+            } else if (s.a && !prev_d.a) {
+                proceed = confirm_sel;
+                break;
+            }
+            prev_d = s;
+        }
+
+        if (!proceed) {
+            needs_redraw = true;
+            cur_in       = poll_btn();
+            return;
+        }
+
+        g_scraper.disconnect_and_wait(1500);
+        g_ui.render_message(g_fpga, "READING CARTRIDGE...", "Using FlashGBX cartridge driver");
+        g_launcher->set_progress_callback([](uint8_t pct, bool bar_only) {
+            g_ui.render_loading_progress(g_fpga, "DUMPING CARTRIDGE...", "Do not remove cartridge", pct, bar_only);
+        });
+        const bool ok = g_launcher->prepare_gb_cart_cheat_mode(cached_cart_probe);
+        g_launcher->set_progress_callback(nullptr);
+
+        if (!ok || !cached_cart_probe.shadow_ready) {
+            const std::string err = cached_cart_probe.shadow_error.empty()
+                                        ? "Check seating, switch & clean pins"
+                                        : cached_cart_probe.shadow_error;
+            g_ui.render_message(g_fpga, "CHEAT MODE UNAVAILABLE", err);
+            vTaskDelay(pdMS_TO_TICKS(2000));
+            // Re-populate instant stock cart state so Direct Hardware stays ready
+            g_launcher->probe_physical_cart(true, cached_cart_probe);
+            refresh_rom_options();
+            needs_redraw = true;
+            cur_in       = poll_btn();
+            return;
+        }
+
+        const auto& pc = cached_cart_probe.cart;
+        rom_opt_path   = gamebub::core::CheatEngine::physical_cart_cheat_path(pc);
+        rom_opt_sys    = pc.sys;
+        rom_opt_title  = !pc.title.empty() ? pc.title : "GB / GBC Cartridge";
+        rom_opt_sel    = 0;
+        refresh_rom_options();
+        needs_redraw   = true;
+        cur_in         = poll_btn();
     };
 
     // On-demand Wi-Fi readiness helper usable from ANY OS screen or the In-Game Home menu.
@@ -2024,8 +2137,9 @@ static void ui_task(void*) {
                 [&](const char* status) {
                     g_ui.render_message(g_fpga, "DOWNLOADING CHEATS...", status);
                 },
-                get_gba_bios_info(),
-                cheat_src_catalog_sys);
+                (pc.sys == gamebub::core::SystemType::GBA) ? get_gba_bios_info() : nullptr,
+                cheat_src_catalog_sys,
+                cached_cart_probe.shadow_ready ? cached_cart_probe.shadow_rom_path : std::string{});
         } else {
             const auto eff = gamebub::core::CheatEngine::infer_system(rom_opt_sys, rom_opt_path);
             res = gamebub::core::CheatEngine::download_candidate_for_rom(
@@ -2118,24 +2232,35 @@ static void ui_task(void*) {
                                    UiScreen ret_scr) -> bool {
         if (!g_launcher) return false;
         rom_cheats_engine.clear();
+        const bool gb_cheat_mode = is_gb && preprobed && preprobed->valid && preprobed->shadow_ready;
         const std::string slot_lbl = (preprobed && preprobed->valid && !preprobed->cart.title.empty())
                                          ? preprobed->cart.title
                                          : (is_gb ? "Detected: GB / GBC Slot" : "Detected: GBA Slot");
         g_scraper.disconnect_and_wait(1500);
         g_wifi.park_now();
-        g_ui.render_message(g_fpga, "BOOTING CARTRIDGE...", slot_lbl);
+        g_ui.render_message(g_fpga,
+                            gb_cheat_mode ? "LOADING CHEAT MODE..." : "BOOTING CARTRIDGE...",
+                            slot_lbl);
         auto lookup_cb = [&](const std::string& cart_key) -> std::vector<uint16_t> {
             if (auto it = session_cheats.find(cart_key); it != session_cheats.end()) {
                 return it->second;
             }
             return {};
         };
-        if (preprobed && preprobed->valid && !is_gb) {
+        if (preprobed && preprobed->valid && (!is_gb || gb_cheat_mode)) {
             stage_pending_cheats(gamebub::core::CheatEngine::physical_cart_cheat_path(preprobed->cart));
         } else {
             g_launcher->set_pending_cheats({}, {});
         }
-        esp_err_t cerr = g_launcher->launch_physical_cart(is_gb, preprobed, lookup_cb);
+        esp_err_t cerr = ESP_OK;
+        if (gb_cheat_mode) {
+            g_launcher->set_progress_callback([slot_lbl](uint8_t pct, bool bar_only) {
+                g_ui.render_loading_progress(g_fpga, "LOADING CHEAT MODE...", slot_lbl, pct, bar_only);
+            });
+            cerr = g_launcher->launch_gb_cart_cheat_mode(*preprobed, lookup_cb);
+        } else {
+            cerr = g_launcher->launch_physical_cart(is_gb, preprobed, lookup_cb);
+        }
         g_launcher->set_progress_callback(nullptr);
         if (cerr == ESP_OK) {
             on_game_launched(cur_in, ret_scr);
@@ -2893,7 +3018,10 @@ static void ui_task(void*) {
                     }
 
                     actions.push_back({InGameAction::Exit, 0});
-                    rows.push_back({g_launcher->has_save_file() ? "Save & Exit" : "Exit to Menu", "", true, false});
+                    const char* exit_lbl = (g_launcher->is_gb_cart_shadow() && g_launcher->has_save_file())
+                                               ? "Save & Sync to Cart"
+                                               : (g_launcher->has_save_file() ? "Save & Exit" : "Exit to Menu");
+                    rows.push_back({exit_lbl, "", true, false});
                 } else if (ingame_page == InGamePage::HudConfig) {
                     using namespace gamebub::ui;
                     rows.push_back({"Overlay HUD",   g_perf_osd.enabled ? "< On >" : "< Off >", false, true});
@@ -3087,8 +3215,9 @@ static void ui_task(void*) {
                     const auto& pc = g_launcher->active_physical_cart();
                     res = gamebub::core::CheatEngine::download_candidate_for_physical_cart(
                         pc, cand_name, prog,
-                        get_gba_bios_info(),
-                        ingame_src_catalog_sys);
+                        (pc.sys == gamebub::core::SystemType::GBA) ? get_gba_bios_info() : nullptr,
+                        ingame_src_catalog_sys,
+                        g_launcher->is_gb_cart_shadow() ? g_launcher->active_rom_path() : std::string{});
                 } else {
                     const auto eff = gamebub::core::CheatEngine::infer_system(
                         g_launcher->active_system(), g_launcher->active_rom_path());
@@ -3403,13 +3532,16 @@ static void ui_task(void*) {
                     ingame_cheat_sel = 0;
                     if (!g_launcher->has_cheats() && g_launcher->is_physical_cart()) {
                         const auto& pc = g_launcher->active_physical_cart();
+                        const char* stag = (pc.sys == gamebub::core::SystemType::GB)  ? "GB"
+                                         : (pc.sys == gamebub::core::SystemType::GBC) ? "GBC"
+                                                                                      : "GBA";
                         char cinfo[64];
                         if (pc.has_crc32) {
-                            std::snprintf(cinfo, sizeof(cinfo), "GBA CRC:%08lX %s",
-                                          static_cast<unsigned long>(pc.crc32), pc.title.c_str());
+                            std::snprintf(cinfo, sizeof(cinfo), "%s CRC:%08lX %s",
+                                          stag, static_cast<unsigned long>(pc.crc32), pc.title.c_str());
                         } else {
                             std::snprintf(cinfo, sizeof(cinfo), "Cart: %s (v%u) %s",
-                                          pc.code.empty() ? "GBA" : pc.code.c_str(),
+                                          pc.code.empty() ? stag : pc.code.c_str(),
                                           static_cast<unsigned>(pc.rev),
                                           pc.title.c_str());
                         }
@@ -3491,10 +3623,13 @@ static void ui_task(void*) {
                         ingame_needs_redraw = true;
                     }
                 } else if (entry.action == InGameAction::Exit && edge(cur.a, prev.a)) {
-                    const std::string& title = g_launcher->active_rom_title();
+                    const std::string title = g_launcher->active_rom_title();
+                    const bool sync_cart = g_launcher->is_gb_cart_shadow() && g_launcher->has_save_file();
                     g_ui.render_message(g_fpga,
-                                        g_launcher->has_save_file() ? "SAVING & EXITING..." : "RETURNING TO MENU...",
-                                        title.empty() ? "Please wait" : title);
+                                        sync_cart ? "SYNCING SAVE TO CART..."
+                                                  : (g_launcher->has_save_file() ? "SAVING & EXITING..." : "RETURNING TO MENU..."),
+                                        sync_cart ? "Do not remove cartridge"
+                                                  : (title.empty() ? "Please wait" : title));
                     g_ingame_menu       = false;
                     ingame_page         = InGamePage::Main;
                     ingame_src_candidates.clear();
@@ -3504,6 +3639,69 @@ static void ui_task(void*) {
                     g_ui.set_volume_osd(false, g_dac.get_volume(), g_hp_plugged);
                     g_launcher->exit_game();
                     g_input.clear_core_runtime_info();
+                    cached_cart_probe.shadow_ready = false;
+
+                    const auto sync_st = g_launcher->last_cart_sync_status();
+                    if (sync_st == gamebub::core::CartSyncStatus::Synced) {
+                        show_toast("Save synced & verified on cart!", needs_redraw);
+                    } else if (sync_st == gamebub::core::CartSyncStatus::Unchanged) {
+                        show_toast("No save changes - cart untouched", needs_redraw);
+                    } else if (sync_st == gamebub::core::CartSyncStatus::Failed) {
+                        auto handle_sync_retry = [&]() __attribute__((noinline)) {
+                            auto poll_btn = [&]() -> gamebub::hal::InputState {
+                                g_usb.get_snapshot(dock_snap);
+                                return g_input.poll(g_fpga, &dock_snap);
+                            };
+                            while (true) {
+                                bool retry_sel = true;
+                                bool want_retry = false;
+                                auto prev_d = poll_btn();
+                                bool dlg_dirty = true;
+                                const std::string err_line = g_launcher->last_cart_sync_error().empty()
+                                                                 ? "SRAM write-back failed"
+                                                                 : g_launcher->last_cart_sync_error();
+                                while (true) {
+                                    if (dlg_dirty) {
+                                        g_ui.render_confirm_dialog(
+                                            g_fpga,
+                                            "CART SAVE SYNC FAILED",
+                                            err_line,
+                                            "Save backed up on SD. Reseat cart & Retry?",
+                                            "Retry Sync",
+                                            retry_sel,
+                                            /*is_danger=*/true);
+                                        dlg_dirty = false;
+                                    }
+                                    vTaskDelay(pdMS_TO_TICKS(16));
+                                    auto s = poll_btn();
+                                    if ((s.left && !prev_d.left) || (s.right && !prev_d.right)) {
+                                        retry_sel = !retry_sel;
+                                        dlg_dirty = true;
+                                    } else if (s.b && !prev_d.b) {
+                                        want_retry = false;
+                                        break;
+                                    } else if (s.a && !prev_d.a) {
+                                        want_retry = retry_sel;
+                                        break;
+                                    }
+                                    prev_d = s;
+                                }
+                                if (!want_retry) {
+                                    g_launcher->clear_pending_shadow_sync();
+                                    show_toast("Backup kept in .gemos/cart_saves", needs_redraw);
+                                    break;
+                                }
+                                g_ui.render_message(g_fpga, "RETRYING CART SYNC...", "Do not remove cartridge");
+                                std::string rerr;
+                                if (g_launcher->retry_shadow_save_sync(rerr)) {
+                                    show_toast("Save synced & verified on cart!", needs_redraw);
+                                    break;
+                                }
+                            }
+                        };
+                        handle_sync_retry();
+                    }
+
                     screen       = game_return_scr;
                     needs_redraw = true;
                     g_usb.get_snapshot(dock_snap);
@@ -3525,8 +3723,12 @@ static void ui_task(void*) {
                     const std::string title = g_launcher->active_rom_title().empty()
                                                   ? std::string("GAME MENU")
                                                   : g_launcher->active_rom_title();
-                    g_ui.render_ingame_menu(g_fpga, title, rows, ingame_sel,
-                                            rtc_dirty ? "RTC changed - Restart Core to apply" : "");
+                    const char* main_note = rtc_dirty
+                                                ? "RTC changed - Restart Core to apply"
+                                                : ((g_launcher->is_gb_cart_shadow() && g_launcher->has_save_file())
+                                                       ? "Cheat Mode: Use Save & Sync on exit"
+                                                       : "");
+                    g_ui.render_ingame_menu(g_fpga, title, rows, ingame_sel, main_note);
                 } else if (ingame_page == InGamePage::HudConfig) {
                     g_ui.render_ingame_menu(g_fpga, "OVERLAY HUD CONFIG", rows, ingame_hud_sel,
                                             "", "A/L/R:Toggle  B:Back  HOME:Resume");
@@ -3855,6 +4057,10 @@ static void ui_task(void*) {
                 cheat_src_candidates.clear();
                 cheat_src_rows.clear();
                 cheat_last_query.clear();
+                if (rom_opt_is_cart && cached_cart_probe.shadow_ready) {
+                    gamebub::core::CoreLauncher::cleanup_ephemeral_cart_shadow();
+                    cached_cart_probe.shadow_ready = false;
+                }
                 screen = rom_opt_return_scr;
                 needs_redraw = true;
             } else if (!rom_opt_actions.empty() && edge(cur.down, prev.down)) {
@@ -3883,6 +4089,22 @@ static void ui_task(void*) {
                         if (launch_rom_unified(rom_opt_sys, rom_opt_path, rom_opt_title, cur_dir, cur, UiScreen::Browser)) {
                             continue;
                         }
+                    }
+                } else if (act == RomOptAction::EnterGbCheatMode && edge(cur.a, prev.a)) {
+                    enter_gb_cart_cheat_mode(cur);
+                } else if (act == RomOptAction::LaunchDirectCart && edge(cur.a, prev.a)) {
+                    rom_cheats_engine.clear();
+                    cheat_src_candidates.clear();
+                    cheat_src_rows.clear();
+                    cheat_last_query.clear();
+                    gamebub::core::CoreLauncher::cleanup_ephemeral_cart_shadow();
+                    cached_cart_probe.shadow_ready = false;
+                    const UiScreen ret = (rom_opt_return_scr == UiScreen::PowerMenu)
+                                             ? (g_ui_classic ? UiScreen::Browser : UiScreen::Home)
+                                             : rom_opt_return_scr;
+                    screen = ret;
+                    if (launch_cart_unified(true, nullptr, cur, ret)) {
+                        continue;
                     }
                 } else if (act == RomOptAction::ManageCheats && edge(cur.a, prev.a)) {
                     rom_cheat_sel = 0;
@@ -3966,9 +4188,11 @@ static void ui_task(void*) {
                            (edge(cur.a, prev.a) || edge(cur.left, prev.left) || edge(cur.right, prev.right))) {
                     g_gb_cart_dmg = !g_gb_cart_dmg;
                     if (g_launcher) g_launcher->set_gb_cart_dmg_mode(g_gb_cart_dmg);
-                    cached_cart_probe.cart.sys = g_gb_cart_dmg ? gamebub::core::SystemType::GB
-                                                               : gamebub::core::SystemType::GBC;
-                    rom_opt_sys = cached_cart_probe.cart.sys;
+                    if (!cached_cart_probe.shadow_ready) {
+                        cached_cart_probe.cart.sys = g_gb_cart_dmg ? gamebub::core::SystemType::GB
+                                                                   : gamebub::core::SystemType::GBC;
+                        rom_opt_sys = cached_cart_probe.cart.sys;
+                    }
                     save_sys_settings(g_dac.get_volume(), g_user_brightness);
                     refresh_rom_options();
                     needs_redraw = true;

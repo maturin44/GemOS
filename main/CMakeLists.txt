@@ -13,6 +13,7 @@ idf_component_register(
         "hal/usb_console.cpp"
         "hal/usb_dock.cpp"
         "hal/flashgbx.cpp"
+        "hal/lk_cart_client.cpp"
         "hal/deep_sleep.cpp"
         "core/heatshrink.cpp"
         "core/rom_index.cpp"

@@ -3757,13 +3757,14 @@ CheatSearchResult CheatEngine::search_for_physical_cart(
     const PhysicalCartInfo& cart,
     const std::function<void(const char*)>& progress_cb) {
     CheatSearchResult res{};
-    if (!cart.valid() || cart.sys != SystemType::GBA) {
-        res.error_msg = "Cheats only supported for physical GBA cartridges";
+    if (!cart.valid() ||
+        (cart.sys != SystemType::GB && cart.sys != SystemType::GBC && cart.sys != SystemType::GBA)) {
+        res.error_msg = "Unrecognized physical cartridge";
         return res;
     }
 
     char region_hint = 0;
-    if (cart.code.size() == 4) {
+    if (cart.sys == SystemType::GBA && cart.code.size() == 4) {
         const char rc = static_cast<char>(std::toupper(static_cast<unsigned char>(cart.code[3])));
         if (rc == 'E')                                              region_hint = 'U';
         else if (rc == 'J')                                         region_hint = 'J';
@@ -3774,34 +3775,45 @@ CheatSearchResult CheatEngine::search_for_physical_cart(
     std::string query_title = cart.title;
     int         target_rev  = static_cast<int>(cart.rev);
     bool        dat_hit     = false;
+    SystemType  matched_sys = cart.sys;
 
-    // Step 1 (PRIMARY): Full-ROM CRC32 lookup in No-Intro GBA DAT
+    // Step 1 (PRIMARY): Full-ROM CRC32 lookup in No-Intro DAT (with GB <-> GBC fallback for dual-mode carts)
     if (cart.has_crc32) {
         if (progress_cb) progress_cb("Matching cart CRC32...");
-        std::string dat_path;
-        if (ensure_dat_index(SystemType::GBA, dat_path, progress_cb)) {
+        auto try_cart_crc = [&](SystemType dat_sys) -> bool {
+            std::string dat_path;
+            if (!ensure_dat_index(dat_sys, dat_path, progress_cb)) return false;
             std::string dat_name;
-            if (lookup_dat_by_crc(dat_path, cart.crc32, cart.has_crc32_fallback, cart.crc32_fallback, dat_name)) {
-                dat_hit     = true;
-                query_title = dat_name;
-                bool explicit_rev = false;
-                const int dat_rev = extract_revision_tag(dat_name.data(), dat_name.size(), &explicit_rev);
-                target_rev = explicit_rev ? dat_rev : 0;
-                ESP_LOGI(TAG, "Physical GBA cart CRC32 %08lX matched No-Intro '%s' (rev=%d)",
-                         static_cast<unsigned long>(cart.crc32),
-                         dat_name.c_str(), target_rev);
+            if (!lookup_dat_by_crc(dat_path, cart.crc32, cart.has_crc32_fallback, cart.crc32_fallback, dat_name)) {
+                return false;
             }
+            dat_hit     = true;
+            matched_sys = dat_sys;
+            query_title = dat_name;
+            bool explicit_rev = false;
+            const int dat_rev = extract_revision_tag(dat_name.data(), dat_name.size(), &explicit_rev);
+            target_rev = explicit_rev ? dat_rev : 0;
+            ESP_LOGI(TAG, "Physical %s cart CRC32 %08lX matched No-Intro '%s' (rev=%d)",
+                     short_sys_dir(dat_sys), static_cast<unsigned long>(cart.crc32),
+                     dat_name.c_str(), target_rev);
+            return true;
+        };
+
+        if (!try_cart_crc(cart.sys)) {
+            if (cart.sys == SystemType::GB)       try_cart_crc(SystemType::GBC);
+            else if (cart.sys == SystemType::GBC) try_cart_crc(SystemType::GB);
         }
     }
 
     // Step 2 (Fallback if CRC32 not in No-Intro DAT): GBA 4-char serial + revision lookup
-    if (!dat_hit && cart.code.size() == 4) {
+    if (!dat_hit && cart.sys == SystemType::GBA && cart.code.size() == 4) {
         std::string dat_path;
         if (ensure_dat_index(SystemType::GBA, dat_path, progress_cb)) {
             std::string dat_name;
             if (lookup_dat_by_serial(dat_path, cart.code, cart.rev, dat_name)) {
                 query_title = std::move(dat_name);
                 dat_hit     = true;
+                matched_sys = SystemType::GBA;
             }
         }
     }
@@ -3811,28 +3823,43 @@ CheatSearchResult CheatEngine::search_for_physical_cart(
         return res;
     }
 
-    // Step 3: Search libretro GBA cheat catalog
-    std::string index_path;
-    if (!ensure_cheat_index(SystemType::GBA, index_path, progress_cb)) {
+    // Step 3: Search libretro cheat catalog (with GB <-> GBC fallback for dual-mode cartridges)
+    std::string primary_idx;
+    if (!ensure_cheat_index(matched_sys, primary_idx, progress_cb)) {
         res.error_msg = "Catalog fetch failed";
         return res;
     }
-    if (progress_cb) progress_cb("Searching cheat catalog...");
-    bool found = find_cheat_candidates(SystemType::GBA, index_path, query_title,
-                                       target_rev, region_hint, false,
+
+    auto try_cart_catalog = [&](SystemType cat_sys) -> bool {
+        std::string index_path;
+        if (!ensure_cheat_index(cat_sys, index_path, progress_cb)) return false;
+        if (progress_cb) progress_cb("Searching cheat catalog...");
+        bool ok = find_cheat_candidates(cat_sys, index_path, query_title,
+                                        target_rev, region_hint, false,
+                                        MAX_CANDIDATES, res.candidates,
+                                        /*allow_relaxed_substring=*/false);
+        if (!ok && dat_hit && !cart.title.empty() && cart.title != query_title) {
+            ok = find_cheat_candidates(cat_sys, index_path, cart.title,
+                                       static_cast<int>(cart.rev), region_hint, false,
                                        MAX_CANDIDATES, res.candidates,
                                        /*allow_relaxed_substring=*/false);
-    if (!found && dat_hit && !cart.title.empty() && cart.title != query_title) {
-        found = find_cheat_candidates(SystemType::GBA, index_path, cart.title,
-                                      static_cast<int>(cart.rev), region_hint, false,
-                                      MAX_CANDIDATES, res.candidates,
-                                      /*allow_relaxed_substring=*/false);
+        }
+        if (ok && !res.candidates.empty()) {
+            res.catalog_sys = cat_sys;
+            return true;
+        }
+        return false;
+    };
+
+    bool found = try_cart_catalog(matched_sys);
+    if (!found && (cart.sys == SystemType::GB || cart.sys == SystemType::GBC)) {
+        const SystemType alt_sys = (matched_sys == SystemType::GB) ? SystemType::GBC : SystemType::GB;
+        found = try_cart_catalog(alt_sys);
     }
 
     res.ok              = true;
     res.crc_matched     = dat_hit;
     res.identified_name = query_title;
-    res.catalog_sys     = SystemType::GBA;
     if (!found || res.candidates.empty()) {
         res.error_msg = "No matching cheat file found";
         return res;
@@ -3949,15 +3976,17 @@ CheatDownloadResult CheatEngine::download_candidate_for_physical_cart(
     const std::string& candidate_name,
     const std::function<void(const char*)>& progress_cb,
     const GbaBiosHookInfo* gba_bios,
-    SystemType catalog_sys) {
+    SystemType catalog_sys,
+    const std::string& shadow_rom_path) {
     CheatDownloadResult res{};
-    if (!cart.valid() || cart.sys != SystemType::GBA || candidate_name.empty()) {
-        res.error_msg = "Invalid physical GBA cartridge";
+    if (!cart.valid() || candidate_name.empty() ||
+        (cart.sys != SystemType::GB && cart.sys != SystemType::GBC && cart.sys != SystemType::GBA)) {
+        res.error_msg = "Invalid physical cartridge";
         return res;
     }
 
-    const SystemType csys = (catalog_sys != SystemType::Unknown) ? catalog_sys : SystemType::GBA;
-    const char* sdir = short_sys_dir(SystemType::GBA);
+    const SystemType csys = (catalog_sys != SystemType::Unknown) ? catalog_sys : cart.sys;
+    const char* sdir = short_sys_dir(cart.sys);
     const char* ldir = libretro_cht_dir(csys);
     const std::string final_path = physical_cart_cheat_path(cart);
     if (!sdir || !ldir || final_path.empty()) {
@@ -3969,17 +3998,26 @@ CheatDownloadResult CheatEngine::download_candidate_for_physical_cart(
         return res;
     }
 
-    // Dry-run decode in physical GBA cart mode (EWRAM + BIOS VBlank IWRAM hook)
+    // Dry-run decode: GBA physical cart (EWRAM+BIOS) or GB/GBC Cheat Mode (against dumped shadow ROM)
     CheatEngine probe;
-    probe.load_for_rom(SystemType::GBA, "", 0x3000'0000u, 0, 0, false, gba_bios, false, final_path);
+    if (cart.sys == SystemType::GBA) {
+        probe.load_for_rom(SystemType::GBA, "", 0x3000'0000u, 0, 0, false, gba_bios, false, final_path);
+    } else {
+        struct stat rst{};
+        const uint32_t rom_sz = (!shadow_rom_path.empty() && stat(shadow_rom_path.c_str(), &rst) == 0 && rst.st_size > 0)
+                                    ? static_cast<uint32_t>(rst.st_size)
+                                    : 0u;
+        const bool is_cgb = (cart.sys == SystemType::GBC);
+        probe.load_for_rom(cart.sys, shadow_rom_path, 0x3000'0000u, rom_sz, 32 * 1024, is_cgb, nullptr, false, final_path);
+    }
 
     res.ok               = true;
     res.matched_name     = candidate_name;
     res.saved_path       = final_path;
     res.total_cheats     = probe.raw_parsed_count();
     res.supported_cheats = probe.count();
-    ESP_LOGI(TAG, "Saved physical GBA cart cheats: %s (%u ready / %u parsed, source='%s')",
-             final_path.c_str(),
+    ESP_LOGI(TAG, "Saved physical %s cart cheats: %s (%u ready / %u parsed, source='%s')",
+             sdir, final_path.c_str(),
              static_cast<unsigned>(res.supported_cheats),
              static_cast<unsigned>(res.total_cheats),
              candidate_name.c_str());

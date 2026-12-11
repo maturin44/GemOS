@@ -472,6 +472,7 @@ esp_err_t CoreLauncher::load_boot_menu() {
     active_rtc_override_ = RtcOverride::Auto;
     active_cart_cfg_base_ = 0;
     active_is_physical_cart_ = false;
+    active_gb_cart_shadow_ = false;
     active_phys_cart_ = {};
     active_rom_path_.clear();
     active_rom_title_.clear();
@@ -1283,7 +1284,7 @@ void CoreLauncher::write_gba_rtc_from_save_or_localtime() {
 }
 
 void CoreLauncher::apply_active_cart_cfg_and_rtc(bool init_rtc) {
-    if (active_is_physical_cart_) return;
+    if (active_is_physical_cart_ && !active_gb_cart_shadow_) return;
     if (active_sys_ == SystemType::GBA) {
         const bool has_gpio = active_has_rtc_ || active_has_rumble_ || active_has_gyro_;
         const uint32_t cart_cfg = active_cart_cfg_base_
@@ -1395,7 +1396,10 @@ esp_err_t CoreLauncher::write_color_correction(uint32_t base_addr, int profile_i
     return ESP_OK;
 }
 
-esp_err_t CoreLauncher::launch_gb(const std::string& rom_path, bool is_dmg) {
+esp_err_t CoreLauncher::launch_gb(const std::string& rom_path,
+                                  bool is_dmg,
+                                  const std::string* explicit_cht_path,
+                                  const std::string& cheat_key) {
     uint8_t hdr[0x150]{};
     {
         ScopedFile f(std::fopen(rom_path.c_str(), "rb"));
@@ -1428,8 +1432,9 @@ esp_err_t CoreLauncher::launch_gb(const std::string& rom_path, bool is_dmg) {
     uint32_t ram_size = 0;
     if (mbc == 2) ram_size = 512;
     else if (mbc == 5) ram_size = 256;
-    else {
+    else if (has_ram) {
         switch (hdr[0x149]) {
+            case 1: ram_size = 2 * 1024; break;
             case 2: ram_size = 8 * 1024; break;
             case 3: ram_size = 32 * 1024; break;
             case 4: ram_size = 128 * 1024; break;
@@ -1483,6 +1488,7 @@ esp_err_t CoreLauncher::launch_gb(const std::string& rom_path, bool is_dmg) {
     active_rom_sdram_base_   = 0x3000'0000u;
     active_rom_size_         = loaded_rom_size;
     active_is_physical_cart_ = false;
+    active_gb_cart_shadow_   = false;
     active_has_rumble_       = has_rumble;
     active_default_rtc_      = default_rtc;
     active_rtc_override_     = rtc_ov;
@@ -1498,16 +1504,24 @@ esp_err_t CoreLauncher::launch_gb(const std::string& rom_path, bool is_dmg) {
     fpga_.write_u32(0x0000'0010, 0);
     fpga_.write_u32(0x0000'0014, ram_size ? (ram_size - 1) : 0);
 
-    if (is_dmg) {
-        write_dmg_palette(dmg_palette_);
-    }
+    write_dmg_palette(dmg_palette_);
     // Use identity color correction in DMG mode by default so DMG palettes are not double-filtered;
     // users can still adjust color correction live via the in-game Home menu.
     active_color_profile_ = is_dmg ? 0 : color_profile_;
     write_color_correction(0x5000'0000, active_color_profile_);
 
-    cheats_.load_for_rom(active_sys_, rom_path, active_rom_sdram_base_, active_rom_size_, ram_size, !is_dmg, nullptr);
-    apply_pending_cheats_before_start(rom_path);
+    if (explicit_cht_path != nullptr) {
+        cheats_.clear();
+        if (!explicit_cht_path->empty()) {
+            cheats_.load_for_rom(active_sys_, rom_path, active_rom_sdram_base_, active_rom_size_,
+                                 ram_size, !is_dmg, nullptr, false, *explicit_cht_path);
+        }
+        apply_pending_cheats_before_start(cheat_key.empty() ? rom_path : cheat_key);
+    } else {
+        cheats_.load_for_rom(active_sys_, rom_path, active_rom_sdram_base_, active_rom_size_,
+                             ram_size, !is_dmg, nullptr);
+        apply_pending_cheats_before_start(rom_path);
+    }
 
     if ((err = start_core_execution(500)) != ESP_OK) return err;
 
@@ -2301,8 +2315,263 @@ esp_err_t CoreLauncher::launch_physical_cart(
     return err;
 }
 
+static constexpr const char* kCartShadowDir     = "/sdcard/.gemos";
+static constexpr const char* kCartSaveBackupDir = "/sdcard/.gemos/cart_saves";
+static constexpr const char* kCartShadowRomPath = "/sdcard/.gemos/_cart_shadow.gb";
+static constexpr const char* kCartShadowSavPath = "/sdcard/.gemos/_cart_shadow.sav";
+
+static bool copy_file_atomic(const std::string& src, const std::string& dst, uint32_t max_bytes = 0) {
+    ScopedFile in_f(std::fopen(src.c_str(), "rb"));
+    if (!in_f) return false;
+    const std::string tmp = dst + ".tmp";
+    bool ok = false;
+    {
+        ScopedFile out_f(std::fopen(tmp.c_str(), "wb"));
+        if (out_f) {
+            std::vector<uint8_t> buf(4096u);
+            uint32_t copied = 0;
+            ok = true;
+            while (max_bytes == 0 || copied < max_bytes) {
+                const size_t want = (max_bytes == 0)
+                                        ? buf.size()
+                                        : std::min<size_t>(buf.size(), max_bytes - copied);
+                const size_t n = std::fread(buf.data(), 1, want, in_f.get());
+                if (n == 0) break;
+                if (std::fwrite(buf.data(), 1, n, out_f.get()) != n) {
+                    ok = false;
+                    break;
+                }
+                copied += static_cast<uint32_t>(n);
+            }
+            if (ok && max_bytes > 0 && copied < max_bytes) ok = false;
+            if (ok && std::fflush(out_f.get()) != 0) ok = false;
+        }
+    }
+    if (!ok) {
+        std::remove(tmp.c_str());
+        return false;
+    }
+    std::remove(dst.c_str());
+    if (std::rename(tmp.c_str(), dst.c_str()) != 0) {
+        std::remove(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+static std::string make_cart_backup_stem(const std::string& title, uint32_t crc32) {
+    mkdir(kCartShadowDir, 0755);
+    mkdir(kCartSaveBackupDir, 0755);
+    std::string clean;
+    clean.reserve(title.size());
+    for (char c : title) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+            clean.push_back(c);
+        } else if (c == ' ') {
+            if (!clean.empty() && clean.back() != '_') clean.push_back('_');
+        }
+        if (clean.size() >= 24) break;
+    }
+    while (!clean.empty() && clean.back() == '_') clean.pop_back();
+    if (clean.empty()) clean = "gb_cart";
+    char suffix[16];
+    std::snprintf(suffix, sizeof(suffix), "_%08lX", static_cast<unsigned long>(crc32));
+    return std::string(kCartSaveBackupDir) + "/" + clean + suffix;
+}
+
+bool CoreLauncher::prepare_gb_cart_cheat_mode(PhysicalCartProbeResult& out) {
+    out = {};
+    out.is_gb_slot = true;
+    if (running_) {
+        out.shadow_error = "Stop active game first";
+        return false;
+    }
+
+    cleanup_ephemeral_cart_shadow();
+    mkdir(kCartShadowDir, 0755);
+
+    hal::LkCartClient lk(fpga_);
+    std::string err_msg;
+    if (!lk.begin_dmg_session(resolve_system_file("fw_cart_backup.bin"), err_msg)) {
+        out.shadow_error = err_msg.empty() ? "Cartridge reader init failed" : err_msg;
+        return false;
+    }
+
+    hal::GbCartHeaderInfo hdr{};
+    if (!lk.read_dmg_header(hdr, err_msg)) {
+        lk.end_session();
+        out.shadow_error = err_msg.empty() ? "No valid GB/GBC cartridge detected" : err_msg;
+        return false;
+    }
+
+    out.gb_hdr           = hdr;
+    out.shadow_supported = hdr.mapper_supported;
+    if (!hdr.mapper_supported) {
+        lk.end_session();
+        out.shadow_error = hdr.unsupported_reason.empty()
+                               ? "Special mapper — use Direct Hardware"
+                               : hdr.unsupported_reason;
+        return false;
+    }
+
+    uint32_t rom_crc32 = 0;
+    const bool dumped = lk.dump_dmg_rom(hdr, kCartShadowRomPath, rom_crc32, err_msg, progress_cb_);
+    lk.end_session();
+    if (!dumped) {
+        cleanup_ephemeral_cart_shadow();
+        out.shadow_error = err_msg.empty() ? "Cartridge ROM dump failed" : err_msg;
+        return false;
+    }
+
+    const bool is_cgb = (hdr.cgb_flag == 0x80u || hdr.cgb_flag == 0xC0u);
+    out.valid            = true;
+    out.shadow_ready     = true;
+    out.shadow_supported = true;
+    out.shadow_rom_path  = kCartShadowRomPath;
+    out.cart.sys         = is_cgb ? SystemType::GBC : SystemType::GB;
+    out.cart.title       = hdr.title;
+    out.cart.cgb_flag    = hdr.cgb_flag;
+    out.cart.rev         = hdr.mask_rev;
+    out.cart.rom_size    = hdr.rom_size;
+    out.cart.has_crc32   = true;
+    out.cart.crc32       = rom_crc32;
+    return true;
+}
+
+esp_err_t CoreLauncher::launch_gb_cart_cheat_mode(
+    const PhysicalCartProbeResult& prepared,
+    const std::function<std::vector<uint16_t>(const std::string&)>& session_lookup) {
+    if (running_) exit_game();
+    last_cart_sync_status_ = CartSyncStatus::None;
+    last_cart_sync_error_.clear();
+    clear_pending_shadow_sync();
+
+    if (!prepared.valid || !prepared.is_gb_slot || !prepared.shadow_ready || !prepared.gb_hdr.mapper_supported) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    struct stat st{};
+    if (stat(kCartShadowRomPath, &st) != 0 || static_cast<uint32_t>(st.st_size) != prepared.gb_hdr.rom_size) {
+        ESP_LOGE(TAG, "Ephemeral shadow ROM missing or size mismatch");
+        cleanup_ephemeral_cart_shadow();
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    // 1. Read fresh cartridge SRAM right before launch & keep an untouched pre-session backup (.bak)
+    uint32_t pre_sav_crc = 0;
+    std::string backup_sav_path;
+    const bool has_batt_sram = prepared.gb_hdr.has_battery && prepared.gb_hdr.sram_size > 0;
+    if (has_batt_sram) {
+        hal::LkCartClient lk(fpga_);
+        std::string err_msg;
+        if (!lk.begin_dmg_session(resolve_system_file("fw_cart_backup.bin"), err_msg)) {
+            ESP_LOGE(TAG, "Pre-launch SRAM session failed: %s", err_msg.c_str());
+            return ESP_ERR_NOT_FOUND;
+        }
+        hal::GbCartHeaderInfo cur_hdr{};
+        if (!lk.read_dmg_header(cur_hdr, err_msg) || cur_hdr.hdr_crc32 != prepared.gb_hdr.hdr_crc32) {
+            lk.end_session();
+            ESP_LOGE(TAG, "Cartridge removed or swapped before Cheat Mode launch");
+            return ESP_ERR_NOT_FOUND;
+        }
+        const bool sram_ok = lk.read_dmg_sram(prepared.gb_hdr, kCartShadowSavPath, pre_sav_crc, err_msg);
+        lk.end_session();
+        if (!sram_ok) {
+            ESP_LOGE(TAG, "Pre-launch cart SRAM read failed: %s", err_msg.c_str());
+            std::remove(kCartShadowSavPath);
+            return ESP_FAIL;
+        }
+
+        const std::string stem = make_cart_backup_stem(prepared.cart.title, prepared.cart.crc32);
+        backup_sav_path = stem + ".sav";
+        copy_file_atomic(kCartShadowSavPath, stem + ".bak", prepared.gb_hdr.sram_size);
+    } else {
+        std::remove(kCartShadowSavPath);
+    }
+
+    // 2. Stage pre-selected session cheats keyed by physical cart ID
+    const std::string cart_key = CheatEngine::physical_cart_cheat_path(prepared.cart);
+    const std::string cart_cht = CheatEngine::resolve_physical_cart_cheat_path(prepared.cart);
+    if (pending_cheat_rom_ != cart_key && session_lookup) {
+        auto indices = session_lookup(cart_key);
+        if (!indices.empty()) {
+            pending_cheat_rom_     = cart_key;
+            pending_cheat_indices_ = std::move(indices);
+        }
+    }
+
+    // 3. Boot dumped ROM + SRAM in gameboy.bit.hs SDRAM mode (100% identical cheat engine to SD ROMs)
+    const esp_err_t err = launch_gb(kCartShadowRomPath, gb_cart_dmg_mode_, &cart_cht, cart_key);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "GB/GBC Cheat Mode launch failed (%s), returning to boot menu", esp_err_to_name(err));
+        cleanup_ephemeral_cart_shadow();
+        load_boot_menu();
+        return err;
+    }
+
+    active_is_physical_cart_ = true;
+    active_gb_cart_shadow_   = true;
+    active_phys_cart_        = prepared.cart;
+    active_rom_title_        = !prepared.cart.title.empty() ? prepared.cart.title : "GB / GBC Cartridge";
+    shadow_gb_hdr_           = prepared.gb_hdr;
+    shadow_pre_sav_crc32_    = pre_sav_crc;
+    shadow_backup_sav_path_  = std::move(backup_sav_path);
+    ESP_LOGI(TAG, "Launched GB/GBC Cheat Mode for '%s' (CRC=%08lX, batt_sram=%lu B, mode=%s)",
+             active_rom_title_.c_str(),
+             static_cast<unsigned long>(prepared.cart.crc32),
+             static_cast<unsigned long>(has_batt_sram ? prepared.gb_hdr.sram_size : 0u),
+             gb_cart_dmg_mode_ ? "DMG" : "GBC/Auto");
+    return ESP_OK;
+}
+
+bool CoreLauncher::retry_shadow_save_sync(std::string& out_err) {
+    out_err.clear();
+    if (!pending_sync_valid_ || pending_sync_sav_path_.empty() || running_) {
+        out_err = "No pending cartridge save to sync";
+        return false;
+    }
+
+    hal::LkCartClient lk(fpga_);
+    if (!lk.begin_dmg_session(resolve_system_file("fw_cart_backup.bin"), out_err)) {
+        last_cart_sync_status_ = CartSyncStatus::Failed;
+        last_cart_sync_error_  = out_err;
+        return false;
+    }
+
+    const bool ok = lk.write_and_verify_dmg_sram(
+        pending_sync_hdr_, pending_sync_sav_path_, pending_sync_crc32_, out_err);
+    lk.end_session();
+
+    if (ok) {
+        last_cart_sync_status_ = CartSyncStatus::Synced;
+        last_cart_sync_error_.clear();
+        pending_sync_valid_ = false;
+        return true;
+    }
+    last_cart_sync_status_ = CartSyncStatus::Failed;
+    last_cart_sync_error_  = out_err.empty() ? "SRAM write verification failed" : out_err;
+    return false;
+}
+
+void CoreLauncher::clear_pending_shadow_sync() {
+    pending_sync_valid_ = false;
+    pending_sync_hdr_   = {};
+    pending_sync_sav_path_.clear();
+    pending_sync_crc32_ = 0;
+}
+
 esp_err_t CoreLauncher::exit_game() {
     if (!running_) return ESP_OK;
+
+    const bool was_gb_shadow              = active_gb_cart_shadow_;
+    const hal::GbCartHeaderInfo exit_hdr  = shadow_gb_hdr_;
+    const uint32_t exit_pre_crc           = shadow_pre_sav_crc32_;
+    const std::string exit_backup_path    = shadow_backup_sav_path_;
+    const bool had_batt_sram              = was_gb_shadow && exit_hdr.has_battery && exit_hdr.sram_size > 0;
+    bool save_finalized                   = false;
+
+    last_cart_sync_status_ = CartSyncStatus::None;
+    last_cart_sync_error_.clear();
 
     fpga_.write_u32(reg::CTRL_VIDEO_FILTER, 0);
 
@@ -2381,6 +2650,7 @@ esp_err_t CoreLauncher::exit_game() {
             if (save_ok) {
                 std::remove(active_sav_path_.c_str());
                 if (std::rename(tmp_sav.c_str(), active_sav_path_.c_str()) == 0) {
+                    save_finalized = true;
                     ESP_LOGI(TAG, "Saved %lu bytes to %s",
                              static_cast<unsigned long>(save_len), active_sav_path_.c_str());
                 } else {
@@ -2393,6 +2663,14 @@ esp_err_t CoreLauncher::exit_game() {
             }
             uint32_t rend[2] = {cmd::FILE_READ_END, active_sav_file_id_};
             run_cmd(rend, {}, 500);
+        }
+    }
+
+    if (had_batt_sram && save_finalized && !exit_backup_path.empty()) {
+        // Persist durable raw-SRAM backup on SD BEFORE unloading gameboy.bit.hs or touching cart
+        if (!copy_file_atomic(active_sav_path_, exit_backup_path, exit_hdr.sram_size)) {
+            ESP_LOGE(TAG, "Failed copying durable cart save backup to %s", exit_backup_path.c_str());
+            save_finalized = false;
         }
     }
 
@@ -2411,12 +2689,47 @@ esp_err_t CoreLauncher::exit_game() {
 
     const bool was_phys = active_is_physical_cart_;
     active_has_rtc_ = active_has_accel_ = active_has_gyro_ = false;
-    if (was_phys) {
+    active_gb_cart_shadow_ = false;
+    if (was_phys && !was_gb_shadow) {
         cart_power_off_and_discharge(60);
     } else {
         gpio_set_level(PIN_CART_POWER, 0);
     }
-    return load_boot_menu();
+
+    const esp_err_t boot_err = load_boot_menu();
+
+    if (was_gb_shadow) {
+        // Ephemeral temp ROM + temp .sav are always cleaned up on exit (durable backup lives in cart_saves/)
+        cleanup_ephemeral_cart_shadow();
+
+        if (!had_batt_sram) {
+            last_cart_sync_status_ = CartSyncStatus::None;
+        } else if (!save_finalized || boot_err != ESP_OK) {
+            last_cart_sync_status_ = CartSyncStatus::Failed;
+            last_cart_sync_error_  = !save_finalized ? "Failed reading save from FPGA" : "Failed loading boot bitstream";
+        } else {
+            uint32_t post_crc = 0;
+            const bool crc_ok = hal::LkCartClient::compute_sram_file_crc32(
+                exit_backup_path, exit_hdr.sram_size, exit_hdr.mbc_family == 2, post_crc);
+            if (!crc_ok) {
+                last_cart_sync_status_ = CartSyncStatus::Failed;
+                last_cart_sync_error_  = "Failed reading SD save backup";
+            } else if (post_crc == exit_pre_crc) {
+                last_cart_sync_status_ = CartSyncStatus::Unchanged;
+                ESP_LOGI(TAG, "GB/GBC cart SRAM unchanged (CRC=%08lX); cart left untouched",
+                         static_cast<unsigned long>(post_crc));
+            } else {
+                pending_sync_hdr_      = exit_hdr;
+                pending_sync_sav_path_ = exit_backup_path;
+                pending_sync_crc32_    = post_crc;
+                pending_sync_valid_    = true;
+                std::string sync_err;
+                retry_shadow_save_sync(sync_err);
+            }
+        }
+    }
+
+    return boot_err;
 }
 
 void CoreLauncher::poll_imu() {
@@ -2701,7 +3014,8 @@ void CoreLauncher::set_pending_cheats(const std::string& rom_path, std::vector<u
 bool CoreLauncher::supports_cheats() const {
     if (!running_) return false;
     if (active_is_physical_cart_) {
-        // Physical GB/GBC runs pure direct hardware (identical to stock); physical GBA supports native EWRAM/BIOS cheats
+        if (active_gb_cart_shadow_) return active_phys_cart_.valid();
+        // Direct physical GB/GBC runs pure stock hardware; physical GBA supports native EWRAM/BIOS cheats
         return active_sys_ == SystemType::GBA && active_phys_cart_.valid();
     }
     return CheatEngine::is_system_supported(active_sys_, active_rom_path_);
@@ -2712,7 +3026,7 @@ bool CoreLauncher::active_snes_wram_direct() const {
 }
 
 bool CoreLauncher::active_rom_writes_supported_live() const {
-    if (active_is_physical_cart_) return false;
+    if (active_is_physical_cart_ && !active_gb_cart_shadow_) return false;
     // danisla/gamebub-snes ("SNES") and danisla/gamebub-nes ("NES") gate SDRAM writes on regRomLoading
     if (active_ext_core_id_ == "SNES" || active_ext_core_id_ == "NES") {
         return false;
@@ -2760,9 +3074,15 @@ bool CoreLauncher::reload_cheats_live() {
     cheats_.disable_all(fpga_ptr);
 
     if (active_is_physical_cart_) {
-        if (!active_phys_cart_.valid() || active_sys_ != SystemType::GBA) return false;
+        if (!active_phys_cart_.valid()) return false;
         const std::string cart_cht = CheatEngine::resolve_physical_cart_cheat_path(active_phys_cart_);
         if (cart_cht.empty()) return false;
+        if (active_gb_cart_shadow_) {
+            const bool is_cgb = (active_sys_ == SystemType::GBC);
+            return cheats_.load_for_rom(active_sys_, active_rom_path_, active_rom_sdram_base_, active_rom_size_,
+                                        active_sav_size_, is_cgb, nullptr, false, cart_cht);
+        }
+        if (active_sys_ != SystemType::GBA) return false;
         const GbaBiosHookInfo gba_bios_info = CheatEngine::inspect_gba_bios(resolve_system_file("gba.bios.bin"));
         return cheats_.load_for_rom(SystemType::GBA, "", 0x3000'0000u, 0, 0, false,
                                     &gba_bios_info, false, cart_cht);
@@ -2944,8 +3264,10 @@ esp_err_t CoreLauncher::restart_core() {
     if (active_is_physical_cart_ &&
         (active_sys_ == SystemType::GB || active_sys_ == SystemType::GBC)) {
         fpga_.write_u32(0x0000'0000, gb_cart_dmg_mode_ ? 0u : 1u); // REG_EMU_CONFIG
-        fpga_.write_u32(0x0000'0004, 0u);                        // Physical cartridge mode
-        fpga_.write_u32(0x0000'2000, 1u);                        // REG_RESET_ONCE
+        if (!active_gb_cart_shadow_) {
+            fpga_.write_u32(0x0000'0004, 0u); // Direct physical cartridge mode
+        }
+        fpga_.write_u32(0x0000'2000, 1u); // REG_RESET_ONCE
     }
 
     if (active_rom_writes_supported_live() || active_is_physical_cart_) {
@@ -2988,8 +3310,12 @@ esp_err_t CoreLauncher::apply_gb_cart_dmg_mode_live(bool dmg) {
     active_sys_           = dmg ? SystemType::GB : SystemType::GBC;
     active_color_profile_ = dmg ? 0 : color_profile_;
     fpga_.write_u32(0x0000'0000, dmg ? 0u : 1u); // REG_EMU_CONFIG (0=DMG, 1=CGB/Auto)
-    fpga_.write_u32(0x0000'0004, 0u);            // Physical cartridge mode
-    fpga_.write_u32(0x0000'2000, 1u);            // REG_RESET_ONCE (resets core into new mode on resume)
+    if (!active_gb_cart_shadow_) {
+        fpga_.write_u32(0x0000'0004, 0u); // Direct physical cartridge mode
+    } else {
+        apply_active_cart_cfg_and_rtc(/*init_rtc=*/false);
+    }
+    fpga_.write_u32(0x0000'2000, 1u); // REG_RESET_ONCE (resets core into new mode on resume)
     write_dmg_palette(dmg_palette_);
     return write_color_correction(0x5000'0000, active_color_profile_);
 }
