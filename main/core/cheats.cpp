@@ -1096,9 +1096,8 @@ bool find_cheat_candidates(SystemType sys, const std::string& index_path,
                 score += 200;
                 int extra = static_cast<int>(c_toks->count) - matched;
                 score -= std::min(extra * 22, 130);
-            } else if (c_toks->compact_len >= 6 && q_toks->compact_len >= 6 &&
-                       (mem_contains(c_toks->compact, c_toks->compact_len, q_toks->compact, q_toks->compact_len) ||
-                        mem_contains(q_toks->compact, q_toks->compact_len, c_toks->compact, c_toks->compact_len))) {
+            } else if (c_toks->compact_len >= 6 && q_toks->compact_len >= 6 && q_toks->count >= 2 &&
+                       mem_contains(c_toks->compact, c_toks->compact_len, q_toks->compact, q_toks->compact_len)) {
                 score += 90;
             }
 

@@ -1354,7 +1354,7 @@ static void ui_task(void*) {
     bool rom_opt_hidden           = false;
     int  rom_opt_sel              = 0;
     std::vector<const gamebub::core::ExternalCoreInfo*> rom_opt_ext_matches;
-    enum class RomOptAction { Launch, EnterGbCheatMode, LaunchDirectCart, GbCartMode, DmgPalette, ManageCheats, DownloadCheats, SearchCheatsManual, DeleteCheats, RescanCart, RtcOverride, ChooseCore, ToggleHide };
+    enum class RomOptAction { Launch, EnterGbCheatMode, LaunchDirectCart, GbCartMode, DmgPalette, ManageCheats, DownloadCheats, SearchCheatsManual, DeleteCheats, RefreshBoxArt, RescanCart, RtcOverride, ChooseCore, ToggleHide };
     std::vector<RomOptAction> rom_opt_actions;
     std::vector<gamebub::ui::MenuRenderer::InGameMenuRow> rom_opt_rows;
     std::string rom_opt_cheat_status;
@@ -1778,6 +1778,16 @@ static void ui_task(void*) {
                 rom_opt_actions.push_back(RomOptAction::DeleteCheats);
                 rom_opt_rows.push_back({"Delete Saved Cheat File", "", true, false});
             }
+        }
+
+        if (gamebub::net::BoxArtScraper::is_supported(rom_opt_sys)) {
+            const size_t sl = rom_opt_path.find_last_of('/');
+            const std::string fname = (sl == std::string::npos) ? rom_opt_path : rom_opt_path.substr(sl + 1);
+            const std::string stem  = gamebub::net::BoxArtScraper::strip_extension(fname.c_str());
+            const bool has_art      = !stem.empty() && g_scraper.is_cached(rom_opt_sys, stem.c_str());
+            rom_opt_actions.push_back(RomOptAction::RefreshBoxArt);
+            rom_opt_rows.push_back({has_art ? "Refresh Box Art (Wi-Fi)" : "Download Box Art (Wi-Fi)",
+                                    "", false, false});
         }
 
         if (rom_opt_sys == gamebub::core::SystemType::GB ||
@@ -4569,6 +4579,29 @@ static void ui_task(void*) {
                     session_cheats.erase(rom_opt_path);
                     refresh_rom_options();
                     show_toast("Cheat file deleted", needs_redraw);
+                } else if (act == RomOptAction::RefreshBoxArt && edge(cur.a, prev.a)) {
+                    if (!ensure_wifi_ready_for_action("Download box art for this game?", false, cur)) {
+                        needs_redraw = true;
+                    } else {
+                        const size_t sl = rom_opt_path.find_last_of('/');
+                        const std::string fname = (sl == std::string::npos) ? rom_opt_path : rom_opt_path.substr(sl + 1);
+                        const std::string stem  = gamebub::net::BoxArtScraper::strip_extension(fname.c_str());
+                        g_scraper.disconnect_and_wait(1500);
+                        if (!stem.empty()) {
+                            std::remove(gamebub::net::BoxArtScraper::art_path_for(rom_opt_sys, stem.c_str()).c_str());
+                        }
+                        g_scraper.clear_attempted_cache();
+                        g_ui.render_message(g_fpga, "REFRESHING BOX ART...", rom_opt_title);
+                        gamebub::net::ScopedWifiLease wifi_lease(g_wifi);
+                        g_wifi.set_power_save(false);
+                        const bool ok = !stem.empty() && g_scraper.scrape_sync(rom_opt_sys, stem.c_str());
+                        g_wifi.set_power_save(true);
+                        g_art_dirty.store(true);
+                        refresh_rom_options();
+                        show_toast(ok ? "Box art updated!" : "No box art found", needs_redraw);
+                        g_usb.get_snapshot(dock_snap);
+                        cur = g_input.poll(g_fpga, &dock_snap);
+                    }
                 } else if (act == RomOptAction::GbCartMode &&
                            (edge(cur.a, prev.a) || edge(cur.left, prev.left) || edge(cur.right, prev.right))) {
                     g_gb_cart_dmg = !g_gb_cart_dmg;
