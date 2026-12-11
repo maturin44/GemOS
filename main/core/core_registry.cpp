@@ -581,6 +581,8 @@ void CoreRegistry::scan(const std::string& cores_root) {
                 }
             }
             cores_.push_back(std::move(info));
+        } else {
+            ESP_LOGW(TAG, "Skipped %s (missing core.json/files.json or rev4 bitstream)", sub.c_str());
         }
     }
 

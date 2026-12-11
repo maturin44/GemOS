@@ -2,7 +2,9 @@
 #include "hal/board_rev4.hpp"
 #include "hal/usb_dock.hpp"
 
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <driver/sdmmc_host.h>
 #include <esp_log.h>
 #include <esp_vfs_fat.h>
@@ -78,12 +80,14 @@ void SdCard::unmount() {
 
 esp_err_t SdCard::begin_usb_msc(UsbDock& usb) {
     if (usb_msc_active_) return ESP_OK;
+    last_usb_err_[0] = '\0';
 
     // Remember active USB mode (DockAndConsole normally, or SerialJtag if enabled in Diagnostics)
     prev_usb_mode_ = (usb.mode() == UsbMode::SerialJtag) ? UsbMode::SerialJtag : UsbMode::DockAndConsole;
 
     // 1. Release SD card from FatFs so the PC has exclusive block-level access
     unmount();
+    vTaskDelay(pdMS_TO_TICKS(50));
 
     // 2. Stop active TinyUSB or Serial/JTAG session before registering MSC storage
     usb.set_mode(UsbMode::Off);
@@ -93,7 +97,8 @@ esp_err_t SdCard::begin_usb_msc(UsbDock& usb) {
     host.max_freq_khz = SDMMC_FREQ_HIGHSPEED;
     sdmmc_slot_config_t slot_cfg = make_sd_slot_cfg();
 
-    auto rollback = [&]() {
+    auto fail_step = [&](const char* step, esp_err_t e, bool deinit_host) -> esp_err_t {
+        std::snprintf(last_usb_err_, sizeof(last_usb_err_), "%s: %s", step, esp_err_to_name(e));
         if (msc_hdl_) {
             tinyusb_msc_delete_storage(msc_hdl_);
             msc_hdl_ = nullptr;
@@ -106,22 +111,37 @@ esp_err_t SdCard::begin_usb_msc(UsbDock& usb) {
             std::free(usb_card_);
             usb_card_ = nullptr;
         }
-        sdmmc_host_deinit();
+        if (deinit_host) {
+            sdmmc_host_deinit();
+        }
         usb.set_mode(prev_usb_mode_);
+        ESP_LOGE(TAG, "USB MSC start failed at %s", last_usb_err_);
         mount(mount_point_);
+        return e;
     };
 
     esp_err_t err = sdmmc_host_init();
-    if (err != ESP_OK) { usb.set_mode(prev_usb_mode_); mount(mount_point_); return err; }
+    if (err != ESP_OK) return fail_step("sdmmc_host", err, false);
 
     err = sdmmc_host_init_slot(SDMMC_HOST_SLOT_1, &slot_cfg);
-    if (err != ESP_OK) { rollback(); return err; }
+    if (err != ESP_OK) return fail_step("sdmmc_slot", err, true);
 
     usb_card_ = static_cast<sdmmc_card_t*>(std::calloc(1, sizeof(sdmmc_card_t)));
-    if (!usb_card_) { rollback(); return ESP_ERR_NO_MEM; }
+    if (!usb_card_) return fail_step("card_alloc", ESP_ERR_NO_MEM, true);
 
     err = sdmmc_card_init(&host, usb_card_);
-    if (err != ESP_OK) { rollback(); return err; }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "USB MSC sdmmc_card_init(40MHz) failed (%s), retrying...", esp_err_to_name(err));
+        vTaskDelay(pdMS_TO_TICKS(100));
+        std::memset(usb_card_, 0, sizeof(sdmmc_card_t));
+        err = sdmmc_card_init(&host, usb_card_);
+        if (err != ESP_OK) {
+            host.max_freq_khz = SDMMC_FREQ_DEFAULT;
+            std::memset(usb_card_, 0, sizeof(sdmmc_card_t));
+            err = sdmmc_card_init(&host, usb_card_);
+        }
+    }
+    if (err != ESP_OK) return fail_step("card_init", err, true);
 
     // 4. Install TinyUSB MSC driver with auto_mount_off=1 so Windows Eject and
     //    tud_umount_cb() never mount /data behind our back while we own the SD lifecycle.
@@ -130,7 +150,7 @@ esp_err_t SdCard::begin_usb_msc(UsbDock& usb) {
     drv_cfg.callback                  = &msc_noop_event_cb;
     drv_cfg.callback_arg              = nullptr;
     err = tinyusb_msc_install_driver(&drv_cfg);
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) { rollback(); return err; }
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) return fail_step("msc_drv", err, true);
     msc_driver_installed_ = (err == ESP_OK);
 
     tinyusb_msc_storage_config_t msc_cfg{};
@@ -138,13 +158,15 @@ esp_err_t SdCard::begin_usb_msc(UsbDock& usb) {
     msc_cfg.mount_point          = TINYUSB_MSC_STORAGE_MOUNT_USB;
     msc_cfg.fat_fs.do_not_format = true;
     err = tinyusb_msc_new_storage_sdmmc(&msc_cfg, &msc_hdl_);
-    if (err != ESP_OK) { rollback(); return err; }
+    if (err != ESP_OK) return fail_step("msc_storage", err, true);
 
-    // 5. Reinstall TinyUSB in pure single-interface MassStorage mode (distinct VID/PID & serial)
+    // 5. Reinstall TinyUSB in pure single-interface MassStorage mode (distinct VID/PID & BOT hex serial)
     err = usb.set_mode(UsbMode::MassStorage);
-    if (err != ESP_OK) { rollback(); return err; }
+    if (err != ESP_OK) return fail_step("usb_msc", err, true);
 
-    ESP_LOGI(TAG, "USB Mass Storage active (Pure MSC)");
+    ESP_LOGI(TAG, "USB Mass Storage active (Pure MSC, sectors=%lu, blk=%u)",
+             static_cast<unsigned long>(usb_card_->csd.capacity),
+             static_cast<unsigned>(usb_card_->csd.sector_size));
     usb_msc_active_ = true;
     return ESP_OK;
 }

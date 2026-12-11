@@ -1732,11 +1732,18 @@ void MenuRenderer::render_settings_hub(hal::FpgaBus& fpga, int selected_cat, con
                       st.dock_swap_abxy ? "ON" : "OFF");
     }
     if (st.wifi_state == net::WifiState::Off) {
-        std::snprintf(net_sub, sizeof(net_sub), "Wi-Fi OFF | File Mgr | USB SD");
+        std::snprintf(net_sub, sizeof(net_sub), "%s",
+                      st.ui_classic ? "Wi-Fi OFF | File Mgr | USB SD"
+                                    : "Wi-Fi OFF | USB SD | Time Zone");
     } else if (st.wifi_state == net::WifiState::Active) {
-        std::snprintf(net_sub, sizeof(net_sub), "Wi-Fi: %s | Files | USB SD", st.ssid.c_str());
+        std::snprintf(net_sub, sizeof(net_sub),
+                      st.ui_classic ? "Wi-Fi: %s | Files | USB SD"
+                                    : "Wi-Fi: %s | USB SD | TZ",
+                      st.ssid.c_str());
     } else {
-        std::snprintf(net_sub, sizeof(net_sub), "Wi-Fi IDLE (Save) | Files | USB");
+        std::snprintf(net_sub, sizeof(net_sub), "%s",
+                      st.ui_classic ? "Wi-Fi IDLE (Save) | Files | USB"
+                                    : "Wi-Fi IDLE (Save) | USB SD | TZ");
     }
 
     struct CatSpec {
@@ -1746,7 +1753,8 @@ void MenuRenderer::render_settings_hub(hal::FpgaBus& fpga, int selected_cat, con
     };
     const CatSpec cats[5] = {
         { "Display & Audio",      disp_sub,                                 theme::ACCENT  },
-        { "Emulation & Cores",    "Palette, GBP, Cart, FlashGBX, Art",      theme::GBC     },
+        { "Emulation & Cores",    st.ui_classic ? "Palette, GBP, Cart, FlashGBX, Art"
+                                                : "DMG Palette, Color, GBP, Box Art", theme::GBC },
         { "Dock & Controllers",   dock_sub,                                 theme::WIFI_ON },
         { "Network & Storage",    net_sub,                                  theme::AMBER   },
         { "System & Maintenance", "Power Hold, Diagnostics, About, Reset",  theme::ACCENT2 },

@@ -96,6 +96,8 @@ public:
     void      set_notify_task(TaskHandle_t task);
     esp_err_t set_mode(UsbMode mode);
     UsbMode   mode() const { return mode_; }
+    bool      is_usb_connected() const;
+    bool      is_usb_mounted() const;
 
     // Hardware power/VBUS pins (Rev 4: VBUS_PGOOD active-low, BATT_CHG active-high)
     static bool is_vbus_present();
@@ -122,6 +124,7 @@ public:
     // Internal hooks invoked by TinyUSB C callbacks (do not call directly)
     bool on_vendor_control_xfer(uint8_t rhport, uint8_t stage, const void* raw_request);
     void on_vendor_bulk_rx(uint8_t itf, const uint8_t* data, size_t len);
+    void on_usb_attached();
     void on_usb_detached();
     void on_cdc_state_changed();
     void on_vbus_lost_isr();

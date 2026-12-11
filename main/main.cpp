@@ -768,11 +768,17 @@ static std::vector<gamebub::ui::SettingsItem> settings_items_for_category(gamebu
         case gamebub::ui::SettingsCategory::DisplayAudio:
             return { SI::Volume, SI::Brightness, SI::AutoDim, SI::PerfHudConfig, SI::HomeStyle };
         case gamebub::ui::SettingsCategory::Emulation:
-            return { SI::DmgPalette, SI::ColorProfile, SI::GbaGbp, SI::BootCart, SI::CartOptions, SI::FlashGbx, SI::BatchScrape };
+            if (g_ui_classic) {
+                return { SI::DmgPalette, SI::ColorProfile, SI::GbaGbp, SI::BootCart, SI::CartOptions, SI::FlashGbx, SI::BatchScrape };
+            }
+            return { SI::DmgPalette, SI::ColorProfile, SI::GbaGbp, SI::BatchScrape };
         case gamebub::ui::SettingsCategory::DockInput:
             return { SI::DockScreen, SI::DockSwapAbxy };
         case gamebub::ui::SettingsCategory::NetworkStorage:
-            return { SI::WifiRadio, SI::WifiScan, SI::FileManager, SI::UsbMsc, SI::TimeZone };
+            if (g_ui_classic) {
+                return { SI::WifiRadio, SI::WifiScan, SI::FileManager, SI::UsbMsc, SI::TimeZone };
+            }
+            return { SI::WifiRadio, SI::WifiScan, SI::UsbMsc, SI::TimeZone };
         case gamebub::ui::SettingsCategory::System:
             if (g_ui_classic) {
                 return { SI::PowerOnHold, SI::Diagnostics, SI::About, SI::Reboot, SI::PowerOff, SI::FactoryReset };
@@ -1323,6 +1329,7 @@ static void ui_task(void*) {
     bool    flashgbx_ui_usb       = false;
     uint64_t flashgbx_ui_tx       = 0;
     uint64_t flashgbx_ui_rx       = 0;
+    int      usb_msc_ui_state     = -1;
 
     std::string cs_rom_path;
     std::string cs_rom_name;
@@ -2759,7 +2766,13 @@ static void ui_task(void*) {
         } else if (screen == UiScreen::TextOsk) {
             g_ui.render_osk(g_fpga, osk_title, osk_text, osk_row, osk_col, osk_shift, osk_submit_lbl);
         } else if (screen == UiScreen::UsbMsc) {
-            g_ui.render_message(g_fpga, "USB SD CARD MOUNTED", "Eject drive on PC, then press B");
+            if (g_usb.is_usb_mounted()) {
+                g_ui.render_message(g_fpga, "USB SD CARD MOUNTED", "Eject drive on PC, then press B");
+            } else if (g_usb.is_usb_connected()) {
+                g_ui.render_message(g_fpga, "CONNECTING USB SD...", "PC detected, mounting... (B:Cancel)");
+            } else {
+                g_ui.render_message(g_fpga, "WAITING FOR PC (USB SD)", "Connect USB-C data cable  (B:Cancel)");
+            }
         } else if (screen == UiScreen::FlashGbx) {
             const bool is_gb = (gpio_get_level(gamebub::rev4::PIN_CART_SWITCH) == 1);
             g_ui.render_flashgbx(g_fpga, is_gb, g_flashgbx.is_cart_powered(),
@@ -5096,10 +5109,13 @@ static void ui_task(void*) {
                                 g_scraper.disconnect_and_wait();
                                 g_wifi.park_now();
                                 if (g_sd.begin_usb_msc(g_usb) == ESP_OK) {
+                                    usb_msc_ui_state = -1;
                                     screen = UiScreen::UsbMsc;
                                 } else {
-                                    g_ui.render_message(g_fpga, "USB MOUNT FAILED", "Check SD card and retry");
-                                    vTaskDelay(pdMS_TO_TICKS(1500));
+                                    const char* err_sub = g_sd.last_usb_error()[0] ? g_sd.last_usb_error()
+                                                                                   : "Check SD card and retry";
+                                    g_ui.render_message(g_fpga, "USB MOUNT FAILED", err_sub);
+                                    vTaskDelay(pdMS_TO_TICKS(2000));
                                 }
                                 needs_redraw = true;
                             }
@@ -5414,6 +5430,11 @@ static void ui_task(void*) {
             }
         }
         else if (screen == UiScreen::UsbMsc) {
+            const int st_now = g_usb.is_usb_mounted() ? 2 : (g_usb.is_usb_connected() ? 1 : 0);
+            if (st_now != usb_msc_ui_state) {
+                usb_msc_ui_state = st_now;
+                needs_redraw = true;
+            }
             if (edge(cur.b, prev.b)) {
                 g_ui.render_message(g_fpga, "REMOUNTING SD...", "Stopping USB drive...");
                 esp_err_t sd_err = g_sd.end_usb_msc(g_usb);
@@ -5763,6 +5784,7 @@ extern "C" void app_main(void) {
     gamebub::hal::SdCard::mount_system_data("/system");
     g_sd.mount("/sdcard");
     gamebub::core::CoreLauncher::cleanup_ephemeral_cart_shadow();
+    ESP_LOGI(TAG, "Built-in cores: GB, GBC, GBA (/system)");
     g_cores.scan("/sdcard/cores");
     gamebub::core::RomIndex::set_extra_extensions(g_cores.known_extensions());
     g_overrides.load();
@@ -5849,8 +5871,9 @@ extern "C" void app_main(void) {
     // 8. Launch Core 1 real-time UI & game launcher task and wire USB/FPGA IRQ wakeups
     xTaskCreatePinnedToCore(&ui_task, "ui_task", 20 * 1024, nullptr, 5, &g_ui_task_hdl, 1);
     g_usb.set_notify_task(g_ui_task_hdl);
-    esp_err_t isr_err = gpio_install_isr_service(0);
-    if (isr_err == ESP_OK || isr_err == ESP_ERR_INVALID_STATE) {
-        gpio_isr_handler_add(gamebub::rev4::PIN_IRQ, &fpga_irq_isr, nullptr);
+    if (gpio_isr_handler_add(gamebub::rev4::PIN_IRQ, &fpga_irq_isr, nullptr) == ESP_ERR_INVALID_STATE) {
+        if (gpio_install_isr_service(0) == ESP_OK) {
+            gpio_isr_handler_add(gamebub::rev4::PIN_IRQ, &fpga_irq_isr, nullptr);
+        }
     }
 }

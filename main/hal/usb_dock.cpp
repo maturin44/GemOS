@@ -84,6 +84,7 @@ constexpr int64_t kCdcOpenGraceUs       = 1'500'000; // DTR=0 right after SET_LI
 char              s_log_ring[kLogRingSize]{};
 size_t            s_ring_head           = 0;
 size_t            s_ring_len            = 0;
+uint64_t          s_ring_total          = 0;
 bool              s_ring_wrapped        = false;
 char              s_ring_last_char      = '\0';
 portMUX_TYPE      s_ring_mux            = portMUX_INITIALIZER_UNLOCKED;
@@ -94,6 +95,7 @@ std::atomic<bool>         s_cdc_ready_for_tx{false};
 std::atomic<bool>         s_cdc_dtr{false};
 std::atomic<bool>         s_cdc_host_active{false};
 std::atomic<bool>         s_cdc_replay_pending{false};
+std::atomic<bool>         s_cdc_replaying{false};
 std::atomic<int64_t>      s_cdc_dtr_settle_us{0};
 std::atomic<int64_t>      s_cdc_last_line_coding_us{0};
 std::atomic<int64_t>      s_cdc_tx_backoff_until_us{0};
@@ -114,12 +116,14 @@ void ring_append_crlf(const char* src, size_t len, char* out, size_t out_cap, si
             if (out_len < out_cap) out[out_len++] = '\r';
             s_log_ring[s_ring_head] = '\r';
             s_ring_head = (s_ring_head + 1) % kLogRingSize;
+            ++s_ring_total;
             if (s_ring_len < kLogRingSize) ++s_ring_len;
             else s_ring_wrapped = true;
         }
         if (out_len < out_cap) out[out_len++] = c;
         s_log_ring[s_ring_head] = c;
         s_ring_head = (s_ring_head + 1) % kLogRingSize;
+        ++s_ring_total;
         if (s_ring_len < kLogRingSize) ++s_ring_len;
         else s_ring_wrapped = true;
         s_ring_last_char = c;
@@ -223,7 +227,7 @@ int usb_log_vprintf(const char* fmt, va_list args) {
     size_t out_len = 0;
     ring_append_crlf(raw, raw_len, out, sizeof(out), out_len);
 
-    if (out_len == 0) {
+    if (out_len == 0 || s_cdc_replaying.load(std::memory_order_acquire)) {
         return n;
     }
 
@@ -251,11 +255,23 @@ void replay_log_ring(bool to_usj, const char* serial_str, bool docked) {
     auto* snap = static_cast<char*>(std::malloc(kLogRingSize));
     if (!snap) return;
 
-    size_t len = 0;
-    bool wrapped = false;
+    struct ReplayGuard {
+        ReplayGuard() { s_cdc_replaying.store(true, std::memory_order_release); }
+        ~ReplayGuard() { s_cdc_replaying.store(false, std::memory_order_release); }
+    } replay_guard;
+
+    // Let any in-flight live USB log write finish before snapshotting and replaying
+    if (s_tx_mutex && xSemaphoreTake(s_tx_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        xSemaphoreGive(s_tx_mutex);
+    }
+
+    size_t   len        = 0;
+    uint64_t snap_total = 0;
+    bool     wrapped    = false;
     portENTER_CRITICAL(&s_ring_mux);
-    len     = s_ring_len;
-    wrapped = s_ring_wrapped;
+    len        = s_ring_len;
+    snap_total = s_ring_total;
+    wrapped    = s_ring_wrapped;
     if (len > 0) {
         const size_t start = (s_ring_head + kLogRingSize - len) % kLogRingSize;
         const size_t first = std::min(len, kLogRingSize - start);
@@ -286,6 +302,14 @@ void replay_log_ring(bool to_usj, const char* serial_str, bool docked) {
         }
     };
 
+    auto can_emit = [&]() -> bool {
+        if (to_usj) return true;
+        return s_cdc_ready_for_tx.load(std::memory_order_acquire) &&
+               tud_cdc_n_ready(TINYUSB_CDC_ACM_0) &&
+               s_cdc_host_active.load(std::memory_order_acquire) &&
+               s_cdc_tx_backoff_until_us.load(std::memory_order_acquire) == 0;
+    };
+
     if (!to_usj) {
         s_cdc_tx_backoff_until_us.store(0, std::memory_order_release);
     }
@@ -305,22 +329,39 @@ void replay_log_ring(bool to_usj, const char* serial_str, bool docked) {
     }
 
     for (size_t off = begin; off < len; ) {
-        if (!to_usj &&
-            (!s_cdc_ready_for_tx.load(std::memory_order_acquire) ||
-             !tud_cdc_n_ready(TINYUSB_CDC_ACM_0) ||
-             !s_cdc_host_active.load(std::memory_order_acquire) ||
-             s_cdc_tx_backoff_until_us.load(std::memory_order_acquire) != 0)) {
-            break;
-        }
+        if (!can_emit()) break;
         const size_t chunk = std::min<size_t>(256, len - off);
         emit(snap + off, chunk);
         off += chunk;
         vTaskDelay(1);
     }
 
-    if (to_usj || s_cdc_tx_backoff_until_us.load(std::memory_order_acquire) == 0) {
+    if (can_emit()) {
         static constexpr const char kTail[] = "--- Live logs ---\r\n";
         emit(kTail, sizeof(kTail) - 1);
+
+        // Flush any log lines appended to the ring while replay was in progress
+        size_t delta_len = 0;
+        portENTER_CRITICAL(&s_ring_mux);
+        if (s_ring_total > snap_total) {
+            const uint64_t diff = s_ring_total - snap_total;
+            delta_len = static_cast<size_t>(std::min<uint64_t>(diff, kLogRingSize));
+            const size_t start = (s_ring_head + kLogRingSize - delta_len) % kLogRingSize;
+            const size_t first = std::min(delta_len, kLogRingSize - start);
+            std::memcpy(snap, s_log_ring + start, first);
+            if (delta_len > first) {
+                std::memcpy(snap + first, s_log_ring, delta_len - first);
+            }
+        }
+        portEXIT_CRITICAL(&s_ring_mux);
+
+        for (size_t off = 0; off < delta_len; ) {
+            if (!can_emit()) break;
+            const size_t chunk = std::min<size_t>(256, delta_len - off);
+            emit(snap + off, chunk);
+            off += chunk;
+            vTaskDelay(1);
+        }
     }
     std::free(snap);
 }
@@ -456,6 +497,8 @@ void tinyusb_event_handler(tinyusb_event_t* event, void* arg) {
     if (!self || !event) return;
     if (event->id == TINYUSB_EVENT_DETACHED) {
         self->on_usb_detached();
+    } else if (event->id == TINYUSB_EVENT_ATTACHED) {
+        self->on_usb_attached();
     }
 }
 
@@ -544,6 +587,9 @@ esp_err_t UsbDock::init() {
         if (!s_mutex) return ESP_ERR_NO_MEM;
     }
 
+    // Suppress esp_tinyusb's 900-byte UTF-8 descriptor summary box (truncates mid-UTF-8 in 256 B log lines)
+    esp_log_level_set("tusb_desc", ESP_LOG_WARN);
+
     // Read Game Bub factory eFuse fields (EFUSE_BLK_USER_DATA reg 0 = HW ver, reg 2 = Serial)
     efuse_hw_ver_ = esp_efuse_read_reg(EFUSE_BLK_USER_DATA, 0);
     efuse_serial_ = esp_efuse_read_reg(EFUSE_BLK_USER_DATA, 2);
@@ -568,9 +614,10 @@ esp_err_t UsbDock::init() {
     chg_cfg.intr_type    = GPIO_INTR_DISABLE;
     ESP_ERROR_CHECK(gpio_config(&chg_cfg));
 
-    esp_err_t isr_err = gpio_install_isr_service(0);
-    if (isr_err == ESP_OK || isr_err == ESP_ERR_INVALID_STATE) {
-        gpio_isr_handler_add(PIN_VBUS_PGOOD, &vbus_pgood_isr, this);
+    if (gpio_isr_handler_add(PIN_VBUS_PGOOD, &vbus_pgood_isr, this) == ESP_ERR_INVALID_STATE) {
+        if (gpio_install_isr_service(0) == ESP_OK) {
+            gpio_isr_handler_add(PIN_VBUS_PGOOD, &vbus_pgood_isr, this);
+        }
     }
 
     // When the user explicitly enabled USB Serial/JTAG in Diagnostics and then connects
@@ -648,15 +695,19 @@ void IRAM_ATTR UsbDock::on_vbus_lost_isr() {
 
 void UsbDock::build_descriptors(UsbMode target_mode) {
     const bool pure_msc = (target_mode == UsbMode::MassStorage);
-    const char* sn_suffix = (target_mode == UsbMode::MassStorage) ? "-SD"
-                          : (target_mode == UsbMode::FlashGbx)    ? "-GBX"
-                                                                  : "-OS";
     // Windows keys Enum\USB device instances by VID+PID+iSerialNumber (ignoring bcdDevice).
-    // Giving each USB mode a distinct iSerialNumber suffix (and pure MSC its own Espressif
+    // Giving each USB mode a distinct iSerialNumber (and pure MSC its own Espressif
     // VID/PID 303A:4002) isolates every mode from the DFU bootloader (bare <serial> on
-    // 1209:B010) and avoids stale driver/COM bindings across mode switches. The official
-    // Game Bub Dock checks only VID/PID + interfaces and reads serial via REQ_GET_INFO.
-    std::snprintf(s_mode_serial_str, sizeof(s_mode_serial_str), "%s%s", serial_str_, sn_suffix);
+    // 1209:B010) and avoids stale driver/COM bindings across mode switches.
+    // USB Mass Storage BOT 1.0 Section 4.1.1 strictly requires >= 12 uppercase hex chars
+    // ('0'-'9', 'A'-'F') for iSerialNumber; Windows USBSTOR.SYS validates this string.
+    if (pure_msc) {
+        std::snprintf(s_mode_serial_str, sizeof(s_mode_serial_str), "5D00%s", serial_str_);
+    } else if (target_mode == UsbMode::FlashGbx) {
+        std::snprintf(s_mode_serial_str, sizeof(s_mode_serial_str), "%s-GBX", serial_str_);
+    } else {
+        std::snprintf(s_mode_serial_str, sizeof(s_mode_serial_str), "%s-OS", serial_str_);
+    }
 
     s_desc_strings[0] = "\x09\x04";
     s_desc_strings[1] = "Second Bedroom";
@@ -829,18 +880,27 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
 
     // 1. Tear down previous TinyUSB or Serial/JTAG session cleanly
     if (is_tusb_mode(mode_)) {
-        if (tud_inited()) {
-            tud_disconnect();
-        }
-        vTaskDelay(pdMS_TO_TICKS(250));
-
-        // Prevent DWC2 reset stall if the host suspended USB before detach/eject
+        // Wake USB Wrap / DWC2 clocks FIRST in case the host suspended USB before detach/eject
         USB_WRAP.otg_conf.ahb_clk_force_on = 1;
         USB_WRAP.otg_conf.phy_clk_force_on = 1;
         USB_DWC.pcgcctl_reg.stoppclk       = 0;
         USB_DWC.pcgcctl_reg.gatehclk       = 0;
         USB_DWC.pcgcctl_reg.pwrclmp        = 0;
         USB_DWC.pcgcctl_reg.rstpdwnmodule  = 0;
+
+        if (tud_inited()) {
+            tud_disconnect();
+        }
+        // Actively pull D+/D- low (SE0) for 400 ms so Windows tears down any open COM port
+        // (e.g. idf.py monitor on COM9) cleanly before a different USB mode enumerates.
+        const usb_wrap_pull_override_vals_t se0 = {
+            .dp_pu = false,
+            .dm_pu = false,
+            .dp_pd = true,
+            .dm_pd = true,
+        };
+        usb_wrap_ll_phy_enable_pull_override(&USB_WRAP, &se0);
+        vTaskDelay(pdMS_TO_TICKS(400));
 
         tinyusb_driver_uninstall();
         // Give Core 0 IDLE task a moment to reclaim the deleted 6 KB TinyUSB task stack
@@ -976,6 +1036,14 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
     return ESP_OK;
 }
 
+bool UsbDock::is_usb_connected() const {
+    return tud_inited() && tud_connected();
+}
+
+bool UsbDock::is_usb_mounted() const {
+    return tud_inited() && tud_mounted();
+}
+
 void UsbDock::set_flashgbx_rx_task(TaskHandle_t task) {
     s_flashgbx_rx_task.store(task, std::memory_order_release);
 }
@@ -1029,6 +1097,10 @@ void UsbDock::handle_dock_end_locked() {
     ++s_snap.input_seq;
     s_pending.dock_changed = true;
     s_pending.now_docked   = false;
+}
+
+void UsbDock::on_usb_attached() {
+    notify_ui();
 }
 
 void UsbDock::on_usb_detached() {
