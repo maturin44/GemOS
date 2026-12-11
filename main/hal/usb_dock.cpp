@@ -1088,12 +1088,17 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
     const char* mode_desc = (new_mode == UsbMode::FlashGbx)    ? "CDC0+FlashGBX CDC1"
                           : (new_mode == UsbMode::MassStorage) ? "Pure MSC"
                                                                : "Dock+CDC0";
-    ESP_LOGI(TAG, "USB mode=%u ready (VID=%04X PID=%04X REV=%04X SN=%s, Slave DCD, %s)",
+#if defined(CFG_TUD_DWC2_DMA_ENABLE) && CFG_TUD_DWC2_DMA_ENABLE
+    constexpr const char* dcd_desc = "DMA DCD";
+#else
+    constexpr const char* dcd_desc = "Slave DCD";
+#endif
+    ESP_LOGI(TAG, "USB mode=%u ready (VID=%04X PID=%04X REV=%04X SN=%s, %s, %s)",
              static_cast<unsigned>(new_mode),
              static_cast<unsigned>(s_desc_device.idVendor),
              static_cast<unsigned>(s_desc_device.idProduct),
              static_cast<unsigned>(s_desc_device.bcdDevice),
-             s_mode_serial_str, mode_desc);
+             s_mode_serial_str, dcd_desc, mode_desc);
     return ESP_OK;
 }
 

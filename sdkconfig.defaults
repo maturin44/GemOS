@@ -40,9 +40,12 @@ CONFIG_MBEDTLS_DYNAMIC_BUFFER=y
 CONFIG_ESP_HTTP_CLIENT_ENABLE_HTTPS=y
 
 # TinyUSB: Vendor (Game Bub Dock + PC tools), CDC ACM (serial console), MSC (SD card over USB)
-# Slave/IRQ DCD mode avoids the ESP32-S3 DWC2 Buffer-DMA EP0 SETUP recovery path that can
-# forcibly disconnect Windows COM ports during rapid SET_LINE_CODING/DTR/RTS toggles.
-CONFIG_TINYUSB_MODE_SLAVE=y
+# Buffer DMA mode (Espressif default) transfers multi-packet MSC blocks with a single IRQ
+# instead of Slave-mode per-packet TXFE interrupts.
+# Keep MSC_BUFSIZE <= 4096 (64 FS packets): ESP32-S3 DWC2 has a 7-bit PktCnt counter
+# (GHWCFG3.packet_size_width=3 -> max 127 packets = 8128 B), so 8192 B (128 packets) wraps
+# DIEPTSIZ/DOEPTSIZ.PktCnt to 0 in silicon!
+CONFIG_TINYUSB_MODE_DMA=y
 CONFIG_TINYUSB_CDC_ENABLED=y
 CONFIG_TINYUSB_CDC_COUNT=2
 CONFIG_TINYUSB_CDC_RX_BUFSIZE=1024
@@ -53,7 +56,7 @@ CONFIG_TINYUSB_VENDOR_RX_BUFSIZE=0
 CONFIG_TINYUSB_VENDOR_TX_BUFSIZE=0
 CONFIG_TINYUSB_VENDOR_EPSIZE=64
 CONFIG_TINYUSB_MSC_ENABLED=y
-CONFIG_TINYUSB_MSC_BUFSIZE=8192
+CONFIG_TINYUSB_MSC_BUFSIZE=4096
 
 # FreeRTOS Runtime Stats (per-core CPU % in Diagnostics)
 CONFIG_FREERTOS_USE_TRACE_FACILITY=y
