@@ -777,7 +777,7 @@ static std::vector<gamebub::ui::SettingsItem> settings_items_for_category(gamebu
             if (g_ui_classic) {
                 return { SI::PowerOnHold, SI::Diagnostics, SI::About, SI::Reboot, SI::PowerOff, SI::FactoryReset };
             }
-            return { SI::PowerOnHold, SI::Diagnostics, SI::About, SI::Reboot, SI::FactoryReset };
+            return { SI::PowerOnHold, SI::Diagnostics, SI::About, SI::FactoryReset };
         default:
             return {};
     }

@@ -1616,9 +1616,9 @@ void MenuRenderer::render_home(hal::FpgaBus& fpga, int selected_tile, const Home
             fill_rect_in_strip(sy, t.x, t.y, sel ? 3 : 1, TH, border);
             fill_rect_in_strip(sy, t.x + TW - 1, t.y, 1, TH, border);
 
-            // Pixel-art icon badge box (28x24) on left of card
+            // Pixel-art icon badge box (28x24) on upper-left of card
             const int ix = t.x + 10;
-            const int iy = t.y + 12;
+            const int iy = t.y + 7;
             fill_rect_in_strip(sy, ix, iy, 28, 24, theme::BG_DARK);
             fill_rect_in_strip(sy, ix, iy, 28, 1, t.accent);
             fill_rect_in_strip(sy, ix, iy + 23, 28, 1, theme::BORDER);
@@ -1651,12 +1651,12 @@ void MenuRenderer::render_home(hal::FpgaBus& fpga, int selected_tile, const Home
                 fill_rect_in_strip(sy, ix + 10, iy + 15, 8, 3, theme::AMBER);
             }
 
-            // Card text
-            draw_text_in_strip(sy, t.x + 44, t.y + 14, t.title, sel ? theme::TEXT : t.accent, 14);
-            draw_text_in_strip(sy, t.x + 44, t.y + 28, t.subtitle, sel ? theme::TEXT : theme::DIM, 14);
+            // Card title centered beside icon, full-width subtitle below (fits 18 chars cleanly)
+            draw_text_in_strip(sy, t.x + 44, t.y + 15, t.title, sel ? theme::TEXT : t.accent, 14);
+            draw_text_in_strip(sy, t.x + 10, t.y + 34, t.subtitle, sel ? theme::TEXT : theme::DIM, 18);
             if (sel) {
-                fill_rect_in_strip(sy, t.x + 10, t.y + 44, TW - 20, 11, theme::TRACK_D);
-                draw_text_in_strip(sy, t.x + 16, t.y + 46, "> Press A to Open", t.accent, 17);
+                fill_rect_in_strip(sy, t.x + 10, t.y + 45, TW - 20, 11, theme::TRACK_D);
+                draw_text_in_strip(sy, t.x + 14, t.y + 47, "> Press A to Open", t.accent, 17);
             }
         }
 

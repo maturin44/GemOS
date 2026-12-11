@@ -10,9 +10,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <driver/gpio.h>
+#include <esp_attr.h>
 #include <esp_efuse.h>
 #include <esp_log.h>
 #include <esp_private/periph_ctrl.h>
+#include <esp_system.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
@@ -30,6 +32,9 @@ using namespace gamebub::rev4;
 static constexpr const char* TAG = "usb_dock";
 
 namespace {
+
+constexpr uint32_t kUsjStickyMagic   = 0x55534A31u; // "USJ1"
+RTC_NOINIT_ATTR uint32_t s_usj_sticky_magic;
 
 constexpr uint16_t USB_VID_GAMEBUB   = 0x1209;
 constexpr uint16_t USB_PID_GAMEBUB   = 0xB010;
@@ -568,6 +573,24 @@ esp_err_t UsbDock::init() {
         gpio_isr_handler_add(PIN_VBUS_PGOOD, &vbus_pgood_isr, this);
     }
 
+    // When the user explicitly enabled USB Serial/JTAG in Diagnostics and then connects
+    // idf.py monitor (or OpenOCD/esptool), the host's RTS/JTAG reset triggers ESP_RST_USB.
+    // Preserve Serial/JTAG across ESP_RST_USB without bouncing the PHY so the monitor stays
+    // attached cleanly; any cold boot, GemOS reboot, or power-off restores Dock+Serial.
+    const bool keep_usj = (esp_reset_reason() == ESP_RST_USB) &&
+                          (s_usj_sticky_magic == kUsjStickyMagic);
+    if (keep_usj) {
+        if (!usb_serial_jtag_needs_restore()) {
+            install_log_hook();
+            mode_ = UsbMode::SerialJtag;
+            s_active_mode.store(UsbMode::SerialJtag, std::memory_order_release);
+            ESP_LOGI(TAG, "USB mode=Serial/JTAG preserved across USB reset (Dock disabled until reboot or switch)");
+            return ESP_OK;
+        }
+        return set_mode(UsbMode::SerialJtag);
+    }
+    s_usj_sticky_magic = 0;
+
     if (usb_serial_jtag_needs_restore()) {
         // Software reboot from the Game Bub DFU bootloader (or a prior OTG session) does not
         // reset the ESP32-S3 USB OTG peripheral and can leave D+ pulled high. Force a crisp
@@ -851,16 +874,20 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
     mode_ = UsbMode::Off;
 
     if (new_mode == UsbMode::Off) {
+        s_usj_sticky_magic = 0;
         return ESP_OK;
     }
 
     if (new_mode == UsbMode::SerialJtag) {
+        s_usj_sticky_magic = kUsjStickyMagic;
         usb_serial_jtag_restore(/*only_if_needed=*/false);
         mode_ = UsbMode::SerialJtag;
         s_active_mode.store(UsbMode::SerialJtag, std::memory_order_release);
         ESP_LOGI(TAG, "USB mode=Serial/JTAG active (native COM / JTAG; Dock disabled until reboot or switch)");
         return ESP_OK;
     }
+
+    s_usj_sticky_magic = 0;
 
     // 2. Build custom Game Bub descriptors and pre-register CDC-ACM callbacks BEFORE
     //    tinyusb_driver_install() so fast hosts never miss initial SET_LINE_CODING /
