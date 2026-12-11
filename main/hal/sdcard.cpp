@@ -79,10 +79,13 @@ void SdCard::unmount() {
 esp_err_t SdCard::begin_usb_msc(UsbDock& usb) {
     if (usb_msc_active_) return ESP_OK;
 
+    // Remember active USB mode (DockAndConsole normally, or SerialJtag if enabled in Diagnostics)
+    prev_usb_mode_ = (usb.mode() == UsbMode::SerialJtag) ? UsbMode::SerialJtag : UsbMode::DockAndConsole;
+
     // 1. Release SD card from FatFs so the PC has exclusive block-level access
     unmount();
 
-    // 2. Stop active TinyUSB session before registering MSC storage
+    // 2. Stop active TinyUSB or Serial/JTAG session before registering MSC storage
     usb.set_mode(UsbMode::Off);
 
     // 3. Initialize raw SDMMC card handle for TinyUSB MSC
@@ -104,12 +107,12 @@ esp_err_t SdCard::begin_usb_msc(UsbDock& usb) {
             usb_card_ = nullptr;
         }
         sdmmc_host_deinit();
-        usb.set_mode(UsbMode::DockAndConsole);
+        usb.set_mode(prev_usb_mode_);
         mount(mount_point_);
     };
 
     esp_err_t err = sdmmc_host_init();
-    if (err != ESP_OK) { usb.set_mode(UsbMode::DockAndConsole); mount(mount_point_); return err; }
+    if (err != ESP_OK) { usb.set_mode(prev_usb_mode_); mount(mount_point_); return err; }
 
     err = sdmmc_host_init_slot(SDMMC_HOST_SLOT_1, &slot_cfg);
     if (err != ESP_OK) { rollback(); return err; }
@@ -137,11 +140,11 @@ esp_err_t SdCard::begin_usb_msc(UsbDock& usb) {
     err = tinyusb_msc_new_storage_sdmmc(&msc_cfg, &msc_hdl_);
     if (err != ESP_OK) { rollback(); return err; }
 
-    // 5. Reinstall TinyUSB in MassStorage mode (Vendor Ctrl + CDC Console + MSC)
+    // 5. Reinstall TinyUSB in pure single-interface MassStorage mode (distinct bcdDevice REV)
     err = usb.set_mode(UsbMode::MassStorage);
     if (err != ESP_OK) { rollback(); return err; }
 
-    ESP_LOGI(TAG, "USB Mass Storage active (CDC console + MSC)");
+    ESP_LOGI(TAG, "USB Mass Storage active (Pure MSC)");
     usb_msc_active_ = true;
     return ESP_OK;
 }
@@ -168,8 +171,8 @@ esp_err_t SdCard::end_usb_msc(UsbDock& usb) {
     esp_err_t sd_deinit_err = sdmmc_host_deinit();
     usb_msc_active_ = false;
 
-    // 2. Restore Dock + CDC Console TinyUSB mode
-    usb.set_mode(UsbMode::DockAndConsole);
+    // 2. Restore previous USB mode (Dock + CDC Console normally)
+    usb.set_mode(prev_usb_mode_);
 
     ESP_LOGI(TAG, "USB Mass Storage stopped (msc_del=%s, sd_deinit=%s), remounting SD",
              esp_err_to_name(del_err), esp_err_to_name(sd_deinit_err));

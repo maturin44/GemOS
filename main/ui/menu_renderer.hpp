@@ -34,7 +34,6 @@ enum class SettingsItem : int {
     DockScreen,
     DockSwapAbxy,
     PowerOnHold,
-    UsbMode,
     WifiRadio,
     WifiScan,
     FileManager,
@@ -213,7 +212,8 @@ public:
                             const std::string& dock_status = "Not docked",
                             const std::string& hw_serial = "",
                             float batt_temp_c = -999.0f,
-                            uint16_t batt_flags = 0);
+                            uint16_t batt_flags = 0,
+                            bool usb_jtag_mode = false);
     void render_flashgbx(hal::FpgaBus& fpga,
                          bool is_gb_slot,
                          bool cart_powered,

@@ -1,12 +1,12 @@
 #pragma once
 
+#include "hal/usb_dock.hpp"
+
 #include <esp_err.h>
 #include <sdmmc_cmd.h>
 #include <tinyusb_msc.h>
 
 namespace gamebub::hal {
-
-class UsbDock;
 
 class SdCard {
 public:
@@ -31,6 +31,7 @@ private:
     tinyusb_msc_storage_handle_t msc_hdl_{nullptr};
     bool                         msc_driver_installed_{false};
     bool                         usb_msc_active_{false};
+    UsbMode                      prev_usb_mode_{UsbMode::DockAndConsole};
     const char*                  mount_point_{"/sdcard"};
 };
 

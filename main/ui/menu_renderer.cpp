@@ -657,7 +657,7 @@ void MenuRenderer::render_diagnostics_warning(hal::FpgaBus& fpga) {
         draw_text_in_strip(sy, 28,  52, "ADVANCED HARDWARE TELEMETRY MENU", theme::AMBER, 38);
         draw_text_in_strip(sy, 28,  72, "Displays live SRAM, CPU load,", theme::TEXT, 38);
         draw_text_in_strip(sy, 28,  86, "battery voltage, power draw,", theme::TEXT, 38);
-        draw_text_in_strip(sy, 28, 100, "uptime, and Wi-Fi IP address.", theme::TEXT, 38);
+        draw_text_in_strip(sy, 28, 100, "uptime, Wi-Fi IP, and USB JTAG.", theme::TEXT, 38);
         draw_text_in_strip(sy, 28, 124, "Intended for troubleshooting and", theme::DIM, 38);
         draw_text_in_strip(sy, 28, 138, "hardware performance monitoring.", theme::DIM, 38);
 
@@ -678,10 +678,11 @@ void MenuRenderer::render_diagnostics(hal::FpgaBus& fpga,
                                       const std::string& dock_status,
                                       const std::string& hw_serial,
                                       float batt_temp_c,
-                                      uint16_t batt_flags) {
+                                      uint16_t batt_flags,
+                                      bool usb_jtag_mode) {
     if (!strip_) return;
 
-    char l_sram[48], l_smin[48], l_lrg[48], l_cpu[48], l_batt[48], l_pwr[48], l_up[48], l_wifi[48], l_dock[48], l_bld[48];
+    char l_sram[48], l_smin[48], l_lrg[48], l_cpu[48], l_batt[48], l_pwr[48], l_up[48], l_wifi[48], l_dock[48], l_usb[48], l_bld[48];
     std::snprintf(l_sram, sizeof(l_sram), "SRAM Free : %u / %u KB",
                   static_cast<unsigned>(sram_free / 1024), static_cast<unsigned>(sram_total / 1024));
     std::snprintf(l_smin, sizeof(l_smin), "SRAM Min  : %u KB",
@@ -728,6 +729,8 @@ void MenuRenderer::render_diagnostics(hal::FpgaBus& fpga,
                   wifi_ip.empty() ? "Disconnected" : wifi_ip.c_str());
     std::snprintf(l_dock, sizeof(l_dock), "Dock      : %s",
                   dock_status.empty() ? "Not docked" : dock_status.c_str());
+    std::snprintf(l_usb,  sizeof(l_usb),  "USB Mode  : %s",
+                  usb_jtag_mode ? "Serial/JTAG (No Dock)" : "Dock+Serial (Auto)");
     std::snprintf(l_bld,  sizeof(l_bld),  "GEM OS v" GEM_OS_VERSION "  SN:%s",
                   hw_serial.empty() ? "--------" : hw_serial.c_str());
 
@@ -735,21 +738,22 @@ void MenuRenderer::render_diagnostics(hal::FpgaBus& fpga,
         fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG);
         draw_header_bar(sy, "GEM OS v" GEM_OS_VERSION " - DIAGNOSTICS", theme::GREEN, 30);
 
-        draw_text_in_strip(sy, 14,  28, "MEMORY", theme::ACCENT, 20);
-        draw_text_in_strip(sy, 14,  42, l_sram,  theme::TEXT, 40);
-        draw_text_in_strip(sy, 14,  56, l_smin,  theme::DIM,  40);
-        draw_text_in_strip(sy, 14,  70, l_lrg,   theme::TEXT, 40);
+        draw_text_in_strip(sy, 14,  26, "MEMORY", theme::ACCENT, 20);
+        draw_text_in_strip(sy, 14,  39, l_sram,  theme::TEXT, 40);
+        draw_text_in_strip(sy, 14,  52, l_smin,  theme::DIM,  40);
+        draw_text_in_strip(sy, 14,  65, l_lrg,   theme::TEXT, 40);
 
-        draw_text_in_strip(sy, 14,  88, "CPU, POWER & DOCK", theme::ACCENT, 24);
-        draw_text_in_strip(sy, 14, 102, l_cpu,   theme::TEXT, 40);
-        draw_text_in_strip(sy, 14, 116, l_batt,  batt_col,    40);
-        draw_text_in_strip(sy, 14, 130, l_pwr,   theme::TEXT, 40);
-        draw_text_in_strip(sy, 14, 144, l_up,    theme::TEXT, 40);
-        draw_text_in_strip(sy, 14, 158, l_wifi,  theme::TEXT, 40);
-        draw_text_in_strip(sy, 14, 172, l_dock,  theme::ACCENT, 40);
+        draw_text_in_strip(sy, 14,  82, "CPU, POWER & USB", theme::ACCENT, 24);
+        draw_text_in_strip(sy, 14,  95, l_cpu,   theme::TEXT, 40);
+        draw_text_in_strip(sy, 14, 108, l_batt,  batt_col,    40);
+        draw_text_in_strip(sy, 14, 121, l_pwr,   theme::TEXT, 40);
+        draw_text_in_strip(sy, 14, 134, l_up,    theme::TEXT, 40);
+        draw_text_in_strip(sy, 14, 147, l_wifi,  theme::TEXT, 40);
+        draw_text_in_strip(sy, 14, 160, l_dock,  theme::ACCENT, 40);
+        draw_text_in_strip(sy, 14, 173, l_usb,   usb_jtag_mode ? theme::AMBER : theme::TEXT, 40);
         draw_text_in_strip(sy, 14, 194, l_bld,   theme::DIM, 40);
 
-        draw_footer_bar(sy, "SEL:Shot  B:Back");
+        draw_footer_bar(sy, "X:USB-JTAG  SEL:Shot  B:Back");
         draw_overlays_in_strip(sy);
         flush_strip(fpga, sy);
     }
@@ -1433,12 +1437,6 @@ void MenuRenderer::draw_settings_row_in_strip(int sy, int ry, SettingsItem item,
             draw_text_in_strip(sy, 166, ry + 1, st.power_on_hold ? "[ ON  ]" : "[ OFF ]",
                                st.power_on_hold ? theme::FILL : theme::DIM, 10);
             break;
-        case SettingsItem::UsbMode:
-            draw_text_in_strip(sy, 18, ry + 1, "USB Console", theme::TEXT, 15);
-            draw_text_in_strip(sy, 166, ry + 1,
-                               st.usb_jtag_mode ? "< Serial/JTAG >" : "< Dock+Serial >",
-                               st.usb_jtag_mode ? theme::AMBER : theme::ACCENT, 20);
-            break;
         case SettingsItem::WifiRadio: {
             draw_text_in_strip(sy, 18, ry + 1, "Wi-Fi Radio", theme::TEXT, 14);
             const char* wlbl = (st.wifi_state == net::WifiState::Off)    ? "[ OFF ]"
@@ -1825,9 +1823,9 @@ void MenuRenderer::render_settings_category(hal::FpgaBus& fpga,
         std::snprintf(info_line, sizeof(info_line), "Home Style switches Modern / Classic UI");
     } else if (cat == SettingsCategory::System) {
         if (st.usb_jtag_mode) {
-            std::snprintf(info_line, sizeof(info_line), "USB: Serial/JTAG active (Dock off until reboot)");
+            std::snprintf(info_line, sizeof(info_line), "USB JTAG override ON (toggle in Diag)");
         } else {
-            std::snprintf(info_line, sizeof(info_line), "USB: Dock + CDC Serial active simultaneously");
+            std::snprintf(info_line, sizeof(info_line), "1s Power Hold: Require 1s hold to boot");
         }
     }
 

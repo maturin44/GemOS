@@ -142,7 +142,6 @@ private:
     TaskHandle_t notify_task_{nullptr};
     bool         cdc_initialized_{false};
     bool         cdc1_initialized_{false};
-    bool         console_initialized_{false};
 };
 
 } // namespace gamebub::hal

@@ -774,7 +774,10 @@ static std::vector<gamebub::ui::SettingsItem> settings_items_for_category(gamebu
         case gamebub::ui::SettingsCategory::NetworkStorage:
             return { SI::WifiRadio, SI::WifiScan, SI::FileManager, SI::UsbMsc, SI::TimeZone };
         case gamebub::ui::SettingsCategory::System:
-            return { SI::PowerOnHold, SI::UsbMode, SI::Diagnostics, SI::About, SI::Reboot, SI::PowerOff, SI::FactoryReset };
+            if (g_ui_classic) {
+                return { SI::PowerOnHold, SI::Diagnostics, SI::About, SI::Reboot, SI::PowerOff, SI::FactoryReset };
+            }
+            return { SI::PowerOnHold, SI::Diagnostics, SI::About, SI::Reboot, SI::FactoryReset };
         default:
             return {};
     }
@@ -2816,7 +2819,8 @@ static void ui_task(void*) {
                                     dock_status,
                                     g_usb.serial_string(),
                                     bt,
-                                    bfl);
+                                    bfl,
+                                    g_usb.mode() == gamebub::hal::UsbMode::SerialJtag);
         } else if (screen == UiScreen::CoreSelect) {
             std::vector<std::string> names;
             names.reserve(cs_matches.size());
@@ -5014,22 +5018,6 @@ static void ui_task(void*) {
                             needs_redraw = true;
                         }
                         break;
-                    case SI::UsbMode:
-                        if (edge(cur.a, prev.a) || edge(cur.left, prev.left) || edge(cur.right, prev.right)) {
-                            const bool want_jtag = (g_usb.mode() != gamebub::hal::UsbMode::SerialJtag);
-                            if (want_jtag && dock_snap.dock.docked) {
-                                g_ui.render_message(g_fpga, "UNDOCK FIRST", "Serial/JTAG disables Dock support");
-                                vTaskDelay(pdMS_TO_TICKS(1600));
-                            } else {
-                                g_ui.render_message(g_fpga,
-                                                    want_jtag ? "SWITCHING TO SERIAL/JTAG" : "SWITCHING TO DOCK+SERIAL",
-                                                    "Re-enumerating USB...");
-                                g_usb.set_mode(want_jtag ? gamebub::hal::UsbMode::SerialJtag
-                                                         : gamebub::hal::UsbMode::DockAndConsole);
-                            }
-                            needs_redraw = true;
-                        }
-                        break;
                     case SI::WifiRadio:
                         if (edge(cur.a, prev.a) || edge(cur.left, prev.left) || edge(cur.right, prev.right)) {
                             g_wifi.set_enabled(!g_wifi.is_enabled());
@@ -5267,6 +5255,72 @@ static void ui_task(void*) {
             if (edge(cur.b, prev.b)) {
                 screen = UiScreen::SettingsCategory;
                 needs_redraw = true;
+            } else if (edge(cur.x, prev.x)) {
+                const bool want_jtag = (g_usb.mode() != gamebub::hal::UsbMode::SerialJtag);
+                if (!want_jtag) {
+                    g_ui.render_message(g_fpga, "RESTORING DOCK+SERIAL", "Re-enumerating USB...");
+                    g_usb.set_mode(gamebub::hal::UsbMode::DockAndConsole);
+                    show_toast("USB restored to Dock+Serial", needs_redraw);
+                } else if (dock_snap.dock.docked) {
+                    g_ui.render_message(g_fpga, "UNDOCK FIRST", "Serial/JTAG disables Dock support");
+                    vTaskDelay(pdMS_TO_TICKS(1600));
+                    needs_redraw = true;
+                } else {
+                    auto confirm_jtag = [&]() __attribute__((noinline)) -> bool {
+                        bool sel = false;
+                        bool redraw = true;
+                        bool confirmed = false;
+                        auto mp = cur;
+                        while (true) {
+                            if (redraw) {
+                                redraw = false;
+                                g_ui.render_confirm_dialog(
+                                    g_fpga,
+                                    "ENABLE USB SERIAL/JTAG?",
+                                    "Normal serial monitor works in default",
+                                    "mode. Only enable JTAG for OpenOCD or",
+                                    "Enable JTAG",
+                                    sel,
+                                    /*is_danger=*/true,
+                                    "esptool. Disables Dock until reboot!",
+                                    "Cancel");
+                            }
+                            g_usb.get_snapshot(dock_snap);
+                            auto mc = g_input.poll(g_fpga, &dock_snap);
+                            if (edge(mc.left, mp.left) || edge(mc.right, mp.right) ||
+                                edge(mc.up, mp.up) || edge(mc.down, mp.down)) {
+                                sel = !sel;
+                                redraw = true;
+                            } else if (edge(mc.b, mp.b)) {
+                                confirmed = false;
+                                break;
+                            } else if (edge(mc.a, mp.a)) {
+                                confirmed = sel;
+                                break;
+                            }
+                            mp = mc;
+                            vTaskDelay(pdMS_TO_TICKS(25));
+                        }
+                        for (int i = 0; i < 40; ++i) {
+                            g_usb.get_snapshot(dock_snap);
+                            auto mc = g_input.poll(g_fpga, &dock_snap);
+                            if (!mc.a && !mc.b && !mc.x) break;
+                            vTaskDelay(pdMS_TO_TICKS(20));
+                        }
+                        return confirmed;
+                    };
+                    if (confirm_jtag()) {
+                        g_ui.render_message(g_fpga, "ENABLING USB SERIAL/JTAG", "Re-enumerating USB...");
+                        g_usb.set_mode(gamebub::hal::UsbMode::SerialJtag);
+                        show_toast("USB Serial/JTAG active (No Dock)", needs_redraw);
+                    } else {
+                        needs_redraw = true;
+                    }
+                    g_usb.get_snapshot(dock_snap);
+                    prev = g_input.poll(g_fpga, &dock_snap);
+                    last_input_us = esp_timer_get_time();
+                    continue;
+                }
             } else if (now_us - last_diag_us >= 1'000'000) {
                 last_diag_us = now_us;
                 needs_redraw = true;
