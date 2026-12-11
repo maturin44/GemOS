@@ -1415,13 +1415,15 @@ static void ui_task(void*) {
     bool osk_shift                = false;
 
     // In-game Home Menu & Perf HUD runtime state
-    enum class InGamePage { Main, HudConfig, Cheats, CheatSelect, CheatOsk, ExitCartPrompt };
+    enum class InGamePage { Main, HudConfig, Cheats, CheatSelect, CheatOsk, ExitCartPrompt, GbModePrompt };
     InGamePage ingame_page        = InGamePage::Main;
     int  ingame_sel               = 0;
     int  ingame_hud_sel           = 0;
     int  ingame_cheat_sel         = 0;
     int  ingame_src_sel           = 0;
     int  ingame_exit_sel          = 0;
+    int  ingame_gbmode_sel        = 1;
+    bool pending_gb_cart_dmg      = false;
     std::vector<gamebub::core::CheatCandidate> ingame_src_candidates;
     gamebub::core::SystemType ingame_src_catalog_sys{gamebub::core::SystemType::Unknown};
     std::string ingame_cheat_query;
@@ -3353,6 +3355,9 @@ static void ui_task(void*) {
                     rows.push_back({"Save & Sync to Cart",  "Write Save", false, true});
                     rows.push_back({"Exit Without Syncing", "Skip Write", false, false});
                     rows.push_back({"Cancel",               "Back",       false, false});
+                } else if (ingame_page == InGamePage::GbModePrompt) {
+                    rows.push_back({"Switch & Reboot Game", pending_gb_cart_dmg ? "DMG" : "GBC", false, true});
+                    rows.push_back({"Cancel",               "Keep Playing",                      false, false});
                 }
             };
             rebuild_ingame_rows();
@@ -3361,6 +3366,7 @@ static void ui_task(void*) {
                          : (ingame_page == InGamePage::HudConfig)      ? ingame_hud_sel
                          : (ingame_page == InGamePage::CheatSelect)    ? ingame_src_sel
                          : (ingame_page == InGamePage::ExitCartPrompt) ? ingame_exit_sel
+                         : (ingame_page == InGamePage::GbModePrompt)   ? ingame_gbmode_sel
                                                                        : ingame_cheat_sel;
             if (cur_sel < 0 || cur_sel >= static_cast<int>(rows.size())) cur_sel = 0;
 
@@ -3838,6 +3844,22 @@ static void ui_task(void*) {
                         ingame_needs_redraw = true;
                     }
                 }
+            } else if (ingame_page == InGamePage::GbModePrompt) {
+                if (edge(cur.a, prev.a)) {
+                    if (ingame_gbmode_sel == 0) {
+                        g_gb_cart_dmg = pending_gb_cart_dmg;
+                        g_launcher->apply_gb_cart_dmg_mode_live(g_gb_cart_dmg);
+                        save_sys_settings(g_dac.get_volume(), g_user_brightness);
+                        resume_from_menu();
+                        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(16));
+                        continue;
+                    } else {
+                        ingame_page = InGamePage::Main;
+                        ingame_notice.clear();
+                        rebuild_ingame_rows();
+                        ingame_needs_redraw = true;
+                    }
+                }
             } else if (ingame_page == InGamePage::HudConfig) {
                 if (edge(cur.a, prev.a) || edge(cur.right, prev.right) || edge(cur.left, prev.left)) {
                     int dir = edge(cur.left, prev.left) ? -1 : +1;
@@ -3992,11 +4014,10 @@ static void ui_task(void*) {
                     }
                 } else if (entry.action == InGameAction::GbCartMode &&
                            (edge(cur.right, prev.right) || edge(cur.a, prev.a) || edge(cur.left, prev.left))) {
-                    g_gb_cart_dmg = !g_launcher->gb_cart_dmg_mode();
-                    g_launcher->apply_gb_cart_dmg_mode_live(g_gb_cart_dmg);
-                    save_sys_settings(g_dac.get_volume(), g_user_brightness);
-                    ingame_notice = g_gb_cart_dmg ? "DMG mode active (resets on resume)"
-                                                  : "GBC/Auto active (resets on resume)";
+                    pending_gb_cart_dmg = !g_launcher->gb_cart_dmg_mode();
+                    ingame_gbmode_sel   = 1; // Default to Cancel so accidental presses never reboot unsaved progress
+                    ingame_page         = InGamePage::GbModePrompt;
+                    ingame_notice.clear();
                     rebuild_ingame_rows();
                     ingame_needs_redraw = true;
                 } else if (entry.action == InGameAction::DmgPalette &&
@@ -4087,6 +4108,12 @@ static void ui_task(void*) {
                     g_ui.render_ingame_menu(g_fpga, "EXIT CARTRIDGE CHEAT MODE", rows, ingame_exit_sel,
                                             "Write save changes back to cart?",
                                             "A:Confirm  B:Back  HOME:Resume");
+                } else if (ingame_page == InGamePage::GbModePrompt) {
+                    const char* gb_title = pending_gb_cart_dmg ? "SWITCH TO GB (DMG) MODE?"
+                                                               : "SWITCH TO GBC/AUTO MODE?";
+                    g_ui.render_ingame_menu(g_fpga, gb_title, rows, ingame_gbmode_sel,
+                                            "Reboots game! Save in-game first.",
+                                            "A:Confirm  B:Cancel  HOME:Resume");
                 } else if (ingame_page == InGamePage::HudConfig) {
                     g_ui.render_ingame_menu(g_fpga, "OVERLAY HUD CONFIG", rows, ingame_hud_sel,
                                             "", "A/L/R:Toggle  B:Back  HOME:Resume");
