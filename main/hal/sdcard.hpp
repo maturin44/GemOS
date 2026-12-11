@@ -1,5 +1,7 @@
 #pragma once
 
+#include "hal/usb_dock.hpp"
+
 #include <esp_err.h>
 #include <sdmmc_cmd.h>
 #include <tinyusb_msc.h>
@@ -12,9 +14,14 @@ public:
     void unmount();
     bool is_mounted() const { return card_ != nullptr; }
 
-    esp_err_t begin_usb_msc();
-    esp_err_t end_usb_msc();
+    esp_err_t begin_usb_msc(UsbDock& usb);
+    esp_err_t end_usb_msc(UsbDock& usb);
     bool is_usb_msc_active() const { return usb_msc_active_; }
+    const char* last_usb_error() const { return last_usb_err_; }
+
+    // Briefly initializes then releases the SD card so its internal controller enters
+    // low-power standby before cold-boot deep sleep.
+    static void init_idle();
 
     // Mounts the stock read-only internal flash 'system_data' FAT partition at /system
     static esp_err_t mount_system_data(const char* mount_point = "/system");
@@ -25,7 +32,9 @@ private:
     tinyusb_msc_storage_handle_t msc_hdl_{nullptr};
     bool                         msc_driver_installed_{false};
     bool                         usb_msc_active_{false};
+    UsbMode                      prev_usb_mode_{UsbMode::DockAndConsole};
     const char*                  mount_point_{"/sdcard"};
+    char                         last_usb_err_[64]{};
 };
 
 } // namespace gamebub::hal

@@ -249,6 +249,171 @@ bool ExternalCoreInfo::supports_extension(const std::string& ext_lower) const {
     return false;
 }
 
+bool CoreSettingSpec::is_valid_value(uint32_t val) const {
+    switch (kind) {
+        case CoreSettingKind::Action:
+            return val == 0;
+        case CoreSettingKind::Checkbox:
+            return checked_value != 0 && (val == 0 || val == checked_value);
+        case CoreSettingKind::List:
+            for (const auto& it : items) {
+                if (it.value == val) return true;
+            }
+            return false;
+    }
+    return false;
+}
+
+bool load_gba_rom_json(const std::string& json_path, GbaRomJsonConfig& out) {
+    std::string txt = read_text_file(json_path);
+    if (txt.empty()) return false;
+
+    JsonParser::Value root;
+    if (!JsonParser(txt.c_str()).parse_root(root) || !root.is_object()) {
+        ESP_LOGW(TAG, "Invalid GBA config override JSON: %s", json_path.c_str());
+        return false;
+    }
+
+    out = GbaRomJsonConfig{};
+    if (const auto* st = root.get("save_type"); st && st->is_string()) {
+        const std::string s = to_lower_ascii(st->sval);
+        out.has_save_type = true;
+        out.save_autodetect = false;
+        if (s == "autodetect") {
+            out.save_autodetect = true;
+            out.save_code = 0;
+            out.save_size = 0;
+        } else if (s == "none") {
+            out.save_code = 0b0000;
+            out.save_size = 0;
+        } else if (s == "sram") {
+            out.save_code = 0b0001;
+            out.save_size = 32 * 1024;
+        } else if (s == "flash64k" || s == "flash64_k") {
+            out.save_code = 0b0010;
+            out.save_size = 64 * 1024;
+        } else if (s == "flash128k" || s == "flash128_k") {
+            out.save_code = 0b0110;
+            out.save_size = 128 * 1024;
+        } else if (s == "eeprom_auto") {
+            out.save_code = 0b1011;
+            out.save_size = 8 * 1024;
+        } else if (s == "eeprom512") {
+            out.save_code = 0b0011;
+            out.save_size = 512;
+        } else if (s == "eeprom8k" || s == "eeprom8_k") {
+            out.save_code = 0b0111;
+            out.save_size = 8 * 1024;
+        } else {
+            out.has_save_type = false;
+            out.save_autodetect = true;
+        }
+    }
+    if (const auto* b = root.get("has_rumble"); b && b->is_bool()) out.has_rumble = b->bval;
+    if (const auto* b = root.get("has_rtc");    b && b->is_bool()) out.has_rtc    = b->bval;
+    if (const auto* b = root.get("has_accel");  b && b->is_bool()) out.has_accel  = b->bval;
+    if (const auto* b = root.get("has_gyro");   b && b->is_bool()) out.has_gyro   = b->bval;
+    if (const auto* b = root.get("has_solar");  b && b->is_bool()) out.has_solar  = b->bval;
+    return true;
+}
+
+static std::string escape_json_str(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 4);
+    for (char c : s) {
+        if (c == '"' || c == '\\') { out.push_back('\\'); out.push_back(c); }
+        else if (static_cast<unsigned char>(c) >= 0x20) out.push_back(c);
+    }
+    return out;
+}
+
+void load_external_core_settings(const ExternalCoreInfo& core,
+                                 std::vector<std::pair<uint16_t, uint32_t>>& out_values) {
+    out_values.clear();
+    std::unordered_map<uint16_t, uint32_t> saved;
+    const std::string path = std::string("/sdcard/settings/") + core.id + ".json";
+    std::string txt = read_text_file(path);
+    if (!txt.empty()) {
+        JsonParser::Value root;
+        if (JsonParser(txt.c_str()).parse_root(root) && root.is_object()) {
+            const auto* arr = root.get("settings");
+            if (arr && arr->is_array()) {
+                for (const auto& pair_v : arr->arr) {
+                    if (pair_v.is_array() && pair_v.arr.size() >= 2) {
+                        uint16_t sid = static_cast<uint16_t>(parse_u32_val(&pair_v.arr[0], 0));
+                        uint32_t val = parse_u32_val(&pair_v.arr[1], 0);
+                        saved[sid] = val;
+                    }
+                }
+            }
+        }
+    }
+
+    out_values.reserve(core.settings.size());
+    for (const auto& spec : core.settings) {
+        uint32_t val = spec.default_value;
+        auto it = saved.find(spec.id);
+        if (it != saved.end() && spec.is_valid_value(it->second)) {
+            val = it->second;
+        }
+        out_values.emplace_back(spec.id, val);
+    }
+}
+
+void save_external_core_settings(const std::string& core_id,
+                                 const std::vector<std::pair<uint16_t, uint32_t>>& values) {
+    if (core_id.empty()) return;
+    mkdir("/sdcard/settings", 0755);
+    const std::string path = std::string("/sdcard/settings/") + core_id + ".json";
+
+    // Preserve any existing file_paths written by stock firmware
+    std::vector<std::pair<uint16_t, std::string>> kept_paths;
+    if (std::string existing = read_text_file(path); !existing.empty()) {
+        JsonParser::Value root;
+        if (JsonParser(existing.c_str()).parse_root(root) && root.is_object()) {
+            if (const auto* fp = root.get("file_paths"); fp && fp->is_array()) {
+                for (const auto& entry : fp->arr) {
+                    if (entry.is_array() && entry.arr.size() >= 2 && entry.arr[1].is_string()) {
+                        kept_paths.emplace_back(
+                            static_cast<uint16_t>(parse_u32_val(&entry.arr[0], 0)),
+                            entry.arr[1].sval);
+                    }
+                }
+            }
+        }
+    }
+
+    const std::string tmp = path + ".tmp";
+    bool ok = false;
+    {
+        ScopedFile f(std::fopen(tmp.c_str(), "w"));
+        if (f) {
+            std::fprintf(f.get(), "{\"file_paths\":[");
+            for (size_t i = 0; i < kept_paths.size(); ++i) {
+                std::fprintf(f.get(), "%s[%u,\"%s\"]", i ? "," : "",
+                             static_cast<unsigned>(kept_paths[i].first),
+                             escape_json_str(kept_paths[i].second).c_str());
+            }
+            std::fprintf(f.get(), "],\"settings\":[");
+            for (size_t i = 0; i < values.size(); ++i) {
+                std::fprintf(f.get(), "%s[%u,%lu]", i ? "," : "",
+                             static_cast<unsigned>(values[i].first),
+                             static_cast<unsigned long>(values[i].second));
+            }
+            std::fprintf(f.get(), "]}\n");
+            ok = (std::fflush(f.get()) == 0);
+        }
+    }
+    if (ok) {
+        std::remove(path.c_str());
+        if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+            std::remove(tmp.c_str());
+        }
+    } else {
+        std::remove(tmp.c_str());
+    }
+}
+
 bool CoreRegistry::parse_core_dir(const std::string& dir_path, ExternalCoreInfo& out) {
     std::string core_txt  = read_text_file(dir_path + "/core.json");
     std::string files_txt = read_text_file(dir_path + "/files.json");
@@ -265,6 +430,15 @@ bool CoreRegistry::parse_core_dir(const std::string& dir_path, ExternalCoreInfo&
         if (const auto* id = meta->get("id"); id && id->is_string()) out.id = id->sval;
         if (const auto* nm = meta->get("name"); nm && nm->is_string()) out.name = nm->sval;
         if (const auto* au = meta->get("author"); au && au->is_string()) out.author = au->sval;
+    }
+
+    if (const auto* hw = cj.get("hardware"); hw && hw->is_object()) {
+        if (const auto* ce = hw->get("cartridge_enable"); ce && ce->is_string()) {
+            std::string s = to_lower_ascii(ce->sval);
+            if (s == "yes")              out.cartridge_enable = CoreCartridgeMode::Yes;
+            else if (s == "if_selected") out.cartridge_enable = CoreCartridgeMode::IfSelected;
+            else                         out.cartridge_enable = CoreCartridgeMode::No;
+        }
     }
 
     const auto* bitstreams = cj.get("bitstreams");
@@ -299,14 +473,17 @@ bool CoreRegistry::parse_core_dir(const std::string& dir_path, ExternalCoreInfo&
             slot.address          = parse_u32_val(item.get("address"), 0);
             slot.max_size         = parse_u32_val(item.get("max_size"), 0);
             slot.exact_size       = parse_u32_val(item.get("exact_size"), 0);
-            slot.max_transfer_khz = parse_u32_val(item.get("max_transfer_speed"), 10000);
+            slot.max_transfer_khz = parse_u32_val(item.get("max_transfer_speed"), 5000);
             slot.word_size        = parse_word_size_val(item.get("transfer_word_size"));
 
             if (const auto* lb = item.get("label"); lb && lb->is_string()) slot.label = lb->sval;
+            if (const auto* fn = item.get("filename"); fn && fn->is_string()) slot.filename = fn->sval;
             if (const auto* op = item.get("optional"); op && op->is_bool()) slot.optional = op->bval;
             if (const auto* ro = item.get("read_only"); ro && ro->is_bool()) slot.read_only = ro->bval;
+            if (const auto* us = item.get("user_selected"); us && us->is_bool()) slot.user_selected = us->bval;
             if (const auto* dp = item.get("dependent_on_0"); dp && dp->is_bool()) slot.dependent_on_0 = dp->bval;
             if (const auto* in = item.get("initialize"); in && in->is_bool()) slot.initialize = in->bval;
+            if (const auto* od = item.get("on_demand"); od && od->is_bool()) slot.on_demand = od->bval;
 
             const auto* exts = item.get("extensions");
             if (exts && exts->is_array()) {
@@ -319,6 +496,54 @@ bool CoreRegistry::parse_core_dir(const std::string& dir_path, ExternalCoreInfo&
                 }
             }
             out.files.push_back(std::move(slot));
+        }
+    }
+
+    // Parse optional settings.json (v1.1.0 community core settings spec)
+    std::string settings_txt = read_text_file(dir_path + "/settings.json");
+    if (!settings_txt.empty()) {
+        JsonParser::Value sj;
+        if (JsonParser(settings_txt.c_str()).parse_root(sj)) {
+            const auto* sarr = sj.is_array() ? &sj : sj.get("settings");
+            if (sarr && sarr->is_array()) {
+                for (const auto& item : sarr->arr) {
+                    if (!item.is_object() || out.settings.size() >= 16) continue;
+                    CoreSettingSpec spec;
+                    spec.id            = static_cast<uint16_t>(parse_u32_val(item.get("id"), 0));
+                    spec.address       = parse_u32_val(item.get("address"), 0);
+                    spec.mask          = parse_u32_val(item.get("mask"), 0);
+                    spec.default_value = parse_u32_val(item.get("default"), 0);
+                    if (const auto* lb = item.get("label"); lb && lb->is_string()) spec.label = lb->sval;
+                    if (spec.label.empty() || spec.address >= 0xF000'0000u || (spec.address % 4u) != 0) continue;
+
+                    std::string type_s;
+                    if (const auto* tp = item.get("type"); tp && tp->is_string()) {
+                        type_s = to_lower_ascii(tp->sval);
+                    }
+                    if (type_s == "action") {
+                        spec.kind          = CoreSettingKind::Action;
+                        spec.checked_value = parse_u32_val(item.get("value"), 1);
+                    } else if (type_s == "checkbox") {
+                        spec.kind          = CoreSettingKind::Checkbox;
+                        spec.checked_value = parse_u32_val(item.get("value"), 1);
+                    } else if (type_s == "list") {
+                        spec.kind = CoreSettingKind::List;
+                        if (const auto* items = item.get("items"); items && items->is_array()) {
+                            for (const auto& li : items->arr) {
+                                if (!li.is_object() || spec.items.size() >= 8) continue;
+                                CoreSettingListItem opt;
+                                if (const auto* ol = li.get("label"); ol && ol->is_string()) opt.label = ol->sval;
+                                opt.value = parse_u32_val(li.get("value"), 0);
+                                if (!opt.label.empty()) spec.items.push_back(std::move(opt));
+                            }
+                        }
+                        if (spec.items.empty()) continue;
+                    } else {
+                        continue;
+                    }
+                    out.settings.push_back(std::move(spec));
+                }
+            }
         }
     }
 
@@ -356,13 +581,24 @@ void CoreRegistry::scan(const std::string& cores_root) {
                 }
             }
             cores_.push_back(std::move(info));
+        } else {
+            ESP_LOGW(TAG, "Skipped %s (missing core.json/files.json or rev4 bitstream)", sub.c_str());
         }
     }
 
     std::sort(cores_.begin(), cores_.end(), [](const ExternalCoreInfo& a, const ExternalCoreInfo& b) {
         return a.name < b.name;
     });
-    ESP_LOGI(TAG, "Total external cores discovered: %u", static_cast<unsigned>(cores_.size()));
+    std::string summary;
+    for (size_t i = 0; i < cores_.size(); ++i) {
+        if (i > 0) summary += ", ";
+        summary += cores_[i].name;
+    }
+    ESP_LOGI(TAG, "Total external cores discovered: %u%s%s%s",
+             static_cast<unsigned>(cores_.size()),
+             summary.empty() ? "" : " [",
+             summary.c_str(),
+             summary.empty() ? "" : "]");
 }
 
 std::vector<const ExternalCoreInfo*> CoreRegistry::find_matching_cores(const std::string& rom_path) const {

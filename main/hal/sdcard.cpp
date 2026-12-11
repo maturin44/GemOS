@@ -1,19 +1,17 @@
 #include "hal/sdcard.hpp"
 #include "hal/board_rev4.hpp"
-#include "hal/usb_console.hpp"
+#include "hal/usb_dock.hpp"
 
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <driver/sdmmc_host.h>
 #include <esp_log.h>
 #include <esp_vfs_fat.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
-#include <soc/usb_dwc_struct.h>
-#include <soc/usb_wrap_struct.h>
-#include <tinyusb.h>
-#include <tinyusb_default_config.h>
+#include <sdmmc_cmd.h>
 #include <tinyusb_msc.h>
-#include <tusb.h>
 
 namespace gamebub::hal {
 
@@ -21,6 +19,37 @@ using namespace gamebub::rev4;
 static constexpr const char* TAG = "sdcard";
 
 static void msc_noop_event_cb(tinyusb_msc_storage_handle_t, tinyusb_msc_event_t*, void*) {}
+
+static sdmmc_slot_config_t make_sd_slot_cfg() {
+    sdmmc_slot_config_t slot_cfg = SDMMC_SLOT_CONFIG_DEFAULT();
+    slot_cfg.width = 4;
+    slot_cfg.clk   = PIN_SDIO_CLK;
+    slot_cfg.cmd   = PIN_SDIO_CMD;
+    slot_cfg.d0    = PIN_SDIO_D0;
+    slot_cfg.d1    = PIN_SDIO_D1;
+    slot_cfg.d2    = PIN_SDIO_D2;
+    slot_cfg.d3    = PIN_SDIO_D3;
+    slot_cfg.cd    = PIN_SD_DETECT;
+    slot_cfg.flags |= SDMMC_SLOT_FLAG_INTERNAL_PULLUP;
+    return slot_cfg;
+}
+
+void SdCard::init_idle() {
+    sdmmc_host_t host = SDMMC_HOST_DEFAULT();
+    host.max_freq_khz = SDMMC_FREQ_HIGHSPEED;
+    sdmmc_slot_config_t slot_cfg = make_sd_slot_cfg();
+    if (sdmmc_host_init() != ESP_OK) return;
+    if (sdmmc_host_init_slot(SDMMC_HOST_SLOT_1, &slot_cfg) == ESP_OK) {
+        auto* tmp = static_cast<sdmmc_card_t*>(std::calloc(1, sizeof(sdmmc_card_t)));
+        if (tmp) {
+            if (sdmmc_card_init(&host, tmp) == ESP_OK) {
+                sdmmc_card_deinit(tmp);
+            }
+            std::free(tmp);
+        }
+    }
+    sdmmc_host_deinit();
+}
 
 esp_err_t SdCard::mount(const char* mount_point) {
     mount_point_ = mount_point;
@@ -32,17 +61,7 @@ esp_err_t SdCard::mount(const char* mount_point) {
 
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
     host.max_freq_khz = SDMMC_FREQ_HIGHSPEED;
-
-    sdmmc_slot_config_t slot_cfg = SDMMC_SLOT_CONFIG_DEFAULT();
-    slot_cfg.width = 4;
-    slot_cfg.clk   = PIN_SDIO_CLK;
-    slot_cfg.cmd   = PIN_SDIO_CMD;
-    slot_cfg.d0    = PIN_SDIO_D0;
-    slot_cfg.d1    = PIN_SDIO_D1;
-    slot_cfg.d2    = PIN_SDIO_D2;
-    slot_cfg.d3    = PIN_SDIO_D3;
-    slot_cfg.cd    = PIN_SD_DETECT;
-    slot_cfg.flags |= SDMMC_SLOT_FLAG_INTERNAL_PULLUP;
+    sdmmc_slot_config_t slot_cfg = make_sd_slot_cfg();
 
     esp_err_t err = esp_vfs_fat_sdmmc_mount(mount_point_, &host, &slot_cfg, &mount_cfg, &card_);
     if (err != ESP_OK) {
@@ -62,60 +81,91 @@ void SdCard::unmount() {
     }
 }
 
-esp_err_t SdCard::begin_usb_msc() {
+esp_err_t SdCard::begin_usb_msc(UsbDock& usb) {
     if (usb_msc_active_) return ESP_OK;
+    last_usb_err_[0] = '\0';
 
-    // 1. Release SD card from FatFs so the PC has exclusive block-level access
+    // Remember active USB mode (DockAndConsole normally, or SerialJtag if enabled in Diagnostics)
+    prev_usb_mode_ = (usb.mode() == UsbMode::SerialJtag) ? UsbMode::SerialJtag : UsbMode::DockAndConsole;
+
+    // 1. Release SD card from FatFs and initialize raw SDMMC handle BEFORE detaching USB so
+    //    SD failures never unnecessarily bounce the active USB connection.
     unmount();
+    vTaskDelay(pdMS_TO_TICKS(50));
 
-    // 2. Initialize raw SDMMC card handle for TinyUSB MSC
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
     host.max_freq_khz = SDMMC_FREQ_HIGHSPEED;
+    sdmmc_slot_config_t slot_cfg = make_sd_slot_cfg();
+    bool usb_detached = false;
+    bool card_inited  = false;
 
-    sdmmc_slot_config_t slot_cfg = SDMMC_SLOT_CONFIG_DEFAULT();
-    slot_cfg.width = 4;
-    slot_cfg.clk   = PIN_SDIO_CLK;
-    slot_cfg.cmd   = PIN_SDIO_CMD;
-    slot_cfg.d0    = PIN_SDIO_D0;
-    slot_cfg.d1    = PIN_SDIO_D1;
-    slot_cfg.d2    = PIN_SDIO_D2;
-    slot_cfg.d3    = PIN_SDIO_D3;
-    slot_cfg.cd    = PIN_SD_DETECT;
-    slot_cfg.flags |= SDMMC_SLOT_FLAG_INTERNAL_PULLUP;
+    auto fail_step = [&](const char* step, esp_err_t e, bool deinit_host) -> esp_err_t {
+        std::snprintf(last_usb_err_, sizeof(last_usb_err_), "%s: %s", step, esp_err_to_name(e));
+        if (msc_hdl_) {
+            tinyusb_msc_delete_storage(msc_hdl_);
+            msc_hdl_ = nullptr;
+        }
+        if (msc_driver_installed_) {
+            tinyusb_msc_uninstall_driver();
+            msc_driver_installed_ = false;
+        }
+        if (usb_card_) {
+            if (card_inited) {
+                sdmmc_card_deinit(usb_card_);
+                card_inited = false;
+            }
+            std::free(usb_card_);
+            usb_card_ = nullptr;
+        }
+        if (deinit_host) {
+            sdmmc_host_deinit();
+        }
+        if (usb_detached) {
+            usb.set_mode(prev_usb_mode_);
+        }
+        ESP_LOGE(TAG, "USB MSC start failed at %s", last_usb_err_);
+        mount(mount_point_);
+        return e;
+    };
 
     esp_err_t err = sdmmc_host_init();
-    if (err != ESP_OK) { mount(mount_point_); return err; }
+    if (err != ESP_OK) return fail_step("sdmmc_host", err, false);
 
     err = sdmmc_host_init_slot(SDMMC_HOST_SLOT_1, &slot_cfg);
-    if (err != ESP_OK) { sdmmc_host_deinit(); mount(mount_point_); return err; }
+    if (err != ESP_OK) return fail_step("sdmmc_slot", err, true);
 
     usb_card_ = static_cast<sdmmc_card_t*>(std::calloc(1, sizeof(sdmmc_card_t)));
-    if (!usb_card_) { sdmmc_host_deinit(); mount(mount_point_); return ESP_ERR_NO_MEM; }
+    if (!usb_card_) return fail_step("card_alloc", ESP_ERR_NO_MEM, true);
 
     err = sdmmc_card_init(&host, usb_card_);
     if (err != ESP_OK) {
-        std::free(usb_card_);
-        usb_card_ = nullptr;
-        sdmmc_host_deinit();
-        mount(mount_point_);
-        return err;
+        ESP_LOGW(TAG, "USB MSC sdmmc_card_init(40MHz) failed (%s), retrying...", esp_err_to_name(err));
+        sdmmc_card_deinit(usb_card_);
+        vTaskDelay(pdMS_TO_TICKS(100));
+        std::memset(usb_card_, 0, sizeof(sdmmc_card_t));
+        err = sdmmc_card_init(&host, usb_card_);
+        if (err != ESP_OK) {
+            sdmmc_card_deinit(usb_card_);
+            host.max_freq_khz = SDMMC_FREQ_DEFAULT;
+            std::memset(usb_card_, 0, sizeof(sdmmc_card_t));
+            err = sdmmc_card_init(&host, usb_card_);
+        }
     }
+    if (err != ESP_OK) return fail_step("card_init", err, true);
+    card_inited = true;
+
+    // 2. Stop active TinyUSB or Serial/JTAG session before registering MSC storage
+    usb.set_mode(UsbMode::Off);
+    usb_detached = true;
 
     // 3. Install TinyUSB MSC driver with auto_mount_off=1 so Windows Eject and
-    //    tud_umount_cb() never mount /data behind our back (or touch FatFs/SDMMC
-    //    from the TinyUSB task) while we own the SD lifecycle ourselves.
+    //    tud_umount_cb() never mount /data behind our back while we own the SD lifecycle.
     tinyusb_msc_driver_config_t drv_cfg{};
     drv_cfg.user_flags.auto_mount_off = 1;
     drv_cfg.callback                  = &msc_noop_event_cb;
     drv_cfg.callback_arg              = nullptr;
     err = tinyusb_msc_install_driver(&drv_cfg);
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        std::free(usb_card_);
-        usb_card_ = nullptr;
-        sdmmc_host_deinit();
-        mount(mount_point_);
-        return err;
-    }
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) return fail_step("msc_drv", err, true);
     msc_driver_installed_ = (err == ESP_OK);
 
     tinyusb_msc_storage_config_t msc_cfg{};
@@ -123,68 +173,24 @@ esp_err_t SdCard::begin_usb_msc() {
     msc_cfg.mount_point          = TINYUSB_MSC_STORAGE_MOUNT_USB;
     msc_cfg.fat_fs.do_not_format = true;
     err = tinyusb_msc_new_storage_sdmmc(&msc_cfg, &msc_hdl_);
-    if (err != ESP_OK) {
-        if (msc_driver_installed_) {
-            tinyusb_msc_uninstall_driver();
-            msc_driver_installed_ = false;
-        }
-        std::free(usb_card_);
-        usb_card_ = nullptr;
-        sdmmc_host_deinit();
-        mount(mount_point_);
-        return err;
-    }
+    if (err != ESP_OK) return fail_step("msc_storage", err, true);
 
-    ESP_LOGI(TAG, "Starting USB Mass Storage (detaching USB Serial/JTAG console)");
+    // 4. Reinstall TinyUSB in pure single-interface MassStorage mode (distinct VID/PID & BOT hex serial)
+    err = usb.set_mode(UsbMode::MassStorage);
+    if (err != ESP_OK) return fail_step("usb_msc", err, true);
 
-    // Cleanly detach USB Serial/JTAG before TinyUSB OTG claims the internal PHY
-    usb_serial_jtag_prepare_for_otg();
-
-    tinyusb_config_t tusb_cfg = TINYUSB_DEFAULT_CONFIG();
-    err = tinyusb_driver_install(&tusb_cfg);
-    if (err != ESP_OK) {
-        tinyusb_msc_delete_storage(msc_hdl_);
-        msc_hdl_ = nullptr;
-        if (msc_driver_installed_) {
-            tinyusb_msc_uninstall_driver();
-            msc_driver_installed_ = false;
-        }
-        std::free(usb_card_);
-        usb_card_ = nullptr;
-        sdmmc_host_deinit();
-        usb_serial_jtag_restore(false);
-        mount(mount_point_);
-        return err;
-    }
-
+    ESP_LOGI(TAG, "USB Mass Storage active (sectors=%lu, blk=%u)",
+             static_cast<unsigned long>(usb_card_->csd.capacity),
+             static_cast<unsigned>(usb_card_->csd.sector_size));
     usb_msc_active_ = true;
     return ESP_OK;
 }
 
-esp_err_t SdCard::end_usb_msc() {
+esp_err_t SdCard::end_usb_msc(UsbDock& usb) {
     if (!usb_msc_active_) return ESP_OK;
 
-    // 1. Disconnect USB OTG while the TinyUSB task is still alive so the host stops
-    //    sending new SCSI transfers and any queued deferred SDMMC writes complete cleanly
-    //    before tinyusb_driver_uninstall() deletes the TinyUSB task.
-    if (tud_inited()) {
-        tud_disconnect();
-    }
-    vTaskDelay(pdMS_TO_TICKS(150));
-
-    // 2. Force USB_WRAP AHB/PHY clocks ON and clear DWC2 clock-gating bits so
-    //    dwc2_core_deinit() -> reset_core() cannot stall even if the host suspended
-    //    the USB port after Eject.
-    USB_WRAP.otg_conf.ahb_clk_force_on = 1;
-    USB_WRAP.otg_conf.phy_clk_force_on = 1;
-    USB_DWC.pcgcctl_reg.stoppclk       = 0;
-    USB_DWC.pcgcctl_reg.gatehclk       = 0;
-    USB_DWC.pcgcctl_reg.pwrclmp        = 0;
-    USB_DWC.pcgcctl_reg.rstpdwnmodule  = 0;
-
-    // 3. Uninstall TinyUSB FIRST (stops TinyUSB task, resets DWC2, releases USB PHY),
-    //    then delete MSC storage and uninstall the MSC driver with zero task races.
-    esp_err_t tusb_err = tinyusb_driver_uninstall();
+    // 1. Disconnect USB & uninstall TinyUSB FIRST so no SCSI task touches MSC storage
+    usb.set_mode(UsbMode::Off);
 
     esp_err_t del_err = ESP_OK;
     if (msc_hdl_) {
@@ -195,19 +201,19 @@ esp_err_t SdCard::end_usb_msc() {
         tinyusb_msc_uninstall_driver();
         msc_driver_installed_ = false;
     }
-
     if (usb_card_) {
+        sdmmc_card_deinit(usb_card_);
         std::free(usb_card_);
         usb_card_ = nullptr;
     }
     esp_err_t sd_deinit_err = sdmmc_host_deinit();
     usb_msc_active_ = false;
 
-    // 4. Restore internal USB PHY back from USB OTG to USB Serial/JTAG so host COM port returns
-    usb_serial_jtag_restore(false);
+    // 2. Restore previous USB mode (Dock + CDC Console normally)
+    usb.set_mode(prev_usb_mode_);
 
-    ESP_LOGI(TAG, "USB Mass Storage stopped (tusb=%s, msc_del=%s, sd_deinit=%s), remounting SD",
-             esp_err_to_name(tusb_err), esp_err_to_name(del_err), esp_err_to_name(sd_deinit_err));
+    ESP_LOGI(TAG, "USB Mass Storage stopped (msc_del=%s, sd_deinit=%s), remounting SD",
+             esp_err_to_name(del_err), esp_err_to_name(sd_deinit_err));
 
     vTaskDelay(pdMS_TO_TICKS(50));
     esp_err_t err = mount(mount_point_);

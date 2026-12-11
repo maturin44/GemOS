@@ -59,6 +59,7 @@ namespace reg {
     constexpr uint32_t INFO_SYSCLK_HZ     = 0xF100'0004;
     constexpr uint32_t INFO_VIDEO_DIM     = 0xF100'0100;
     constexpr uint32_t INFO_VIDEO_DEPTH   = 0xF100'0104;
+    constexpr uint32_t INFO_INPUT_CAPS    = 0xF100'0108;
 
     constexpr uint32_t CTRL_IRQ_ENABLE    = 0xF100'1000;
     constexpr uint32_t CTRL_IRQ_PENDING   = 0xF100'1004;
@@ -71,12 +72,26 @@ namespace reg {
     constexpr uint32_t CTRL_CMD_HOST      = 0xF100'1100;
     constexpr uint32_t CTRL_CMD_CORE      = 0xF100'1104;
 
+    constexpr uint32_t CTRL_INPUT_SLOT_BASE   = 0xF100'1400; // 4 slots x 16 bytes (0x10 stride)
+    constexpr uint32_t CTRL_INPUT_RUMBLE_BASE = 0xF100'1500;
+
     constexpr uint32_t STATUS_BUTTON      = 0xF100'2000;
     constexpr uint32_t STATUS_CART_SWITCH = 0xF100'2004;
 
     constexpr uint32_t CMD_HOST_BASE      = 0xF000'0000;
     constexpr uint32_t CMD_CORE_BASE      = 0xF000'1000;
     constexpr uint32_t OVERLAY_BASE       = 0xF200'0000;
+
+    namespace dock {
+        constexpr uint32_t DOCKED              = 1u << 0;
+        constexpr uint32_t USE_INTERNAL_SCREEN = 1u << 1;
+    } // namespace dock
+
+    namespace input_caps {
+        constexpr uint32_t NUM_SLOTS_MASK = 0x0Fu;
+        constexpr uint32_t RUMBLE         = 1u << 6;
+        constexpr uint32_t EXTENDED       = 1u << 7;
+    } // namespace input_caps
 
     namespace irq {
         constexpr uint32_t CORE_VBLANK        = 1u << 0;

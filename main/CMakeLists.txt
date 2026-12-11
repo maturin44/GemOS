@@ -11,16 +11,22 @@ idf_component_register(
         "hal/fuel_gauge.cpp"
         "hal/imu.cpp"
         "hal/usb_console.cpp"
+        "hal/usb_dock.cpp"
+        "hal/flashgbx.cpp"
+        "hal/lk_cart_client.cpp"
+        "hal/deep_sleep.cpp"
         "core/heatshrink.cpp"
         "core/rom_index.cpp"
         "core/rom_overrides.cpp"
         "core/core_registry.cpp"
         "core/core_launcher.cpp"
+        "core/cheats.cpp"
         "net/wifi_mgr.cpp"
         "net/scraper.cpp"
         "ui/menu_renderer.cpp"
     INCLUDE_DIRS "."
     REQUIRES
+        efuse
         esp_driver_gpio
         esp_driver_spi
         esp_driver_i2c

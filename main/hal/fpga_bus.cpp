@@ -199,8 +199,22 @@ esp_err_t FpgaBus::read_block(uint32_t max_hz, WordSize ws, uint32_t addr, std::
     return ESP_OK;
 }
 
+esp_err_t FpgaBus::set_dock_state(bool docked, bool use_internal_screen) {
+    uint32_t val = (docked ? reg::dock::DOCKED : 0u)
+                 | (use_internal_screen ? reg::dock::USE_INTERNAL_SCREEN : 0u);
+    return write_u32(reg::CTRL_DOCK, val);
+}
+
 esp_err_t FpgaBus::set_internal_display_mode() {
-    return write_u32(reg::CTRL_DOCK, 0);
+    return set_dock_state(false, false);
+}
+
+esp_err_t FpgaBus::write_input_slot(size_t slot_idx, const uint32_t words[3]) {
+    if (slot_idx >= 4 || !words) return ESP_ERR_INVALID_ARG;
+    uint8_t buf[12];
+    std::memcpy(buf, words, sizeof(buf));
+    const uint32_t addr = reg::CTRL_INPUT_SLOT_BASE + static_cast<uint32_t>(slot_idx * 0x10u);
+    return qspi_write(10'000'000, make_cmd(false, WordSize::Bits32), addr, buf);
 }
 
 esp_err_t FpgaBus::write_overlay(uint32_t byte_offset, std::span<const uint16_t> pixels) {
@@ -241,9 +255,35 @@ esp_err_t FpgaBus::program_from_stream(FILE* raw_f, bool is_hs, const char* path
         if (!hs) return ESP_ERR_NO_MEM;
     }
 
+    size_t buf_sz = PROG_DMA_CHUNK;
+    auto* dma_buf = static_cast<uint8_t*>(heap_caps_malloc(buf_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+    if (!dma_buf) {
+        buf_sz = 16 * 1024;
+        dma_buf = static_cast<uint8_t*>(heap_caps_malloc(buf_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+    }
+    if (!dma_buf) return ESP_ERR_NO_MEM;
+
+    // For uncompressed .bit files, read a full 512-byte aligned first block into dma_buf
+    // and parse the Xilinx header out of it so all subsequent SDMMC reads stay sector-aligned.
+    size_t pre_pos = 0;
+    size_t pre_len = 0;
+    if (!hs) {
+        pre_len = std::fread(dma_buf, 1, 512, f);
+    }
+
     auto read_exact = [&](uint8_t* dst, size_t n) -> bool {
         if (hs) return hs->read_exact(dst, n);
-        return std::fread(dst, 1, n, f) == n;
+        size_t got = 0;
+        if (pre_pos < pre_len) {
+            size_t avail = std::min(n, pre_len - pre_pos);
+            std::memcpy(dst, dma_buf + pre_pos, avail);
+            pre_pos += avail;
+            got += avail;
+        }
+        if (got < n) {
+            got += std::fread(dst + got, 1, n - got, f);
+        }
+        return got == n;
     };
     auto read_be16 = [&](uint16_t& v) {
         uint8_t b[2];
@@ -259,37 +299,42 @@ esp_err_t FpgaBus::program_from_stream(FILE* raw_f, bool is_hs, const char* path
         return true;
     };
 
+    auto fail_free = [&](esp_err_t e) {
+        heap_caps_free(dma_buf);
+        return e;
+    };
+
     uint16_t hdr_len = 0, ver = 0;
     uint8_t hdr_magic[9]{};
     if (!read_be16(hdr_len) || hdr_len != 9 || !read_exact(hdr_magic, 9)) {
         ESP_LOGE(TAG, "Invalid Xilinx .bit header in %s", path);
-        return ESP_ERR_INVALID_ARG;
+        return fail_free(ESP_ERR_INVALID_ARG);
     }
     if (!read_be16(ver) || ver != 1) {
-        return ESP_ERR_INVALID_ARG;
+        return fail_free(ESP_ERR_INVALID_ARG);
     }
 
     uint32_t payload_len = 0;
     uint8_t skip_buf[64];
     while (true) {
         uint8_t tag = 0;
-        if (!read_exact(&tag, 1)) return ESP_ERR_INVALID_ARG;
+        if (!read_exact(&tag, 1)) return fail_free(ESP_ERR_INVALID_ARG);
         if (tag == 0x65) {
-            if (!read_be32(payload_len)) return ESP_ERR_INVALID_ARG;
+            if (!read_be32(payload_len)) return fail_free(ESP_ERR_INVALID_ARG);
             break;
         }
         uint16_t tlen = 0;
-        if (!read_be16(tlen)) return ESP_ERR_INVALID_ARG;
+        if (!read_be16(tlen)) return fail_free(ESP_ERR_INVALID_ARG);
         while (tlen > 0) {
             size_t n = std::min<size_t>(tlen, sizeof(skip_buf));
-            if (!read_exact(skip_buf, n)) return ESP_ERR_INVALID_ARG;
+            if (!read_exact(skip_buf, n)) return fail_free(ESP_ERR_INVALID_ARG);
             tlen -= static_cast<uint16_t>(n);
         }
     }
 
     int64_t t0 = esp_timer_get_time();
     while (gpio_get_level(PIN_FPGA_INIT_B) == 0) {
-        if (esp_timer_get_time() - t0 > 35'000) return ESP_ERR_TIMEOUT;
+        if (esp_timer_get_time() - t0 > 35'000) return fail_free(ESP_ERR_TIMEOUT);
         vTaskDelay(pdMS_TO_TICKS(5));
     }
 
@@ -298,25 +343,39 @@ esp_err_t FpgaBus::program_from_stream(FILE* raw_f, bool is_hs, const char* path
     gpio_set_level(PIN_FPGA_PROGRAM_B, 1);
     vTaskDelay(pdMS_TO_TICKS(5));
     if (gpio_get_level(PIN_FPGA_INIT_B) == 0) {
-        return ESP_ERR_TIMEOUT;
+        return fail_free(ESP_ERR_TIMEOUT);
     }
-
-    size_t buf_sz = PROG_DMA_CHUNK;
-    auto* dma_buf = static_cast<uint8_t*>(heap_caps_malloc(buf_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
-    if (!dma_buf) {
-        buf_sz = 16 * 1024;
-        dma_buf = static_cast<uint8_t*>(heap_caps_malloc(buf_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
-    }
-    if (!dma_buf) return ESP_ERR_NO_MEM;
 
     int64_t prog_start = esp_timer_get_time();
     uint32_t sent = 0;
     esp_err_t tx_err = ESP_OK;
-    while (sent < payload_len) {
+
+    // Flush the unconsumed tail of the initial 512-byte sector first so the next fread
+    // starts at exact byte offset 512 (full sector alignment for the rest of the bitstream).
+    if (!hs && pre_pos < pre_len && payload_len > 0) {
+        const size_t tail = std::min<size_t>(pre_len - pre_pos, payload_len);
+        std::memmove(dma_buf, dma_buf + pre_pos, tail);
+        pre_pos = pre_len;
+
+        spi_transaction_t t{};
+        t.length    = tail * 8;
+        t.tx_buffer = dma_buf;
+        tx_err = spi_device_polling_transmit(spi_prog_, &t);
+        if (tx_err == ESP_OK) sent += static_cast<uint32_t>(tail);
+    }
+
+    while (tx_err == ESP_OK && sent < payload_len) {
         size_t n = std::min<size_t>(buf_sz, payload_len - sent);
-        if (!read_exact(dma_buf, n)) {
-            tx_err = ESP_ERR_INVALID_SIZE;
-            break;
+        if (hs) {
+            if (!hs->read_exact(dma_buf, n)) {
+                tx_err = ESP_ERR_INVALID_SIZE;
+                break;
+            }
+        } else {
+            if (std::fread(dma_buf, 1, n, f) != n) {
+                tx_err = ESP_ERR_INVALID_SIZE;
+                break;
+            }
         }
 
         spi_transaction_t t{};

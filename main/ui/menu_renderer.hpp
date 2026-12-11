@@ -2,6 +2,7 @@
 
 #include "core/rom_index.hpp"
 #include "hal/fpga_bus.hpp"
+#include "hal/perf_osd.hpp"
 #include "net/wifi_mgr.hpp"
 
 #include <cstdint>
@@ -11,15 +12,34 @@
 
 namespace gamebub::ui {
 
+enum class SettingsCategory : int {
+    DisplayAudio = 0,
+    Emulation,
+    DockInput,
+    NetworkStorage,
+    System,
+    Count
+};
+
 enum class SettingsItem : int {
     Volume = 0,
     Brightness,
+    AutoDim,
+    PerfHudConfig,
+    HomeStyle,
     TimeZone,
     DmgPalette,
     ColorProfile,
+    GbaGbp,
+    DockScreen,
+    DockSwapAbxy,
+    PowerOnHold,
     WifiRadio,
     WifiScan,
+    FileManager,
     BootCart,
+    CartOptions,
+    FlashGbx,
     BatchScrape,
     UsbMsc,
     Diagnostics,
@@ -28,6 +48,66 @@ enum class SettingsItem : int {
     About,
     FactoryReset,
     Count
+};
+
+struct SettingsViewState {
+    uint8_t     volume{179};
+    float       brightness{0.75f};
+    std::string auto_dim_label;
+    std::string tz_label;
+    std::string dmg_pal_label;
+    std::string color_prof_label;
+    bool        gba_gbp{true};
+    bool        dock_use_builtin{false};
+    bool        dock_swap_abxy{false};
+    bool        power_on_hold{false};
+    bool        usb_jtag_mode{false};
+    bool        ui_classic{false};
+    bool        perf_osd_enabled{false};
+    std::string perf_osd_summary;
+    bool           docked{false};
+    std::string    dock_fw;
+    uint32_t       dock_serial{0};
+    uint32_t       dock_gamepads{0};
+    net::WifiState wifi_state{net::WifiState::Off};
+    bool           wifi_parked{false};
+    std::string    ssid;
+    std::string    ip;
+};
+
+struct HomeViewState {
+    std::string    clock_str;
+    int            batt_pct{-1};
+    bool           batt_charging{false};
+    net::WifiState wifi_state{net::WifiState::Off};
+    bool           docked{false};
+    uint32_t       dock_gamepads{0};
+    bool           dock_use_builtin{false};
+    bool           is_gb_cart{false};
+    size_t         ext_core_count{0};
+    bool           sd_mounted{false};
+};
+
+struct FileManagerEntry {
+    std::string name;
+    bool        is_dir{false};
+    uint64_t    size_bytes{0};
+    bool        is_rom{false};
+};
+
+struct CartInfoView {
+    std::string display_title;
+    std::string subtitle;
+    std::string header_title;
+    std::string hw_spec;
+    std::string crc_text;
+    std::string sys_badge;
+    std::string cheat_status;
+    std::string art_path;
+    bool        art_loading{false};
+    bool        wifi_off{false};
+    bool        cheat_ready{false};
+    bool        cheat_mode{false};
 };
 
 class MenuRenderer {
@@ -49,11 +129,17 @@ public:
     bool end_screenshot();
     bool is_capturing_screenshot() const { return cap_fp_ != nullptr; }
 
-    // Set volume OSD state so menu renders composite it with zero flicker
+    // Set volume / brightness OSD state so menu renders composite it with zero flicker
     void set_volume_osd(bool visible, uint8_t volume, bool headphones) {
         osd_visible_ = visible;
+        osd_is_bri_  = false;
         osd_volume_  = volume;
         osd_hp_      = headphones;
+    }
+    void set_brightness_osd(bool visible, float brightness) {
+        osd_visible_ = visible;
+        osd_is_bri_  = true;
+        osd_bri_     = brightness;
     }
 
     // Set brief toast notification (e.g. "Screenshot saved") composited on all menu screens
@@ -62,14 +148,46 @@ public:
         toast_msg_     = message;
     }
 
-    // Standalone volume OSD for in-game transparent overlay only
+    // Standalone OSDs for in-game transparent overlay only
     void render_volume_osd_ingame(hal::FpgaBus& fpga, uint8_t volume, bool headphones, bool clear_transparent);
+    void render_brightness_osd_ingame(hal::FpgaBus& fpga, float brightness, bool clear_transparent);
+    void render_toast_ingame(hal::FpgaBus& fpga, bool clear_transparent);
+
+    // Configurable minimal in-game performance / diagnostic HUD (2-bit monochrome overlay)
+    void render_perf_osd_ingame(hal::FpgaBus& fpga, const PerfOsdConfig& cfg, const PerfOsdSnapshot& snap);
+    void clear_perf_osd_ingame(hal::FpgaBus& fpga);
+
+    // Modern retro synthwave OS Home screen + Power & Cart screen
+    void render_home(hal::FpgaBus& fpga, int selected_tile, const HomeViewState& st);
+    void render_power_menu(hal::FpgaBus& fpga, int selected_row, bool is_gb_cart);
+
+    // Traditional SD File Manager + modal action & delete confirmation dialogs
+    void render_file_manager(hal::FpgaBus& fpga,
+                             const std::string& cur_path,
+                             const std::vector<FileManagerEntry>& entries,
+                             int cursor_idx,
+                             int scroll_top,
+                             const std::string& clipboard_banner,
+                             const std::string& footer_hint);
+    void render_file_action(hal::FpgaBus& fpga,
+                            const std::string& item_name,
+                            bool is_dir,
+                            const std::vector<std::string>& actions,
+                            int selected_idx);
+    void render_confirm_dialog(hal::FpgaBus& fpga,
+                               const std::string& title,
+                               const std::string& line1,
+                               const std::string& line2,
+                               const std::string& confirm_label,
+                               bool confirm_selected,
+                               bool is_danger = true,
+                               const std::string& line3 = "",
+                               const std::string& cancel_label = "Cancel");
 
     void render_menu(hal::FpgaBus& fpga,
                      const std::string& header_title,
                      const std::string& footer_status,
-                     bool wifi_enabled,
-                     bool wifi_connected,
+                     net::WifiState wifi_state,
                      const std::vector<core::RomEntry>& visible_rows,
                      uint32_t selected_in_window,
                      bool show_art_panel,
@@ -78,7 +196,10 @@ public:
                      uint32_t cursor_idx,
                      uint32_t total_items,
                      int batt_pct,
-                     bool batt_charging);
+                     bool batt_charging,
+                     bool docked = false,
+                     uint32_t dock_gamepads = 0,
+                     const char* art_placeholder = nullptr);
 
     void render_splash(hal::FpgaBus& fpga);
     void render_about(hal::FpgaBus& fpga, int scroll_offset, int& out_max_scroll);
@@ -88,7 +209,19 @@ public:
                             size_t sram_largest,
                             int cpu0_pct, int cpu1_pct,
                             int batt_pct, float batt_volts, int batt_ma, bool batt_charging,
-                            uint32_t uptime_sec, const std::string& wifi_ip);
+                            uint32_t uptime_sec, const std::string& wifi_ip,
+                            const std::string& dock_status = "Not docked",
+                            const std::string& hw_serial = "",
+                            float batt_temp_c = -999.0f,
+                            uint16_t batt_flags = 0,
+                            bool usb_jtag_mode = false);
+    void render_flashgbx(hal::FpgaBus& fpga,
+                         bool is_gb_slot,
+                         bool cart_powered,
+                         bool usb_ready,
+                         bool usb_connected,
+                         uint64_t tx_bytes,
+                         uint64_t rx_bytes);
     void render_core_select(hal::FpgaBus& fpga,
                             const std::string& rom_name,
                             const std::vector<std::string>& core_names,
@@ -118,19 +251,56 @@ public:
                             const std::string& title,
                             const std::vector<InGameMenuRow>& rows,
                             int selected_idx,
-                            const std::string& notice = "");
+                            const std::string& notice = "",
+                            const std::string& footer_hint = "");
+
+    // Per-ROM Options screen (Launch, Manage/Download/Delete Cheats, RTC Override, Core, Hide)
+    void render_rom_options(hal::FpgaBus& fpga,
+                            const std::string& rom_title,
+                            const std::string& sys_tag,
+                            const std::string& cheat_status,
+                            bool cheat_ready,
+                            const std::vector<InGameMenuRow>& rows,
+                            int selected_idx,
+                            const char* header_title = "ROM OPTIONS");
+
+    // Dedicated Physical Cartridge Info & Cheats screen with header/CRC32 metadata & box art card
+    void render_cart_options(hal::FpgaBus& fpga,
+                             const CartInfoView& info,
+                             const std::vector<InGameMenuRow>& rows,
+                             int selected_idx);
+
+    // Pre-game Cheat Manager screen (same toggles & badges as In-Game Home Menu Cheats)
+    void render_rom_cheats(hal::FpgaBus& fpga,
+                           const std::string& rom_title,
+                           size_t enabled_cnt,
+                           size_t ready_cnt,
+                           const std::vector<InGameMenuRow>& rows,
+                           int selected_idx);
+
+    // Pre-game Cheat Version / Source Picker (shown on ambiguous matches or manual source change)
+    void render_cheat_sources(hal::FpgaBus& fpga,
+                              const std::string& subtitle,
+                              const std::vector<InGameMenuRow>& rows,
+                              int selected_idx,
+                              const std::string& selected_full_name);
+
+    // Categorized Settings Hub + Category Sub-Menu + In-Game HUD Configurator
+    void render_settings_hub(hal::FpgaBus& fpga,
+                             int selected_cat,
+                             const SettingsViewState& st);
+    void render_settings_category(hal::FpgaBus& fpga,
+                                  SettingsCategory cat,
+                                  const std::vector<SettingsItem>& items,
+                                  int selected_row,
+                                  const SettingsViewState& st);
+    void render_hud_config(hal::FpgaBus& fpga,
+                           const PerfOsdConfig& cfg,
+                           int selected_row);
 
     void render_settings(hal::FpgaBus& fpga,
                          int selected_row,
-                         uint8_t volume,
-                         float brightness,
-                         bool wifi_enabled,
-                         bool wifi_connected,
-                         const std::string& ssid,
-                         const std::string& ip,
-                         const std::string& tz_label,
-                         const std::string& dmg_pal_label,
-                         const std::string& color_prof_label);
+                         const SettingsViewState& st);
 
     void render_wifi_scan(hal::FpgaBus& fpga,
                           const std::vector<net::WifiNetwork>& networks,
@@ -142,15 +312,22 @@ public:
                     const std::string& input_text,
                     int row,
                     int col,
-                    bool shift);
+                    bool shift,
+                    const std::string& submit_label = "Connect");
 
 private:
     uint16_t* strip_{nullptr};
     bool      osd_visible_{false};
-    uint8_t   osd_volume_{180};
+    bool      osd_is_bri_{false};
+    uint8_t   osd_volume_{179};
     bool      osd_hp_{false};
+    float     osd_bri_{0.75f};
     bool      toast_visible_{false};
     std::string toast_msg_;
+
+    // Track last in-game performance HUD strip bounds for fast zero-flicker clearing
+    int       last_hud_y0_{-1};
+    int       last_hud_y1_{-1};
 
     // Active streaming PNG screenshot state (opaque pointers to avoid pulling <png.h> into header)
     FILE*       cap_fp_{nullptr};
@@ -166,9 +343,12 @@ private:
     void draw_text_in_strip(int strip_y, int x, int y, const char* text, uint16_t fg, int max_chars);
     void draw_header_bar(int strip_y, const char* title, uint16_t title_col, int max_chars = 36);
     void draw_footer_bar(int strip_y, const char* hint, int max_chars = 42);
+    void draw_meter_osd_in_strip(int strip_y, const char* prefix, int pct, bool warn_zero, bool mono_2bit);
     void draw_volume_osd_in_strip(int strip_y, uint8_t volume, bool headphones, bool mono_2bit = false);
+    void draw_brightness_osd_in_strip(int strip_y, float brightness, bool mono_2bit = false);
     void draw_toast_in_strip(int strip_y, bool mono_2bit = false);
     void draw_overlays_in_strip(int strip_y, bool mono_2bit = false);
+    void draw_settings_row_in_strip(int sy, int ry, SettingsItem item, bool sel, const SettingsViewState& st);
     void flush_strip(hal::FpgaBus& fpga, int sy);
 };
 

@@ -1,0 +1,36 @@
+name: Update LaunchBox Box Art Index
+
+on:
+  schedule:
+    # Refresh weekly on Sunday at 09:00 UTC from LaunchBox's official public Metadata.zip
+    - cron: "0 9 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-boxart-index-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  update-index:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Generate compact LaunchBox per-system indexes
+        run: python3 tools/gen_launchbox_index.py
+
+      - name: Commit updated indexes if changed
+        run: |
+          if git diff --quiet data/launchbox_index/; then
+            echo "LaunchBox box art indexes are already up to date."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/launchbox_index/
+          git commit -m "chore(boxart): refresh LaunchBox Games DB box art indexes"
+          git push

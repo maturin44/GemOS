@@ -51,7 +51,7 @@ void Backlight::update() {
         float val = (max_d * (1.0f - MIN_DUTY) * std::pow(brightness_, GAMMA)) + (MIN_DUTY * max_d);
         duty = static_cast<uint32_t>(std::clamp(val, 0.0f, max_d));
     }
-    ESP_LOGI(TAG, "Backlight %s: %.2f (duty %lu / %lu)",
+    ESP_LOGD(TAG, "Backlight %s: %.2f (duty %lu / %lu)",
              enabled_ ? "ON" : "OFF", brightness_,
              static_cast<unsigned long>(duty), static_cast<unsigned long>(MAX_DUTY));
     ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, duty);

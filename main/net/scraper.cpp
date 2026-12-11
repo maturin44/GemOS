@@ -1,5 +1,6 @@
 #include "net/scraper.hpp"
 #include "core/raii.hpp"
+#include "core/title_match.hpp"
 #include "hal/board_rev4.hpp"
 #include "version.hpp"
 
@@ -17,38 +18,19 @@
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <freertos/task.h>
+#include <esp32s3/rom/tjpgd.h>
 #include <png.h>
 #include <zlib.h>
 
 namespace gamebub::net {
 
 static constexpr const char* TAG = "scraper";
-static constexpr const char* TMP_PNG_PATH = "/sdcard/art/.tmp.png";
+static constexpr const char* TMP_IMG_PATH = "/sdcard/art/.tmp.img";
 
 namespace {
 
 using ScopedLock = core::ScopedMutex;
-
-bool contains_ci_raw(const char* haystack, size_t hlen, const char* needle) {
-    const size_t nlen = std::strlen(needle);
-    if (nlen == 0 || hlen < nlen) return false;
-    for (size_t i = 0; i + nlen <= hlen; ++i) {
-        bool ok = true;
-        for (size_t j = 0; j < nlen; ++j) {
-            if (std::tolower(static_cast<unsigned char>(haystack[i + j])) !=
-                std::tolower(static_cast<unsigned char>(needle[j]))) {
-                ok = false;
-                break;
-            }
-        }
-        if (ok) return true;
-    }
-    return false;
-}
-
-bool contains_ci(const std::string& haystack, const char* needle) {
-    return contains_ci_raw(haystack.data(), haystack.size(), needle);
-}
+using namespace core::title_match;
 
 // Raw streaming download context used while TLS is open (zero zlib / JSON memory overhead)
 struct RawFileDownloadCtx {
@@ -336,7 +318,7 @@ bool decode_png_to_raw_c(const char* src_png, const char* dst_tmp_raw,
     uint32_t src_h = png_get_image_height(ctx->png, ctx->info);
     int color_type = png_get_color_type(ctx->png, ctx->info);
     int bit_depth  = png_get_bit_depth(ctx->png, ctx->info);
-    if (src_w == 0 || src_h == 0 || src_w > 2048 || src_h > 2048 ||
+    if (src_w == 0 || src_h == 0 || src_w > 4096 || src_h > 4096 ||
         png_get_interlace_type(ctx->png, ctx->info) != PNG_INTERLACE_NONE) {
         ESP_LOGW(TAG, "Unsupported PNG (%lux%lu, interlace=%d)",
                  static_cast<unsigned long>(src_w), static_cast<unsigned long>(src_h),
@@ -353,14 +335,14 @@ bool decode_png_to_raw_c(const char* src_png, const char* dst_tmp_raw,
     png_read_update_info(ctx->png, ctx->info);
 
     size_t rowbytes = png_get_rowbytes(ctx->png, ctx->info);
-    if (png_get_channels(ctx->png, ctx->info) != 3 || rowbytes == 0 || rowbytes > 8192) {
+    if (png_get_channels(ctx->png, ctx->info) != 3 || rowbytes == 0 || rowbytes > 12288) {
         png_decode_cleanup(ctx);
         return false;
     }
 
     float scale = std::min(static_cast<float>(target_w) / src_w, static_cast<float>(target_h) / src_h);
-    uint16_t dst_w = std::max<uint16_t>(1, static_cast<uint16_t>(src_w * scale));
-    uint16_t dst_h = std::max<uint16_t>(1, static_cast<uint16_t>(src_h * scale));
+    uint16_t dst_w = std::clamp<uint16_t>(static_cast<uint16_t>(src_w * scale), 1, target_w);
+    uint16_t dst_h = std::clamp<uint16_t>(static_cast<uint16_t>(src_h * scale), 1, target_h);
 
     ctx->row_buf = static_cast<uint8_t*>(std::malloc(rowbytes));
     ctx->out_row = static_cast<uint16_t*>(std::malloc(static_cast<size_t>(dst_w) * sizeof(uint16_t)));
@@ -407,140 +389,241 @@ bool decode_png_to_raw_c(const char* src_png, const char* dst_tmp_raw,
     return true;
 }
 
-struct TokSlice {
-    const char* ptr;
-    uint8_t     len;
+// Baseline JPEG decoder backed by ESP32-S3 mask-ROM TJpgDec (zero flash cost, ~42 KiB peak SRAM)
+struct JpegDecodeCtx {
+    FILE*     fp{nullptr};
+    uint16_t* pixels{nullptr};
+    uint16_t  dst_w{0};
+    uint16_t  dst_h{0};
+    uint16_t  src_x[BoxArtScraper::TARGET_W]{};
+    uint16_t  src_y[BoxArtScraper::TARGET_H]{};
+    uint16_t  max_y_seen{0};
 };
 
-constexpr size_t MAX_TOKENS = 24;
-
-struct StackTokens {
-    char     buf[200];
-    char     compact[200];
-    TokSlice toks[MAX_TOKENS];
-    size_t   count{0};
-    size_t   compact_len{0};
-};
-
-// Map lowercase Roman numeral tokens ("ii".."x") to digits so e.g. "II" matches "2".
-const char* map_roman_literal(const char* p, size_t len, uint8_t& out_len) {
-    if (len == 1 && p[0] == 'v') { out_len = 1; return "5"; }
-    if (len == 1 && p[0] == 'x') { out_len = 2; return "10"; }
-    if (len == 2) {
-        if (std::memcmp(p, "ii", 2) == 0) { out_len = 1; return "2"; }
-        if (std::memcmp(p, "iv", 2) == 0) { out_len = 1; return "4"; }
-        if (std::memcmp(p, "vi", 2) == 0) { out_len = 1; return "6"; }
-        if (std::memcmp(p, "ix", 2) == 0) { out_len = 1; return "9"; }
-    } else if (len == 3) {
-        if (std::memcmp(p, "iii", 3) == 0) { out_len = 1; return "3"; }
-        if (std::memcmp(p, "vii", 3) == 0) { out_len = 1; return "7"; }
-    } else if (len == 4 && std::memcmp(p, "viii", 4) == 0) {
-        out_len = 1;
-        return "8";
+UINT tjpgd_input_cb(JDEC* jd, BYTE* buf, UINT nbyte) {
+    auto* ctx = static_cast<JpegDecodeCtx*>(jd->device);
+    if (!ctx || !ctx->fp) return 0;
+    if (buf) {
+        return static_cast<UINT>(std::fread(buf, 1, nbyte, ctx->fp));
     }
-    return nullptr;
+    // Skip bytes (TJpgDec passes buf == nullptr to skip markers/metadata)
+    return (std::fseek(ctx->fp, static_cast<long>(nbyte), SEEK_CUR) == 0) ? nbyte : 0;
 }
 
-// Zero-allocation single-pass tokenizer: strips (...) / [...], lowercases, joins apostrophes,
-// drops English articles, normalizes Roman numerals, and builds compact joined form.
-void tokenize_title_stack(const char* src, size_t len, StackTokens& out) {
-    out.count = 0;
-    out.compact_len = 0;
+UINT tjpgd_output_cb(JDEC* jd, void* bitmap, JRECT* rect) {
+    auto* ctx = static_cast<JpegDecodeCtx*>(jd->device);
+    if (!ctx || !ctx->pixels || !bitmap || !rect) return 0;
 
-    size_t buf_pos = 0;
-    size_t tok_start = 0;
-    int depth_p = 0;
-    int depth_b = 0;
+    const auto* rgb    = static_cast<const uint8_t*>(bitmap);
+    const uint32_t rw  = static_cast<uint32_t>(rect->right - rect->left + 1);
+    if (rect->bottom > ctx->max_y_seen) ctx->max_y_seen = rect->bottom;
 
-    auto append_tok = [&](const char* p, uint8_t tlen) {
-        if (tlen == 0 || out.count >= MAX_TOKENS) return;
-        out.toks[out.count++] = { p, tlen };
-        size_t copy_n = std::min<size_t>(tlen, sizeof(out.compact) - 1 - out.compact_len);
-        if (copy_n > 0) {
-            std::memcpy(out.compact + out.compact_len, p, copy_n);
-            out.compact_len += copy_n;
-        }
-    };
-
-    auto flush = [&]() {
-        size_t tlen = buf_pos - tok_start;
-        if (tlen == 0) return;
-        const char* p = out.buf + tok_start;
-        if ((tlen == 3 && (std::memcmp(p, "the", 3) == 0 || std::memcmp(p, "and", 3) == 0)) ||
-            (tlen == 1 && p[0] == 'a') ||
-            (tlen == 2 && std::memcmp(p, "an", 2) == 0)) {
-            buf_pos = tok_start;
-            return;
-        }
-        uint8_t rlen = 0;
-        if (const char* r = map_roman_literal(p, tlen, rlen)) {
-            append_tok(r, rlen);
-            buf_pos = tok_start;
-            return;
-        }
-        append_tok(p, static_cast<uint8_t>(std::min<size_t>(tlen, 255)));
-        tok_start = buf_pos;
-    };
-
-    for (size_t i = 0; i < len; ++i) {
-        unsigned char uc = static_cast<unsigned char>(src[i]);
-        if (uc == '(') { ++depth_p; flush(); continue; }
-        if (uc == ')') { if (depth_p > 0) --depth_p; continue; }
-        if (uc == '[') { ++depth_b; flush(); continue; }
-        if (uc == ']') { if (depth_b > 0) --depth_b; continue; }
-        if (depth_p > 0 || depth_b > 0) continue;
-
-        if (std::isalnum(uc)) {
-            if (buf_pos < sizeof(out.buf)) {
-                out.buf[buf_pos++] = static_cast<char>(std::tolower(uc));
-            }
-        } else if (uc == '\'') {
-            // Join apostrophes ("Link's" -> "links")
-            continue;
-        } else if (uc == 0xE2 && i + 2 < len &&
-                   static_cast<unsigned char>(src[i + 1]) == 0x80 &&
-                   (static_cast<unsigned char>(src[i + 2]) == 0x99 ||
-                    static_cast<unsigned char>(src[i + 2]) == 0x98)) {
-            // Join UTF-8 curly apostrophes
-            i += 2;
-            continue;
-        } else {
-            flush();
+    for (uint16_t dy = 0; dy < ctx->dst_h; ++dy) {
+        const uint16_t sy = ctx->src_y[dy];
+        if (sy < rect->top || sy > rect->bottom) continue;
+        const uint8_t* src_row = rgb + static_cast<size_t>(sy - rect->top) * rw * 3u;
+        uint16_t* dst_row      = ctx->pixels + static_cast<size_t>(dy) * ctx->dst_w;
+        for (uint16_t dx = 0; dx < ctx->dst_w; ++dx) {
+            const uint16_t sx = ctx->src_x[dx];
+            if (sx < rect->left || sx > rect->right) continue;
+            const uint8_t* p = src_row + static_cast<size_t>(sx - rect->left) * 3u;
+            dst_row[dx] = rev4::rgb888_to_argb1555(p[0], p[1], p[2], true);
         }
     }
-    flush();
+    return 1;
+}
 
-    // If stripping articles removed everything (e.g. a title that is literally "A"), keep raw alnum
-    if (out.count == 0) {
-        buf_pos = 0;
-        depth_p = depth_b = 0;
-        for (size_t i = 0; i < len; ++i) {
-            unsigned char uc = static_cast<unsigned char>(src[i]);
-            if (uc == '(') { ++depth_p; continue; }
-            if (uc == ')') { if (depth_p > 0) --depth_p; continue; }
-            if (uc == '[') { ++depth_b; continue; }
-            if (uc == ']') { if (depth_b > 0) --depth_b; continue; }
-            if (depth_p == 0 && depth_b == 0 && std::isalnum(uc) && buf_pos < sizeof(out.buf)) {
-                out.buf[buf_pos++] = static_cast<char>(std::tolower(uc));
-            }
-        }
-        if (buf_pos > 0) {
-            append_tok(out.buf, static_cast<uint8_t>(std::min<size_t>(buf_pos, 255)));
+bool decode_jpeg_to_raw_c(const char* src_jpg, const char* dst_tmp_raw,
+                          uint16_t target_w, uint16_t target_h,
+                          uint16_t& out_w, uint16_t& out_h) {
+    core::ScopedFile in_fp(std::fopen(src_jpg, "rb"));
+    if (!in_fp) return false;
+
+    constexpr size_t kWorkSize = 4096;
+    std::unique_ptr<uint8_t[]> work(new (std::nothrow) uint8_t[kWorkSize]);
+    if (!work) return false;
+
+    JpegDecodeCtx ctx{};
+    ctx.fp = in_fp.get();
+
+    JDEC jdec{};
+    JRESULT jr = jd_prepare(&jdec, &tjpgd_input_cb, work.get(), kWorkSize, &ctx);
+    if (jr != JDR_OK) {
+        ESP_LOGW(TAG, "tjpgd prepare failed (jr=%d; progressive JPEGs require PNG fallback)", static_cast<int>(jr));
+        return false;
+    }
+    if (jdec.width == 0 || jdec.height == 0 || jdec.width > 4096 || jdec.height > 4096) {
+        ESP_LOGW(TAG, "Unsupported JPEG dimensions (%ux%u)", jdec.width, jdec.height);
+        return false;
+    }
+
+    uint8_t jscale = 0;
+    while (jscale < 3 &&
+           (jdec.width >> (jscale + 1)) >= target_w &&
+           (jdec.height >> (jscale + 1)) >= target_h) {
+        ++jscale;
+    }
+    const uint32_t dec_w = std::max<uint32_t>(1, jdec.width >> jscale);
+    const uint32_t dec_h = std::max<uint32_t>(1, jdec.height >> jscale);
+
+    const float sc = std::min(static_cast<float>(target_w) / jdec.width,
+                              static_cast<float>(target_h) / jdec.height);
+    const uint16_t dst_w = std::clamp<uint16_t>(static_cast<uint16_t>(jdec.width * sc), 1, target_w);
+    const uint16_t dst_h = std::clamp<uint16_t>(static_cast<uint16_t>(jdec.height * sc), 1, target_h);
+
+    std::unique_ptr<uint16_t[]> pixels(new (std::nothrow) uint16_t[static_cast<size_t>(dst_w) * dst_h]());
+    if (!pixels) {
+        ESP_LOGW(TAG, "JPEG pixel buffer alloc failed (%u B, free=%u)",
+                 static_cast<unsigned>(static_cast<size_t>(dst_w) * dst_h * 2u),
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
+        return false;
+    }
+
+    ctx.pixels = pixels.get();
+    ctx.dst_w  = dst_w;
+    ctx.dst_h  = dst_h;
+    for (uint16_t dx = 0; dx < dst_w; ++dx) {
+        ctx.src_x[dx] = static_cast<uint16_t>(std::min<uint32_t>((static_cast<uint32_t>(dx) * dec_w) / dst_w, dec_w - 1u));
+    }
+    for (uint16_t dy = 0; dy < dst_h; ++dy) {
+        ctx.src_y[dy] = static_cast<uint16_t>(std::min<uint32_t>((static_cast<uint32_t>(dy) * dec_h) / dst_h, dec_h - 1u));
+    }
+
+    jr = jd_decomp(&jdec, &tjpgd_output_cb, jscale);
+    if (jr != JDR_OK) {
+        ESP_LOGW(TAG, "tjpgd decomp failed (jr=%d)", static_cast<int>(jr));
+        return false;
+    }
+
+    // Clamp any trailing row if odd-sized scaling rounded 1 px past max_y_seen
+    for (uint16_t dy = 1; dy < dst_h; ++dy) {
+        if (ctx.src_y[dy] > ctx.max_y_seen) {
+            std::memcpy(pixels.get() + static_cast<size_t>(dy) * dst_w,
+                        pixels.get() + static_cast<size_t>(dy - 1) * dst_w,
+                        static_cast<size_t>(dst_w) * sizeof(uint16_t));
         }
     }
-    out.compact[out.compact_len] = '\0';
+
+    bool ok = false;
+    {
+        core::ScopedFile out_fp(std::fopen(dst_tmp_raw, "wb"));
+        if (!out_fp) return false;
+        ArtHeader hdr{ {'G','B','A','R'}, dst_w, dst_h };
+        const size_t px_count = static_cast<size_t>(dst_w) * dst_h;
+        ok = (std::fwrite(&hdr, sizeof(hdr), 1, out_fp.get()) == 1) &&
+             (std::fwrite(pixels.get(), sizeof(uint16_t), px_count, out_fp.get()) == px_count);
+    }
+    if (!ok) {
+        std::remove(dst_tmp_raw);
+        return false;
+    }
+    out_w = dst_w;
+    out_h = dst_h;
+    return true;
 }
 
-bool tok_equal(const TokSlice& a, const TokSlice& b) {
-    return a.len == b.len && std::memcmp(a.ptr, b.ptr, a.len) == 0;
-}
-
-bool mem_contains(const char* hay, size_t hlen, const char* needle, size_t nlen) {
-    if (nlen == 0 || hlen < nlen) return false;
-    for (size_t i = 0; i + nlen <= hlen; ++i) {
-        if (hay[i] == needle[0] && std::memcmp(hay + i, needle, nlen) == 0) return true;
+bool decode_image_to_raw_c(const char* src_img, const char* dst_tmp_raw,
+                           uint16_t target_w, uint16_t target_h,
+                           uint16_t& out_w, uint16_t& out_h) {
+    static constexpr uint8_t kPngMagic[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    uint8_t head[8]{};
+    size_t n = 0;
+    if (FILE* f = std::fopen(src_img, "rb")) {
+        n = std::fread(head, 1, sizeof(head), f);
+        std::fclose(f);
+    }
+    if (n >= 8 && std::memcmp(head, kPngMagic, 8) == 0) {
+        return decode_png_to_raw_c(src_img, dst_tmp_raw, target_w, target_h, out_w, out_h);
+    }
+    if (n >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF) {
+        return decode_jpeg_to_raw_c(src_img, dst_tmp_raw, target_w, target_h, out_w, out_h);
     }
     return false;
+}
+
+std::string extract_url_host(const std::string& url) {
+    size_t pos = url.find("://");
+    size_t start = (pos == std::string::npos) ? 0 : (pos + 3);
+    size_t end = url.find('/', start);
+    return (end == std::string::npos) ? url.substr(start) : url.substr(start, end - start);
+}
+
+bool inflate_gzip_file_to_file(const char* src_gz, const char* dst_plain,
+                               const std::atomic<bool>* abort_flag) {
+    core::ScopedFile in_fp(std::fopen(src_gz, "rb"));
+    core::ScopedFile out_fp(std::fopen(dst_plain, "wb"));
+    if (!in_fp || !out_fp) return false;
+
+    std::unique_ptr<uint8_t[]> in_buf(new (std::nothrow) uint8_t[1024]);
+    std::unique_ptr<uint8_t[]> out_buf(new (std::nothrow) uint8_t[2048]);
+    if (!in_buf || !out_buf) return false;
+
+    size_t first_n = std::fread(in_buf.get(), 1, 1024, in_fp.get());
+    if (first_n == 0) return false;
+
+    const bool is_gzip = (first_n >= 2 && in_buf[0] == 0x1F && in_buf[1] == 0x8B);
+    if (!is_gzip) {
+        if (std::fwrite(in_buf.get(), 1, first_n, out_fp.get()) != first_n) return false;
+        uint32_t chunks = 0;
+        while (!abort_flag || !abort_flag->load(std::memory_order_relaxed)) {
+            size_t n = std::fread(in_buf.get(), 1, 1024, in_fp.get());
+            if (n == 0) break;
+            if (std::fwrite(in_buf.get(), 1, n, out_fp.get()) != n) return false;
+            if ((++chunks & 15u) == 0u) vTaskDelay(1);
+        }
+        return !abort_flag || !abort_flag->load(std::memory_order_relaxed);
+    }
+
+    z_stream zs{};
+    if (inflateInit2(&zs, 16 + MAX_WBITS) != Z_OK) {
+        ESP_LOGW(TAG, "zlib inflateInit2 failed for LaunchBox index (free=%u, largest=%u)",
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+        return false;
+    }
+
+    bool ok = true;
+    bool done = false;
+    uint32_t chunks = 0;
+    size_t cur_n = first_n;
+    while (ok && !done && cur_n > 0 && (!abort_flag || !abort_flag->load(std::memory_order_relaxed))) {
+        zs.next_in  = in_buf.get();
+        zs.avail_in = static_cast<uInt>(cur_n);
+        while (zs.avail_in > 0 && ok && !done) {
+            uInt prev_in = zs.avail_in;
+            zs.next_out  = out_buf.get();
+            zs.avail_out = 2048;
+            int ret = inflate(&zs, Z_NO_FLUSH);
+            size_t produced = 2048 - zs.avail_out;
+            if (produced > 0) {
+                if (std::fwrite(out_buf.get(), 1, produced, out_fp.get()) != produced) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ret == Z_STREAM_END) {
+                done = true;
+                break;
+            }
+            if (ret == Z_BUF_ERROR) {
+                if (produced == 0 && zs.avail_in == prev_in) break;
+                continue;
+            }
+            if (ret != Z_OK) {
+                ESP_LOGW(TAG, "zlib inflate error %d on LaunchBox index", ret);
+                ok = false;
+                break;
+            }
+        }
+        if ((++chunks & 15u) == 0u) vTaskDelay(1);
+        if (ok && !done) {
+            cur_n = std::fread(in_buf.get(), 1, 1024, in_fp.get());
+        }
+    }
+
+    inflateEnd(&zs);
+    if (abort_flag && abort_flag->load(std::memory_order_relaxed)) return false;
+    return ok && done;
 }
 
 } // namespace
@@ -582,6 +665,10 @@ std::string BoxArtScraper::art_path_for(core::SystemType sys, const char* rom_st
 
 std::string BoxArtScraper::index_path_for(core::SystemType sys) {
     return std::string("/sdcard/art/") + short_system_dir(sys) + "/.index_v2.txt";
+}
+
+std::string BoxArtScraper::launchbox_index_path_for(core::SystemType sys) {
+    return std::string("/sdcard/art/") + short_system_dir(sys) + "/.lb_index_v1.tsv";
 }
 
 std::string BoxArtScraper::sanitize_libretro_name(const std::string& name) {
@@ -670,7 +757,7 @@ esp_err_t BoxArtScraper::start(DoneCallback on_done, BusyCallback on_busy) {
     if (!scrape_mtx_) scrape_mtx_ = xSemaphoreCreateMutex();
     if (!work_sem_)   work_sem_   = xSemaphoreCreateBinary();
     if (!state_mtx_ || !scrape_mtx_ || !work_sem_) return ESP_ERR_NO_MEM;
-    BaseType_t ok = xTaskCreatePinnedToCore(&worker_task, "art_scraper", 12 * 1024, this, 3, nullptr, 0);
+    BaseType_t ok = xTaskCreatePinnedToCore(&worker_task, "art_scraper", 14 * 1024, this, 3, nullptr, 0);
     return (ok == pdPASS) ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
@@ -682,7 +769,11 @@ bool BoxArtScraper::enqueue(core::SystemType sys, const char* rom_stem, bool hig
 
     ScrapeJob job{};
     job.system = sys;
-    std::strncpy(job.rom_stem, rom_stem, sizeof(job.rom_stem) - 1);
+    {
+        const size_t n = strnlen(rom_stem, sizeof(job.rom_stem) - 1);
+        std::memcpy(job.rom_stem, rom_stem, n);
+        job.rom_stem[n] = '\0';
+    }
 
     auto same_job = [](const ScrapeJob& a, const ScrapeJob& b) {
         return a.system == b.system && std::strcmp(a.rom_stem, b.rom_stem) == 0;
@@ -728,12 +819,42 @@ bool BoxArtScraper::is_cached(core::SystemType sys, const char* rom_stem) const 
     return stat(art_path_for(sys, rom_stem).c_str(), &st) == 0;
 }
 
+bool BoxArtScraper::needs_scrape(core::SystemType sys, const char* rom_stem) const {
+    if (!state_mtx_ || !libretro_system_dir(sys) || !rom_stem || !rom_stem[0]) return false;
+    std::string path = art_path_for(sys, rom_stem);
+    struct stat st{};
+    if (stat(path.c_str(), &st) == 0) return false;
+    ScopedLock lock(state_mtx_);
+    return attempted_.count(path) == 0;
+}
+
+bool BoxArtScraper::is_pending_or_active(core::SystemType sys, const char* rom_stem) const {
+    if (!state_mtx_ || !libretro_system_dir(sys) || !rom_stem || !rom_stem[0]) return false;
+    std::string path = art_path_for(sys, rom_stem);
+    ScopedLock lock(state_mtx_);
+    if (active_path_ == path) return true;
+    if (has_priority_job_ && priority_job_.system == sys &&
+        std::strcmp(priority_job_.rom_stem, rom_stem) == 0) {
+        return true;
+    }
+    for (const auto& queued : prefetch_queue_) {
+        if (queued.system == sys && std::strcmp(queued.rom_stem, rom_stem) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool BoxArtScraper::scrape_sync(core::SystemType sys, const char* rom_stem) {
     if (!libretro_system_dir(sys) || !rom_stem || !rom_stem[0]) return false;
     if (is_cached(sys, rom_stem)) return true;
     ScrapeJob job{};
     job.system = sys;
-    std::strncpy(job.rom_stem, rom_stem, sizeof(job.rom_stem) - 1);
+    {
+        const size_t n = strnlen(rom_stem, sizeof(job.rom_stem) - 1);
+        std::memcpy(job.rom_stem, rom_stem, n);
+        job.rom_stem[n] = '\0';
+    }
 
     ScrapeOutcome outcome = ScrapeOutcome::NotFound;
     {
@@ -777,6 +898,7 @@ void BoxArtScraper::clear_attempted_cache() {
     ScopedLock lock(state_mtx_);
     attempted_.clear();
     index_retry_after_us_.clear();
+    lb_retry_after_us_.clear();
 }
 
 void BoxArtScraper::worker_task(void* arg) {
@@ -817,7 +939,7 @@ void BoxArtScraper::worker_task(void* arg) {
         if (do_disconnect) {
             ScopedLock lock(self->scrape_mtx_);
             if (self->http_client_) {
-                ESP_LOGI(TAG, "Closing TLS keep-alive on sleep/launch");
+                ESP_LOGD(TAG, "Closing TLS keep-alive on sleep/launch");
                 self->reset_http_client();
             }
             set_boost(false);
@@ -863,7 +985,7 @@ void BoxArtScraper::worker_task(void* arg) {
             if (self->http_client_ && idle_ms >= 14800) {
                 ScopedLock lock(self->scrape_mtx_);
                 if (self->http_client_) {
-                    ESP_LOGI(TAG, "Scraper idle 15s, closing TLS keep-alive");
+                    ESP_LOGD(TAG, "Scraper idle 15s, closing TLS keep-alive");
                     self->reset_http_client();
                 }
             }
@@ -890,9 +1012,21 @@ esp_err_t BoxArtScraper::http_event_handler(esp_http_client_event_t* evt) {
 }
 
 bool BoxArtScraper::ensure_http_client(const std::string& url) {
+    const std::string host = extract_url_host(url);
     if (http_client_) {
-        return esp_http_client_set_url(http_client_, url.c_str()) == ESP_OK;
+        if (host == http_host_) {
+            return esp_http_client_set_url(http_client_, url.c_str()) == ESP_OK;
+        }
+        reset_http_client();
     }
+    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 64 * 1024 ||
+        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < 32 * 1024) {
+        ESP_LOGW(TAG, "Skipping TLS connect due to low SRAM (free=%u, largest=%u)",
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+        return false;
+    }
+
     esp_http_client_config_t cfg{};
     cfg.url                   = url.c_str();
     cfg.event_handler         = &BoxArtScraper::http_event_handler;
@@ -910,6 +1044,9 @@ bool BoxArtScraper::ensure_http_client(const std::string& url) {
     cfg.user_agent            = "GemOS/" GEM_OS_VERSION;
 
     http_client_ = esp_http_client_init(&cfg);
+    if (http_client_) {
+        http_host_ = host;
+    }
     return http_client_ != nullptr;
 }
 
@@ -918,48 +1055,114 @@ void BoxArtScraper::reset_http_client() {
         esp_http_client_cleanup(http_client_);
         http_client_ = nullptr;
     }
+    http_host_.clear();
 }
 
 BoxArtScraper::DownloadStatus BoxArtScraper::download_to_file(const std::string& url, const char* tmp_path) {
     if (abort_active_.load(std::memory_order_relaxed)) return DownloadStatus::TransportError;
     mkdir("/sdcard/art", 0755);
 
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        if (abort_active_.load(std::memory_order_relaxed)) return DownloadStatus::TransportError;
-        if (!ensure_http_client(url)) return DownloadStatus::TransportError;
+    static constexpr uint8_t kPngMagic[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
 
-        dl_ctx_.fp       = std::fopen(tmp_path, "wb");
-        dl_ctx_.total    = 0;
-        dl_ctx_.write_ok = true;
-        if (!dl_ctx_.fp) return DownloadStatus::TransportError;
+    std::string cur_url = url;
+    for (int hop = 0; hop < 3; ++hop) {
+        bool followed_symlink = false;
 
-        esp_err_t err = esp_http_client_perform(http_client_);
-        int status    = esp_http_client_get_status_code(http_client_);
-        std::fclose(dl_ctx_.fp);
-        dl_ctx_.fp = nullptr;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (abort_active_.load(std::memory_order_relaxed)) return DownloadStatus::TransportError;
+            if (!ensure_http_client(cur_url)) return DownloadStatus::TransportError;
 
-        if (err == ESP_OK && status == 200 && dl_ctx_.write_ok && dl_ctx_.total > 64) {
-            ESP_LOGI(TAG, "HTTP 200 (%u B): %s", static_cast<unsigned>(dl_ctx_.total), url.c_str());
-            return DownloadStatus::Ok;
-        }
+            dl_ctx_.fp       = std::fopen(tmp_path, "wb");
+            dl_ctx_.total    = 0;
+            dl_ctx_.write_ok = true;
+            if (!dl_ctx_.fp) return DownloadStatus::TransportError;
 
-        std::remove(tmp_path);
+            esp_err_t err = esp_http_client_perform(http_client_);
+            int status    = esp_http_client_get_status_code(http_client_);
+            std::fclose(dl_ctx_.fp);
+            dl_ctx_.fp = nullptr;
 
-        if (abort_active_.load(std::memory_order_relaxed)) {
+            if (err == ESP_OK && status == 200 && dl_ctx_.write_ok && dl_ctx_.total > 0) {
+                uint8_t head[256]{};
+                size_t  head_n = 0;
+                if (FILE* rf = std::fopen(tmp_path, "rb")) {
+                    head_n = std::fread(head, 1, sizeof(head), rf);
+                    std::fclose(rf);
+                }
+
+                const bool is_png  = (head_n >= sizeof(kPngMagic) &&
+                                      std::memcmp(head, kPngMagic, sizeof(kPngMagic)) == 0);
+                const bool is_jpeg = (head_n >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF);
+                if ((is_png || is_jpeg) && dl_ctx_.total > 64) {
+                    ESP_LOGD(TAG, "HTTP 200 (%u B %s): %s", static_cast<unsigned>(dl_ctx_.total),
+                             is_png ? "PNG" : "JPEG", cur_url.c_str());
+                    return DownloadStatus::Ok;
+                }
+
+                // libretro-thumbnails stores region/revision aliases (e.g. "Mega Man X (USA) (Rev 1).png")
+                // as Git symlinks whose raw HTTP 200 body is the plain-text target filename ("Mega Man X (USA).png").
+                if (!is_png && !is_jpeg && dl_ctx_.total <= 255 && head_n == dl_ctx_.total && hop < 2) {
+                    std::string target(reinterpret_cast<const char*>(head), head_n);
+                    while (!target.empty() &&
+                           (target.back() == '\n' || target.back() == '\r' || target.back() == ' ')) {
+                        target.pop_back();
+                    }
+                    if (target.size() >= 2 && target[0] == '.' && target[1] == '/') {
+                        target.erase(0, 2);
+                    }
+                    bool safe_target = (target.size() > 4);
+                    if (safe_target) {
+                        const char* ext = target.c_str() + target.size() - 4;
+                        safe_target = (std::tolower(static_cast<unsigned char>(ext[0])) == '.' &&
+                                       std::tolower(static_cast<unsigned char>(ext[1])) == 'p' &&
+                                       std::tolower(static_cast<unsigned char>(ext[2])) == 'n' &&
+                                       std::tolower(static_cast<unsigned char>(ext[3])) == 'g');
+                    }
+                    for (size_t k = 0; k < target.size() && safe_target; ++k) {
+                        unsigned char ch = static_cast<unsigned char>(target[k]);
+                        if (ch < 0x20u || ch == '/' || ch == '\\') safe_target = false;
+                    }
+                    const size_t slash = cur_url.find_last_of('/');
+                    if (safe_target && slash != std::string::npos) {
+                        std::string next_url = cur_url.substr(0, slash + 1) + url_encode(target);
+                        if (next_url != cur_url) {
+                            ESP_LOGD(TAG, "Following boxart symlink -> %s", target.c_str());
+                            std::remove(tmp_path);
+                            cur_url          = std::move(next_url);
+                            followed_symlink = true;
+                            break;
+                        }
+                    }
+                }
+
+                std::remove(tmp_path);
+                ESP_LOGW(TAG, "Non-image HTTP 200 (%u B): %s", static_cast<unsigned>(dl_ctx_.total), cur_url.c_str());
+                return DownloadStatus::NotFound;
+            }
+
+            std::remove(tmp_path);
+
+            if (abort_active_.load(std::memory_order_relaxed)) {
+                reset_http_client();
+                return DownloadStatus::TransportError;
+            }
+
+            if (err == ESP_OK && status > 0) {
+                ESP_LOGD(TAG, "HTTP %d: %s", status, cur_url.c_str());
+                return (status == 404 || status == 410) ? DownloadStatus::NotFound
+                                                        : DownloadStatus::TransportError;
+            }
+
+            ESP_LOGW(TAG, "Transport err (%s, free=%u), resetting keep-alive client",
+                     esp_err_to_name(err),
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
             reset_http_client();
-            return DownloadStatus::TransportError;
+            if (attempt == 0 && !abort_active_.load(std::memory_order_relaxed)) {
+                vTaskDelay(pdMS_TO_TICKS(250));
+            }
         }
 
-        if (err == ESP_OK && status > 0) {
-            ESP_LOGD(TAG, "HTTP %d: %s", status, url.c_str());
-            return (status == 404 || status == 410) ? DownloadStatus::NotFound
-                                                    : DownloadStatus::TransportError;
-        }
-
-        ESP_LOGW(TAG, "Transport err (%s, free=%u), resetting keep-alive client",
-                 esp_err_to_name(err),
-                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
-        reset_http_client();
+        if (!followed_symlink) break;
     }
     return DownloadStatus::TransportError;
 }
@@ -986,6 +1189,13 @@ bool BoxArtScraper::ensure_system_index(core::SystemType sys, const std::string&
     // Free persistent raw.githubusercontent.com TLS session first so we never hold
     // two concurrent mbedTLS sessions in internal SRAM.
     reset_http_client();
+    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 64 * 1024 ||
+        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < 32 * 1024) {
+        ESP_LOGW(TAG, "Deferring boxart index fetch due to low SRAM (free=%u, largest=%u)",
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+        return false;
+    }
 
     mkdir("/sdcard/art", 0755);
     mkdir(sys_dir.c_str(), 0755);
@@ -1014,7 +1224,7 @@ bool BoxArtScraper::ensure_system_index(core::SystemType sys, const std::string&
     cfg.max_redirection_count = 3;
     cfg.user_agent            = "GemOS/" GEM_OS_VERSION;
 
-    ESP_LOGI(TAG, "Fetching gzipped Named_Boxarts index for %s (free=%u, largest=%u)...",
+    ESP_LOGD(TAG, "Fetching gzipped Named_Boxarts index for %s (free=%u, largest=%u)...",
              gh_repo.c_str(),
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
              static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
@@ -1079,7 +1289,7 @@ bool BoxArtScraper::ensure_system_index(core::SystemType sys, const std::string&
     if (ok) {
         std::remove(out_index_path.c_str());
         if (std::rename(tmp_idx.c_str(), out_index_path.c_str()) == 0) {
-            ESP_LOGI(TAG, "Cached %u boxart entries for %s (%u B %s)",
+            ESP_LOGD(TAG, "Cached %u boxart entries for %s (%u B %s)",
                      static_cast<unsigned>(parsed_count), gh_repo.c_str(),
                      static_cast<unsigned>(dl.rx_bytes), was_gzip ? "gzip" : "raw");
             ScopedLock lock(state_mtx_);
@@ -1155,6 +1365,10 @@ bool BoxArtScraper::find_best_index_match(const std::string& index_path, const c
         tokenize_title_stack(line, len, *c_toks);
         if (c_toks->count == 0) return;
 
+        const bool compact_exact = (q_toks->compact_len >= 2 &&
+                                    q_toks->compact_len == c_toks->compact_len &&
+                                    std::memcmp(q_toks->compact, c_toks->compact, q_toks->compact_len) == 0);
+
         int matched = 0;
         uint32_t q_used_mask = 0;
         uint32_t c_used_mask = 0;
@@ -1170,39 +1384,39 @@ bool BoxArtScraper::find_best_index_match(const std::string& index_path, const c
                 }
             }
         }
-        if (matched == 0) return;
+        if (matched == 0 && !compact_exact) return;
 
         int score = (2000 * matched) / static_cast<int>(q_toks->count + c_toks->count);
 
-        if (q_toks->compact_len == c_toks->compact_len &&
-            std::memcmp(q_toks->compact, c_toks->compact, q_toks->compact_len) == 0) {
-            score += 300;
+        if (compact_exact) {
+            score = std::max(score + 300, 1280);
         } else if (matched == static_cast<int>(q_toks->count) && q_toks->count >= 2) {
             score += 200;
             int extra = static_cast<int>(c_toks->count) - matched;
             score -= std::min(extra * 20, 120);
-        } else if (c_toks->compact_len >= 6 && q_toks->compact_len >= 6 &&
-                   (mem_contains(c_toks->compact, c_toks->compact_len, q_toks->compact, q_toks->compact_len) ||
-                    mem_contains(q_toks->compact, q_toks->compact_len, c_toks->compact, c_toks->compact_len))) {
+        } else if (c_toks->compact_len >= 6 && q_toks->compact_len >= 6 && q_toks->count >= 2 &&
+                   mem_contains(c_toks->compact, c_toks->compact_len, q_toks->compact, q_toks->compact_len)) {
             score += 100;
         }
 
         // Penalize mismatched sequel numbers (e.g. "Advance Wars 2" vs "Advance Wars")
-        auto is_digits = [](const TokSlice& t) {
-            if (t.len == 0) return false;
-            for (uint8_t k = 0; k < t.len; ++k) {
-                if (!std::isdigit(static_cast<unsigned char>(t.ptr[k]))) return false;
+        if (!compact_exact) {
+            auto is_digits = [](const TokSlice& t) {
+                if (t.len == 0) return false;
+                for (uint8_t k = 0; k < t.len; ++k) {
+                    if (!std::isdigit(static_cast<unsigned char>(t.ptr[k]))) return false;
+                }
+                return true;
+            };
+            for (size_t qi = 0; qi < q_toks->count; ++qi) {
+                if (!(q_used_mask & (1u << qi)) && is_digits(q_toks->toks[qi])) {
+                    score -= 240;
+                }
             }
-            return true;
-        };
-        for (size_t qi = 0; qi < q_toks->count; ++qi) {
-            if (!(q_used_mask & (1u << qi)) && is_digits(q_toks->toks[qi])) {
-                score -= 240;
-            }
-        }
-        for (size_t ci = 0; ci < c_toks->count; ++ci) {
-            if (!(c_used_mask & (1u << ci)) && is_digits(c_toks->toks[ci])) {
-                score -= 180;
+            for (size_t ci = 0; ci < c_toks->count; ++ci) {
+                if (!(c_used_mask & (1u << ci)) && is_digits(c_toks->toks[ci])) {
+                    score -= 180;
+                }
             }
         }
 
@@ -1261,15 +1475,304 @@ bool BoxArtScraper::find_best_index_match(const std::string& index_path, const c
 
     if (best_score < 760 || best_name.empty()) return false;
     out_name = std::move(best_name);
-    ESP_LOGI(TAG, "Index match '%s' -> '%s' (score=%d, scanned=%lu)",
+    ESP_LOGD(TAG, "Index match '%s' -> '%s' (score=%d, scanned=%lu)",
              query_raw.c_str(), out_name.c_str(), best_score, static_cast<unsigned long>(line_num));
     return true;
 }
 
-bool BoxArtScraper::stream_decode_resize_save(const char* tmp_png_path, const std::string& out_path) {
-    // Ensure ample contiguous internal DRAM (~56 KiB) for libpng's 32 KiB zlib window
-    if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < 56 * 1024) {
+bool BoxArtScraper::ensure_launchbox_index(core::SystemType sys, std::string& out_index_path) {
+    if (abort_active_.load(std::memory_order_relaxed)) return false;
+    const std::string sys_dir = std::string("/sdcard/art/") + short_system_dir(sys);
+    out_index_path = launchbox_index_path_for(sys);
+
+    struct stat st{};
+    if (stat(out_index_path.c_str(), &st) == 0 && st.st_size > 64) {
+        return true;
+    }
+
+    const int64_t now_us = esp_timer_get_time();
+    {
+        ScopedLock lock(state_mtx_);
+        auto it = lb_retry_after_us_.find(static_cast<uint8_t>(sys));
+        if (it != lb_retry_after_us_.end() && now_us < it->second) {
+            return false;
+        }
+    }
+
+    // Free any active keep-alive TLS session first to keep internal DRAM headroom high
+    reset_http_client();
+    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 64 * 1024 ||
+        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < 32 * 1024) {
+        ESP_LOGW(TAG, "Deferring LaunchBox index fetch due to low SRAM (free=%u, largest=%u)",
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+        return false;
+    }
+
+    mkdir("/sdcard/art", 0755);
+    mkdir(sys_dir.c_str(), 0755);
+
+    const std::string tmp_gz  = out_index_path + ".gz.tmp";
+    const std::string tmp_idx = out_index_path + ".tmp";
+
+    // Pre-indexed LaunchBox Games DB bulk Metadata.zip table (zero HTML scraping, no API key)
+    const bool is_beta = (std::string(GEM_OS_VERSION).find("beta") != std::string::npos);
+    const char* branches[2] = { is_beta ? "beta" : "main", is_beta ? "main" : "beta" };
+
+    bool dl_ok = false;
+    size_t rx_bytes = 0;
+    for (int bi = 0; bi < 2 && !dl_ok; ++bi) {
+        if (abort_active_.load(std::memory_order_relaxed)) break;
+        const std::string url = std::string("https://raw.githubusercontent.com/maturin44/GemOS/") +
+                                branches[bi] + "/data/launchbox_index/" + short_system_dir(sys) + ".tsv.gz";
+
+        RawFileDownloadCtx dl{};
+        dl.abort_flag = &abort_active_;
+        dl.fp = std::fopen(tmp_gz.c_str(), "wb");
+        if (!dl.fp) break;
+
+        esp_http_client_config_t cfg{};
+        cfg.url                   = url.c_str();
+        cfg.event_handler         = &raw_file_http_event_handler;
+        cfg.user_data             = &dl;
+        cfg.crt_bundle_attach     = esp_crt_bundle_attach;
+        cfg.timeout_ms            = 15000;
+        cfg.buffer_size           = 4096;
+        cfg.buffer_size_tx        = 1024;
+        cfg.disable_auto_redirect = false;
+        cfg.max_redirection_count = 3;
+        cfg.user_agent            = "GemOS/" GEM_OS_VERSION;
+
+        ESP_LOGD(TAG, "Fetching LaunchBox index (%s/%s)...", branches[bi], short_system_dir(sys));
+
+        int status = 0;
+        esp_err_t err = ESP_FAIL;
+        esp_http_client_handle_t client = esp_http_client_init(&cfg);
+        if (client) {
+            err = esp_http_client_perform(client);
+            status = esp_http_client_get_status_code(client);
+            esp_http_client_cleanup(client);
+        }
+        std::fclose(dl.fp);
+        dl.fp = nullptr;
+
+        if (err == ESP_OK && status == 200 && dl.write_ok && dl.rx_bytes > 32 &&
+            !abort_active_.load(std::memory_order_relaxed)) {
+            dl_ok = true;
+            rx_bytes = dl.rx_bytes;
+            break;
+        }
+        std::remove(tmp_gz.c_str());
+        ESP_LOGW(TAG, "LaunchBox index fetch (%s/%s) failed (err=%s, status=%d, rx=%u)",
+                 branches[bi], short_system_dir(sys), esp_err_to_name(err), status,
+                 static_cast<unsigned>(dl.rx_bytes));
+        if (status != 404) break;
+    }
+
+    // Phase 2: Inflate offline after TLS memory is completely released
+    bool ok = false;
+    if (dl_ok) {
+        ok = inflate_gzip_file_to_file(tmp_gz.c_str(), tmp_idx.c_str(), &abort_active_);
+        if (ok) {
+            struct stat out_st{};
+            ok = (stat(tmp_idx.c_str(), &out_st) == 0 && out_st.st_size > 64);
+        }
+    }
+    std::remove(tmp_gz.c_str());
+
+    if (ok) {
+        std::remove(out_index_path.c_str());
+        if (std::rename(tmp_idx.c_str(), out_index_path.c_str()) == 0) {
+            ESP_LOGD(TAG, "Cached LaunchBox boxart index for %s (%u B gz)",
+                     short_system_dir(sys), static_cast<unsigned>(rx_bytes));
+            ScopedLock lock(state_mtx_);
+            lb_retry_after_us_.erase(static_cast<uint8_t>(sys));
+            return true;
+        }
+    }
+    std::remove(tmp_idx.c_str());
+    if (!abort_active_.load(std::memory_order_relaxed)) {
+        ScopedLock lock(state_mtx_);
+        lb_retry_after_us_[static_cast<uint8_t>(sys)] = now_us + INDEX_RETRY_COOLDOWN_US;
+    }
+    return false;
+}
+
+bool BoxArtScraper::find_best_launchbox_match(const std::string& index_path, const char* rom_stem,
+                                              std::string& out_primary, std::string& out_fallback,
+                                              std::string& out_matched_title) const {
+    core::ScopedFile f(std::fopen(index_path.c_str(), "rb"));
+    if (!f) return false;
+
+    const std::string query_raw(rom_stem ? rom_stem : "");
+    std::unique_ptr<StackTokens> q_toks(new (std::nothrow) StackTokens());
+    std::unique_ptr<StackTokens> c_toks(new (std::nothrow) StackTokens());
+    if (!q_toks || !c_toks) return false;
+
+    tokenize_title_stack(query_raw.data(), query_raw.size(), *q_toks);
+    if (q_toks->count == 0) return false;
+
+    int best_score = 0;
+    std::string best_title;
+    std::string best_primary;
+    std::string best_fallback;
+
+    constexpr size_t kReadBufSize = 4096;
+    std::unique_ptr<char[]> heap_rbuf(new (std::nothrow) char[kReadBufSize]);
+    char stack_rbuf[256];
+    char*  rbuf     = heap_rbuf ? heap_rbuf.get() : stack_rbuf;
+    size_t rbuf_cap = heap_rbuf ? kReadBufSize    : sizeof(stack_rbuf);
+
+    char     line[320];
+    size_t   line_len = 0;
+    uint32_t line_num = 0;
+
+    auto ends_with_png_ci = [](const char* s, size_t n) {
+        return n >= 4 &&
+               s[n - 4] == '.' &&
+               std::tolower(static_cast<unsigned char>(s[n - 3])) == 'p' &&
+               std::tolower(static_cast<unsigned char>(s[n - 2])) == 'n' &&
+               std::tolower(static_cast<unsigned char>(s[n - 1])) == 'g';
+    };
+
+    auto process_line = [&]() {
+        while (line_len > 0 && line[line_len - 1] == '\r') --line_len;
+        if (line_len == 0) return;
+        line[line_len] = '\0';
+
+        if ((++line_num & 511u) == 0u) {
+            vTaskDelay(1);
+        }
+
+        const size_t len = line_len;
+        line_len = 0;
+
+        // Format: <Title>\t<PrimaryFile>[|<FallbackPng>]
+        const char* tab = static_cast<const char*>(std::memchr(line, '\t', len));
+        if (!tab) return;
+        const size_t title_len = static_cast<size_t>(tab - line);
+        const char*  media_ptr = tab + 1;
+        const size_t media_len = len - title_len - 1;
+        if (title_len == 0 || media_len == 0) return;
+
+        tokenize_title_stack(line, title_len, *c_toks);
+        if (c_toks->count == 0) return;
+
+        const bool compact_exact = (q_toks->compact_len >= 2 &&
+                                    q_toks->compact_len == c_toks->compact_len &&
+                                    std::memcmp(q_toks->compact, c_toks->compact, q_toks->compact_len) == 0);
+
+        int matched = 0;
+        uint32_t q_used_mask = 0;
+        uint32_t c_used_mask = 0;
+        for (size_t qi = 0; qi < q_toks->count; ++qi) {
+            const auto& qt = q_toks->toks[qi];
+            for (size_t ci = 0; ci < c_toks->count; ++ci) {
+                if (c_used_mask & (1u << ci)) continue;
+                if (tok_equal(qt, c_toks->toks[ci])) {
+                    q_used_mask |= (1u << qi);
+                    c_used_mask |= (1u << ci);
+                    ++matched;
+                    break;
+                }
+            }
+        }
+        if (matched == 0 && !compact_exact) return;
+
+        int score = (2000 * matched) / static_cast<int>(q_toks->count + c_toks->count);
+
+        if (compact_exact) {
+            score = std::max(score + 300, 1280);
+        } else if (matched == static_cast<int>(q_toks->count) && q_toks->count >= 2) {
+            score += 200;
+            int extra = static_cast<int>(c_toks->count) - matched;
+            score -= std::min(extra * 25, 150);
+        } else if (c_toks->compact_len >= 6 && q_toks->compact_len >= 6 && q_toks->count >= 2 &&
+                   mem_contains(c_toks->compact, c_toks->compact_len, q_toks->compact, q_toks->compact_len)) {
+            score += 100;
+        }
+
+        if (!compact_exact) {
+            auto is_digits = [](const TokSlice& t) {
+                if (t.len == 0) return false;
+                for (uint8_t k = 0; k < t.len; ++k) {
+                    if (!std::isdigit(static_cast<unsigned char>(t.ptr[k]))) return false;
+                }
+                return true;
+            };
+            for (size_t qi = 0; qi < q_toks->count; ++qi) {
+                if (!(q_used_mask & (1u << qi)) && is_digits(q_toks->toks[qi])) {
+                    score -= 240;
+                }
+            }
+            for (size_t ci = 0; ci < c_toks->count; ++ci) {
+                if (!(c_used_mask & (1u << ci)) && is_digits(c_toks->toks[ci])) {
+                    score -= 180;
+                }
+            }
+        }
+
+        if (score < 760) return;
+
+        const char* pipe = static_cast<const char*>(std::memchr(media_ptr, '|', media_len));
+        const char* pri_ptr = media_ptr;
+        const size_t pri_len = pipe ? static_cast<size_t>(pipe - media_ptr) : media_len;
+        const char* fb_ptr  = pipe ? (pipe + 1) : nullptr;
+        const size_t fb_len  = pipe ? (media_len - pri_len - 1) : 0;
+        if (pri_len == 0) return;
+
+        // Slight tie-breaker preferring primary PNG (immune to progressive JPEG) when two titles match identically
+        if (ends_with_png_ci(pri_ptr, pri_len)) {
+            score += 4;
+        }
+
+        if (score > best_score) {
+            best_score = score;
+            best_title.assign(line, title_len);
+            best_primary.assign(pri_ptr, pri_len);
+            if (fb_ptr && fb_len > 0) best_fallback.assign(fb_ptr, fb_len);
+            else best_fallback.clear();
+        }
+    };
+
+    while (true) {
+        size_t n = std::fread(rbuf, 1, rbuf_cap, f.get());
+        if (n == 0) break;
+        for (size_t i = 0; i < n; ++i) {
+            char c = rbuf[i];
+            if (c == '\n') {
+                process_line();
+            } else if (line_len + 1 < sizeof(line)) {
+                line[line_len++] = c;
+            }
+        }
+    }
+    if (line_len > 0) {
+        process_line();
+    }
+
+    if (best_score < 760 || best_primary.empty()) return false;
+    out_primary       = std::move(best_primary);
+    out_fallback      = std::move(best_fallback);
+    out_matched_title = std::move(best_title);
+    ESP_LOGD(TAG, "LaunchBox match '%s' -> '%s' (score=%d, scanned=%lu)",
+             query_raw.c_str(), out_matched_title.c_str(), best_score, static_cast<unsigned long>(line_num));
+    return true;
+}
+
+bool BoxArtScraper::stream_decode_resize_save(const char* tmp_img_path, const std::string& out_path) {
+    // Ensure ample contiguous internal DRAM (~56 KiB) and Core 1 headroom (~72 KiB free)
+    // before libpng's 32 KiB zlib window or TJpgDec's 39 KiB pixel buffer allocates.
+    if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < 56 * 1024 ||
+        heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 72 * 1024) {
         reset_http_client();
+    }
+    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 48 * 1024 ||
+        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < 36 * 1024) {
+        ESP_LOGW(TAG, "Deferring image decode due to low SRAM (free=%u, largest=%u)",
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+        return false;
     }
 
     size_t slash = out_path.find_last_of('/');
@@ -1277,7 +1780,7 @@ bool BoxArtScraper::stream_decode_resize_save(const char* tmp_png_path, const st
 
     const std::string tmp_out = out_path + ".tmp";
     uint16_t dst_w = 0, dst_h = 0;
-    if (!decode_png_to_raw_c(tmp_png_path, tmp_out.c_str(), TARGET_W, TARGET_H, dst_w, dst_h)) {
+    if (!decode_image_to_raw_c(tmp_img_path, tmp_out.c_str(), TARGET_W, TARGET_H, dst_w, dst_h)) {
         return false;
     }
 
@@ -1286,7 +1789,7 @@ bool BoxArtScraper::stream_decode_resize_save(const char* tmp_png_path, const st
         std::remove(tmp_out.c_str());
         return false;
     }
-    ESP_LOGI(TAG, "Cached box art: %s (%ux%u)", out_path.c_str(), dst_w, dst_h);
+    ESP_LOGD(TAG, "Cached box art: %s (%ux%u)", out_path.c_str(), dst_w, dst_h);
     return true;
 }
 
@@ -1298,7 +1801,7 @@ BoxArtScraper::ScrapeOutcome BoxArtScraper::process_job(const ScrapeJob& job) {
     struct stat st{};
     if (stat(out_path.c_str(), &st) == 0) return ScrapeOutcome::Found;
 
-    ESP_LOGI(TAG, "Scraping '%s' (%s)", job.rom_stem, short_system_dir(job.system));
+    ESP_LOGD(TAG, "Scraping '%s' (%s)", job.rom_stem, short_system_dir(job.system));
 
     std::string gh_repo = sys_dir;
     for (char& c : gh_repo) if (c == ' ') c = '_';
@@ -1306,7 +1809,7 @@ BoxArtScraper::ScrapeOutcome BoxArtScraper::process_job(const ScrapeJob& job) {
     auto try_download = [&](const char* folder, const std::string& name) {
         std::string url = "https://raw.githubusercontent.com/libretro-thumbnails/" + gh_repo +
                           "/master/" + folder + "/" + url_encode(name) + ".png";
-        return download_to_file(url, TMP_PNG_PATH);
+        return download_to_file(url, TMP_IMG_PATH);
     };
 
     const std::string exact   = sanitize_libretro_name(job.rom_stem);
@@ -1388,15 +1891,66 @@ BoxArtScraper::ScrapeOutcome BoxArtScraper::process_job(const ScrapeJob& job) {
     }
 
     if (got) {
-        bool saved = stream_decode_resize_save(TMP_PNG_PATH, out_path);
-        std::remove(TMP_PNG_PATH);
-        return saved ? ScrapeOutcome::Found : ScrapeOutcome::NetworkError;
+        bool saved = stream_decode_resize_save(TMP_IMG_PATH, out_path);
+        std::remove(TMP_IMG_PATH);
+        if (saved) return ScrapeOutcome::Found;
+        // Fall through to LaunchBox fallback if primary PNG failed to decode
+        got = false;
     }
+
+    // Fallback source: LaunchBox Games DB (official bulk Metadata.zip index + images.launchbox-app.com CDN).
+    // Covers ROM hacks (e.g. Pokemon Unbound), homebrews (e.g. Apotris), and ModRetro Chromatic releases
+    // missing from libretro-thumbnails. For GB/GBC, cross-checks sibling platform if primary has no match.
+    if (!got && !saw_transport_err && !abort_active_.load(std::memory_order_relaxed)) {
+        core::SystemType lb_systems[2] = { job.system, job.system };
+        int lb_sys_count = 1;
+        if (job.system == core::SystemType::GB) {
+            lb_systems[lb_sys_count++] = core::SystemType::GBC;
+        } else if (job.system == core::SystemType::GBC) {
+            lb_systems[lb_sys_count++] = core::SystemType::GB;
+        }
+
+        auto try_lb_image = [&](const std::string& rel_file) -> bool {
+            if (rel_file.empty() || abort_active_.load(std::memory_order_relaxed)) return false;
+            std::string url = "https://images.launchbox-app.com/" + rel_file;
+            DownloadStatus ds = download_to_file(url, TMP_IMG_PATH);
+            if (ds == DownloadStatus::Ok) {
+                bool saved = stream_decode_resize_save(TMP_IMG_PATH, out_path);
+                std::remove(TMP_IMG_PATH);
+                if (saved) return true;
+                ESP_LOGW(TAG, "LaunchBox image decode failed (e.g. progressive JPEG): %s", rel_file.c_str());
+            } else if (ds == DownloadStatus::TransportError) {
+                saw_transport_err = true;
+            }
+            return false;
+        };
+
+        for (int si = 0; si < lb_sys_count && !saw_transport_err; ++si) {
+            std::string lb_idx;
+            if (!ensure_launchbox_index(lb_systems[si], lb_idx)) continue;
+
+            std::string primary_file, fallback_png, matched_title;
+            if (!find_best_launchbox_match(lb_idx, job.rom_stem, primary_file, fallback_png, matched_title)) {
+                continue;
+            }
+            if (try_lb_image(primary_file)) {
+                return ScrapeOutcome::Found;
+            }
+            if (!saw_transport_err && !fallback_png.empty() && fallback_png != primary_file) {
+                ESP_LOGD(TAG, "Trying LaunchBox PNG fallback for '%s'", matched_title.c_str());
+                if (try_lb_image(fallback_png)) {
+                    return ScrapeOutcome::Found;
+                }
+            }
+            break;
+        }
+    }
+
     if (saw_transport_err) {
         ESP_LOGW(TAG, "Network error scraping '%s' (will retry later)", job.rom_stem);
         return ScrapeOutcome::NetworkError;
     }
-    ESP_LOGI(TAG, "No box art match found for '%s'", job.rom_stem);
+    ESP_LOGD(TAG, "No box art match found for '%s'", job.rom_stem);
     return ScrapeOutcome::NotFound;
 }
 

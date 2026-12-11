@@ -34,6 +34,10 @@ struct ScopedFile {
     }
     explicit operator bool() const noexcept { return ptr != nullptr; }
     FILE* get() const noexcept { return ptr; }
+    void reset(FILE* f = nullptr) noexcept {
+        if (ptr) std::fclose(ptr);
+        ptr = f;
+    }
 };
 
 struct ScopedDir {
