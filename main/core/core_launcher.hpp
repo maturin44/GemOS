@@ -77,6 +77,7 @@ public:
     // Live in-game settings exposed via the Home menu overlay
     esp_err_t apply_color_profile_live(int profile_idx);
     esp_err_t apply_dmg_palette_live(int palette_idx);
+    esp_err_t apply_gb_cart_dmg_mode_live(bool dmg);
     esp_err_t apply_gba_gbp_live(bool enabled);
     esp_err_t set_active_rtc_override(RtcOverride mode);
     void      reload_overrides() { overrides_.load(); }
@@ -89,9 +90,10 @@ public:
     esp_err_t   adjust_external_setting_live(size_t idx, int delta);
 
     void set_imu(hal::ImuLsm6ds3trc* imu) { imu_ = imu; }
-    void set_dmg_palette(int idx)   { dmg_palette_ = idx; }
-    void set_color_profile(int idx) { color_profile_ = idx; }
-    void set_gba_gbp(bool en)       { gba_gbp_ = en; }
+    void set_dmg_palette(int idx)      { dmg_palette_ = idx; }
+    void set_gb_cart_dmg_mode(bool en) { gb_cart_dmg_mode_ = en; }
+    void set_color_profile(int idx)    { color_profile_ = idx; }
+    void set_gba_gbp(bool en)          { gba_gbp_ = en; }
     void set_progress_callback(LoadProgressCallback cb) { progress_cb_ = std::move(cb); }
     void poll_imu();
 
@@ -106,7 +108,6 @@ public:
     // Session cheats (SD ROMs + native physical GBA EWRAM/BIOS cheats; physical GB/GBC runs pure stock hardware)
     void                    set_pending_cheats(const std::string& rom_path, std::vector<uint16_t> indices);
     bool                    supports_cheats() const;
-    bool                    physical_cart_hook_ready() const;
     bool                    active_snes_wram_direct() const;
     bool                    active_rom_writes_supported_live() const;
     bool                    has_cheats() const { return cheats_.has_cheats(); }
@@ -125,7 +126,11 @@ public:
         return active_sys_ == SystemType::GB || active_sys_ == SystemType::GBC || active_sys_ == SystemType::GBA;
     }
     bool supports_dmg_palette() const {
-        return active_sys_ == SystemType::GB || (active_sys_ == SystemType::GBC && active_is_physical_cart_);
+        return active_sys_ == SystemType::GB;
+    }
+    bool supports_gb_cart_dmg_mode() const {
+        return running_ && active_is_physical_cart_ &&
+               (active_sys_ == SystemType::GB || active_sys_ == SystemType::GBC);
     }
     bool supports_gba_gbp() const {
         return active_sys_ == SystemType::GBA;
@@ -136,6 +141,7 @@ public:
     }
     int active_color_profile() const { return active_color_profile_; }
     int dmg_palette() const { return dmg_palette_; }
+    bool gb_cart_dmg_mode() const { return gb_cart_dmg_mode_; }
     bool gba_gbp() const { return gba_gbp_; }
     RtcOverride active_rtc_override() const { return active_rtc_override_; }
     bool active_default_rtc() const { return active_default_rtc_; }
@@ -192,6 +198,7 @@ private:
     hal::ImuLsm6ds3trc*  imu_{nullptr};
     LoadProgressCallback progress_cb_;
     int           dmg_palette_{0};
+    bool          gb_cart_dmg_mode_{false}; // false = GBC/Auto (stock default), true = DMG
     int           color_profile_{1};
     int           active_color_profile_{1};
     bool          gba_gbp_{true};
@@ -248,7 +255,6 @@ private:
                               uint32_t max_hz, hal::WordSize ws);
     void      sync_hw_sysclk_and_runtime_info();
     esp_err_t verify_rom_in_sdram(const std::string& rom_path, uint32_t rom_size);
-    bool      read_physical_gb_cart_header(PhysicalCartInfo& out_cart);
     bool      read_physical_gba_cart(uint8_t out_hdr[192], PhysicalCartInfo& out_cart, bool compute_crc32);
     esp_err_t write_dmg_palette(int palette_idx);
     esp_err_t write_color_correction(uint32_t base_addr, int profile_idx);

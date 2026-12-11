@@ -81,24 +81,6 @@ struct GbCaveChunk {
     uint8_t  fill{0};
 };
 
-// Geometry of low-page (0x0000..0x00FF) SM83 VBlank/IRQ WRAM+HRAM hook caves
-struct GbPhysicalHookInfo {
-    bool        available{false};
-    bool        is_cgb{false};
-    uint16_t    vector_addr{0x0040u};            // Hooked interrupt vector (0x0040 VBlank, fallback 0x0050 Timer / 0x0048 STAT)
-    uint8_t     vec_patch_len{3};                // 3 (JP abs16) or 2 (JR rel8 when vec+2 holds non-pad code)
-    uint8_t     orig_vec_bytes[3]{};             // Exact original bytes at vector_addr..vector_addr+2 (for clean restore)
-    uint8_t     epilogue[16]{};                  // Exact relocated SM83 epilogue bytes to run original handler after POP AF
-    uint8_t     epilogue_len{0};                 // Byte length of epilogue (1..16)
-    uint16_t    cave_start{0};                   // Primary entry address (chunks[0].start)
-    uint16_t    cave_size{0};                    // Total bytes across all chunks
-    uint8_t     cave_fill{0x00};
-    GbCaveChunk chunks[MAX_GB_CAVE_CHUNKS]{};    // 1 contiguous cave OR chained dead vector-tail/gap chunks
-    uint8_t     chunk_count{0};
-    uint32_t    bios_fpga_base{0x1000'0000u};    // 0x1000_0000 (DMG) or 0x1000_0100 (CGB)
-    char        fail_reason[48]{};               // Diagnostic summary if available == false
-};
-
 struct CheatItem {
     std::string                 desc;
     std::vector<CheatRomPatch>  rom_patches; // Volatile FPGA SDRAM Game Genie / Cart-bus codes
@@ -150,9 +132,7 @@ public:
     static bool       is_system_supported(SystemType sys, const std::string& rom_path = {});
 
     // Inspect a 16 KiB GBA BIOS file (read-only) to locate trailing zero space for IWRAM VBlank cheats
-    static GbaBiosHookInfo    inspect_gba_bios(const std::string& bios_path);
-    // Inspect a GB/GBC ROM's 0x0000..0x08FF region to harvest dead RST/IRQ vector tails & low-page caves
-    static GbPhysicalHookInfo inspect_gb_physical_hook(const uint8_t cart_low[0x900], bool is_cgb);
+    static GbaBiosHookInfo inspect_gba_bios(const std::string& bios_path);
 
     // Canonical path (/sdcard/cheats/<sys>/<stem>.cht) and lookup (also checks sidecar <rom_dir>/<stem>.cht)
     static std::string canonical_cheat_path(SystemType sys, const std::string& rom_path);
@@ -171,7 +151,7 @@ public:
         const std::function<void(const char*)>& progress_cb = {},
         bool prefer_snes_wram = true);
 
-    // Search libretro-database for ranked matching .cht files for an identified physical GB, GBC, or GBA cart.
+    // Search libretro-database for ranked matching .cht files for an identified physical GBA cart.
     static CheatSearchResult search_for_physical_cart(
         const PhysicalCartInfo& cart,
         const std::function<void(const char*)>& progress_cb = {});
@@ -181,8 +161,7 @@ public:
         SystemType sys,
         const std::string& custom_query,
         const std::function<void(const char*)>& progress_cb = {},
-        bool prefer_snes_wram = true,
-        bool prefer_physical_ram = false);
+        bool prefer_snes_wram = true);
 
     // Download a specific candidate .cht file chosen from search_for_rom / search_for_physical_cart.
     static CheatDownloadResult download_candidate_for_rom(
@@ -199,24 +178,9 @@ public:
         const std::string& candidate_name,
         const std::function<void(const char*)>& progress_cb = {},
         const GbaBiosHookInfo* gba_bios = nullptr,
-        const GbPhysicalHookInfo* gb_phys_hook = nullptr,
         SystemType catalog_sys = SystemType::Unknown);
 
-    // Convenience wrappers: search + immediately download top-ranked candidate.
-    static CheatDownloadResult download_for_rom(
-        SystemType sys,
-        const std::string& rom_path,
-        const std::function<void(const char*)>& progress_cb = {},
-        const GbaBiosHookInfo* gba_bios = nullptr,
-        bool prefer_snes_wram = true);
-
-    static CheatDownloadResult download_for_physical_cart(
-        const PhysicalCartInfo& cart,
-        const std::function<void(const char*)>& progress_cb = {},
-        const GbaBiosHookInfo* gba_bios = nullptr,
-        const GbPhysicalHookInfo* gb_phys_hook = nullptr);
-
-    // Load matching .cht for a ROM (opens ROM strictly read-only) or an explicit .cht path (physical GB/GBC/GBA cart).
+    // Load matching .cht for a ROM (opens ROM strictly read-only) or an explicit .cht path (physical GBA cart).
     // Works both pre-game (fpga=nullptr) and during active gameplay. All cheats start OFF until enabled.
     bool load_for_rom(SystemType sys,
                       const std::string& rom_path,
@@ -226,8 +190,7 @@ public:
                       bool is_cgb_mode = false,
                       const GbaBiosHookInfo* gba_bios = nullptr,
                       bool snes_wram_direct = false,
-                      const std::string& explicit_cht_path = {},
-                      const GbPhysicalHookInfo* gb_phys_hook = nullptr);
+                      const std::string& explicit_cht_path = {});
 
     void clear();
 
@@ -283,15 +246,13 @@ private:
     GbaBiosHookInfo        gba_bios_{};
     bool                   gba_bios_hook_active_{false};
 
-    // GB / GBC VBlank/IRQ WRAM+HRAM hook state (volatile SDRAM Bank 0 on SD ROMs, or BIOS BRAM on physical carts)
+    // GB / GBC VBlank/IRQ WRAM+HRAM hook state (volatile SDRAM Bank 0 on SD ROMs)
     struct GbPackedChunk {
         uint16_t             start{0};
         std::vector<uint8_t> bytes;
     };
 
     bool                   gb_hook_avail_{false};
-    bool                   gb_hook_in_bios_{false};
-    uint32_t               gb_hook_bios_base_{0x1000'0000u};
     uint16_t               gb_hook_vec_addr_{0x0040u};
     uint8_t                gb_hook_vec_patch_len_{3};
     uint8_t                gb_hook_orig_vec_[3]{};
