@@ -1167,7 +1167,7 @@ void MenuRenderer::render_menu(hal::FpgaBus& fpga,
     net::ArtHeader art_hdr{};
     int art_ox = 0, art_oy = 0;
     int art_next_row = 0;
-    std::vector<uint16_t> art_line;
+    uint16_t art_line[148]{};
     if (show_art_panel && !selected_art_path.empty()) {
         art_file = core::ScopedFile(std::fopen(selected_art_path.c_str(), "rb"));
         if (art_file) {
@@ -1177,7 +1177,6 @@ void MenuRenderer::render_menu(hal::FpgaBus& fpga,
                 art_hdr.width <= 148 && art_hdr.height <= 190) {
                 art_ox = 209 + (142 - static_cast<int>(art_hdr.width)) / 2;
                 art_oy = 36  + (170 - static_cast<int>(art_hdr.height)) / 2;
-                art_line.resize(art_hdr.width);
             } else {
                 art_file = core::ScopedFile();
             }
@@ -1340,9 +1339,9 @@ void MenuRenderer::render_menu(hal::FpgaBus& fpga,
                             std::fseek(art_file.get(), offset, SEEK_SET);
                             art_next_row = ay;
                         }
-                        if (std::fread(art_line.data(), 2, art_hdr.width, art_file.get()) == art_hdr.width) {
+                        if (std::fread(art_line, 2, art_hdr.width, art_file.get()) == art_hdr.width) {
                             uint16_t* dst = &strip_[row * WIDTH + art_ox];
-                            std::memcpy(dst, art_line.data(), art_hdr.width * 2);
+                            std::memcpy(dst, art_line, art_hdr.width * 2);
                         }
                         ++art_next_row;
                     }

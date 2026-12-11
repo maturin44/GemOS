@@ -1328,7 +1328,13 @@ static void ui_task(void*) {
 
     std::string cur_dir = dir_exists("/sdcard/roms") ? "/sdcard/roms" : "/sdcard";
     std::vector<DirHistoryEntry> dir_stack;
-    g_index.open_directory(cur_dir);
+    auto open_rom_dir = [](const std::string& dir, bool force_rebuild = false) {
+        return g_index.open_directory(dir, force_rebuild, []() {
+            // Only runs when .gbidx is missing/stale: free Core 0 TLS/decode SRAM first
+            g_scraper.disconnect_and_wait(1200);
+        });
+    };
+    open_rom_dir(cur_dir);
     bool rom_index_dirty = false;
 
     UiScreen screen               = g_ui_classic ? UiScreen::Browser : UiScreen::Home;
@@ -2716,7 +2722,7 @@ static void ui_task(void*) {
                     dir_stack.clear();
                     cur_dir = dir_exists("/sdcard/roms") ? "/sdcard/roms" : "/sdcard";
                 }
-                g_index.open_directory(cur_dir, true);
+                open_rom_dir(cur_dir, true);
                 uint32_t nt = g_index.count();
                 if (nt == 0) cursor = window_start = 0;
                 else if (cursor >= nt) cursor = nt - 1;
@@ -2964,6 +2970,10 @@ static void ui_task(void*) {
         if (!g_sd.is_mounted()) {
             show_toast("Screenshot failed: no SD", needs_redraw);
         } else {
+            if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 64 * 1024 ||
+                heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < 32 * 1024) {
+                g_scraper.disconnect_and_wait(1200);
+            }
             std::string shot_path = make_screenshot_path();
             bool ok = false;
             if (g_ui.begin_screenshot(shot_path)) {
@@ -4481,7 +4491,7 @@ static void ui_task(void*) {
                         if (sel[0].flags & 0x01) {
                             // Folder: quick hide/unhide
                             g_index.toggle_hidden(full_item);
-                            g_index.open_directory(cur_dir, true);
+                            open_rom_dir(cur_dir, true);
                             uint32_t new_total = g_index.count();
                             if (new_total == 0) cursor = 0;
                             else if (cursor >= new_total) cursor = new_total - 1;
@@ -4518,7 +4528,7 @@ static void ui_task(void*) {
                     }
                 } else if (edge(cur.y, prev.y)) {
                     g_index.set_show_hidden(!g_index.show_hidden());
-                    g_index.open_directory(cur_dir, true);
+                    open_rom_dir(cur_dir, true);
                     uint32_t new_total = g_index.count();
                     if (new_total == 0) cursor = 0;
                     else if (cursor >= new_total) cursor = new_total - 1;
@@ -4529,7 +4539,7 @@ static void ui_task(void*) {
                         if (sel[0].flags & 0x01) {
                             dir_stack.push_back({cur_dir, cursor, window_start});
                             cur_dir = cur_dir + "/" + sel[0].filename;
-                            g_index.open_directory(cur_dir);
+                            open_rom_dir(cur_dir);
                             cursor = 0;
                             window_start = 0;
                             browser_sel_art_hash     = 0;
@@ -4550,7 +4560,7 @@ static void ui_task(void*) {
                     auto prev_dir = std::move(dir_stack.back());
                     dir_stack.pop_back();
                     cur_dir = std::move(prev_dir.path);
-                    g_index.open_directory(cur_dir);
+                    open_rom_dir(cur_dir);
                     uint32_t new_total = g_index.count();
                     cursor = (new_total > 0) ? std::min(prev_dir.cursor, new_total - 1) : 0;
                     window_start = (new_total > 0) ? std::min(prev_dir.window_start, cursor) : 0;
@@ -4772,7 +4782,7 @@ static void ui_task(void*) {
                 } else if (act == RomOptAction::ToggleHide && edge(cur.a, prev.a)) {
                     g_index.toggle_hidden(rom_opt_path);
                     rom_opt_hidden = !rom_opt_hidden;
-                    g_index.open_directory(cur_dir, true);
+                    open_rom_dir(cur_dir, true);
                     uint32_t nt = g_index.count();
                     if (nt == 0) cursor = 0;
                     else if (cursor >= nt) cursor = nt - 1;
@@ -5634,7 +5644,7 @@ static void ui_task(void*) {
                         cur_dir = dir_exists("/sdcard/roms") ? "/sdcard/roms" : "/sdcard";
                     }
                     g_ui.render_message(g_fpga, "REMOUNTING SD...", "Re-indexing ROMs...");
-                    g_index.open_directory(cur_dir, true);
+                    open_rom_dir(cur_dir, true);
                 } else {
                     g_ui.render_message(g_fpga, "SD REMOUNT FAILED", "Check SD card and retry");
                     vTaskDelay(pdMS_TO_TICKS(1500));

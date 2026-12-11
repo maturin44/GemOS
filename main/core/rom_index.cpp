@@ -5,8 +5,12 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <dirent.h>
 #include <esp_log.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
 namespace gamebub::core {
 
@@ -177,7 +181,9 @@ uint32_t RomIndex::compute_dir_fingerprint(const std::string& dir_path) const {
     return hash;
 }
 
-esp_err_t RomIndex::open_directory(const std::string& dir_path, bool force_rebuild) {
+esp_err_t RomIndex::open_directory(const std::string& dir_path,
+                                   bool force_rebuild,
+                                   const std::function<void()>& before_rebuild) {
     load_hidden_list();
     dir_path_      = dir_path;
     index_path_    = dir_path + "/.gbidx";
@@ -204,6 +210,9 @@ esp_err_t RomIndex::open_directory(const std::string& dir_path, bool force_rebui
             }
         }
     }
+    if (before_rebuild) {
+        before_rebuild();
+    }
     return rebuild_index(fp);
 }
 
@@ -215,8 +224,11 @@ static bool merge_runs_into_file(const std::vector<std::string>& inputs,
         RomEntry head{};
         bool valid{false};
     };
-    std::vector<RunCursor> cursors(inputs.size());
-    for (size_t i = 0; i < inputs.size(); ++i) {
+    const size_t n = inputs.size();
+    if (n == 0) return false;
+    std::unique_ptr<RunCursor[]> cursors(new (std::nothrow) RunCursor[n]);
+    if (!cursors) return false;
+    for (size_t i = 0; i < n; ++i) {
         cursors[i].f = ScopedFile(std::fopen(inputs[i].c_str(), "rb"));
         if (!cursors[i].f) return false;
         if (std::fread(&cursors[i].head, sizeof(RomEntry), 1, cursors[i].f.get()) == 1) {
@@ -228,9 +240,10 @@ static bool merge_runs_into_file(const std::vector<std::string>& inputs,
     if (!out) return false;
     if (header && std::fwrite(header, sizeof(*header), 1, out.get()) != 1) return false;
 
+    uint32_t merged = 0;
     while (true) {
         int best = -1;
-        for (size_t i = 0; i < cursors.size(); ++i) {
+        for (size_t i = 0; i < n; ++i) {
             if (!cursors[i].valid) continue;
             if (best < 0 || entry_less(cursors[i].head, cursors[best].head)) best = static_cast<int>(i);
         }
@@ -238,6 +251,9 @@ static bool merge_runs_into_file(const std::vector<std::string>& inputs,
         if (std::fwrite(&cursors[best].head, sizeof(RomEntry), 1, out.get()) != 1) return false;
         if (std::fread(&cursors[best].head, sizeof(RomEntry), 1, cursors[best].f.get()) != 1) {
             cursors[best].valid = false;
+        }
+        if ((++merged & 127u) == 0u) {
+            vTaskDelay(1);
         }
     }
     return true;
@@ -247,10 +263,25 @@ esp_err_t RomIndex::rebuild_index(uint32_t fingerprint) {
     ScopedDir d(opendir(dir_path_.c_str()));
     if (!d) return ESP_ERR_NOT_FOUND;
 
-    constexpr size_t RUN_CAP = 128;
-    constexpr size_t MAX_MERGE_WAY = 8; // Stay well under FatFs max_files
-    std::vector<RomEntry> chunk;
-    chunk.reserve(RUN_CAP);
+    constexpr size_t MAX_RUN_CAP   = 64; // 16 KiB max contiguous (adaptive fallback to 8/4 KiB)
+    constexpr size_t MAX_MERGE_WAY = 6;  // Keep simultaneous FatFs+stdio buffers modest
+
+    size_t run_cap = 0;
+    std::unique_ptr<RomEntry[]> chunk;
+    for (size_t try_cap : {MAX_RUN_CAP, size_t{32}, size_t{16}}) {
+        chunk.reset(new (std::nothrow) RomEntry[try_cap]);
+        if (chunk) {
+            run_cap = try_cap;
+            break;
+        }
+    }
+    if (!chunk || run_cap == 0) {
+        ESP_LOGW(TAG, "OOM allocating ROM index buffer");
+        return ESP_ERR_NO_MEM;
+    }
+
+    size_t chunk_count = 0;
+    uint16_t order[MAX_RUN_CAP];
     std::vector<std::string> run_files;
     uint32_t next_run_id = 0;
     uint32_t total = 0;
@@ -260,33 +291,53 @@ esp_err_t RomIndex::rebuild_index(uint32_t fingerprint) {
         run_files.clear();
     };
 
+    auto write_sorted_chunk = [&](FILE* fp) -> bool {
+        for (size_t i = 0; i < chunk_count; ++i) order[i] = static_cast<uint16_t>(i);
+        // Sort 2-byte indices instead of swapping 256-byte RomEntry structs (faster & tiny stack)
+        std::sort(order, order + chunk_count, [&](uint16_t a, uint16_t b) {
+            return entry_less(chunk[a], chunk[b]);
+        });
+        for (size_t i = 0; i < chunk_count; ++i) {
+            if (std::fwrite(&chunk[order[i]], sizeof(RomEntry), 1, fp) != 1) return false;
+        }
+        return true;
+    };
+
     auto flush_run = [&]() -> bool {
-        if (chunk.empty()) return true;
-        std::sort(chunk.begin(), chunk.end(), entry_less);
+        if (chunk_count == 0) return true;
         std::string rpath = dir_path_ + "/.gbidx_r" + std::to_string(next_run_id++);
         ScopedFile rf(std::fopen(rpath.c_str(), "wb"));
         if (!rf) return false;
-        bool ok = (std::fwrite(chunk.data(), sizeof(RomEntry), chunk.size(), rf.get()) == chunk.size());
+        bool ok = write_sorted_chunk(rf.get());
+        rf = ScopedFile();
         if (!ok) {
-            rf = ScopedFile();
             std::remove(rpath.c_str());
             return false;
         }
         run_files.push_back(std::move(rpath));
-        chunk.clear();
+        chunk_count = 0;
         return true;
     };
 
+    const bool has_hidden = !hidden_paths_.empty();
+    uint32_t scanned = 0;
     while (dirent* ent = readdir(d.get())) {
+        if ((++scanned & 63u) == 0u) {
+            vTaskDelay(1);
+        }
         if (ent->d_name[0] == '.') continue;
-        std::string full_item = dir_path_ + "/" + ent->d_name;
-        bool item_hidden = is_hidden(full_item);
-        if (item_hidden && !show_hidden_) continue;
+        bool item_hidden = false;
+        if (has_hidden) {
+            std::string full_item = dir_path_ + "/" + ent->d_name;
+            item_hidden = is_hidden(full_item);
+            if (item_hidden && !show_hidden_) continue;
+        }
         bool is_dir = (ent->d_type == DT_DIR);
         SystemType sys = is_dir ? SystemType::Folder : detect_system(ent->d_name);
         if (!is_dir && sys == SystemType::Unknown) continue;
 
-        RomEntry rec{};
+        RomEntry& rec = chunk[chunk_count++];
+        std::memset(&rec, 0, sizeof(rec));
         const size_t fn_len = strnlen(ent->d_name, sizeof(rec.filename) - 1);
         std::memcpy(rec.filename, ent->d_name, fn_len);
         rec.filename[fn_len] = '\0';
@@ -301,10 +352,9 @@ esp_err_t RomIndex::rebuild_index(uint32_t fingerprint) {
         }
         rec.system = static_cast<uint8_t>(sys);
         if (item_hidden) rec.flags |= 0x02;
-        chunk.push_back(rec);
         ++total;
 
-        if (chunk.size() >= RUN_CAP && !flush_run()) {
+        if (chunk_count >= run_cap && !flush_run()) {
             cleanup_runs();
             return ESP_FAIL;
         }
@@ -317,9 +367,8 @@ esp_err_t RomIndex::rebuild_index(uint32_t fingerprint) {
     if (run_files.empty()) {
         ScopedFile out(std::fopen(tmp_index.c_str(), "wb"));
         if (!out) return ESP_FAIL;
-        std::sort(chunk.begin(), chunk.end(), entry_less);
         bool ok = (std::fwrite(&hdr, sizeof(hdr), 1, out.get()) == 1) &&
-                  (chunk.empty() || std::fwrite(chunk.data(), sizeof(RomEntry), chunk.size(), out.get()) == chunk.size());
+                  (chunk_count == 0 || write_sorted_chunk(out.get()));
         out = ScopedFile();
         if (!ok) {
             std::remove(tmp_index.c_str());
@@ -334,11 +383,12 @@ esp_err_t RomIndex::rebuild_index(uint32_t fingerprint) {
         return ESP_OK;
     }
 
-    if (!chunk.empty() && !flush_run()) {
+    if (chunk_count > 0 && !flush_run()) {
         cleanup_runs();
         return ESP_FAIL;
     }
-    chunk.shrink_to_fit();
+    // Release chunk buffer before opening multi-way merge files to minimize peak internal SRAM
+    chunk.reset();
 
     // Multi-pass bounded merge so open files never exceed MAX_MERGE_WAY + 1
     while (run_files.size() > MAX_MERGE_WAY) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -39,7 +40,9 @@ static_assert(sizeof(RomEntry) == 256, "RomEntry must stay 256 bytes");
 
 class RomIndex {
 public:
-    esp_err_t open_directory(const std::string& dir_path, bool force_rebuild = false);
+    esp_err_t open_directory(const std::string& dir_path,
+                             bool force_rebuild = false,
+                             const std::function<void()>& before_rebuild = {});
     esp_err_t read_window(uint32_t start_idx, uint32_t count, std::vector<RomEntry>& out_entries) const;
     uint32_t find_next_letter(uint32_t current_idx, bool forward) const;
 

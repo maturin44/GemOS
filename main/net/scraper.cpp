@@ -341,8 +341,8 @@ bool decode_png_to_raw_c(const char* src_png, const char* dst_tmp_raw,
     }
 
     float scale = std::min(static_cast<float>(target_w) / src_w, static_cast<float>(target_h) / src_h);
-    uint16_t dst_w = std::max<uint16_t>(1, static_cast<uint16_t>(src_w * scale));
-    uint16_t dst_h = std::max<uint16_t>(1, static_cast<uint16_t>(src_h * scale));
+    uint16_t dst_w = std::clamp<uint16_t>(static_cast<uint16_t>(src_w * scale), 1, target_w);
+    uint16_t dst_h = std::clamp<uint16_t>(static_cast<uint16_t>(src_h * scale), 1, target_h);
 
     ctx->row_buf = static_cast<uint8_t*>(std::malloc(rowbytes));
     ctx->out_row = static_cast<uint16_t*>(std::malloc(static_cast<size_t>(dst_w) * sizeof(uint16_t)));
@@ -757,7 +757,7 @@ esp_err_t BoxArtScraper::start(DoneCallback on_done, BusyCallback on_busy) {
     if (!scrape_mtx_) scrape_mtx_ = xSemaphoreCreateMutex();
     if (!work_sem_)   work_sem_   = xSemaphoreCreateBinary();
     if (!state_mtx_ || !scrape_mtx_ || !work_sem_) return ESP_ERR_NO_MEM;
-    BaseType_t ok = xTaskCreatePinnedToCore(&worker_task, "art_scraper", 12 * 1024, this, 3, nullptr, 0);
+    BaseType_t ok = xTaskCreatePinnedToCore(&worker_task, "art_scraper", 14 * 1024, this, 3, nullptr, 0);
     return (ok == pdPASS) ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
@@ -1019,6 +1019,14 @@ bool BoxArtScraper::ensure_http_client(const std::string& url) {
         }
         reset_http_client();
     }
+    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 64 * 1024 ||
+        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < 32 * 1024) {
+        ESP_LOGW(TAG, "Skipping TLS connect due to low SRAM (free=%u, largest=%u)",
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+        return false;
+    }
+
     esp_http_client_config_t cfg{};
     cfg.url                   = url.c_str();
     cfg.event_handler         = &BoxArtScraper::http_event_handler;
@@ -1181,6 +1189,13 @@ bool BoxArtScraper::ensure_system_index(core::SystemType sys, const std::string&
     // Free persistent raw.githubusercontent.com TLS session first so we never hold
     // two concurrent mbedTLS sessions in internal SRAM.
     reset_http_client();
+    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 64 * 1024 ||
+        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < 32 * 1024) {
+        ESP_LOGW(TAG, "Deferring boxart index fetch due to low SRAM (free=%u, largest=%u)",
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+        return false;
+    }
 
     mkdir("/sdcard/art", 0755);
     mkdir(sys_dir.c_str(), 0755);
@@ -1486,6 +1501,13 @@ bool BoxArtScraper::ensure_launchbox_index(core::SystemType sys, std::string& ou
 
     // Free any active keep-alive TLS session first to keep internal DRAM headroom high
     reset_http_client();
+    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 64 * 1024 ||
+        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < 32 * 1024) {
+        ESP_LOGW(TAG, "Deferring LaunchBox index fetch due to low SRAM (free=%u, largest=%u)",
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+        return false;
+    }
 
     mkdir("/sdcard/art", 0755);
     mkdir(sys_dir.c_str(), 0755);
@@ -1739,9 +1761,18 @@ bool BoxArtScraper::find_best_launchbox_match(const std::string& index_path, con
 }
 
 bool BoxArtScraper::stream_decode_resize_save(const char* tmp_img_path, const std::string& out_path) {
-    // Ensure ample contiguous internal DRAM (~56 KiB) for libpng's 32 KiB zlib window
-    if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < 56 * 1024) {
+    // Ensure ample contiguous internal DRAM (~56 KiB) and Core 1 headroom (~72 KiB free)
+    // before libpng's 32 KiB zlib window or TJpgDec's 39 KiB pixel buffer allocates.
+    if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < 56 * 1024 ||
+        heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 72 * 1024) {
         reset_http_client();
+    }
+    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 48 * 1024 ||
+        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < 36 * 1024) {
+        ESP_LOGW(TAG, "Deferring image decode due to low SRAM (free=%u, largest=%u)",
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+        return false;
     }
 
     size_t slash = out_path.find_last_of('/');
