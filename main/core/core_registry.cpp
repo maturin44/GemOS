@@ -589,7 +589,16 @@ void CoreRegistry::scan(const std::string& cores_root) {
     std::sort(cores_.begin(), cores_.end(), [](const ExternalCoreInfo& a, const ExternalCoreInfo& b) {
         return a.name < b.name;
     });
-    ESP_LOGI(TAG, "Total external cores discovered: %u", static_cast<unsigned>(cores_.size()));
+    std::string summary;
+    for (size_t i = 0; i < cores_.size(); ++i) {
+        if (i > 0) summary += ", ";
+        summary += cores_[i].name;
+    }
+    ESP_LOGI(TAG, "Total external cores discovered: %u%s%s%s",
+             static_cast<unsigned>(cores_.size()),
+             summary.empty() ? "" : " [",
+             summary.c_str(),
+             summary.empty() ? "" : "]");
 }
 
 std::vector<const ExternalCoreInfo*> CoreRegistry::find_matching_cores(const std::string& rom_path) const {

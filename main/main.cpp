@@ -5837,6 +5837,9 @@ extern "C" void app_main(void) {
     irq_cfg.intr_type    = GPIO_INTR_NEGEDGE;
     ESP_ERROR_CHECK(gpio_config(&irq_cfg));
 
+    // Install shared GPIO ISR service once before UsbDock and FPGA IRQ handlers register
+    ESP_ERROR_CHECK(gpio_install_isr_service(0));
+
     // Read and log any captured panic/WDT crash from the previous boot BEFORE g_usb.init()
     // writes new stage breadcrumbs (install_log_hook() is already buffering into the USB log ring).
     gamebub::hal::crash_log_boot_report();
@@ -5939,9 +5942,5 @@ extern "C" void app_main(void) {
     // 8. Launch Core 1 real-time UI & game launcher task and wire USB/FPGA IRQ wakeups
     xTaskCreatePinnedToCore(&ui_task, "ui_task", 20 * 1024, nullptr, 5, &g_ui_task_hdl, 1);
     g_usb.set_notify_task(g_ui_task_hdl);
-    if (gpio_isr_handler_add(gamebub::rev4::PIN_IRQ, &fpga_irq_isr, nullptr) == ESP_ERR_INVALID_STATE) {
-        if (gpio_install_isr_service(0) == ESP_OK) {
-            gpio_isr_handler_add(gamebub::rev4::PIN_IRQ, &fpga_irq_isr, nullptr);
-        }
-    }
+    ESP_ERROR_CHECK(gpio_isr_handler_add(gamebub::rev4::PIN_IRQ, &fpga_irq_isr, nullptr));
 }

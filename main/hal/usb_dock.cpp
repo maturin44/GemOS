@@ -95,6 +95,7 @@ std::atomic<UsbMode>      s_active_mode{UsbMode::Off};
 std::atomic<bool>         s_cdc_ready_for_tx{false};
 std::atomic<bool>         s_cdc_dtr{false};
 std::atomic<bool>         s_cdc_host_active{false};
+std::atomic<bool>         s_dock_active{false};
 std::atomic<bool>         s_cdc_replay_pending{false};
 std::atomic<bool>         s_cdc_replaying{false};
 std::atomic<int64_t>      s_cdc_dtr_settle_us{0};
@@ -132,26 +133,36 @@ void ring_append_crlf(const char* src, size_t len, char* out, size_t out_cap, si
     portEXIT_CRITICAL(&s_ring_mux);
 }
 
-void cdc_write_bytes(const char* data, size_t len, bool allow_wait) {
-    if (!data || len == 0 || !s_cdc_ready_for_tx.load(std::memory_order_acquire)) return;
-    if (!tud_cdc_n_ready(TINYUSB_CDC_ACM_0)) return;
+bool cdc_write_bytes(const char* data, size_t len, bool allow_wait,
+                     bool is_replay = false, int64_t timeout_us = 25'000) {
+    if (!data || len == 0 || !s_cdc_ready_for_tx.load(std::memory_order_acquire)) return false;
+    if (!tud_cdc_n_ready(TINYUSB_CDC_ACM_0)) return false;
 
     const TaskHandle_t me = xTaskGetCurrentTaskHandle();
-    if (s_tx_owner.load(std::memory_order_acquire) == me) return;
+    if (s_tx_owner.load(std::memory_order_acquire) == me) return false;
 
     const bool locked = (s_tx_mutex != nullptr) &&
-                        (xSemaphoreTake(s_tx_mutex, allow_wait ? pdMS_TO_TICKS(25) : 0) == pdTRUE);
+                        (xSemaphoreTake(s_tx_mutex, allow_wait ? pdMS_TO_TICKS(50) : 0) == pdTRUE);
     if (s_tx_mutex != nullptr && !locked) {
-        return;
+        return false;
     }
     if (locked) {
         s_tx_owner.store(me, std::memory_order_release);
     }
 
+    // Re-check replay gating under s_tx_mutex so a live logger can never race between replay chunks
+    bool ok = true;
+    if (!is_replay &&
+        (s_cdc_replaying.load(std::memory_order_acquire) ||
+         s_cdc_replay_pending.load(std::memory_order_acquire))) {
+        ok = false;
+    }
+
     size_t off = 0;
-    const int64_t deadline = allow_wait ? (esp_timer_get_time() + 25'000) : 0;
-    while (off < len) {
+    const int64_t deadline = allow_wait ? (esp_timer_get_time() + timeout_us) : 0;
+    while (ok && off < len) {
         if (!s_cdc_ready_for_tx.load(std::memory_order_acquire) || !tud_cdc_n_ready(TINYUSB_CDC_ACM_0)) {
+            ok = false;
             break;
         }
         // Always bound writes by tud_cdc_n_write_available() so TinyUSB's overwritable-when-DTR=0
@@ -163,6 +174,7 @@ void cdc_write_bytes(const char* data, size_t len, bool allow_wait) {
                 if (allow_wait) {
                     s_cdc_tx_backoff_until_us.store(esp_timer_get_time() + 400'000, std::memory_order_release);
                 }
+                ok = false;
                 break;
             }
             vTaskDelay(1);
@@ -180,6 +192,7 @@ void cdc_write_bytes(const char* data, size_t len, bool allow_wait) {
                 if (allow_wait) {
                     s_cdc_tx_backoff_until_us.store(esp_timer_get_time() + 400'000, std::memory_order_release);
                 }
+                ok = false;
                 break;
             }
             vTaskDelay(1);
@@ -190,6 +203,7 @@ void cdc_write_bytes(const char* data, size_t len, bool allow_wait) {
         s_tx_owner.store(nullptr, std::memory_order_release);
         xSemaphoreGive(s_tx_mutex);
     }
+    return ok && (off == len);
 }
 
 void usj_write_bytes(const char* data, size_t len) {
@@ -228,22 +242,25 @@ int usb_log_vprintf(const char* fmt, va_list args) {
     size_t out_len = 0;
     ring_append_crlf(raw, raw_len, out, sizeof(out), out_len);
 
-    if (out_len == 0 || s_cdc_replaying.load(std::memory_order_acquire)) {
+    if (out_len == 0 ||
+        s_cdc_replaying.load(std::memory_order_acquire) ||
+        s_cdc_replay_pending.load(std::memory_order_acquire)) {
         return n;
     }
 
     const UsbMode cur = s_active_mode.load(std::memory_order_acquire);
     if (cur == UsbMode::DockAndConsole) {
-        if (s_cdc_ready_for_tx.load(std::memory_order_acquire) && tud_cdc_n_ready(TINYUSB_CDC_ACM_0)) {
+        const bool host_or_dock = s_cdc_host_active.load(std::memory_order_acquire) ||
+                                  s_dock_active.load(std::memory_order_acquire);
+        if (host_or_dock &&
+            s_cdc_ready_for_tx.load(std::memory_order_acquire) &&
+            tud_cdc_n_ready(TINYUSB_CDC_ACM_0)) {
             const int64_t backoff = s_cdc_tx_backoff_until_us.load(std::memory_order_acquire);
             const bool backoff_clear = (backoff == 0) || (esp_timer_get_time() >= backoff);
-            const bool allow_wait = s_cdc_host_active.load(std::memory_order_acquire) &&
-                                    !is_tinyusb_task_context() &&
-                                    backoff_clear;
-            if (allow_wait) {
-                cdc_write_bytes(out, out_len, true);
-            } else if (backoff_clear) {
-                cdc_write_bytes(out, out_len, false);
+            if (backoff_clear) {
+                const bool allow_wait = s_cdc_host_active.load(std::memory_order_acquire) &&
+                                        !is_tinyusb_task_context();
+                cdc_write_bytes(out, out_len, allow_wait);
             }
         }
     } else if (cur == UsbMode::SerialJtag) {
@@ -254,10 +271,16 @@ int usb_log_vprintf(const char* fmt, va_list args) {
 
 void replay_log_ring(bool to_usj, const char* serial_str, bool docked) {
     auto* snap = static_cast<char*>(std::malloc(kLogRingSize));
-    if (!snap) return;
+    if (!snap) {
+        s_cdc_replay_pending.store(false, std::memory_order_release);
+        return;
+    }
 
     struct ReplayGuard {
-        ReplayGuard() { s_cdc_replaying.store(true, std::memory_order_release); }
+        ReplayGuard() {
+            s_cdc_replaying.store(true, std::memory_order_release);
+            s_cdc_replay_pending.store(false, std::memory_order_release);
+        }
         ~ReplayGuard() { s_cdc_replaying.store(false, std::memory_order_release); }
     } replay_guard;
 
@@ -294,13 +317,13 @@ void replay_log_ring(bool to_usj, const char* serial_str, bool docked) {
         }
     }
 
-    auto emit = [&](const char* buf, size_t n) {
-        if (n == 0) return;
+    auto emit = [&](const char* buf, size_t n) -> bool {
+        if (n == 0) return true;
         if (to_usj) {
             usj_write_bytes(buf, n);
-        } else {
-            cdc_write_bytes(buf, n, /*allow_wait=*/true);
+            return true;
         }
+        return cdc_write_bytes(buf, n, /*allow_wait=*/true, /*is_replay=*/true, /*timeout_us=*/250'000);
     };
 
     auto can_emit = [&]() -> bool {
@@ -326,15 +349,18 @@ void replay_log_ring(bool to_usj, const char* serial_str, bool docked) {
         docked ? "yes" : "no",
         static_cast<unsigned>(len - begin));
     if (hlen > 0) {
-        emit(hdr, std::min<size_t>(static_cast<size_t>(hlen), sizeof(hdr) - 1));
+        if (!emit(hdr, std::min<size_t>(static_cast<size_t>(hlen), sizeof(hdr) - 1))) {
+            std::free(snap);
+            return;
+        }
     }
 
     for (size_t off = begin; off < len; ) {
         if (!can_emit()) break;
-        const size_t chunk = std::min<size_t>(256, len - off);
-        emit(snap + off, chunk);
+        const size_t chunk = std::min<size_t>(128, len - off);
+        if (!emit(snap + off, chunk)) break;
         off += chunk;
-        vTaskDelay(1);
+        vTaskDelay(2);
     }
 
     if (can_emit()) {
@@ -358,10 +384,10 @@ void replay_log_ring(bool to_usj, const char* serial_str, bool docked) {
 
         for (size_t off = 0; off < delta_len; ) {
             if (!can_emit()) break;
-            const size_t chunk = std::min<size_t>(256, delta_len - off);
-            emit(snap + off, chunk);
+            const size_t chunk = std::min<size_t>(128, delta_len - off);
+            if (!emit(snap + off, chunk)) break;
             off += chunk;
-            vTaskDelay(1);
+            vTaskDelay(2);
         }
     }
     std::free(snap);
@@ -625,11 +651,7 @@ esp_err_t UsbDock::init() {
     chg_cfg.intr_type    = GPIO_INTR_DISABLE;
     ESP_ERROR_CHECK(gpio_config(&chg_cfg));
 
-    if (gpio_isr_handler_add(PIN_VBUS_PGOOD, &vbus_pgood_isr, this) == ESP_ERR_INVALID_STATE) {
-        if (gpio_install_isr_service(0) == ESP_OK) {
-            gpio_isr_handler_add(PIN_VBUS_PGOOD, &vbus_pgood_isr, this);
-        }
-    }
+    ESP_ERROR_CHECK(gpio_isr_handler_add(PIN_VBUS_PGOOD, &vbus_pgood_isr, this));
 
     // When the user explicitly enabled USB Serial/JTAG in Diagnostics and then connects
     // idf.py monitor (or OpenOCD/esptool), the host's RTS/JTAG reset triggers ESP_RST_USB.
@@ -879,6 +901,7 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
     s_cdc_replay_pending.store(false, std::memory_order_release);
     s_cdc_dtr.store(false, std::memory_order_release);
     s_cdc_host_active.store(false, std::memory_order_release);
+    s_dock_active.store(false, std::memory_order_release);
     s_cdc_last_line_coding_us.store(0, std::memory_order_release);
     s_cdc_tx_backoff_until_us.store(0, std::memory_order_release);
     if (new_mode != UsbMode::FlashGbx) {
@@ -1129,6 +1152,7 @@ size_t UsbDock::flashgbx_write(const uint8_t* src, size_t len, bool flush) {
 
 void UsbDock::handle_dock_end_locked() {
     s_snap.dock = DockInfo{};
+    s_dock_active.store(false, std::memory_order_release);
     for (auto& gp : s_snap.gamepads) gp = DockGamepad{};
     s_snap.slot_ids.fill(0);
     s_snap.gamepad_count = 0;
@@ -1201,11 +1225,12 @@ void UsbDock::poll_vbus_undock() {
         s_cdc_replay_pending.load(std::memory_order_acquire)) {
         const int64_t settle = s_cdc_dtr_settle_us.load(std::memory_order_acquire);
         if ((t - settle) >= kCdcReplaySettleUs) {
-            s_cdc_replay_pending.store(false, std::memory_order_release);
             if (s_cdc_ready_for_tx.load(std::memory_order_acquire) &&
                 tud_cdc_n_ready(TINYUSB_CDC_ACM_0) &&
                 s_cdc_host_active.load(std::memory_order_acquire)) {
                 replay_log_ring(/*to_usj=*/false, serial_str_, docked_now);
+            } else {
+                s_cdc_replay_pending.store(false, std::memory_order_release);
             }
         }
     } else if (mode_ == UsbMode::SerialJtag && usb_serial_jtag_poll_reconnect_log()) {
@@ -1330,6 +1355,7 @@ bool UsbDock::handle_control_out(uint8_t req, uint16_t wValue, const uint8_t* da
                 ++s_snap.input_seq;
 
                 s_snap.dock.docked           = true;
+                s_dock_active.store(true, std::memory_order_release);
                 s_snap.dock.serial           = serial;
                 s_snap.dock.hardware_version = hw_ver;
                 std::strncpy(s_snap.dock.firmware_version, fw_str, sizeof(s_snap.dock.firmware_version) - 1);
