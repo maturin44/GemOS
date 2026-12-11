@@ -12,10 +12,12 @@
 #include <driver/gpio.h>
 #include <esp_efuse.h>
 #include <esp_log.h>
+#include <esp_private/periph_ctrl.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
+#include <hal/usb_wrap_ll.h>
 #include <soc/usb_dwc_struct.h>
 #include <soc/usb_wrap_struct.h>
 #include <tinyusb.h>
@@ -29,9 +31,11 @@ static constexpr const char* TAG = "usb_dock";
 
 namespace {
 
-constexpr uint16_t USB_VID_GAMEBUB = 0x1209;
-constexpr uint16_t USB_PID_GAMEBUB = 0xB010;
-constexpr uint16_t VENDOR_ITF_NUM  = 0;
+constexpr uint16_t USB_VID_GAMEBUB   = 0x1209;
+constexpr uint16_t USB_PID_GAMEBUB   = 0xB010;
+constexpr uint16_t USB_VID_ESPRESSIF = 0x303A;
+constexpr uint16_t USB_PID_MSC       = 0x4002;
+constexpr uint16_t VENDOR_ITF_NUM    = 0;
 
 constexpr uint8_t REQ_GET_INFO           = 0;
 constexpr uint8_t REQ_REBOOT             = 1;
@@ -59,10 +63,13 @@ int64_t           s_susp_since_us      = 0;  // fallback: USB suspended while do
 constexpr int64_t kVbusLostDebounceUs  = 50'000;
 constexpr int64_t kSuspendUndockUs     = 1'000'000;
 
-// Static descriptor & control storage kept alive and 4-byte aligned for TinyUSB
+// Static descriptor, config & control storage kept alive and 4-byte aligned for TinyUSB.
+// Keeping s_tusb_cfg static guarantees task_ctx->desc_cfg inside esp_tinyusb can never dangle.
 alignas(4) tusb_desc_device_t s_desc_device{};
 alignas(4) uint8_t            s_desc_config[192]{};
+char                          s_mode_serial_str[24]{"00000000-OS"};
 const char*                   s_desc_strings[7]{};
+tinyusb_config_t              s_tusb_cfg{};
 alignas(4) uint8_t            s_ctrl_buf[256]{};
 
 // Thread-safe circular log buffer + multi-mode USB serial console router
@@ -447,6 +454,58 @@ void tinyusb_event_handler(tinyusb_event_t* event, void* arg) {
     }
 }
 
+struct TusbInstallReq {
+    const tinyusb_config_t* cfg{nullptr};
+    SemaphoreHandle_t       done{nullptr};
+    esp_err_t               err{ESP_FAIL};
+};
+
+void tusb_install_worker(void* arg) {
+    auto* req = static_cast<TusbInstallReq*>(arg);
+    req->err  = tinyusb_driver_install(req->cfg);
+    xSemaphoreGive(req->done);
+    vTaskDelete(nullptr);
+}
+
+esp_err_t install_tinyusb_isolated(const tinyusb_config_t* cfg) {
+    // esp_tinyusb's tinyusb_task_start() synchronizes with Core 0 tinyusb_device_task via
+    // ulTaskNotifyTake() on the calling task. Running tinyusb_driver_install() on a private
+    // short-lived task (and waiting on a binary semaphore) makes it 100% immune to unrelated
+    // task notifications targeting ui_task (fpga_irq_isr, vbus_pgood_isr, on_usb_detached).
+    SemaphoreHandle_t done = xSemaphoreCreateBinary();
+    if (done) {
+        TusbInstallReq req{cfg, done, ESP_FAIL};
+        TaskHandle_t helper = nullptr;
+        const BaseType_t ok = xTaskCreatePinnedToCore(
+            &tusb_install_worker, "tusb_init", 4096, &req,
+            uxTaskPriorityGet(nullptr), &helper, xPortGetCoreID());
+        if (ok == pdPASS) {
+            xSemaphoreTake(done, portMAX_DELAY);
+            vSemaphoreDelete(done);
+            // Allow local IDLE task to reclaim the 4 KB helper stack immediately
+            vTaskDelay(pdMS_TO_TICKS(10));
+            return req.err;
+        }
+        vSemaphoreDelete(done);
+    }
+
+    // Fallback if helper task creation failed under extreme heap pressure:
+    // drain any pending task notifications and verify tud_inited() after install.
+    (void)ulTaskNotifyTake(pdTRUE, 0);
+    esp_err_t err = tinyusb_driver_install(cfg);
+    if (err == ESP_OK) {
+        const int64_t deadline = esp_timer_get_time() + 3'000'000;
+        while (!tud_inited() && esp_timer_get_time() < deadline) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+        }
+        if (!tud_inited()) {
+            return ESP_ERR_TIMEOUT;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    return err;
+}
+
 } // namespace
 
 void UsbDock::install_log_hook() {
@@ -509,45 +568,83 @@ esp_err_t UsbDock::init() {
         gpio_isr_handler_add(PIN_VBUS_PGOOD, &vbus_pgood_isr, this);
     }
 
+    if (usb_serial_jtag_needs_restore()) {
+        // Software reboot from the Game Bub DFU bootloader (or a prior OTG session) does not
+        // reset the ESP32-S3 USB OTG peripheral and can leave D+ pulled high. Force a crisp
+        // 250 ms SE0 disconnect and hard-reset USB Wrap/OTG so the host tears down the prior
+        // DFU device cleanly before GemOS enumerates.
+        PERIPH_RCC_ATOMIC() {
+            usb_wrap_ll_enable_bus_clock(true);
+        }
+        USB_WRAP.otg_conf.ahb_clk_force_on = 1;
+        USB_WRAP.otg_conf.phy_clk_force_on = 1;
+        USB_DWC.pcgcctl_reg.stoppclk       = 0;
+        USB_DWC.pcgcctl_reg.gatehclk       = 0;
+        USB_DWC.pcgcctl_reg.pwrclmp        = 0;
+        USB_DWC.pcgcctl_reg.rstpdwnmodule  = 0;
+
+        const usb_wrap_pull_override_vals_t se0 = {
+            .dp_pu = false,
+            .dm_pu = false,
+            .dp_pd = true,
+            .dm_pd = true,
+        };
+        usb_wrap_ll_phy_enable_pull_override(&USB_WRAP, &se0);
+        USB_DWC.dctl_reg.sftdiscon = 1;
+        vTaskDelay(pdMS_TO_TICKS(250));
+
+        PERIPH_RCC_ATOMIC() {
+            usb_wrap_ll_reset_register();
+        }
+    }
+
     // Boot directly into Dock + USB CDC Console mode (matches official Game Bub v1.1.0)
     return set_mode(UsbMode::DockAndConsole);
 }
 
 void UsbDock::set_notify_task(TaskHandle_t task) {
-    notify_task_ = task;
+    notify_task_.store(task, std::memory_order_release);
 }
 
 void UsbDock::notify_ui() {
-    if (notify_task_) {
-        xTaskNotifyGive(notify_task_);
+    TaskHandle_t t = notify_task_.load(std::memory_order_acquire);
+    if (t) {
+        xTaskNotifyGive(t);
     }
 }
 
 void IRAM_ATTR UsbDock::on_vbus_lost_isr() {
     s_vbus_lost_flag = true;
-    if (notify_task_) {
+    TaskHandle_t t = notify_task_.load(std::memory_order_acquire);
+    if (t) {
         BaseType_t woken = pdFALSE;
-        vTaskNotifyGiveFromISR(notify_task_, &woken);
+        vTaskNotifyGiveFromISR(t, &woken);
         portYIELD_FROM_ISR(woken);
     }
 }
 
 void UsbDock::build_descriptors(UsbMode target_mode) {
+    const bool pure_msc = (target_mode == UsbMode::MassStorage);
+    const char* sn_suffix = (target_mode == UsbMode::MassStorage) ? "-SD"
+                          : (target_mode == UsbMode::FlashGbx)    ? "-GBX"
+                                                                  : "-OS";
+    // Windows keys Enum\USB device instances by VID+PID+iSerialNumber (ignoring bcdDevice).
+    // Giving each USB mode a distinct iSerialNumber suffix (and pure MSC its own Espressif
+    // VID/PID 303A:4002) isolates every mode from the DFU bootloader (bare <serial> on
+    // 1209:B010) and avoids stale driver/COM bindings across mode switches. The official
+    // Game Bub Dock checks only VID/PID + interfaces and reads serial via REQ_GET_INFO.
+    std::snprintf(s_mode_serial_str, sizeof(s_mode_serial_str), "%s%s", serial_str_, sn_suffix);
+
     s_desc_strings[0] = "\x09\x04";
     s_desc_strings[1] = "Second Bedroom";
-    s_desc_strings[2] = (target_mode == UsbMode::MassStorage) ? "Game Bub SD Card" : "Game Bub Handheld";
-    s_desc_strings[3] = serial_str_;
+    s_desc_strings[2] = pure_msc ? "Game Bub SD Card" : "Game Bub Handheld";
+    s_desc_strings[3] = s_mode_serial_str;
     s_desc_strings[4] = "CDC Device";
     s_desc_strings[5] = "MSC Device";
     s_desc_strings[6] = "Game Bub Control";
 
     const uint8_t hw_major = static_cast<uint8_t>((efuse_hw_ver_ >> 16) & 0xFFu);
     const uint8_t hw_minor = static_cast<uint8_t>((efuse_hw_ver_ >> 8) & 0xFFu);
-    // Assign a unique low-nibble mode_id per descriptor topology so Windows usbccgp.sys never
-    // reuses cached composite descriptors across modes:
-    //   3 = FlashGbx (Vendor 0-EP + CDC0 + CDC1)
-    //   4 = MassStorage (pure single-interface MSC, no composite wrapper)
-    //   5 = DockAndConsole (Vendor Bulk + CDC0; fresh REV avoids any stale REV_0402 cache)
     const uint16_t mode_id = (target_mode == UsbMode::FlashGbx)    ? 3u
                            : (target_mode == UsbMode::MassStorage) ? 4u
                                                                    : 5u;
@@ -555,8 +652,6 @@ void UsbDock::build_descriptors(UsbMode target_mode) {
         (static_cast<uint16_t>(hw_major) << 8) |
         ((static_cast<uint16_t>(hw_minor) & 0x0Fu) << 4) |
         mode_id);
-
-    const bool pure_msc = (target_mode == UsbMode::MassStorage);
 
     s_desc_device = {};
     s_desc_device.bLength            = sizeof(tusb_desc_device_t);
@@ -566,8 +661,8 @@ void UsbDock::build_descriptors(UsbMode target_mode) {
     s_desc_device.bDeviceSubClass    = pure_msc ? uint8_t{0} : static_cast<uint8_t>(MISC_SUBCLASS_COMMON);
     s_desc_device.bDeviceProtocol    = pure_msc ? uint8_t{0} : static_cast<uint8_t>(MISC_PROTOCOL_IAD);
     s_desc_device.bMaxPacketSize0    = CFG_TUD_ENDPOINT0_SIZE;
-    s_desc_device.idVendor           = USB_VID_GAMEBUB;
-    s_desc_device.idProduct          = USB_PID_GAMEBUB;
+    s_desc_device.idVendor           = pure_msc ? USB_VID_ESPRESSIF : USB_VID_GAMEBUB;
+    s_desc_device.idProduct          = pure_msc ? USB_PID_MSC       : USB_PID_GAMEBUB;
     s_desc_device.bcdDevice          = bcd_dev;
     s_desc_device.iManufacturer      = 1;
     s_desc_device.iProduct           = 2;
@@ -677,6 +772,18 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
 
     install_log_hook();
 
+    // Suppress UI task notifications while tearing down / reinstalling TinyUSB so detach/VBUS
+    // callbacks cannot race or leave stale notifications pending on ui_task.
+    struct NotifySuppressGuard {
+        std::atomic<TaskHandle_t>& slot;
+        TaskHandle_t               saved;
+        explicit NotifySuppressGuard(std::atomic<TaskHandle_t>& s)
+            : slot(s), saved(s.exchange(nullptr, std::memory_order_acq_rel)) {}
+        ~NotifySuppressGuard() {
+            slot.store(saved, std::memory_order_release);
+        }
+    } notify_guard(notify_task_);
+
     auto is_tusb_mode = [](UsbMode m) {
         return m == UsbMode::DockAndConsole || m == UsbMode::MassStorage || m == UsbMode::FlashGbx;
     };
@@ -691,6 +798,10 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
     s_cdc_tx_backoff_until_us.store(0, std::memory_order_release);
     if (new_mode != UsbMode::FlashGbx) {
         s_flashgbx_rx_task.store(nullptr, std::memory_order_release);
+    }
+    // Wait for any in-flight cross-core CDC/USJ log write to exit before tearing down TinyUSB
+    if (s_tx_mutex && xSemaphoreTake(s_tx_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        xSemaphoreGive(s_tx_mutex);
     }
 
     // 1. Tear down previous TinyUSB or Serial/JTAG session cleanly
@@ -709,6 +820,8 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
         USB_DWC.pcgcctl_reg.rstpdwnmodule  = 0;
 
         tinyusb_driver_uninstall();
+        // Give Core 0 IDLE task a moment to reclaim the deleted 6 KB TinyUSB task stack
+        vTaskDelay(pdMS_TO_TICKS(20));
 
         // Deinit CDC-ACM ports AFTER TinyUSB task has stopped so callbacks can never race
         if (cdc1_initialized_) {
@@ -793,25 +906,25 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
         }
     }
 
-    tinyusb_config_t cfg{};
-    cfg.port = TINYUSB_PORT_FULL_SPEED_0;
-    cfg.phy.skip_setup      = false;
-    cfg.phy.self_powered    = false;
-    cfg.phy.vbus_monitor_io = -1;
-    cfg.task.size           = 6144;
-    cfg.task.priority       = 6;
-    cfg.task.xCoreID        = 0;
-    cfg.descriptor.device            = &s_desc_device;
-    cfg.descriptor.qualifier         = nullptr;
-    cfg.descriptor.string            = s_desc_strings;
-    cfg.descriptor.string_count      = static_cast<int>(sizeof(s_desc_strings) / sizeof(s_desc_strings[0]));
-    cfg.descriptor.full_speed_config = s_desc_config;
-    cfg.descriptor.high_speed_config = nullptr;
-    cfg.pm_lock_enable = false;
-    cfg.event_cb       = &tinyusb_event_handler;
-    cfg.event_arg      = this;
+    s_tusb_cfg = {};
+    s_tusb_cfg.port = TINYUSB_PORT_FULL_SPEED_0;
+    s_tusb_cfg.phy.skip_setup      = false;
+    s_tusb_cfg.phy.self_powered    = false;
+    s_tusb_cfg.phy.vbus_monitor_io = -1;
+    s_tusb_cfg.task.size           = 6144;
+    s_tusb_cfg.task.priority       = 6;
+    s_tusb_cfg.task.xCoreID        = 0;
+    s_tusb_cfg.descriptor.device            = &s_desc_device;
+    s_tusb_cfg.descriptor.qualifier         = nullptr;
+    s_tusb_cfg.descriptor.string            = s_desc_strings;
+    s_tusb_cfg.descriptor.string_count      = static_cast<int>(sizeof(s_desc_strings) / sizeof(s_desc_strings[0]));
+    s_tusb_cfg.descriptor.full_speed_config = s_desc_config;
+    s_tusb_cfg.descriptor.high_speed_config = nullptr;
+    s_tusb_cfg.pm_lock_enable = false;
+    s_tusb_cfg.event_cb       = &tinyusb_event_handler;
+    s_tusb_cfg.event_arg      = this;
 
-    esp_err_t err = tinyusb_driver_install(&cfg);
+    esp_err_t err = install_tinyusb_isolated(&s_tusb_cfg);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "tinyusb_driver_install failed: %s", esp_err_to_name(err));
         cleanup_cdc();
@@ -827,10 +940,12 @@ esp_err_t UsbDock::set_mode(UsbMode new_mode) {
     const char* mode_desc = (new_mode == UsbMode::FlashGbx)    ? "CDC0+FlashGBX CDC1"
                           : (new_mode == UsbMode::MassStorage) ? "Pure MSC"
                                                                : "Dock+CDC0";
-    ESP_LOGI(TAG, "USB mode=%u ready (VID=1209 PID=B010 REV=%04X SN=%s, Slave DCD, %s)",
+    ESP_LOGI(TAG, "USB mode=%u ready (VID=%04X PID=%04X REV=%04X SN=%s, Slave DCD, %s)",
              static_cast<unsigned>(new_mode),
+             static_cast<unsigned>(s_desc_device.idVendor),
+             static_cast<unsigned>(s_desc_device.idProduct),
              static_cast<unsigned>(s_desc_device.bcdDevice),
-             serial_str_, mode_desc);
+             s_mode_serial_str, mode_desc);
     return ESP_OK;
 }
 
@@ -1245,6 +1360,9 @@ void UsbDock::handle_control_ack(uint8_t req, uint16_t wValue) {
 }
 
 bool UsbDock::on_vendor_control_xfer(uint8_t rhport, uint8_t stage, const void* raw_request) {
+    if (s_active_mode.load(std::memory_order_acquire) == UsbMode::MassStorage) {
+        return false;
+    }
     const auto* req = static_cast<const tusb_control_request_t*>(raw_request);
     if (!req) return false;
     if (req->bmRequestType_bit.type != TUSB_REQ_TYPE_VENDOR ||

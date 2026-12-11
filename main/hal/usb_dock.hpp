@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -139,7 +140,7 @@ private:
     uint32_t     efuse_serial_{0};
     uint32_t     efuse_hw_ver_{0};
     char         serial_str_[12]{"00000000"};
-    TaskHandle_t notify_task_{nullptr};
+    std::atomic<TaskHandle_t> notify_task_{nullptr};
     bool         cdc_initialized_{false};
     bool         cdc1_initialized_{false};
 };

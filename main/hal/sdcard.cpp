@@ -140,7 +140,7 @@ esp_err_t SdCard::begin_usb_msc(UsbDock& usb) {
     err = tinyusb_msc_new_storage_sdmmc(&msc_cfg, &msc_hdl_);
     if (err != ESP_OK) { rollback(); return err; }
 
-    // 5. Reinstall TinyUSB in pure single-interface MassStorage mode (distinct bcdDevice REV)
+    // 5. Reinstall TinyUSB in pure single-interface MassStorage mode (distinct VID/PID & serial)
     err = usb.set_mode(UsbMode::MassStorage);
     if (err != ESP_OK) { rollback(); return err; }
 
