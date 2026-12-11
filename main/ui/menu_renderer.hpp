@@ -96,6 +96,21 @@ struct FileManagerEntry {
     bool        is_rom{false};
 };
 
+struct CartInfoView {
+    std::string display_title;
+    std::string subtitle;
+    std::string header_title;
+    std::string hw_spec;
+    std::string crc_text;
+    std::string sys_badge;
+    std::string cheat_status;
+    std::string art_path;
+    bool        art_loading{false};
+    bool        wifi_off{false};
+    bool        cheat_ready{false};
+    bool        cheat_mode{false};
+};
+
 class MenuRenderer {
 public:
     static constexpr uint16_t WIDTH   = 360;
@@ -166,7 +181,9 @@ public:
                                const std::string& line2,
                                const std::string& confirm_label,
                                bool confirm_selected,
-                               bool is_danger = true);
+                               bool is_danger = true,
+                               const std::string& line3 = "",
+                               const std::string& cancel_label = "Cancel");
 
     void render_menu(hal::FpgaBus& fpga,
                      const std::string& header_title,
@@ -236,7 +253,7 @@ public:
                             const std::string& notice = "",
                             const std::string& footer_hint = "");
 
-    // Per-ROM / Physical Cartridge Options screen (Launch, Manage/Download/Delete Cheats, RTC Override, Core, Hide)
+    // Per-ROM Options screen (Launch, Manage/Download/Delete Cheats, RTC Override, Core, Hide)
     void render_rom_options(hal::FpgaBus& fpga,
                             const std::string& rom_title,
                             const std::string& sys_tag,
@@ -245,6 +262,12 @@ public:
                             const std::vector<InGameMenuRow>& rows,
                             int selected_idx,
                             const char* header_title = "ROM OPTIONS");
+
+    // Dedicated Physical Cartridge Info & Cheats screen with header/CRC32 metadata & box art card
+    void render_cart_options(hal::FpgaBus& fpga,
+                             const CartInfoView& info,
+                             const std::vector<InGameMenuRow>& rows,
+                             int selected_idx);
 
     // Pre-game Cheat Manager screen (same toggles & badges as In-Game Home Menu Cheats)
     void render_rom_cheats(hal::FpgaBus& fpga,

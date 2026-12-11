@@ -30,6 +30,7 @@ enum class DisplayMode : uint8_t {
 enum class CartSyncStatus : uint8_t {
     None = 0,
     Unchanged,
+    Skipped,
     Synced,
     Failed,
 };
@@ -63,7 +64,8 @@ public:
     esp_err_t launch_rom(SystemType sys, const std::string& rom_path);
     esp_err_t launch_external_core(const ExternalCoreInfo& core, const std::string& rom_path);
 
-    // Physical cartridge direct-hardware check/boot (stock-faithful) & GBA native-cheat probe
+    // Physical cartridge identification probe (GB/GBC via LK header+CRC32, GBA via ARM7TDMI probe)
+    // and stock-faithful direct hardware boot (zero pre-boot probe when preprobed == nullptr).
     bool      probe_physical_cart(bool is_gb_cart, PhysicalCartProbeResult& out);
     esp_err_t launch_physical_cart(
         bool is_gb_cart,
@@ -83,8 +85,13 @@ public:
     const std::string& last_cart_sync_error() const { return last_cart_sync_error_; }
     const std::string& last_cart_backup_path() const { return pending_sync_sav_path_; }
 
-    // Halts active core, saves .sav & external settings back to SD card, and reloads boot.bit.hs
-    esp_err_t exit_game();
+    // True while a GB/GBC core is still within its initial boot BIOS animation window (< 3.5 s unpaused)
+    bool is_gb_in_bios_window() const;
+
+    // Halts active core, optionally saves .sav / syncs physical GB cart SRAM, and reloads boot.bit.hs
+    esp_err_t exit_game(bool sync_gb_cart = true,
+                        bool skip_save_read = false,
+                        const std::function<void(const char* title, const char* subtitle)>& status_cb = {});
     esp_err_t pause_game(bool darken_video = false);
     esp_err_t resume_game();
     esp_err_t restart_core();
@@ -219,6 +226,8 @@ private:
     hal::GbCartHeaderInfo pending_sync_hdr_{};
     std::string   pending_sync_sav_path_;
     uint32_t      pending_sync_crc32_{0};
+    int64_t       gb_unpaused_run_us_{0};
+    int64_t       gb_run_segment_start_us_{0};
     std::string   active_sav_path_;
     uint32_t      active_sav_size_{0};
     uint16_t      active_sav_file_id_{1};

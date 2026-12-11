@@ -2043,11 +2043,22 @@ void MenuRenderer::render_confirm_dialog(hal::FpgaBus& fpga,
                                          const std::string& line2,
                                          const std::string& confirm_label,
                                          bool confirm_selected,
-                                         bool is_danger) {
+                                         bool is_danger,
+                                         const std::string& line3,
+                                         const std::string& cancel_label) {
     if (!strip_) return;
 
     const uint16_t accent = is_danger ? theme::WARN : theme::ACCENT;
-    constexpr int CX = 28, CY = 56, CW = 304, CH = 124;
+    constexpr int CX = 12, CY = 40, CW = 336, CH = 152;
+    constexpr int BW = 144, BH = 28;
+    constexpr int BX_L = CX + 16;
+    constexpr int BX_R = CX + 176;
+    constexpr int BY   = CY + 104;
+
+    const std::string& left_lbl = cancel_label.empty() ? std::string("Cancel") : cancel_label;
+    const int llen = std::min<int>(static_cast<int>(left_lbl.size()), 17);
+    const int rlen = std::min<int>(static_cast<int>(confirm_label.size()), 17);
+
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
         fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG_DARK);
         fill_rect_in_strip(sy, CX, CY, CW, CH, theme::PANEL);
@@ -2056,19 +2067,31 @@ void MenuRenderer::render_confirm_dialog(hal::FpgaBus& fpga,
         fill_rect_in_strip(sy, CX, CY, 1, CH, accent);
         fill_rect_in_strip(sy, CX + CW - 1, CY, 1, CH, accent);
 
-        draw_text_in_strip(sy, CX + 14, CY + 12, title.c_str(), accent, 34);
-        draw_text_in_strip(sy, CX + 14, CY + 34, line1.c_str(), theme::TEXT, 34);
-        draw_text_in_strip(sy, CX + 14, CY + 50, line2.c_str(), theme::DIM,  34);
+        draw_text_in_strip(sy, CX + 12, CY + 12, title.c_str(), accent, 39);
+        fill_rect_in_strip(sy, CX + 10, CY + 26, CW - 20, 1, theme::BORDER);
 
-        // Two buttons: Cancel (left) and Confirm (right)
-        fill_rect_in_strip(sy, CX + 20,  CY + 80, 120, 26, !confirm_selected ? theme::SEL : theme::KEY);
-        fill_rect_in_strip(sy, CX + 164, CY + 80, 120, 26,  confirm_selected ? (is_danger ? theme::WARN : theme::SEL) : theme::KEY);
-        if (!is_danger && confirm_selected) {
-            fill_rect_in_strip(sy, CX + 164, CY + 80, 120, 2, theme::ACCENT);
+        draw_text_in_strip(sy, CX + 12, CY + 36, line1.c_str(), theme::TEXT, 39);
+        draw_text_in_strip(sy, CX + 12, CY + 52, line2.c_str(), theme::DIM,  39);
+        if (!line3.empty()) {
+            draw_text_in_strip(sy, CX + 12, CY + 68, line3.c_str(),
+                               is_danger ? theme::TEXT : theme::ACCENT, 39);
         }
-        draw_text_in_strip(sy, CX + 54,  CY + 89, "Cancel", theme::TEXT, 8);
-        int clen = std::min<int>(static_cast<int>(confirm_label.size()), 14);
-        draw_text_in_strip(sy, CX + 164 + std::max(4, (120 - clen * 8) / 2), CY + 89, confirm_label.c_str(), theme::TEXT, 14);
+
+        // Two wide symmetric buttons: Cancel/Left and Confirm/Right
+        const uint16_t lbg = !confirm_selected ? theme::SEL : theme::KEY;
+        const uint16_t rbg =  confirm_selected ? (is_danger ? theme::WARN : theme::SEL) : theme::KEY;
+        fill_rect_in_strip(sy, BX_L, BY, BW, BH, lbg);
+        fill_rect_in_strip(sy, BX_R, BY, BW, BH, rbg);
+        if (!confirm_selected) {
+            fill_rect_in_strip(sy, BX_L, BY, BW, 2, theme::ACCENT);
+        } else {
+            fill_rect_in_strip(sy, BX_R, BY, BW, 2, is_danger ? theme::TEXT : theme::ACCENT);
+        }
+
+        draw_text_in_strip(sy, BX_L + std::max(4, (BW - llen * 8) / 2), BY + 10,
+                           left_lbl.c_str(), theme::TEXT, llen);
+        draw_text_in_strip(sy, BX_R + std::max(4, (BW - rlen * 8) / 2), BY + 10,
+                           confirm_label.c_str(), theme::TEXT, rlen);
 
         draw_footer_bar(sy, "L/R:Choose   A:Confirm   B:Cancel");
         draw_overlays_in_strip(sy);
@@ -2130,6 +2153,186 @@ void MenuRenderer::render_rom_options(hal::FpgaBus& fpga,
         }
 
         draw_footer_bar(sy, "A:Select   L/R:Change   B:Back");
+        draw_overlays_in_strip(sy);
+        flush_strip(fpga, sy);
+    }
+}
+
+void MenuRenderer::render_cart_options(hal::FpgaBus& fpga,
+                                       const CartInfoView& info,
+                                       const std::vector<InGameMenuRow>& rows,
+                                       int selected_idx) {
+    if (!strip_) return;
+
+    // Open cached .raw GBAR box art (if available) for zero-copy strip streaming
+    core::ScopedFile art_file;
+    net::ArtHeader art_hdr{};
+    int art_ox = 0, art_oy = 0;
+    int art_next_row = 0;
+    uint16_t art_line[148]{};
+    if (!info.art_path.empty()) {
+        art_file = core::ScopedFile(std::fopen(info.art_path.c_str(), "rb"));
+        if (art_file) {
+            if (std::fread(&art_hdr, sizeof(art_hdr), 1, art_file.get()) == 1 &&
+                std::memcmp(art_hdr.magic, "GBAR", 4) == 0 &&
+                art_hdr.width > 0 && art_hdr.height > 0 &&
+                art_hdr.width <= 140 && art_hdr.height <= 146) {
+                art_ox = 214 + (140 - static_cast<int>(art_hdr.width)) / 2;
+                art_oy = 30  + (146 - static_cast<int>(art_hdr.height)) / 2;
+            } else {
+                art_file = core::ScopedFile();
+            }
+        }
+    }
+
+    // Wrap game title cleanly across up to 2 lines (24 chars each)
+    std::string tline1, tline2;
+    bool tline2_is_sub = false;
+    if (info.display_title.size() <= 24) {
+        tline1 = info.display_title;
+        if (!info.subtitle.empty()) {
+            tline2 = info.subtitle;
+            tline2_is_sub = true;
+        }
+    } else {
+        size_t brk = info.display_title.rfind(' ', 24);
+        if (brk == std::string::npos || brk < 10) brk = 24;
+        tline1 = info.display_title.substr(0, brk);
+        size_t s2 = (brk < info.display_title.size() && info.display_title[brk] == ' ') ? (brk + 1) : brk;
+        tline2 = info.display_title.substr(s2);
+    }
+
+    uint16_t sys_col = theme::ACCENT;
+    if (info.sys_badge == "GB")       sys_col = theme::GB;
+    else if (info.sys_badge == "GBC") sys_col = theme::GBC;
+
+    constexpr int kVis = 7;
+    const int total = static_cast<int>(rows.size());
+    int scroll_top = 0;
+    if (selected_idx >= kVis) scroll_top = selected_idx - kVis + 1;
+    if (scroll_top > std::max(0, total - kVis)) scroll_top = std::max(0, total - kVis);
+
+    const int hlen = std::min<int>(static_cast<int>(info.header_title.size()), 16);
+    const int clen = std::min<int>(static_cast<int>(info.crc_text.size()), 16);
+
+    for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG_DARK);
+
+        // Top header bar
+        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, theme::BAR_DK);
+        fill_rect_in_strip(sy, 0, 21, WIDTH / 2, 1, sys_col);
+        fill_rect_in_strip(sy, WIDTH / 2, 21, WIDTH - WIDTH / 2, 1, theme::ACCENT2);
+        draw_text_in_strip(sy, 8, 7, "CARTRIDGE INFO & CHEATS", theme::ACCENT, 24);
+
+        if (info.cheat_mode) {
+            fill_rect_in_strip(sy, 260, 4, 52, 13, theme::TRACK_D);
+            draw_text_in_strip(sy, 266, 7, "CHEAT", theme::WIFI_ON, 5);
+        }
+        const int blen = std::min<int>(static_cast<int>(info.sys_badge.size()), 4);
+        const int bpw  = std::max(28, blen * 8 + 10);
+        const int bpx  = WIDTH - 6 - bpw;
+        fill_rect_in_strip(sy, bpx, 4, bpw, 13, theme::TRACK_D);
+        draw_text_in_strip(sy, bpx + (bpw - blen * 8) / 2, 7, info.sys_badge.c_str(), sys_col, blen);
+
+        // Left Info Card (x=4..205, y=26..83)
+        fill_rect_in_strip(sy, 4, 26, 202, 58, theme::PANEL);
+        fill_rect_in_strip(sy, 4, 26, 202, 1, theme::BORDER);
+        fill_rect_in_strip(sy, 4, 83, 202, 1, theme::BORDER);
+        fill_rect_in_strip(sy, 205, 26, 1, 58, theme::BORDER);
+        fill_rect_in_strip(sy, 4, 26, 3, 58, sys_col);
+
+        draw_text_in_strip(sy, 11, 30, tline1.c_str(), theme::TEXT, 24);
+        if (!tline2.empty()) {
+            draw_text_in_strip(sy, 11, 41, tline2.c_str(), tline2_is_sub ? theme::DIM : theme::TEXT, 24);
+        }
+        draw_text_in_strip(sy, 11, 55, info.hw_spec.c_str(), theme::ACCENT, 24);
+        const uint16_t scol = info.cheat_ready ? theme::WIFI_ON : (info.cheat_mode ? theme::AMBER : theme::DIM);
+        draw_text_in_strip(sy, 11, 69, info.cheat_status.c_str(), scol, 24);
+
+        // Left Action List (x=4..205, y=89..214, up to 7 visible rows)
+        for (int vis = 0; vis < kVis && (scroll_top + vis) < total; ++vis) {
+            const int idx = scroll_top + vis;
+            const int ry  = 91 + vis * 18;
+            const bool sel = (idx == selected_idx);
+            const auto& r  = rows[static_cast<size_t>(idx)];
+
+            if (sel) {
+                fill_rect_in_strip(sy, 4, ry - 2, 201, 14, theme::SEL_DK);
+                fill_rect_in_strip(sy, 4, ry - 2, 3, 14, r.is_danger ? theme::WARN : theme::ACCENT);
+            }
+            const uint16_t lcol = r.is_danger ? theme::WARN
+                                : (r.is_accent ? (sel ? theme::TEXT : theme::ACCENT)
+                                               : (sel ? theme::TEXT : theme::DIM));
+            if (r.value.empty()) {
+                draw_text_in_strip(sy, 11, ry + 1, r.label.c_str(), lcol, 24);
+            } else {
+                const int vlen = std::min<int>(static_cast<int>(r.value.size()), 13);
+                const int vx   = 202 - vlen * 8;
+                const int max_l = std::max(6, (vx - 15) / 8);
+                draw_text_in_strip(sy, 11, ry + 1, r.label.c_str(), lcol, max_l);
+                draw_text_in_strip(sy, vx, ry + 1, r.value.c_str(), sel ? theme::TEXT : theme::ACCENT, vlen);
+            }
+        }
+
+        if (total > kVis) {
+            constexpr int track_y = 89;
+            constexpr int track_h = 124;
+            fill_rect_in_strip(sy, 207, track_y, 3, track_h, theme::PANEL);
+            const int thumb_h = std::max(16, (track_h * kVis) / total);
+            const int max_top = std::max(1, total - kVis);
+            const int thumb_y = track_y + ((track_h - thumb_h) * scroll_top) / max_top;
+            fill_rect_in_strip(sy, 207, thumb_y, 3, thumb_h, theme::ACCENT);
+        }
+
+        // Right Box-Art + Raw Header/CRC Card (x=212..355, y=26..213)
+        fill_rect_in_strip(sy, 212, 26, 144, 188, theme::PANEL);
+        fill_rect_in_strip(sy, 212, 26, 144, 2, info.cheat_mode ? theme::WIFI_ON : theme::ACCENT);
+        fill_rect_in_strip(sy, 212, 213, 144, 1, theme::BORDER);
+        fill_rect_in_strip(sy, 212, 26, 1, 188, theme::BORDER);
+        fill_rect_in_strip(sy, 355, 26, 1, 188, theme::BORDER);
+
+        if (art_file) {
+            for (int row = 0; row < STRIP_H; ++row) {
+                const int y  = sy + row;
+                const int ay = y - art_oy;
+                if (ay >= 0 && ay < static_cast<int>(art_hdr.height)) {
+                    if (ay != art_next_row) {
+                        const long offset = static_cast<long>(sizeof(art_hdr)) +
+                                            static_cast<long>(ay) * static_cast<long>(art_hdr.width) * 2L;
+                        std::fseek(art_file.get(), offset, SEEK_SET);
+                        art_next_row = ay;
+                    }
+                    if (std::fread(art_line, 2, art_hdr.width, art_file.get()) == art_hdr.width) {
+                        std::memcpy(&strip_[row * WIDTH + art_ox], art_line, art_hdr.width * 2);
+                    }
+                    ++art_next_row;
+                }
+            }
+        } else if (info.art_loading) {
+            fill_rect_in_strip(sy, 222, 92, 124, 22, theme::TRACK_D);
+            fill_rect_in_strip(sy, 222, 92, 124, 1, theme::ACCENT);
+            fill_rect_in_strip(sy, 222, 113, 124, 1, theme::ACCENT);
+            draw_text_in_strip(sy, 228, 99, "FETCHING ART...", theme::ACCENT, 15);
+        } else {
+            fill_rect_in_strip(sy, 234, 88, 100, 22, theme::TRACK_D);
+            fill_rect_in_strip(sy, 234, 88, 100, 1, theme::BORDER);
+            fill_rect_in_strip(sy, 234, 109, 100, 1, theme::BORDER);
+            draw_text_in_strip(sy, 244, 95, "NO BOX ART", theme::DIM, 10);
+            if (info.wifi_off) {
+                draw_text_in_strip(sy, 248, 118, "Wi-Fi OFF", theme::WIFI_OF, 9);
+            }
+        }
+
+        // Bottom caption inside Box Art card: raw ROM header title + CRC32
+        fill_rect_in_strip(sy, 215, 179, 138, 1, theme::BORDER);
+        if (hlen > 0) {
+            draw_text_in_strip(sy, 212 + (144 - hlen * 8) / 2, 184, info.header_title.c_str(), theme::TEXT, hlen);
+        }
+        if (clen > 0) {
+            draw_text_in_strip(sy, 212 + (144 - clen * 8) / 2, 198, info.crc_text.c_str(), theme::ACCENT, clen);
+        }
+
+        draw_footer_bar(sy, "A:Select  L/R:Set  SEL:Shot  B:Back");
         draw_overlays_in_strip(sy);
         flush_strip(fpga, sy);
     }

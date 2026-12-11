@@ -24,6 +24,29 @@ struct GbCartHeaderInfo {
     uint32_t    hdr_crc32{0}; // IEEE CRC32 of 0x0104..0x014F (exact cart identity check)
     std::string title;
     std::string unsupported_reason;
+
+    const char* mapper_label() const {
+        if (mapper_supported) {
+            switch (mbc_family) {
+                case 0: return "ROM";
+                case 1: return "MBC1";
+                case 2: return "MBC2";
+                case 3: return has_rtc ? "MBC3+RTC" : "MBC3";
+                case 5: return has_rumble ? "MBC5+RBL" : "MBC5";
+                default: break;
+            }
+        }
+        switch (cart_type) {
+            case 0x0B: case 0x0C: case 0x0D: return "MMM01";
+            case 0x20: return "MBC6";
+            case 0x22: return "MBC7";
+            case 0xFC: return "Camera";
+            case 0xFD: return "TAMA5";
+            case 0xFE: return "HuC3";
+            case 0xFF: return "HuC1";
+            default:   return "Special";
+        }
+    }
 };
 
 // Direct ESP32 host client for the official bundled Lesserkuma FlashGBX firmware
@@ -50,6 +73,12 @@ public:
     // header checksum, and classifies mapper/ROM/SRAM geometry.
     bool read_dmg_header(GbCartHeaderInfo& out_hdr, std::string& out_err);
 
+    // Computes full-ROM IEEE CRC32 in memory (zero SD writes) using proven PULSE_RD bus timing.
+    bool compute_dmg_rom_crc32(const GbCartHeaderInfo& hdr,
+                               uint32_t& out_rom_crc32,
+                               std::string& out_err,
+                               const std::function<void(uint8_t pct, bool bar_only)>& progress_cb = {});
+
     // Dumps full ROM directly to dst_path while computing IEEE CRC32 in one pass.
     bool dump_dmg_rom(const GbCartHeaderInfo& hdr,
                       const std::string& dst_path,
@@ -64,7 +93,7 @@ public:
                        std::string& out_err);
 
     // Re-verifies 5V switch + exact header CRC32 match, writes src_path SRAM bytes to the
-    // cartridge with per-bank retry, then performs a full read-back CRC32 verification.
+    // cartridge bank-by-bank with per-bank retry, then performs a full read-back CRC32 check.
     bool write_and_verify_dmg_sram(const GbCartHeaderInfo& expected_hdr,
                                    const std::string& src_path,
                                    uint32_t expected_sram_crc32,
@@ -108,6 +137,11 @@ private:
     bool dmg_write_sram_bytes(uint32_t addr, const uint8_t* data, size_t len, std::string* out_err = nullptr);
     bool dmg_enable_sram(const GbCartHeaderInfo& hdr, bool enable, std::string* out_err = nullptr);
     bool dmg_select_sram_bank(const GbCartHeaderInfo& hdr, uint8_t bank, std::string* out_err = nullptr);
+    bool stream_dmg_rom(const GbCartHeaderInfo& hdr,
+                        const std::string* dst_path,
+                        uint32_t& out_rom_crc32,
+                        std::string& out_err,
+                        const std::function<void(uint8_t pct, bool bar_only)>& progress_cb);
     void restore_default_mbc(const GbCartHeaderInfo& hdr);
 };
 

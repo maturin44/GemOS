@@ -483,6 +483,8 @@ esp_err_t CoreLauncher::load_boot_menu() {
     cheats_.clear();
     running_ = false;
     active_sys_ = SystemType::Unknown;
+    gb_unpaused_run_us_      = 0;
+    gb_run_segment_start_us_ = 0;
     esp_err_t err = reprogram_with_lcd_guard(resolve_system_file("boot.bit.hs"), 8 * 1024 * 1024, false);
     if (err == ESP_OK) {
         sync_hw_sysclk_and_runtime_info();
@@ -1463,7 +1465,7 @@ esp_err_t CoreLauncher::launch_gb(const std::string& rom_path,
     active_sav_file_id_   = 1;
     active_sav_addr_      = 0x4000'0000;
     active_sav_word_size_ = hal::WordSize::Bits16;
-    active_sav_max_hz_    = 10'000'000;
+    active_sav_max_hz_    = 4'000'000;
     if (ram_size > 0) {
         if (file_exists(active_sav_path_)) {
             if ((err = load_file_to_fpga(1, active_sav_path_, 0x4000'0000, 10'000'000,
@@ -1528,7 +1530,9 @@ esp_err_t CoreLauncher::launch_gb(const std::string& rom_path,
     active_has_accel_ = (ct == 0x22);
     active_has_gyro_  = false;
     if (active_has_accel_ && imu_) imu_->enable_accel(true);
-    running_ = true;
+    running_                 = true;
+    gb_unpaused_run_us_      = 0;
+    gb_run_segment_start_us_ = esp_timer_get_time();
     return ESP_OK;
 }
 
@@ -2097,10 +2101,43 @@ bool CoreLauncher::probe_physical_cart(bool is_gb_cart, PhysicalCartProbeResult&
     }
 
     if (is_gb_cart) {
-        // Physical GB/GBC runs 100% stock direct-hardware boot (no pre-boot bus probe or double power-cycle).
-        out.valid      = true;
-        out.cart.sys   = gb_cart_dmg_mode_ ? SystemType::GB : SystemType::GBC;
-        out.cart.title = "GB / GBC Cartridge";
+        // Cartridge Info probe: uses official Lesserkuma fw_cart_backup.bin on boot.bit.hs
+        // (zero FPGA reprogram, zero SD writes) to read header + full-ROM CRC32, then cuts 5V cleanly.
+        // Note: Normal "Boot Cartridge" skips probe_physical_cart and runs pure instant stock hardware.
+        hal::LkCartClient lk(fpga_);
+        std::string err_msg;
+        if (!lk.begin_dmg_session(resolve_system_file("fw_cart_backup.bin"), err_msg)) {
+            out.shadow_error = err_msg.empty() ? "Cartridge reader init failed" : err_msg;
+            return false;
+        }
+
+        hal::GbCartHeaderInfo hdr{};
+        if (!lk.read_dmg_header(hdr, err_msg)) {
+            lk.end_session();
+            out.shadow_error = err_msg.empty() ? "No valid GB/GBC cartridge detected" : err_msg;
+            return false;
+        }
+
+        uint32_t rom_crc32 = 0;
+        bool has_crc = false;
+        if (hdr.mapper_supported) {
+            has_crc = lk.compute_dmg_rom_crc32(hdr, rom_crc32, err_msg, progress_cb_);
+        }
+        lk.end_session();
+
+        const bool is_cgb    = (hdr.cgb_flag == 0x80u || hdr.cgb_flag == 0xC0u);
+        out.valid            = true;
+        out.shadow_ready     = false;
+        out.shadow_supported = hdr.mapper_supported;
+        out.gb_hdr           = hdr;
+        out.shadow_error     = hdr.mapper_supported ? std::string{} : hdr.unsupported_reason;
+        out.cart.sys         = is_cgb ? SystemType::GBC : SystemType::GB;
+        out.cart.title       = hdr.title;
+        out.cart.cgb_flag    = hdr.cgb_flag;
+        out.cart.rev         = hdr.mask_rev;
+        out.cart.rom_size    = hdr.rom_size;
+        out.cart.has_crc32   = has_crc;
+        out.cart.crc32       = has_crc ? rom_crc32 : 0u;
         return true;
     }
 
@@ -2328,23 +2365,27 @@ static bool copy_file_atomic(const std::string& src, const std::string& dst, uin
     {
         ScopedFile out_f(std::fopen(tmp.c_str(), "wb"));
         if (out_f) {
-            std::vector<uint8_t> buf(4096u);
-            uint32_t copied = 0;
-            ok = true;
-            while (max_bytes == 0 || copied < max_bytes) {
-                const size_t want = (max_bytes == 0)
-                                        ? buf.size()
-                                        : std::min<size_t>(buf.size(), max_bytes - copied);
-                const size_t n = std::fread(buf.data(), 1, want, in_f.get());
-                if (n == 0) break;
-                if (std::fwrite(buf.data(), 1, n, out_f.get()) != n) {
-                    ok = false;
-                    break;
+            constexpr size_t kBufSz = 4096u;
+            auto* buf = static_cast<uint8_t*>(heap_caps_malloc(kBufSz, MALLOC_CAP_INTERNAL));
+            if (buf) {
+                uint32_t copied = 0;
+                ok = true;
+                while (max_bytes == 0 || copied < max_bytes) {
+                    const size_t want = (max_bytes == 0)
+                                            ? kBufSz
+                                            : std::min<size_t>(kBufSz, max_bytes - copied);
+                    const size_t n = std::fread(buf, 1, want, in_f.get());
+                    if (n == 0) break;
+                    if (std::fwrite(buf, 1, n, out_f.get()) != n) {
+                        ok = false;
+                        break;
+                    }
+                    copied += static_cast<uint32_t>(n);
                 }
-                copied += static_cast<uint32_t>(n);
+                if (ok && max_bytes > 0 && copied < max_bytes) ok = false;
+                if (ok && std::fflush(out_f.get()) != 0) ok = false;
+                heap_caps_free(buf);
             }
-            if (ok && max_bytes > 0 && copied < max_bytes) ok = false;
-            if (ok && std::fflush(out_f.get()) != 0) ok = false;
         }
     }
     if (!ok) {
@@ -2409,7 +2450,7 @@ bool CoreLauncher::prepare_gb_cart_cheat_mode(PhysicalCartProbeResult& out) {
     if (!hdr.mapper_supported) {
         lk.end_session();
         out.shadow_error = hdr.unsupported_reason.empty()
-                               ? "Special mapper — use Direct Hardware"
+                               ? "Special mapper - use Direct Hardware"
                                : hdr.unsupported_reason;
         return false;
     }
@@ -2560,7 +2601,23 @@ void CoreLauncher::clear_pending_shadow_sync() {
     pending_sync_crc32_ = 0;
 }
 
-esp_err_t CoreLauncher::exit_game() {
+bool CoreLauncher::is_gb_in_bios_window() const {
+    if (!running_) return false;
+    if (active_sys_ != SystemType::GB && active_sys_ != SystemType::GBC) return false;
+    int64_t total_us = gb_unpaused_run_us_;
+    if (gb_run_segment_start_us_ > 0) {
+        const int64_t now = esp_timer_get_time();
+        if (now > gb_run_segment_start_us_) {
+            total_us += (now - gb_run_segment_start_us_);
+        }
+    }
+    // Built-in DMG/CGB boot ROM animation takes ~2.5-3.0 s; treat < 3.5 s unpaused as BIOS window
+    return total_us < 3'500'000LL;
+}
+
+esp_err_t CoreLauncher::exit_game(bool sync_gb_cart,
+                                  bool skip_save_read,
+                                  const std::function<void(const char* title, const char* subtitle)>& status_cb) {
     if (!running_) return ESP_OK;
 
     const bool was_gb_shadow              = active_gb_cart_shadow_;
@@ -2568,17 +2625,23 @@ esp_err_t CoreLauncher::exit_game() {
     const uint32_t exit_pre_crc           = shadow_pre_sav_crc32_;
     const std::string exit_backup_path    = shadow_backup_sav_path_;
     const bool had_batt_sram              = was_gb_shadow && exit_hdr.has_battery && exit_hdr.sram_size > 0;
+    const bool want_cart_sync             = had_batt_sram && sync_gb_cart && !skip_save_read;
     bool save_finalized                   = false;
 
     last_cart_sync_status_ = CartSyncStatus::None;
     last_cart_sync_error_.clear();
 
+    // Cleanly remove focus before asserting CORE_HALT (matches restart_core() and avoids mid-bus halts)
     fpga_.write_u32(reg::CTRL_VIDEO_FILTER, 0);
+    fpga_.write_u32(reg::CTRL_FOCUS, 0);
+    uint32_t unfocus_req[2] = {cmd::NOTIFY_FOCUS, 0};
+    run_cmd(unfocus_req, {}, 250);
 
     uint32_t halt_req[1] = {cmd::CORE_HALT};
     run_cmd(halt_req, {}, 500);
+    vTaskDelay(pdMS_TO_TICKS(5));
 
-    if (active_sav_size_ > 0 && !active_sav_path_.empty()) {
+    if (!skip_save_read && active_sav_size_ > 0 && !active_sav_path_.empty()) {
         uint32_t rstart[2] = {cmd::FILE_READ_START, active_sav_file_id_};
         uint32_t reported_sz[1] = {0};
         if (run_cmd(rstart, reported_sz, 1000) == ESP_OK) {
@@ -2666,7 +2729,7 @@ esp_err_t CoreLauncher::exit_game() {
         }
     }
 
-    if (had_batt_sram && save_finalized && !exit_backup_path.empty()) {
+    if (want_cart_sync && save_finalized && !exit_backup_path.empty()) {
         // Persist durable raw-SRAM backup on SD BEFORE unloading gameboy.bit.hs or touching cart
         if (!copy_file_atomic(active_sav_path_, exit_backup_path, exit_hdr.sram_size)) {
             ESP_LOGE(TAG, "Failed copying durable cart save backup to %s", exit_backup_path.c_str());
@@ -2704,6 +2767,9 @@ esp_err_t CoreLauncher::exit_game() {
 
         if (!had_batt_sram) {
             last_cart_sync_status_ = CartSyncStatus::None;
+        } else if (!want_cart_sync) {
+            last_cart_sync_status_ = CartSyncStatus::Skipped;
+            ESP_LOGI(TAG, "GB/GBC cart SRAM sync skipped by user/BIOS exit; physical cart untouched");
         } else if (!save_finalized || boot_err != ESP_OK) {
             last_cart_sync_status_ = CartSyncStatus::Failed;
             last_cart_sync_error_  = !save_finalized ? "Failed reading save from FPGA" : "Failed loading boot bitstream";
@@ -2723,6 +2789,9 @@ esp_err_t CoreLauncher::exit_game() {
                 pending_sync_sav_path_ = exit_backup_path;
                 pending_sync_crc32_    = post_crc;
                 pending_sync_valid_    = true;
+                if (status_cb) {
+                    status_cb("WRITING SAVE TO CART...", "Do not remove cartridge");
+                }
                 std::string sync_err;
                 retry_shadow_save_sync(sync_err);
             }
@@ -3218,6 +3287,13 @@ esp_err_t CoreLauncher::adjust_external_setting_live(size_t idx, int delta) {
 
 esp_err_t CoreLauncher::pause_game(bool darken_video) {
     if (!running_) return ESP_OK;
+    if (gb_run_segment_start_us_ > 0) {
+        const int64_t now = esp_timer_get_time();
+        if (now > gb_run_segment_start_us_) {
+            gb_unpaused_run_us_ += (now - gb_run_segment_start_us_);
+        }
+        gb_run_segment_start_us_ = 0;
+    }
     if (imu_) {
         if (active_has_accel_) imu_->enable_accel(false);
         if (active_has_gyro_)  imu_->enable_gyro(false);
@@ -3241,6 +3317,7 @@ esp_err_t CoreLauncher::resume_game() {
         if (active_has_accel_) imu_->enable_accel(true);
         if (active_has_gyro_)  imu_->enable_gyro(true);
     }
+    gb_run_segment_start_us_ = esp_timer_get_time();
     return err;
 }
 
@@ -3287,6 +3364,7 @@ esp_err_t CoreLauncher::restart_core() {
         if (active_has_accel_) imu_->enable_accel(true);
         if (active_has_gyro_)  imu_->enable_gyro(true);
     }
+    gb_run_segment_start_us_ = esp_timer_get_time();
     return err;
 }
 

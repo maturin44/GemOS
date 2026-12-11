@@ -3753,6 +3753,84 @@ CheatSearchResult CheatEngine::search_for_rom(
     return res;
 }
 
+bool CheatEngine::has_cached_dat_for(SystemType sys) {
+    auto has_one = [](SystemType s) -> bool {
+        const char* sdir = short_sys_dir(s);
+        if (!sdir) return false;
+        const std::string p = std::string("/sdcard/cheats/.dat_") + sdir + ".txt";
+        struct stat st{};
+        return (stat(p.c_str(), &st) == 0 && st.st_size > 128);
+    };
+    if (sys == SystemType::GB || sys == SystemType::GBC) {
+        return has_one(SystemType::GB) && has_one(SystemType::GBC);
+    }
+    return has_one(sys);
+}
+
+bool CheatEngine::identify_physical_cart_nointro(
+    const PhysicalCartInfo& cart,
+    bool allow_online,
+    std::string& out_name,
+    SystemType& out_matched_sys,
+    const std::function<void(const char*)>& progress_cb) {
+    out_name.clear();
+    out_matched_sys = cart.sys;
+    if (!cart.valid() ||
+        (cart.sys != SystemType::GB && cart.sys != SystemType::GBC && cart.sys != SystemType::GBA)) {
+        return false;
+    }
+
+    auto resolve_dat_path = [&](SystemType dat_sys, std::string& out_dat) -> bool {
+        const char* sdir = short_sys_dir(dat_sys);
+        if (!sdir) return false;
+        out_dat = std::string("/sdcard/cheats/.dat_") + sdir + ".txt";
+        struct stat st{};
+        if (stat(out_dat.c_str(), &st) == 0 && st.st_size > 128) {
+            return true;
+        }
+        if (!allow_online) return false;
+        return ensure_dat_index(dat_sys, out_dat, progress_cb);
+    };
+
+    // Step 1 (PRIMARY): Full-ROM CRC32 lookup in No-Intro DAT (with GB <-> GBC fallback for dual-mode carts)
+    if (cart.has_crc32) {
+        if (progress_cb) progress_cb("Matching cart CRC32...");
+        auto try_cart_crc = [&](SystemType dat_sys) -> bool {
+            std::string dat_path;
+            if (!resolve_dat_path(dat_sys, dat_path)) return false;
+            std::string dat_name;
+            if (!lookup_dat_by_crc(dat_path, cart.crc32, cart.has_crc32_fallback, cart.crc32_fallback, dat_name)) {
+                return false;
+            }
+            out_name        = std::move(dat_name);
+            out_matched_sys = dat_sys;
+            ESP_LOGI(TAG, "Physical %s cart CRC32 %08lX matched No-Intro '%s'",
+                     short_sys_dir(dat_sys), static_cast<unsigned long>(cart.crc32),
+                     out_name.c_str());
+            return true;
+        };
+
+        if (try_cart_crc(cart.sys)) return true;
+        if (cart.sys == SystemType::GB  && try_cart_crc(SystemType::GBC)) return true;
+        if (cart.sys == SystemType::GBC && try_cart_crc(SystemType::GB))  return true;
+    }
+
+    // Step 2 (Fallback if CRC32 not in No-Intro DAT): GBA 4-char serial + revision lookup
+    if (cart.sys == SystemType::GBA && cart.code.size() == 4) {
+        std::string dat_path;
+        if (resolve_dat_path(SystemType::GBA, dat_path)) {
+            std::string dat_name;
+            if (lookup_dat_by_serial(dat_path, cart.code, cart.rev, dat_name)) {
+                out_name        = std::move(dat_name);
+                out_matched_sys = SystemType::GBA;
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
 CheatSearchResult CheatEngine::search_for_physical_cart(
     const PhysicalCartInfo& cart,
     const std::function<void(const char*)>& progress_cb) {
@@ -3774,48 +3852,14 @@ CheatSearchResult CheatEngine::search_for_physical_cart(
 
     std::string query_title = cart.title;
     int         target_rev  = static_cast<int>(cart.rev);
-    bool        dat_hit     = false;
     SystemType  matched_sys = cart.sys;
-
-    // Step 1 (PRIMARY): Full-ROM CRC32 lookup in No-Intro DAT (with GB <-> GBC fallback for dual-mode carts)
-    if (cart.has_crc32) {
-        if (progress_cb) progress_cb("Matching cart CRC32...");
-        auto try_cart_crc = [&](SystemType dat_sys) -> bool {
-            std::string dat_path;
-            if (!ensure_dat_index(dat_sys, dat_path, progress_cb)) return false;
-            std::string dat_name;
-            if (!lookup_dat_by_crc(dat_path, cart.crc32, cart.has_crc32_fallback, cart.crc32_fallback, dat_name)) {
-                return false;
-            }
-            dat_hit     = true;
-            matched_sys = dat_sys;
-            query_title = dat_name;
-            bool explicit_rev = false;
-            const int dat_rev = extract_revision_tag(dat_name.data(), dat_name.size(), &explicit_rev);
-            target_rev = explicit_rev ? dat_rev : 0;
-            ESP_LOGI(TAG, "Physical %s cart CRC32 %08lX matched No-Intro '%s' (rev=%d)",
-                     short_sys_dir(dat_sys), static_cast<unsigned long>(cart.crc32),
-                     dat_name.c_str(), target_rev);
-            return true;
-        };
-
-        if (!try_cart_crc(cart.sys)) {
-            if (cart.sys == SystemType::GB)       try_cart_crc(SystemType::GBC);
-            else if (cart.sys == SystemType::GBC) try_cart_crc(SystemType::GB);
-        }
-    }
-
-    // Step 2 (Fallback if CRC32 not in No-Intro DAT): GBA 4-char serial + revision lookup
-    if (!dat_hit && cart.sys == SystemType::GBA && cart.code.size() == 4) {
-        std::string dat_path;
-        if (ensure_dat_index(SystemType::GBA, dat_path, progress_cb)) {
-            std::string dat_name;
-            if (lookup_dat_by_serial(dat_path, cart.code, cart.rev, dat_name)) {
-                query_title = std::move(dat_name);
-                dat_hit     = true;
-                matched_sys = SystemType::GBA;
-            }
-        }
+    std::string dat_name;
+    const bool  dat_hit     = identify_physical_cart_nointro(cart, /*allow_online=*/true, dat_name, matched_sys, progress_cb);
+    if (dat_hit) {
+        query_title = dat_name;
+        bool explicit_rev = false;
+        const int dat_rev = extract_revision_tag(dat_name.data(), dat_name.size(), &explicit_rev);
+        target_rev = explicit_rev ? dat_rev : 0;
     }
 
     if (query_title.empty()) {

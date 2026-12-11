@@ -151,6 +151,18 @@ public:
         const std::function<void(const char*)>& progress_cb = {},
         bool prefer_snes_wram = true);
 
+    // Check whether the No-Intro DAT cache for sys (and GB/GBC companion) is already on SD.
+    static bool has_cached_dat_for(SystemType sys);
+
+    // Resolve canonical No-Intro game name & system for a physical cart via CRC32 / GBA serial.
+    // When allow_online is false, strictly checks local SD DAT caches without touching Wi-Fi.
+    static bool identify_physical_cart_nointro(
+        const PhysicalCartInfo& cart,
+        bool allow_online,
+        std::string& out_name,
+        SystemType& out_matched_sys,
+        const std::function<void(const char*)>& progress_cb = {});
+
     // Search libretro-database for ranked matching .cht files for an identified physical GB/GBC/GBA cart.
     static CheatSearchResult search_for_physical_cart(
         const PhysicalCartInfo& cart,
