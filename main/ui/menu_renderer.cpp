@@ -1383,14 +1383,14 @@ void MenuRenderer::draw_settings_row_in_strip(int sy, int ry, SettingsItem item,
         case SettingsItem::Volume:
             draw_text_in_strip(sy, 18, ry + 1, "Volume", theme::TEXT, 14);
             fill_rect_in_strip(sy, 150, ry + 1, 130, 8, theme::TRACK);
-            fill_rect_in_strip(sy, 150, ry + 1, (static_cast<int>(st.volume) * 130) / 255, 8, theme::FILL);
+            fill_rect_in_strip(sy, 150, ry + 1, (vol_pct * 130) / 100, 8, theme::FILL);
             std::snprintf(buf, sizeof(buf), "%3d%%", vol_pct);
             draw_text_in_strip(sy, 292, ry + 1, buf, theme::TEXT, 6);
             break;
         case SettingsItem::Brightness:
             draw_text_in_strip(sy, 18, ry + 1, "Brightness", theme::TEXT, 14);
             fill_rect_in_strip(sy, 150, ry + 1, 130, 8, theme::TRACK);
-            fill_rect_in_strip(sy, 150, ry + 1, static_cast<int>(st.brightness * 130.0f), 8, theme::FILL);
+            fill_rect_in_strip(sy, 150, ry + 1, (bri_pct * 130) / 100, 8, theme::FILL);
             std::snprintf(buf, sizeof(buf), "%3d%%", bri_pct);
             draw_text_in_strip(sy, 292, ry + 1, buf, theme::TEXT, 6);
             break;

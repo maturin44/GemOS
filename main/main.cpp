@@ -819,12 +819,37 @@ static int64_t auto_dim_timeout_us(int mode) {
     return kTimeouts[std::clamp(mode, 0, 3)];
 }
 
+static int snap_pct_5(int pct, int min_pct, int max_pct) {
+    int clamped = std::clamp(pct, min_pct, max_pct);
+    int snapped = ((clamped + 2) / 5) * 5;
+    return std::clamp(snapped, min_pct, max_pct);
+}
+
+static int volume_to_pct(uint8_t volume) {
+    return snap_pct_5((static_cast<int>(volume) * 100 + 127) / 255, 0, 100);
+}
+
+static uint8_t pct_to_volume(int pct) {
+    const int p = snap_pct_5(pct, 0, 100);
+    return static_cast<uint8_t>((p * 255 + 50) / 100);
+}
+
+static int brightness_to_pct(float brightness) {
+    return snap_pct_5(static_cast<int>(std::clamp(brightness, 0.10f, 1.0f) * 100.0f + 0.5f), 10, 100);
+}
+
+static float pct_to_brightness(int pct) {
+    return static_cast<float>(snap_pct_5(pct, 10, 100)) / 100.0f;
+}
+
 static void save_sys_settings(uint8_t volume, float brightness) {
-    g_user_brightness = std::clamp(brightness, 0.10f, 1.0f);
+    const uint8_t snapped_vol = pct_to_volume(volume_to_pct(volume));
+    const int     bri_pct     = brightness_to_pct(brightness);
+    g_user_brightness         = static_cast<float>(bri_pct) / 100.0f;
     gamebub::core::ScopedNvs nvs(NVS_SYS, NVS_READWRITE);
     if (!nvs) return;
-    nvs_set_u8(nvs.handle, "volume",   volume);
-    nvs_set_u8(nvs.handle, "bright",   static_cast<uint8_t>(g_user_brightness * 100.0f + 0.5f));
+    nvs_set_u8(nvs.handle, "volume",   snapped_vol);
+    nvs_set_u8(nvs.handle, "bright",   static_cast<uint8_t>(bri_pct));
     nvs_set_u8(nvs.handle, "dmg_pal",  static_cast<uint8_t>(std::clamp(g_dmg_palette, 0, 2)));
     nvs_set_u8(nvs.handle, "gb_cdmg",  g_gb_cart_dmg ? 1 : 0);
     nvs_set_u8(nvs.handle, "col_prf",  static_cast<uint8_t>(std::clamp(g_color_profile, 0, 5)));
@@ -843,7 +868,7 @@ static void save_sys_settings(uint8_t volume, float brightness) {
 }
 
 static void load_sys_settings(uint8_t& volume, float& brightness) {
-    volume             = 180;
+    volume             = pct_to_volume(70);
     brightness         = 0.75f;
     g_dmg_palette      = 0;
     g_gb_cart_dmg      = false;
@@ -858,10 +883,10 @@ static void load_sys_settings(uint8_t& volume, float& brightness) {
 
     gamebub::core::ScopedNvs nvs(NVS_SYS, NVS_READONLY);
     if (nvs) {
-        uint8_t v = 180, b = 75, dp = 0, gd = 0, cp = 1, gbp = 1, dl = 0, ds = 0, ad = 1, ph = 0, uc = 0;
+        uint8_t v = pct_to_volume(70), b = 75, dp = 0, gd = 0, cp = 1, gbp = 1, dl = 0, ds = 0, ad = 1, ph = 0, uc = 0;
         uint8_t he = 0, hp = 0, hs = 0, hm = gamebub::ui::perf_metric::DEFAULT, hr = 1;
-        if (nvs_get_u8(nvs.handle, "volume",   &v)   == ESP_OK) volume = v;
-        if (nvs_get_u8(nvs.handle, "bright",   &b)   == ESP_OK) brightness = std::clamp(b / 100.0f, 0.10f, 1.0f);
+        if (nvs_get_u8(nvs.handle, "volume",   &v)   == ESP_OK) volume = pct_to_volume(volume_to_pct(v));
+        if (nvs_get_u8(nvs.handle, "bright",   &b)   == ESP_OK) brightness = pct_to_brightness(b);
         if (nvs_get_u8(nvs.handle, "dmg_pal",  &dp)  == ESP_OK) g_dmg_palette = std::clamp<int>(dp, 0, 2);
         if (nvs_get_u8(nvs.handle, "gb_cdmg",  &gd)  == ESP_OK) g_gb_cart_dmg = (gd != 0);
         if (nvs_get_u8(nvs.handle, "col_prf",  &cp)  == ESP_OK) g_color_profile = std::clamp<int>(cp, 0, 5);
@@ -929,30 +954,36 @@ static void update_audio_routing(bool force = false) {
     }
 }
 
-static void adjust_volume(int delta, bool& needs_redraw) {
+static void adjust_volume(int delta_pct, bool& needs_redraw) {
     restore_if_dimmed();
-    int v = static_cast<int>(g_dac.get_volume()) + delta;
-    v = std::clamp(v, 0, 255);
-    g_dac.set_volume(static_cast<uint8_t>(v));
-    save_sys_settings(static_cast<uint8_t>(v), g_user_brightness);
+    const int pct = snap_pct_5(volume_to_pct(g_dac.get_volume()) + delta_pct, 0, 100);
+    const uint8_t v = pct_to_volume(pct);
+    g_dac.set_volume(v);
+    save_sys_settings(v, g_user_brightness);
 
     g_osd_visible  = true;
     g_osd_is_bri   = false;
     g_osd_until_us = esp_timer_get_time() + 1'600'000;
-    g_ui.set_volume_osd(true, static_cast<uint8_t>(v), g_hp_plugged);
+    g_ui.set_volume_osd(true, v, g_hp_plugged);
 
     if (g_launcher && g_launcher->is_running() && !g_ingame_menu) {
-        g_ui.render_volume_osd_ingame(g_fpga, static_cast<uint8_t>(v), g_hp_plugged, false);
+        g_ui.render_volume_osd_ingame(g_fpga, v, g_hp_plugged, false);
     } else {
         needs_redraw = true; // Composited cleanly into the menu / Home overlay with zero flicker
     }
 }
 
-static void adjust_brightness(float delta, bool& needs_redraw) {
+static void adjust_brightness(int delta_pct, bool& needs_redraw, bool show_osd = true) {
     g_screen_dimmed = false;
-    g_user_brightness = std::clamp(g_user_brightness + delta, 0.10f, 1.0f);
+    const int pct = snap_pct_5(brightness_to_pct(g_user_brightness) + delta_pct, 10, 100);
+    g_user_brightness = pct_to_brightness(pct);
     g_backlight.set_brightness(g_user_brightness);
     save_sys_settings(g_dac.get_volume(), g_user_brightness);
+
+    if (!show_osd) {
+        needs_redraw = true;
+        return;
+    }
 
     g_osd_visible  = true;
     g_osd_is_bri   = true;
@@ -3279,20 +3310,20 @@ static void ui_task(void*) {
                 if (vup_now && !prev.vol_up) {
                     last_input_us = now_us;
                     if (phys_home) {
-                        adjust_brightness(+0.10f, needs_redraw);
+                        adjust_brightness(+5, needs_redraw);
                         home_combo_used = true;
                     } else {
-                        adjust_volume(+16, needs_redraw);
+                        adjust_volume(+5, needs_redraw);
                     }
                     if (g_perf_osd.enabled) hud_force_redraw = true;
                 }
                 if (vdn_now && !prev.vol_down) {
                     last_input_us = now_us;
                     if (phys_home) {
-                        adjust_brightness(-0.10f, needs_redraw);
+                        adjust_brightness(-5, needs_redraw);
                         home_combo_used = true;
                     } else {
-                        adjust_volume(-16, needs_redraw);
+                        adjust_volume(-5, needs_redraw);
                     }
                     if (g_perf_osd.enabled) hud_force_redraw = true;
                 }
@@ -3842,17 +3873,17 @@ static void ui_task(void*) {
 
             if (edge(cur.vol_up, prev.vol_up)) {
                 if (phys_home) {
-                    adjust_brightness(+0.10f, ingame_needs_redraw);
+                    adjust_brightness(+5, ingame_needs_redraw);
                     home_combo_used = true;
                 } else {
-                    adjust_volume(+16, ingame_needs_redraw);
+                    adjust_volume(+5, ingame_needs_redraw);
                 }
             } else if (edge(cur.vol_down, prev.vol_down)) {
                 if (phys_home) {
-                    adjust_brightness(-0.10f, ingame_needs_redraw);
+                    adjust_brightness(-5, ingame_needs_redraw);
                     home_combo_used = true;
                 } else {
-                    adjust_volume(-16, ingame_needs_redraw);
+                    adjust_volume(-5, ingame_needs_redraw);
                 }
             }
 
@@ -4336,11 +4367,11 @@ static void ui_task(void*) {
         }
 
         if (edge(cur.vol_up, prev.vol_up)) {
-            if (cur.home) adjust_brightness(+0.10f, needs_redraw);
-            else          adjust_volume(+16, needs_redraw);
+            if (cur.home) adjust_brightness(+5, needs_redraw);
+            else          adjust_volume(+5, needs_redraw);
         } else if (edge(cur.vol_down, prev.vol_down)) {
-            if (cur.home) adjust_brightness(-0.10f, needs_redraw);
-            else          adjust_volume(-16, needs_redraw);
+            if (cur.home) adjust_brightness(-5, needs_redraw);
+            else          adjust_volume(-5, needs_redraw);
         }
 
         // Global OS menu screenshot via SELECT or docked controller Capture button
@@ -5066,23 +5097,12 @@ static void ui_task(void*) {
             } else if (n_items > 0) {
                 switch (items[settings_sub_row]) {
                     case SI::Volume:
-                        if (edge(cur.right, prev.right)) adjust_volume(+16, needs_redraw);
-                        else if (edge(cur.left, prev.left)) adjust_volume(-16, needs_redraw);
+                        if (edge(cur.right, prev.right)) adjust_volume(+5, needs_redraw);
+                        else if (edge(cur.left, prev.left)) adjust_volume(-5, needs_redraw);
                         break;
                     case SI::Brightness:
-                        if (edge(cur.right, prev.right)) {
-                            g_screen_dimmed = false;
-                            g_user_brightness = std::clamp(g_user_brightness + 0.10f, 0.10f, 1.0f);
-                            g_backlight.set_brightness(g_user_brightness);
-                            save_sys_settings(g_dac.get_volume(), g_user_brightness);
-                            needs_redraw = true;
-                        } else if (edge(cur.left, prev.left)) {
-                            g_screen_dimmed = false;
-                            g_user_brightness = std::clamp(g_user_brightness - 0.10f, 0.10f, 1.0f);
-                            g_backlight.set_brightness(g_user_brightness);
-                            save_sys_settings(g_dac.get_volume(), g_user_brightness);
-                            needs_redraw = true;
-                        }
+                        if (edge(cur.right, prev.right)) adjust_brightness(+5, needs_redraw, false);
+                        else if (edge(cur.left, prev.left)) adjust_brightness(-5, needs_redraw, false);
                         break;
                     case SI::AutoDim:
                         if (edge(cur.right, prev.right) || edge(cur.a, prev.a)) {
@@ -5919,7 +5939,7 @@ extern "C" void app_main(void) {
         ESP_ERROR_CHECK(nvs_flash_init());
     }
 
-    uint8_t saved_vol = 180;
+    uint8_t saved_vol = 179;
     float saved_bri = 0.75f;
     load_sys_settings(saved_vol, saved_bri);
 

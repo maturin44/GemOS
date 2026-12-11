@@ -51,7 +51,7 @@ enum class SettingsItem : int {
 };
 
 struct SettingsViewState {
-    uint8_t     volume{180};
+    uint8_t     volume{179};
     float       brightness{0.75f};
     std::string auto_dim_label;
     std::string tz_label;
@@ -319,7 +319,7 @@ private:
     uint16_t* strip_{nullptr};
     bool      osd_visible_{false};
     bool      osd_is_bri_{false};
-    uint8_t   osd_volume_{180};
+    uint8_t   osd_volume_{179};
     bool      osd_hp_{false};
     float     osd_bri_{0.75f};
     bool      toast_visible_{false};
