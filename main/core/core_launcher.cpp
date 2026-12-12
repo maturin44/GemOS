@@ -1871,6 +1871,18 @@ esp_err_t CoreLauncher::launch_snes(const std::string& rom_path) {
 }
 
 
+static bool is_megadrive_ext_core(const ExternalCoreInfo& core) {
+    if (core.supports_extension(".md") || core.supports_extension(".gen")) return true;
+    auto has_ci = [](const std::string& s, const char* needle) {
+        std::string lo = s;
+        for (char& ch : lo) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        return lo.find(needle) != std::string::npos;
+    };
+    return has_ci(core.id, "megadrive") || has_ci(core.id, "genesis") ||
+           has_ci(core.name, "mega drive") || has_ci(core.name, "megadrive") ||
+           has_ci(core.name, "genesis");
+}
+
 esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core, const std::string& rom_path) {
     if (running_) exit_game();
     if (core.bitstream_path.empty() || !file_exists(core.bitstream_path)) {
@@ -1902,7 +1914,9 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core, const
     active_phys_cart_      = {};
     cheats_.clear();
 
-    const SystemType eff_sys     = CheatEngine::infer_system(SystemType::External, rom_path);
+    const bool       is_md_core  = is_megadrive_ext_core(core);
+    const SystemType eff_sys     = CheatEngine::infer_system(
+        is_md_core ? SystemType::MegaDrive : SystemType::External, rom_path);
     const bool       snes_wram   = (core.id == "jeremy.SNES");
     uint32_t         est_sav_sz  = 0;
     for (const auto& s : core.files) {
@@ -2060,7 +2074,7 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core, const
     active_rtc_override_     = RtcOverride::Auto;
     active_has_rtc_ = active_has_accel_ = active_has_gyro_ = false;
     running_ = true;
-    active_sys_ = SystemType::External;
+    active_sys_ = is_md_core ? SystemType::MegaDrive : SystemType::External;
     return ESP_OK;
 }
 

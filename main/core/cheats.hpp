@@ -64,6 +64,13 @@ struct GbWramOp {
     uint8_t  wram_bank{0}; // 0 = fixed/DMG, 1..7 = CGB SVBK bank for 0xD000..0xDFFF
 };
 
+// Sega Mega Drive / Genesis 68K WRAM (0xFF0000..0xFFFFFF) Action Replay write executed via 68K VBlank stub
+struct MdWramOp {
+    uint16_t addr{0};      // Low 16-bit WRAM offset (0x0000..0xFFFF -> 68K $FF0000..$FFFFFF)
+    uint16_t value{0};     // 8-bit value (0x00..0xFF) or big-endian 16-bit value (when is_16bit == true)
+    bool     is_16bit{false};
+};
+
 // Geometry of the loaded 16 KiB GBA BIOS free tail for the VBlank IRQ IWRAM cheat hook
 struct GbaBiosHookInfo {
     bool     available{false};
@@ -87,6 +94,7 @@ struct CheatItem {
     std::vector<CheatLiveOp>    live_ops;    // Live ESP32-ticked GBA EWRAM / Cart SRAM / SNES WRAM ops
     std::vector<CheatLiveOp>    iwram_ops;   // Live GBA IWRAM ops (executed in GBA BIOS VBlank IRQ)
     std::vector<GbWramOp>       gb_wram_ops; // Live GB/GBC WRAM/HRAM ops (executed in VBlank SDRAM stub)
+    std::vector<MdWramOp>       md_wram_ops; // Live Mega Drive 68K WRAM ops (executed in 68K VBlank stub)
     bool                        enabled{false};
     bool                        supported{false};
     bool                        is_master{false};
@@ -288,6 +296,26 @@ private:
     bool                   gb_hook_active_{false};
     uint8_t                gb_hook_slot_{0}; // Ping-pong slot when single cave >= 2 * stub size
 
+    // Sega Mega Drive / Genesis 68K VBlank WRAM hook & auto-checksum state (volatile SDRAM)
+    bool                   md_hook_avail_{false};
+    uint32_t               md_hook_orig_vbl_{0};           // Original 32-bit VBlank vector at ROM 0x000078
+    uint32_t               md_hook_cave_start_{0};         // 4-byte-aligned ROM cave offset (< 2 MiB / < 512 KiB SSF2)
+    uint16_t               md_hook_cave_size_{0};          // Usable cave bytes (4-byte aligned, up to 1024 B)
+    uint8_t                md_hook_fill_{0xFF};            // Original uniform pad byte in cave
+    bool                   md_hook_uses_vec_table_{false}; // True only if fallback 0x0000C0..0x0000FF is used
+    uint8_t                md_hook_orig_vec_cave_[64]{};   // Saved original bytes when fallback 0x0000C0..0x0000FF is used
+    bool                   md_hook_active_{false};
+    uint8_t                md_hook_slot_{0};               // Ping-pong slot (0 or 1) for zero-window atomic swap
+    uint32_t               md_hook_active_addr_{0};        // Currently written stub start offset in ROM
+    uint16_t               md_hook_active_len_{0};         // Currently written stub byte length (4-byte aligned)
+
+    mutable bool           md_csum_checked_{false};        // Lazy full-ROM checksum verification done
+    mutable bool           md_csum_valid_{false};          // True if unmodified ROM matches header $018E..$018F
+    uint16_t               md_csum_orig_{0};               // Original 16-bit big-endian checksum at $018E..$018F
+    uint8_t                md_csum_orig_word_[4]{};        // Original 4-byte aligned word at $018C..$018F
+    uint32_t               md_csum_end_{0};                // Exclusive even end of checksum range [0x0200..md_csum_end_)
+    std::string            md_rom_path_;                   // Read-only ROM path for lazy checksum check
+
     bool        flush_rom_word(hal::FpgaBus& fpga, const CheatRomPatch& ref) const;
     static bool patch_sdram_byte(hal::FpgaBus& fpga, uint32_t sdram_addr, uint8_t value);
     static bool read_sram16(hal::FpgaBus& fpga, uint32_t fpga_addr, uint16_t& out_val);
@@ -301,6 +329,14 @@ private:
 
     bool build_gb_wram_stub(std::vector<GbPackedChunk>& out_chunks, uint16_t& out_entry) const;
     bool flush_gb_wram_hook(hal::FpgaBus& fpga);
+
+    bool build_md_wram_stub(std::vector<uint8_t>& out_bytes, size_t max_bytes) const;
+    bool flush_md_wram_hook(hal::FpgaBus& fpga);
+    void ensure_md_checksum_checked() const;
+    bool compute_md_patched_checksum(const std::vector<std::pair<uint32_t, uint8_t>>& rom_overrides,
+                                     uint32_t stub_addr, const std::vector<uint8_t>& stub_bytes,
+                                     uint16_t& out_csum) const;
+    void flush_md_checksum(hal::FpgaBus& fpga);
 
     void sync_master_cheats(hal::FpgaBus* fpga);
     void recompute_active_live_count();
