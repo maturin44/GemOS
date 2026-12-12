@@ -709,9 +709,43 @@ static gamebub::core::SystemType detect_rom_sys_for_file(const std::string& file
     if (ext == ".gb")  return gamebub::core::SystemType::GB;
     if (ext == ".gbc") return gamebub::core::SystemType::GBC;
     if (ext == ".gba") return gamebub::core::SystemType::GBA;
-    if (ext == ".nes") return gamebub::core::SystemType::NES;
+    if (ext == ".nes" || ext == ".fds" || ext == ".nsf") return gamebub::core::SystemType::NES;
     if (ext == ".sfc" || ext == ".smc") return gamebub::core::SystemType::SNES;
+    if (ext == ".n64" || ext == ".z64" || ext == ".v64") return gamebub::core::SystemType::N64;
+    if (ext == ".md"  || ext == ".gen") return gamebub::core::SystemType::MegaDrive;
     return gamebub::core::SystemType::Unknown;
+}
+
+static void sync_core_extensions_to_rom_index() {
+    gamebub::core::RomIndex::set_extra_extensions(g_cores.known_extensions());
+
+    auto is_megadrive_core = [](const gamebub::core::ExternalCoreInfo& c) {
+        if (c.supports_extension(".md") || c.supports_extension(".gen")) return true;
+        auto has_ci = [](const std::string& s, const char* needle) {
+            std::string lo = s;
+            for (char& ch : lo) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            return lo.find(needle) != std::string::npos;
+        };
+        return has_ci(c.id, "megadrive") || has_ci(c.id, "genesis") ||
+               has_ci(c.name, "mega drive") || has_ci(c.name, "megadrive") ||
+               has_ci(c.name, "genesis");
+    };
+
+    int md_bin_cores    = 0;
+    int other_bin_cores = 0;
+    for (const auto& c : g_cores.cores()) {
+        if (!c.supports_extension(".bin")) continue;
+        if (is_megadrive_core(c)) ++md_bin_cores;
+        else ++other_bin_cores;
+    }
+
+    auto bin_mode = gamebub::core::BinMegaDriveMode::Disabled;
+    if (md_bin_cores > 0) {
+        bin_mode = (other_bin_cores == 0)
+                       ? gamebub::core::BinMegaDriveMode::Always
+                       : gamebub::core::BinMegaDriveMode::HeaderDetect;
+    }
+    gamebub::core::RomIndex::set_bin_megadrive_mode(bin_mode);
 }
 
 static bool is_launchable_rom_file(const std::string& full_path, const std::string& filename) {
@@ -4511,13 +4545,16 @@ static void ui_task(void*) {
                                 rom_opt_ext_matches = g_cores.find_matching_cores(full_item);
                             }
                             auto eff = gamebub::core::CheatEngine::infer_system(rom_opt_sys, full_item);
-                            switch (eff) {
-                                case gamebub::core::SystemType::GB:   rom_opt_sys_tag = "GB"; break;
-                                case gamebub::core::SystemType::GBC:  rom_opt_sys_tag = "GBC"; break;
-                                case gamebub::core::SystemType::GBA:  rom_opt_sys_tag = "GBA"; break;
-                                case gamebub::core::SystemType::NES:  rom_opt_sys_tag = "NES"; break;
-                                case gamebub::core::SystemType::SNES: rom_opt_sys_tag = "SNES"; break;
-                                default:                              rom_opt_sys_tag = "ROM"; break;
+                            const auto tag_sys = (eff != gamebub::core::SystemType::Unknown) ? eff : rom_opt_sys;
+                            switch (tag_sys) {
+                                case gamebub::core::SystemType::GB:        rom_opt_sys_tag = "GB"; break;
+                                case gamebub::core::SystemType::GBC:       rom_opt_sys_tag = "GBC"; break;
+                                case gamebub::core::SystemType::GBA:       rom_opt_sys_tag = "GBA"; break;
+                                case gamebub::core::SystemType::NES:       rom_opt_sys_tag = "NES"; break;
+                                case gamebub::core::SystemType::SNES:      rom_opt_sys_tag = "SNES"; break;
+                                case gamebub::core::SystemType::N64:       rom_opt_sys_tag = "N64"; break;
+                                case gamebub::core::SystemType::MegaDrive: rom_opt_sys_tag = "MD"; break;
+                                default:                                   rom_opt_sys_tag = "ROM"; break;
                             }
                             rom_opt_sel = 0;
                             g_overrides.load();
@@ -5634,7 +5671,7 @@ static void ui_task(void*) {
                 if (sd_err == ESP_OK) {
                     g_ui.render_message(g_fpga, "REMOUNTING SD...", "Scanning cores...");
                     g_cores.scan("/sdcard/cores");
-                    gamebub::core::RomIndex::set_extra_extensions(g_cores.known_extensions());
+                    sync_core_extensions_to_rom_index();
                     g_index.reload_hidden_list();
                     g_overrides.load();
                     if (g_launcher) g_launcher->reload_overrides();
@@ -6008,7 +6045,7 @@ extern "C" void app_main(void) {
     gamebub::core::CoreLauncher::cleanup_ephemeral_cart_shadow();
     ESP_LOGI(TAG, "Built-in cores: GB, GBC, GBA (/system)");
     g_cores.scan("/sdcard/cores");
-    gamebub::core::RomIndex::set_extra_extensions(g_cores.known_extensions());
+    sync_core_extensions_to_rom_index();
     g_overrides.load();
 
     // 2. Power up FPGA FIRST (matches stock device/mod.rs init order)

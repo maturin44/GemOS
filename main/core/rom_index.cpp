@@ -76,18 +76,50 @@ static uint32_t fnv1a_str(const char* s) {
 }
 
 static std::unordered_set<std::string> g_extra_exts;
+static BinMegaDriveMode g_bin_md_mode = BinMegaDriveMode::Disabled;
+static constexpr uint32_t GBIDX_VERSION = 3;
+
+static bool has_megadrive_bin_header(const std::string& full_path) {
+    ScopedFile f(std::fopen(full_path.c_str(), "rb"));
+    if (!f) return false;
+    if (std::fseek(f.get(), 0x100, SEEK_SET) != 0) return false;
+    char hdr[16];
+    if (std::fread(hdr, 1, sizeof(hdr), f.get()) != sizeof(hdr)) return false;
+    for (size_t i = 0; i + 4 <= sizeof(hdr); ++i) {
+        if (std::toupper(static_cast<unsigned char>(hdr[i + 0])) == 'S' &&
+            std::toupper(static_cast<unsigned char>(hdr[i + 1])) == 'E' &&
+            std::toupper(static_cast<unsigned char>(hdr[i + 2])) == 'G' &&
+            std::toupper(static_cast<unsigned char>(hdr[i + 3])) == 'A') {
+            return true;
+        }
+    }
+    return false;
+}
 
 void RomIndex::set_extra_extensions(const std::unordered_set<std::string>& exts) {
     g_extra_exts = exts;
 }
 
-SystemType RomIndex::detect_system(const char* filename) {
+void RomIndex::set_bin_megadrive_mode(BinMegaDriveMode mode) {
+    g_bin_md_mode = mode;
+}
+
+SystemType RomIndex::detect_system(const char* filename, const std::string* full_path) {
     if (ends_with_ci(filename, ".gba")) return SystemType::GBA;
     if (ends_with_ci(filename, ".gbc")) return SystemType::GBC;
     if (ends_with_ci(filename, ".gb"))  return SystemType::GB;
     if (ends_with_ci(filename, ".nes") || ends_with_ci(filename, ".fds") || ends_with_ci(filename, ".nsf")) return SystemType::NES;
     if (ends_with_ci(filename, ".sfc") || ends_with_ci(filename, ".smc")) return SystemType::SNES;
     if (ends_with_ci(filename, ".n64") || ends_with_ci(filename, ".z64") || ends_with_ci(filename, ".v64")) return SystemType::N64;
+    if (ends_with_ci(filename, ".md")  || ends_with_ci(filename, ".gen")) return SystemType::MegaDrive;
+    if (ends_with_ci(filename, ".bin") && g_bin_md_mode != BinMegaDriveMode::Disabled) {
+        if (g_bin_md_mode == BinMegaDriveMode::Always) {
+            return SystemType::MegaDrive;
+        }
+        if (full_path && has_megadrive_bin_header(*full_path)) {
+            return SystemType::MegaDrive;
+        }
+    }
     const char* dot = std::strrchr(filename, '.');
     if (dot && dot[1] != '\0') {
         std::string ext(dot);
@@ -163,10 +195,12 @@ uint32_t RomIndex::compute_dir_fingerprint(const std::string& dir_path) const {
     }
     hash ^= show_hidden_ ? 0x5Au : 0xA5u;
     hash *= 16777619u;
-    // Order-independent hash over extra extensions & hidden paths in this directory
+    // Order-independent hash over extra extensions, .bin mode & hidden paths in this directory
     uint32_t ext_mix = 0;
     for (const auto& e : g_extra_exts) ext_mix ^= fnv1a_str(e.c_str());
     hash ^= ext_mix + static_cast<uint32_t>(g_extra_exts.size()) * 0x9E3779B9u;
+    hash *= 16777619u;
+    hash ^= static_cast<uint32_t>(g_bin_md_mode) * 0x45D9F3Bu;
     hash *= 16777619u;
 
     uint32_t hidden_mix = 0;
@@ -195,7 +229,7 @@ esp_err_t RomIndex::open_directory(const std::string& dir_path,
             GbidxHeader hdr{};
             if (std::fread(&hdr, sizeof(hdr), 1, f.get()) == 1 &&
                 std::memcmp(hdr.magic, "GBIX", 4) == 0 &&
-                hdr.version == 2 && hdr.dir_fingerprint == fp) {
+                hdr.version == GBIDX_VERSION && hdr.dir_fingerprint == fp) {
                 std::fseek(f.get(), 0, SEEK_END);
                 long file_sz = std::ftell(f.get());
                 uint64_t expected_sz = sizeof(GbidxHeader) +
@@ -326,14 +360,20 @@ esp_err_t RomIndex::rebuild_index(uint32_t fingerprint) {
             vTaskDelay(1);
         }
         if (ent->d_name[0] == '.') continue;
+        bool is_dir = (ent->d_type == DT_DIR);
         bool item_hidden = false;
+        const bool need_bin_hdr = (!is_dir && g_bin_md_mode == BinMegaDriveMode::HeaderDetect &&
+                                   ends_with_ci(ent->d_name, ".bin"));
+        std::string full_item;
+        if (has_hidden || need_bin_hdr) {
+            full_item = dir_path_ + "/" + ent->d_name;
+        }
         if (has_hidden) {
-            std::string full_item = dir_path_ + "/" + ent->d_name;
             item_hidden = is_hidden(full_item);
             if (item_hidden && !show_hidden_) continue;
         }
-        bool is_dir = (ent->d_type == DT_DIR);
-        SystemType sys = is_dir ? SystemType::Folder : detect_system(ent->d_name);
+        SystemType sys = is_dir ? SystemType::Folder
+                                : detect_system(ent->d_name, need_bin_hdr ? &full_item : nullptr);
         if (!is_dir && sys == SystemType::Unknown) continue;
 
         RomEntry& rec = chunk[chunk_count++];
@@ -362,7 +402,7 @@ esp_err_t RomIndex::rebuild_index(uint32_t fingerprint) {
     d = ScopedDir();
 
     const std::string tmp_index = index_path_ + ".tmp";
-    const GbidxHeader hdr{ {'G','B','I','X'}, 2, total, fingerprint };
+    const GbidxHeader hdr{ {'G','B','I','X'}, GBIDX_VERSION, total, fingerprint };
 
     if (run_files.empty()) {
         ScopedFile out(std::fopen(tmp_index.c_str(), "wb"));
