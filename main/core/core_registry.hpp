@@ -101,6 +101,7 @@ public:
     std::vector<const ExternalCoreInfo*> find_matching_cores(const std::string& rom_path) const;
     const ExternalCoreInfo* find_by_id(const std::string& core_id) const;
     const std::unordered_set<std::string>& known_extensions() const { return known_exts_; }
+    const std::vector<ExternalCoreInfo>& cores() const { return cores_; }
     size_t count() const { return cores_.size(); }
 
     std::string get_folder_core(const std::string& dir_path) const;
