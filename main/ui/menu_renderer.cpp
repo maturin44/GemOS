@@ -47,6 +47,7 @@ namespace theme {
     constexpr uint16_t GREEN   = rgb888_to_argb1555(72, 220, 128);
     constexpr uint16_t GB      = rgb888_to_argb1555(120, 216, 132);
     constexpr uint16_t GBC     = rgb888_to_argb1555(214, 112, 255);
+    constexpr uint16_t MD      = rgb888_to_argb1555(96, 176, 255);
     constexpr uint16_t WIFI_ON = rgb888_to_argb1555(64, 228, 144);
     constexpr uint16_t WIFI_OF = rgb888_to_argb1555(100, 110, 132);
 } // namespace theme
@@ -1293,8 +1294,9 @@ void MenuRenderer::render_menu(hal::FpgaBus& fpga,
                 else if (sys == core::SystemType::GBC)  { tag = "GBC"; tag_col = theme::GBC; }
                 else if (sys == core::SystemType::GBA)  { tag = "GBA"; tag_col = theme::ACCENT; }
                 else if (sys == core::SystemType::NES)  { tag = "NES"; tag_col = theme::ACCENT2; }
-                else if (sys == core::SystemType::SNES) { tag = "SFC"; tag_col = theme::AMBER; }
-                else if (sys == core::SystemType::N64)  { tag = "N64"; tag_col = theme::ACCENT; }
+                else if (sys == core::SystemType::SNES)      { tag = "SFC"; tag_col = theme::AMBER; }
+                else if (sys == core::SystemType::N64)       { tag = "N64"; tag_col = theme::ACCENT; }
+                else if (sys == core::SystemType::MegaDrive) { tag = "MD "; tag_col = theme::MD; }
                 else {
                     const char* fn = visible_rows[i].filename;
                     const char* dot = std::strrchr(fn, '.');

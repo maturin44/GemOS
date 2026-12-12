@@ -630,24 +630,26 @@ bool inflate_gzip_file_to_file(const char* src_gz, const char* dst_plain,
 
 const char* BoxArtScraper::libretro_system_dir(core::SystemType sys) {
     switch (sys) {
-        case core::SystemType::GB:   return "Nintendo - Game Boy";
-        case core::SystemType::GBC:  return "Nintendo - Game Boy Color";
-        case core::SystemType::GBA:  return "Nintendo - Game Boy Advance";
-        case core::SystemType::NES:  return "Nintendo - Nintendo Entertainment System";
-        case core::SystemType::SNES: return "Nintendo - Super Nintendo Entertainment System";
-        case core::SystemType::N64:  return "Nintendo - Nintendo 64";
+        case core::SystemType::GB:        return "Nintendo - Game Boy";
+        case core::SystemType::GBC:       return "Nintendo - Game Boy Color";
+        case core::SystemType::GBA:       return "Nintendo - Game Boy Advance";
+        case core::SystemType::NES:       return "Nintendo - Nintendo Entertainment System";
+        case core::SystemType::SNES:      return "Nintendo - Super Nintendo Entertainment System";
+        case core::SystemType::N64:       return "Nintendo - Nintendo 64";
+        case core::SystemType::MegaDrive: return "Sega - Mega Drive - Genesis";
         default: return nullptr;
     }
 }
 
 const char* BoxArtScraper::short_system_dir(core::SystemType sys) {
     switch (sys) {
-        case core::SystemType::GB:   return "gb";
-        case core::SystemType::GBC:  return "gbc";
-        case core::SystemType::GBA:  return "gba";
-        case core::SystemType::NES:  return "nes";
-        case core::SystemType::SNES: return "snes";
-        case core::SystemType::N64:  return "n64";
+        case core::SystemType::GB:        return "gb";
+        case core::SystemType::GBC:       return "gbc";
+        case core::SystemType::GBA:       return "gba";
+        case core::SystemType::NES:       return "nes";
+        case core::SystemType::SNES:      return "snes";
+        case core::SystemType::N64:       return "n64";
+        case core::SystemType::MegaDrive: return "md";
         default: return "other";
     }
 }
@@ -1441,7 +1443,10 @@ bool BoxArtScraper::find_best_index_match(const std::string& index_path, const c
 
         if (!q_wants_beta  && contains_ci_raw(line, len, "(Beta"))   score -= 60;
         if (!q_wants_proto && contains_ci_raw(line, len, "(Proto"))  score -= 60;
-        if (!q_wants_demo  && (contains_ci_raw(line, len, "(Demo") || contains_ci_raw(line, len, "(Kiosk)"))) score -= 60;
+        if (!q_wants_demo  && (contains_ci_raw(line, len, "(Demo") || contains_ci_raw(line, len, "(Kiosk)") ||
+                               contains_ci_raw(line, len, "(Sample"))) {
+            score -= 60;
+        }
         if (!q_wants_unl   && (contains_ci_raw(line, len, "(Unl)") || contains_ci_raw(line, len, "(Pirate)") ||
                                contains_ci_raw(line, len, "Hack"))) {
             score -= 60;
@@ -1449,6 +1454,7 @@ bool BoxArtScraper::find_best_index_match(const std::string& index_path, const c
         if (contains_ci_raw(line, len, "(Alternate)"))       score -= 30;
         if (contains_ci_raw(line, len, "(Virtual Console)")) score -= 25;
         if (contains_ci_raw(line, len, "(Switch Online)"))   score -= 25;
+        if (contains_ci_raw(line, len, "Mini)"))             score -= 25;
         if (contains_ci_raw(line, len, "Collection)"))       score -= 25;
 
         if (score > best_score) {

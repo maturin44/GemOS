@@ -33,6 +33,7 @@ TARGET_PLATFORMS = {
     "Nintendo Entertainment System": "nes",
     "Super Nintendo Entertainment System": "snes",
     "Nintendo 64": "n64",
+    "Sega Genesis": "md",
 }
 
 IMAGE_TYPE_RANK = {
@@ -152,7 +153,7 @@ def build_indexes(zip_path: Path, out_dir: Path) -> None:
 
     out_dir.mkdir(parents=True, exist_ok=True)
     total_gz = 0
-    for sys_key in ("gb", "gbc", "gba", "nes", "snes", "n64"):
+    for sys_key in ("gb", "gbc", "gba", "nes", "snes", "n64", "md"):
         rows = sorted(by_sys[sys_key].items(), key=lambda kv: kv[0].casefold())
         raw = ("\n".join(f"{title}\t{files}" for title, files in rows) + "\n").encode("utf-8")
         out_path = out_dir / f"{sys_key}.tsv.gz"
