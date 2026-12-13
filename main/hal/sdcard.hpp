@@ -2,6 +2,7 @@
 
 #include "hal/usb_dock.hpp"
 
+#include <string>
 #include <esp_err.h>
 #include <sdmmc_cmd.h>
 #include <tinyusb_msc.h>
@@ -13,6 +14,10 @@ public:
     esp_err_t mount(const char* mount_point = "/sdcard");
     void unmount();
     bool is_mounted() const { return card_ != nullptr; }
+
+    // Convert a VFS path under the mounted SD card (e.g. "/sdcard/roms/disk.hdf")
+    // into its native FatFs path (e.g. "1:/roms/disk.hdf") for unsigned 32-bit (0..4 GiB-1) I/O.
+    static bool to_fatfs_path(const std::string& vfs_path, std::string& out_fat_path);
 
     esp_err_t begin_usb_msc(UsbDock& usb);
     esp_err_t end_usb_msc(UsbDock& usb);

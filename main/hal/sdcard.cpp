@@ -2,9 +2,12 @@
 #include "hal/board_rev4.hpp"
 #include "hal/usb_dock.hpp"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <diskio_impl.h>
+#include <diskio_sdmmc.h>
 #include <driver/sdmmc_host.h>
 #include <esp_log.h>
 #include <esp_vfs_fat.h>
@@ -17,6 +20,9 @@ namespace gamebub::hal {
 
 using namespace gamebub::rev4;
 static constexpr const char* TAG = "sdcard";
+
+static std::atomic<int>         s_sd_pdrv{-1};
+static std::atomic<const char*> s_sd_mount_point{"/sdcard"};
 
 static void msc_noop_event_cb(tinyusb_msc_storage_handle_t, tinyusb_msc_event_t*, void*) {}
 
@@ -52,6 +58,7 @@ void SdCard::init_idle() {
 }
 
 esp_err_t SdCard::mount(const char* mount_point) {
+    if (card_) return ESP_OK;
     mount_point_ = mount_point;
 
     esp_vfs_fat_sdmmc_mount_config_t mount_cfg{};
@@ -67,18 +74,55 @@ esp_err_t SdCard::mount(const char* mount_point) {
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "SD mount failed: %s", esp_err_to_name(err));
         card_ = nullptr;
+        s_sd_pdrv.store(-1, std::memory_order_release);
         return err;
     }
 
-    ESP_LOGI(TAG, "Mounted SD card (%s) at %s", card_->cid.name, mount_point_);
+    const BYTE pdrv = card_ ? ff_diskio_get_pdrv_card(card_) : FF_DRV_NOT_USED;
+    s_sd_mount_point.store(mount_point_, std::memory_order_release);
+    s_sd_pdrv.store((pdrv != FF_DRV_NOT_USED) ? static_cast<int>(pdrv) : -1,
+                    std::memory_order_release);
+
+    ESP_LOGI(TAG, "Mounted SD card (%s) at %s (FatFs %d:)",
+             card_->cid.name, mount_point_, s_sd_pdrv.load(std::memory_order_relaxed));
     return ESP_OK;
 }
 
 void SdCard::unmount() {
+    s_sd_pdrv.store(-1, std::memory_order_release);
     if (card_) {
         esp_vfs_fat_sdcard_unmount(mount_point_, card_);
         card_ = nullptr;
     }
+}
+
+bool SdCard::to_fatfs_path(const std::string& vfs_path, std::string& out_fat_path) {
+    const int pdrv = s_sd_pdrv.load(std::memory_order_acquire);
+    if (pdrv < 0 || pdrv > 9) return false;
+    const char* mp = s_sd_mount_point.load(std::memory_order_acquire);
+    if (!mp || mp[0] == '\0') return false;
+
+    size_t mp_len = std::strlen(mp);
+    while (mp_len > 1 && mp[mp_len - 1] == '/') --mp_len;
+    if (vfs_path.size() < mp_len || vfs_path.compare(0, mp_len, mp, mp_len) != 0) {
+        return false;
+    }
+
+    char drv[3] = {static_cast<char>('0' + pdrv), ':', '\0'};
+    if (vfs_path.size() == mp_len) {
+        out_fat_path.assign(drv);
+        out_fat_path.push_back('/');
+        return true;
+    }
+    if (vfs_path[mp_len] != '/') {
+        return false;
+    }
+    out_fat_path.assign(drv);
+    out_fat_path.append(vfs_path, mp_len, std::string::npos);
+    while (out_fat_path.size() > 3 && out_fat_path.back() == '/') {
+        out_fat_path.pop_back();
+    }
+    return true;
 }
 
 esp_err_t SdCard::begin_usb_msc(UsbDock& usb) {

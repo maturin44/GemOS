@@ -46,6 +46,7 @@ private:
     spi_device_handle_t spi_16m_{nullptr};
     spi_device_handle_t spi_10m_{nullptr};
     spi_device_handle_t spi_4m_{nullptr};
+    spi_device_handle_t spi_2m_{nullptr};
     uint32_t sysclk_hz_{8 * 1024 * 1024};
 
     esp_err_t program_from_stream(FILE* f, bool is_hs, const char* label);

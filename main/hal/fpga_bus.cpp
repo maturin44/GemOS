@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -86,6 +87,9 @@ esp_err_t FpgaBus::init() {
     data_cfg.clock_speed_hz = 4'000'000;
     ESP_ERROR_CHECK(spi_bus_add_device(SPI2_HOST, &data_cfg, &spi_4m_));
 
+    data_cfg.clock_speed_hz = 2'000'000;
+    ESP_ERROR_CHECK(spi_bus_add_device(SPI2_HOST, &data_cfg, &spi_2m_));
+
     return ESP_OK;
 }
 
@@ -106,7 +110,8 @@ spi_device_handle_t FpgaBus::select_device(uint32_t max_hz) const {
     if (max_hz >= 20'000'000) return spi_20m_;
     if (max_hz >= 16'000'000) return spi_16m_;
     if (max_hz >= 10'000'000) return spi_10m_;
-    return spi_4m_;
+    if (max_hz >=  4'000'000) return spi_4m_;
+    return spi_2m_;
 }
 
 esp_err_t FpgaBus::qspi_write(uint32_t max_hz, uint8_t cmd, uint32_t addr, std::span<const uint8_t> data) {
@@ -156,13 +161,13 @@ esp_err_t FpgaBus::qspi_read(uint32_t max_hz, uint8_t cmd, uint32_t addr, std::s
 }
 
 esp_err_t FpgaBus::write_u32(uint32_t addr, uint32_t value) {
-    uint8_t buf[4];
+    alignas(4) uint8_t buf[4];
     std::memcpy(buf, &value, 4);
     return qspi_write(10'000'000, make_cmd(false, WordSize::Bits32), addr, buf);
 }
 
 esp_err_t FpgaBus::read_u32(uint32_t addr, uint32_t& out_value) {
-    uint8_t buf[4]{};
+    alignas(4) uint8_t buf[4]{};
     esp_err_t err = qspi_read(10'000'000, make_cmd(true, WordSize::Bits32), addr, buf);
     if (err == ESP_OK) std::memcpy(&out_value, buf, 4);
     return err;
@@ -211,7 +216,7 @@ esp_err_t FpgaBus::set_internal_display_mode() {
 
 esp_err_t FpgaBus::write_input_slot(size_t slot_idx, const uint32_t words[3]) {
     if (slot_idx >= 4 || !words) return ESP_ERR_INVALID_ARG;
-    uint8_t buf[12];
+    alignas(4) uint8_t buf[12];
     std::memcpy(buf, words, sizeof(buf));
     const uint32_t addr = reg::CTRL_INPUT_SLOT_BASE + static_cast<uint32_t>(slot_idx * 0x10u);
     return qspi_write(10'000'000, make_cmd(false, WordSize::Bits32), addr, buf);
@@ -304,9 +309,13 @@ esp_err_t FpgaBus::program_from_stream(FILE* raw_f, bool is_hs, const char* path
         return e;
     };
 
+    static constexpr uint8_t kXilinxMagic[9] = {
+        0x0F, 0xF0, 0x0F, 0xF0, 0x0F, 0xF0, 0x0F, 0xF0, 0x00
+    };
     uint16_t hdr_len = 0, ver = 0;
     uint8_t hdr_magic[9]{};
-    if (!read_be16(hdr_len) || hdr_len != 9 || !read_exact(hdr_magic, 9)) {
+    if (!read_be16(hdr_len) || hdr_len != 9 || !read_exact(hdr_magic, 9) ||
+        std::memcmp(hdr_magic, kXilinxMagic, sizeof(kXilinxMagic)) != 0) {
         ESP_LOGE(TAG, "Invalid Xilinx .bit header in %s", path);
         return fail_free(ESP_ERR_INVALID_ARG);
     }
@@ -315,7 +324,9 @@ esp_err_t FpgaBus::program_from_stream(FILE* raw_f, bool is_hs, const char* path
     }
 
     uint32_t payload_len = 0;
-    uint8_t skip_buf[64];
+    bool has_user_id = false;
+    uint32_t user_id = 0;
+    uint8_t tag_buf[128];
     while (true) {
         uint8_t tag = 0;
         if (!read_exact(&tag, 1)) return fail_free(ESP_ERR_INVALID_ARG);
@@ -325,11 +336,66 @@ esp_err_t FpgaBus::program_from_stream(FILE* raw_f, bool is_hs, const char* path
         }
         uint16_t tlen = 0;
         if (!read_be16(tlen)) return fail_free(ESP_ERR_INVALID_ARG);
-        while (tlen > 0) {
-            size_t n = std::min<size_t>(tlen, sizeof(skip_buf));
-            if (!read_exact(skip_buf, n)) return fail_free(ESP_ERR_INVALID_ARG);
-            tlen -= static_cast<uint16_t>(n);
+
+        if (tag == 0x61) {
+            // Stream-match "UserID=[0x|0X]XXXXXXXX" across arbitrarily long TAG_DESIGN headers
+            // using a sliding overlap window so >128 B Vivado headers and 0X prefixes never bypass Rev 4 checks.
+            static constexpr const char kPrefix[] = "UserID=";
+            static constexpr size_t kOverlap = 16; // >= strlen("UserID=0x") + 8 - 1
+            uint8_t win[sizeof(tag_buf) + kOverlap];
+            size_t carry = 0;
+            while (tlen > 0) {
+                const size_t n = std::min<size_t>(tlen, sizeof(tag_buf));
+                if (!read_exact(win + carry, n)) return fail_free(ESP_ERR_INVALID_ARG);
+                tlen -= static_cast<uint16_t>(n);
+                const size_t avail = carry + n;
+                if (!has_user_id && avail >= 15) {
+                    for (size_t i = 0; i + 15 <= avail; ++i) {
+                        if (std::memcmp(win + i, kPrefix, 7) != 0) continue;
+                        size_t pos = i + 7;
+                        if (pos + 2 <= avail && win[pos] == '0' &&
+                            (win[pos + 1] == 'x' || win[pos + 1] == 'X')) {
+                            pos += 2;
+                        }
+                        if (pos + 8 > avail) continue;
+                        char hex[9]{};
+                        bool all_hex = true;
+                        for (size_t j = 0; j < 8; ++j) {
+                            const char ch = static_cast<char>(win[pos + j]);
+                            const bool is_h = (ch >= '0' && ch <= '9') ||
+                                              (ch >= 'a' && ch <= 'f') ||
+                                              (ch >= 'A' && ch <= 'F');
+                            if (!is_h) { all_hex = false; break; }
+                            hex[j] = ch;
+                        }
+                        if (all_hex) {
+                            user_id = static_cast<uint32_t>(std::strtoul(hex, nullptr, 16));
+                            has_user_id = true;
+                            break;
+                        }
+                    }
+                }
+                carry = std::min<size_t>(avail, kOverlap);
+                if (carry > 0) {
+                    std::memmove(win, win + (avail - carry), carry);
+                }
+            }
+        } else {
+            while (tlen > 0) {
+                const size_t n = std::min<size_t>(tlen, sizeof(tag_buf));
+                if (!read_exact(tag_buf, n)) return fail_free(ESP_ERR_INVALID_ARG);
+                tlen -= static_cast<uint16_t>(n);
+            }
         }
+    }
+
+    // Hardware safety check (stock fpga/mod.rs): reject bitstreams built for other Game Bub revisions
+    // (e.g. Rev 2 = 0xB0100002), while allowing bitstreams with no UserID or 0xFFFFFFFF.
+    static constexpr uint32_t kExpectedRev4UserId = 0xB010'0004u;
+    if (has_user_id && user_id != 0xFFFF'FFFFu && user_id != kExpectedRev4UserId) {
+        ESP_LOGE(TAG, "Incompatible bitstream %s: UserID=0x%08lX (expected 0x%08lX for Rev 4)",
+                 path, static_cast<unsigned long>(user_id), static_cast<unsigned long>(kExpectedRev4UserId));
+        return fail_free(ESP_ERR_NOT_SUPPORTED);
     }
 
     int64_t t0 = esp_timer_get_time();

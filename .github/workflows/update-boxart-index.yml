@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: write
+  pull-requests: write
 
 concurrency:
   group: update-boxart-index-${{ github.ref }}
@@ -23,14 +24,28 @@ jobs:
       - name: Generate compact LaunchBox per-system indexes
         run: python3 tools/gen_launchbox_index.py
 
-      - name: Commit updated indexes if changed
+      - name: Open or update Pull Request if indexes changed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if git diff --quiet data/launchbox_index/; then
+          if [ -z "$(git status --porcelain data/launchbox_index/)" ]; then
             echo "LaunchBox box art indexes are already up to date."
             exit 0
           fi
+          BRANCH="chore/launchbox-index-refresh"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
           git add data/launchbox_index/
           git commit -m "chore(boxart): refresh LaunchBox Games DB box art indexes"
-          git push
+          git push --force origin "$BRANCH"
+
+          if gh pr list --head "$BRANCH" --base main --state open --json number --jq 'length' | grep -qx '0'; then
+            gh pr create \
+              --base main \
+              --head "$BRANCH" \
+              --title "chore(boxart): refresh LaunchBox Games DB box art indexes" \
+              --body "Automated weekly refresh of the compact LaunchBox Games DB box art indexes under \`data/launchbox_index/\`."
+          else
+            echo "Updated existing open PR for $BRANCH."
+          fi

@@ -37,6 +37,7 @@ enum class SettingsItem : int {
     WifiRadio,
     WifiScan,
     FileManager,
+    LaunchCore,
     BootCart,
     CartOptions,
     FlashGbx,
@@ -93,6 +94,28 @@ struct FileManagerEntry {
     bool        is_dir{false};
     uint64_t    size_bytes{0};
     bool        is_rom{false};
+};
+
+struct LaunchCoreViewItem {
+    std::string name;
+    std::string author;
+    std::string badge;
+    bool        is_builtin{false};
+};
+
+struct CoreSlotViewRow {
+    std::string label;
+    std::string value;
+    bool        is_launch{false};
+    bool        is_required{false};
+    bool        is_missing{false};
+};
+
+struct CoreFilePickerEntry {
+    std::string name;
+    bool        is_none{false};
+    bool        is_dir{false};
+    uint64_t    size_bytes{0};
 };
 
 struct CartInfoView {
@@ -157,9 +180,15 @@ public:
     void render_perf_osd_ingame(hal::FpgaBus& fpga, const PerfOsdConfig& cfg, const PerfOsdSnapshot& snap);
     void clear_perf_osd_ingame(hal::FpgaBus& fpga);
 
-    // Modern retro synthwave OS Home screen + Power & Cart screen
+    // Modern retro synthwave OS Home screen + Power & Cart screen + Power button modal
     void render_home(hal::FpgaBus& fpga, int selected_tile, const HomeViewState& st);
     void render_power_menu(hal::FpgaBus& fpga, int selected_row, bool is_gb_cart);
+    void render_power_dialog(hal::FpgaBus& fpga,
+                             int selected_row,
+                             bool in_game,
+                             int batt_pct,
+                             bool batt_charging,
+                             bool over_ingame_menu = false);
 
     // Traditional SD File Manager + modal action & delete confirmation dialogs
     void render_file_manager(hal::FpgaBus& fpga,
@@ -226,6 +255,22 @@ public:
                             const std::string& rom_name,
                             const std::vector<std::string>& core_names,
                             int selected_idx);
+    void render_launch_core(hal::FpgaBus& fpga,
+                            const std::vector<LaunchCoreViewItem>& items,
+                            int selected_idx);
+    void render_core_slot_setup(hal::FpgaBus& fpga,
+                                const std::string& core_name,
+                                const std::string& status_banner,
+                                bool ready_to_launch,
+                                const std::vector<CoreSlotViewRow>& rows,
+                                int selected_idx);
+    void render_core_file_picker(hal::FpgaBus& fpga,
+                                 const std::string& slot_label,
+                                 const std::string& display_dir,
+                                 const std::string& exts_hint,
+                                 const std::vector<CoreFilePickerEntry>& entries,
+                                 int cursor_idx,
+                                 int scroll_top);
     void render_factory_reset_choice(hal::FpgaBus& fpga, int selected_opt);
     void render_factory_reset_pin(hal::FpgaBus& fpga,
                                   bool wipe_sd,
@@ -313,9 +358,39 @@ public:
                     int row,
                     int col,
                     bool shift,
-                    const std::string& submit_label = "Connect");
+                    const std::string& submit_label = "Connect",
+                    bool mono_2bit = false);
+
+    // Smooth pixel-clipped ping-pong marquee for highlighted long list items.
+    // Repaints only the 8 scanlines of the highlighted text box (zero full-frame redraw or SD I/O)
+    // and settles after 3 full cycles so idle menus drop cleanly back into low-power sleep.
+    void clear_marquee() {
+        marquee_.active        = false;
+        marquee_.finished      = false;
+        marquee_frame_armed_   = false;
+    }
+    bool is_marquee_animating() const { return marquee_.active && !marquee_.finished; }
+    bool tick_marquee(hal::FpgaBus& fpga, int64_t now_us);
 
 private:
+    struct MarqueeState {
+        enum class Phase : uint8_t { HoldStart, ScrollForward, HoldEnd, ScrollBack };
+        bool        active{false};
+        bool        finished{false};
+        std::string text;
+        int         clip_x{0};
+        int         clip_w{0};
+        int         y{0};
+        uint16_t    fg{0};
+        uint16_t    bg{0};
+        int         overflow_px{0};
+        int         offset_px{0};
+        Phase       phase{Phase::HoldStart};
+        int64_t     phase_since_us{0};
+        int64_t     last_step_us{0};
+        int         cycles_done{0};
+    };
+
     uint16_t* strip_{nullptr};
     bool      osd_visible_{false};
     bool      osd_is_bri_{false};
@@ -324,6 +399,9 @@ private:
     float     osd_bri_{0.75f};
     bool      toast_visible_{false};
     std::string toast_msg_;
+
+    MarqueeState marquee_{};
+    bool         marquee_frame_armed_{false};
 
     // Track last in-game performance HUD strip bounds for fast zero-flicker clearing
     int       last_hud_y0_{-1};
@@ -341,6 +419,11 @@ private:
     void fill_rect_in_strip(int strip_y, int x, int y, int w, int h, uint16_t color);
     void draw_char_in_strip(int strip_y, int x, int y, char c, uint16_t fg);
     void draw_text_in_strip(int strip_y, int x, int y, const char* text, uint16_t fg, int max_chars);
+    void draw_text_clipped_in_strip(int strip_y, int clip_x, int clip_w,
+                                    int text_x, int y, const char* text, uint16_t fg);
+    void configure_marquee(const std::string& text, int clip_x, int clip_w, int y, uint16_t fg, uint16_t bg);
+    int  active_marquee_offset() const { return (cap_fp_ || !marquee_.active) ? 0 : marquee_.offset_px; }
+    void paint_marquee_box(hal::FpgaBus& fpga);
     void draw_header_bar(int strip_y, const char* title, uint16_t title_col, int max_chars = 36);
     void draw_footer_bar(int strip_y, const char* hint, int max_chars = 42);
     void draw_meter_osd_in_strip(int strip_y, const char* prefix, int pct, bool warn_zero, bool mono_2bit);

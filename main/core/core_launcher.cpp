@@ -2,6 +2,7 @@
 #include "core/cart_crc_probes.hpp"
 #include "core/raii.hpp"
 #include "hal/board_rev4.hpp"
+#include "hal/sdcard.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -10,8 +11,10 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <new>
 #include <vector>
 #include <fcntl.h>
+#include <ff.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <driver/gpio.h>
@@ -311,6 +314,11 @@ CoreLauncher::CoreLauncher(hal::FpgaBus& fpga, hal::LcdIli9806e& lcd, hal::Backl
     overrides_.load();
 }
 
+CoreLauncher::~CoreLauncher() {
+    close_on_demand_file();
+    free_od_dma_buf();
+}
+
 std::string CoreLauncher::resolve_system_file(const char* filename) {
     std::string sd = std::string("/sdcard/system/") + filename;
     if (file_exists(sd)) return sd;
@@ -460,10 +468,13 @@ esp_err_t CoreLauncher::load_boot_menu() {
         if (active_has_gyro_)  imu_->enable_gyro(false);
     }
     close_on_demand_file();
+    free_od_dma_buf();
     on_demand_files_.clear();
     active_ext_core_id_.clear();
     active_ext_settings_.clear();
     active_ext_setting_vals_.clear();
+    active_ext_file_paths_.clear();
+    active_ext_writable_slots_.clear();
     gpio_set_level(PIN_CART_POWER, 0);
 
     active_has_rtc_ = active_has_accel_ = active_has_gyro_ = false;
@@ -543,10 +554,25 @@ esp_err_t CoreLauncher::run_cmd(std::span<const uint32_t> req, std::span<uint32_
     return ESP_OK;
 }
 
-esp_err_t CoreLauncher::poll_status(uint32_t expected, uint32_t timeout_ms) {
-    int64_t t0 = esp_timer_get_time();
+esp_err_t CoreLauncher::poll_status(uint32_t expected, uint32_t timeout_ms, bool service_core_requests) {
+    const int64_t t_start = esp_timer_get_time();
+    int64_t t0 = t_start;
+    const int64_t max_wall_us = std::max<int64_t>(static_cast<int64_t>(timeout_ms) * 1000LL, 60'000'000LL);
     uint32_t last_st = 0xFFFFFFFFu;
-    while ((esp_timer_get_time() - t0) <= static_cast<int64_t>(timeout_ms) * 1000) {
+    while ((esp_timer_get_time() - t0) <= static_cast<int64_t>(timeout_ms) * 1000LL &&
+           (esp_timer_get_time() - t_start) <= max_wall_us) {
+        // Service CORE_REQUESTs unconditionally while waiting for SETUP_COMPLETE -> CORE_HALT
+        // so cores probing optional/unmounted on-demand slots get clean responses instead of stalling.
+        if (service_core_requests && gpio_get_level(PIN_IRQ) == 0) {
+            uint32_t pending = 0;
+            if (fpga_.read_u32(reg::CTRL_IRQ_PENDING, pending) == ESP_OK &&
+                (pending & reg::irq::CORE_REQUEST)) {
+                fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::CORE_REQUEST);
+                handle_single_core_request();
+                t0 = esp_timer_get_time(); // Active core I/O resets inactivity deadline
+                continue;
+            }
+        }
         uint32_t req[1] = {cmd::GET_STATUS};
         uint32_t st[1]  = {0};
         esp_err_t rc = run_cmd(req, st, 250);
@@ -574,7 +600,7 @@ esp_err_t CoreLauncher::start_core_execution(uint32_t setup_timeout_ms, bool alr
         uint32_t setup_done[1] = {cmd::SETUP_COMPLETE};
         err = run_cmd(setup_done, {}, setup_timeout_ms);
         if (err != ESP_OK) return err;
-        if ((err = poll_status(cmd::STATUS_CORE_HALT, setup_timeout_ms)) != ESP_OK) return err;
+        if ((err = poll_status(cmd::STATUS_CORE_HALT, setup_timeout_ms, /*service_core_requests=*/true)) != ESP_OK) return err;
 
         // Cores with async post-upload ROM unpackers (e.g. jeremy.NES NesRomLoader) finish unpacking
         // into live SDRAM (0x3000_0000) before STATUS_CORE_HALT is reported. Re-apply pre-enabled
@@ -710,7 +736,7 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (attempt > 0) {
             if (::lseek(fd.fd, 0, SEEK_SET) < 0) return ESP_FAIL;
-            cur_hz = std::max<uint32_t>(4'000'000u, cur_hz / 2u);
+            cur_hz = std::max<uint32_t>(2'000'000u, cur_hz / 2u);
             ESP_LOGW(TAG, "Retrying file %u load at %lu Hz", file_id, static_cast<unsigned long>(cur_hz));
         }
 
@@ -793,6 +819,9 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
 
                     if (xTaskCreatePinnedToCore(&async_reader_task, "rom_io", 5120, &ast, 4, nullptr, 0) == pdPASS) {
                         used_async = true;
+                        const size_t word_align = (ws == hal::WordSize::Bits64) ? 8u
+                                                : (ws == hal::WordSize::Bits32) ? 4u
+                                                : (ws == hal::WordSize::Bits16) ? 2u : 1u;
                         int slot = 0;
                         while (true) {
                             xSemaphoreTake(ast.full_sem[slot], portMAX_DELAY);
@@ -801,7 +830,13 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
                             if (n == 0 || ast.eof[slot]) break;
 
                             apply_overrides(ast.buf[slot], total, n);
-                            err = fpga_.write_block(cur_hz, ws, addr + total, {ast.buf[slot], n});
+                            size_t tx_n = n;
+                            if (word_align > 1u && (tx_n & (word_align - 1u)) != 0u) {
+                                const size_t pad = word_align - (tx_n & (word_align - 1u));
+                                std::memset(ast.buf[slot] + tx_n, 0, pad);
+                                tx_n += pad;
+                            }
+                            err = fpga_.write_block(cur_hz, ws, addr + total, {ast.buf[slot], tx_n});
                             if (err == ESP_OK && active_cb) active_cb(cb_ctx, ast.buf[slot], n);
                             total += static_cast<uint32_t>(n);
 
@@ -842,6 +877,9 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
             }
             if (!buf) return ESP_ERR_NO_MEM;
 
+            const size_t word_align = (ws == hal::WordSize::Bits64) ? 8u
+                                    : (ws == hal::WordSize::Bits32) ? 4u
+                                    : (ws == hal::WordSize::Bits16) ? 2u : 1u;
             while (true) {
                 size_t to_read = chunk_sz;
                 if (max_bytes > 0) {
@@ -858,7 +896,13 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
                 if (err != ESP_OK || got == 0) break;
 
                 apply_overrides(buf, total, got);
-                err = fpga_.write_block(cur_hz, ws, addr + total, {buf, got});
+                size_t tx_n = got;
+                if (word_align > 1u && (tx_n & (word_align - 1u)) != 0u) {
+                    const size_t pad = word_align - (tx_n & (word_align - 1u));
+                    std::memset(buf + tx_n, 0, pad);
+                    tx_n += pad;
+                }
+                err = fpga_.write_block(cur_hz, ws, addr + total, {buf, tx_n});
                 if (err != ESP_OK) break;
                 if (active_cb) active_cb(cb_ctx, buf, got);
                 total += static_cast<uint32_t>(got);
@@ -905,11 +949,14 @@ esp_err_t CoreLauncher::clear_file_slot(uint16_t file_id, uint32_t addr, uint32_
     if (!buf) return ESP_ERR_NO_MEM;
     std::memset(buf, 0xFF, CHUNK);
 
+    const size_t word_align = (ws == hal::WordSize::Bits64) ? 8u
+                            : (ws == hal::WordSize::Bits32) ? 4u
+                            : (ws == hal::WordSize::Bits16) ? 2u : 1u;
     uint32_t cur_hz = max_hz;
     esp_err_t final_err = ESP_FAIL;
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (attempt > 0) {
-            cur_hz = std::max<uint32_t>(4'000'000u, cur_hz / 2u);
+            cur_hz = std::max<uint32_t>(2'000'000u, cur_hz / 2u);
         }
         fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_REQ_OVERFLOW);
 
@@ -918,11 +965,20 @@ esp_err_t CoreLauncher::clear_file_slot(uint16_t file_id, uint32_t addr, uint32_
         if (err != ESP_OK) { final_err = err; break; }
 
         uint32_t pos = 0;
+        uint32_t next_yield = 1024u * 1024u;
         while (pos < len) {
             size_t n = std::min<size_t>(CHUNK, len - pos);
-            err = fpga_.write_block(cur_hz, ws, addr + pos, {buf, n});
+            size_t tx_n = n;
+            if (word_align > 1u && (tx_n & (word_align - 1u)) != 0u) {
+                tx_n = (tx_n + word_align - 1u) & ~(word_align - 1u);
+            }
+            err = fpga_.write_block(cur_hz, ws, addr + pos, {buf, tx_n});
             if (err != ESP_OK) break;
             pos += static_cast<uint32_t>(n);
+            if (pos >= next_yield) {
+                next_yield += 1024u * 1024u;
+                vTaskDelay(1);
+            }
         }
         if (err != ESP_OK) { final_err = err; break; }
 
@@ -1871,71 +1927,207 @@ esp_err_t CoreLauncher::launch_snes(const std::string& rom_path) {
 }
 
 
+static bool is_megadrive_ext_core(const ExternalCoreInfo& core) {
+    if (core.supports_extension(".md") || core.supports_extension(".gen")) return true;
+    auto has_ci = [](const std::string& s, const char* needle) {
+        std::string lo = s;
+        for (char& ch : lo) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        return lo.find(needle) != std::string::npos;
+    };
+    return has_ci(core.id, "megadrive") || has_ci(core.id, "genesis") ||
+           has_ci(core.name, "mega drive") || has_ci(core.name, "megadrive") ||
+           has_ci(core.name, "genesis");
+}
+
 esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core, const std::string& rom_path) {
+    std::vector<std::string> selected_files(core.files.size());
+
+    // Seed any remembered paths from /sdcard/settings/<core_id>.json for secondary user_selected slots
+    std::vector<std::pair<uint16_t, std::string>> saved_paths;
+    load_external_core_file_paths(core, saved_paths);
+    for (size_t i = 0; i < core.files.size(); ++i) {
+        if (!core.files[i].user_selected) continue;
+        for (const auto& kv : saved_paths) {
+            if (kv.first == core.files[i].id && !kv.second.empty() && file_exists(kv.second)) {
+                selected_files[i] = kv.second;
+                break;
+            }
+        }
+    }
+
+    if (!rom_path.empty()) {
+        int slot_idx = core.find_user_slot_for_extension(CoreRegistry::extract_ext_lower(rom_path));
+        if (slot_idx < 0) slot_idx = core.find_file_0_index();
+        if (slot_idx >= 0 && static_cast<size_t>(slot_idx) < selected_files.size()) {
+            selected_files[static_cast<size_t>(slot_idx)] = rom_path;
+        }
+    }
+    return launch_external_core(core, selected_files, rom_path.empty() ? core.name : make_rom_title(rom_path));
+}
+
+esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core,
+                                             const std::vector<std::string>& selected_files,
+                                             const std::string& display_title) {
+    last_launch_error_.clear();
     if (running_) exit_game();
+
+    auto fail_launch = [&](esp_err_t err, const std::string& msg) -> esp_err_t {
+        last_launch_error_ = msg;
+        ESP_LOGE(TAG, "External core '%s' launch failed (%s): %s",
+                 core.id.c_str(), esp_err_to_name(err), msg.c_str());
+        if (active_cart_powered_) {
+            cart_power_off_and_discharge(60);
+            active_cart_powered_ = false;
+        } else {
+            gpio_set_level(PIN_CART_POWER, 0);
+        }
+        close_on_demand_file();
+        on_demand_files_.clear();
+        active_ext_core_id_.clear();
+        active_ext_settings_.clear();
+        active_ext_setting_vals_.clear();
+        active_ext_file_paths_.clear();
+        active_ext_writable_slots_.clear();
+        load_boot_menu();
+        return err;
+    };
+
+    if (core.firmware_too_new) {
+        last_launch_error_ = "Requires fw " + core.min_firmware;
+        ESP_LOGE(TAG, "External core '%s' requires firmware %s",
+                 core.id.c_str(), core.min_firmware.c_str());
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+
     if (core.bitstream_path.empty() || !file_exists(core.bitstream_path)) {
+        last_launch_error_ = "Bitstream not found";
         ESP_LOGE(TAG, "Bitstream missing for core %s", core.id.c_str());
         return ESP_ERR_NOT_FOUND;
     }
 
     esp_err_t err = reprogram_with_lcd_guard(core.bitstream_path, 10 * 1024 * 1024, true);
-    if (err != ESP_OK) { load_boot_menu(); return err; }
-    if ((err = poll_status(cmd::STATUS_SETUP, 2000)) != ESP_OK) { load_boot_menu(); return err; }
+    if (err != ESP_OK) {
+        return fail_launch(err, err == ESP_ERR_NOT_SUPPORTED
+                                    ? "Incompatible bitstream (not Rev 4)"
+                                    : "FPGA program failed");
+    }
+    if ((err = poll_status(cmd::STATUS_SETUP, 2000)) != ESP_OK) {
+        return fail_launch(err, "Core setup timeout");
+    }
     sync_hw_sysclk_and_runtime_info();
 
-    if (core.cartridge_enable == CoreCartridgeMode::Yes) {
+    auto stat_size_u64 = [](const struct stat& st) -> uint64_t {
+        if constexpr (sizeof(st.st_size) == 4) {
+            return static_cast<uint64_t>(static_cast<uint32_t>(st.st_size));
+        } else {
+            return (st.st_size >= 0) ? static_cast<uint64_t>(st.st_size) : 0ULL;
+        }
+    };
+
+    // Locate file id=0 regardless of array index (e.g. MacLC lists id=0 at index 4)
+    const int file_0_idx = core.find_file_0_index();
+    std::string file_0_path;
+    if (file_0_idx >= 0) {
+        const auto& s0 = core.files[static_cast<size_t>(file_0_idx)];
+        if (!s0.filename.empty()) {
+            file_0_path = core.dir_path + "/" + s0.filename;
+        } else if (static_cast<size_t>(file_0_idx) < selected_files.size()) {
+            file_0_path = selected_files[static_cast<size_t>(file_0_idx)];
+        }
+    }
+
+    // Track primary selected file for cheats & display title
+    std::string primary_rom_path = file_0_path;
+    if (primary_rom_path.empty()) {
+        for (size_t i = 0; i < core.files.size() && i < selected_files.size(); ++i) {
+            if (core.files[i].user_selected && !selected_files[i].empty()) {
+                primary_rom_path = selected_files[i];
+                break;
+            }
+        }
+    }
+
+    // Cartridge slot power: Yes always energizes, IfSelected energizes when launched without a ROM
+    const bool enable_cart = (core.cartridge_enable == CoreCartridgeMode::Yes) ||
+                             (core.cartridge_enable == CoreCartridgeMode::IfSelected && primary_rom_path.empty());
+    if (enable_cart) {
         gpio_set_level(PIN_CART_POWER, 1);
+        active_cart_powered_ = true;
         vTaskDelay(pdMS_TO_TICKS(20));
+    } else {
+        gpio_set_level(PIN_CART_POWER, 0);
+        active_cart_powered_ = false;
     }
 
     close_on_demand_file();
+    free_od_dma_buf();
     on_demand_files_.clear();
+    active_ext_writable_slots_.clear();
+    active_ext_file_paths_.clear();
     active_sav_path_.clear();
-    active_sav_size_      = 0;
-    active_sav_file_id_   = 1;
-    active_sav_addr_      = 0;
-    active_sav_word_size_ = hal::WordSize::Bits32;
-    active_sav_max_hz_    = 10'000'000;
+    active_sav_size_       = 0;
+    active_sav_file_id_    = 1;
+    active_sav_addr_       = 0;
+    active_sav_word_size_  = hal::WordSize::Bits32;
+    active_sav_max_hz_     = 10'000'000;
     active_rom_sdram_base_ = 0x3000'0000u;
     active_rom_size_       = 0;
     active_ext_core_id_    = core.id;
     active_phys_cart_      = {};
     cheats_.clear();
 
-    const SystemType eff_sys     = CheatEngine::infer_system(SystemType::External, rom_path);
+    const std::string primary_ext = CoreRegistry::extract_ext_lower(primary_rom_path);
+    const bool is_md_rom_ext = (primary_ext == ".md" || primary_ext == ".gen" ||
+                                primary_ext == ".bin" || primary_ext == ".smd");
+    const bool is_md_core    = is_megadrive_ext_core(core) && (primary_rom_path.empty() || is_md_rom_ext);
+    const SystemType eff_sys = primary_rom_path.empty()
+                                   ? SystemType::External
+                                   : CheatEngine::infer_system(
+                                         is_md_core ? SystemType::MegaDrive : SystemType::External,
+                                         primary_rom_path);
     const bool       snes_wram   = (core.id == "jeremy.SNES");
     uint32_t         est_sav_sz  = 0;
     for (const auto& s : core.files) {
         if (!s.on_demand && s.dependent_on_0 && !s.read_only && !s.extensions.empty()) {
-            est_sav_sz = s.max_size ? s.max_size : s.exact_size;
+            est_sav_sz = std::max(s.max_size, s.exact_size);
             break;
         }
     }
 
-    for (const auto& slot : core.files) {
+    // Load files in exact files.json order (matches stock Game Bub v1.1.0 core/files.rs)
+    for (size_t i = 0; i < core.files.size(); ++i) {
+        const auto& slot = core.files[i];
         // files.json max_transfer_speed is in KB/s; QSPI transfers 4 bits/clk -> clock = KB/s * 2000 Hz
-        const uint64_t hz64 = static_cast<uint64_t>(slot.max_transfer_khz) * 2000ULL;
+        const uint64_t hz64   = static_cast<uint64_t>(slot.max_transfer_khz) * 2000ULL;
         const uint32_t max_hz = static_cast<uint32_t>(std::clamp<uint64_t>(hz64, 1'000'000ULL, 20'000'000ULL));
 
         std::string resolved_path;
-        if (slot.id == 0) {
-            resolved_path = rom_path;
-        } else if (!slot.filename.empty()) {
+        if (!slot.filename.empty()) {
             resolved_path = core.dir_path + "/" + slot.filename;
-        } else if (slot.dependent_on_0 && !slot.extensions.empty()) {
-            resolved_path = make_ext_path(rom_path, slot.extensions[0].c_str());
-        } else if (slot.optional && !slot.label.empty()) {
-            std::string candidate = core.dir_path + "/" + slot.label;
-            if (file_exists(candidate)) resolved_path = std::move(candidate);
+        } else if (slot.dependent_on_0) {
+            if (!file_0_path.empty() && !slot.extensions.empty()) {
+                resolved_path = make_ext_path(file_0_path, slot.extensions[0].c_str());
+            }
+        } else if (slot.user_selected) {
+            if (i < selected_files.size()) {
+                resolved_path = selected_files[i];
+            }
+            if (!resolved_path.empty()) {
+                active_ext_file_paths_.emplace_back(slot.id, resolved_path);
+            }
         }
 
-        // v1.1.0 On-demand files are served dynamically via CORE_REQUEST commands, not preloaded
+        // v1.1.0 on-demand files are served dynamically via CORE_REQUEST commands, not preloaded
         if (slot.on_demand) {
-            if (!slot.optional && slot.read_only && (resolved_path.empty() || !file_exists(resolved_path))) {
-                ESP_LOGE(TAG, "Missing required on-demand file '%s' (%s)",
-                         slot.label.c_str(), resolved_path.c_str());
-                load_boot_menu();
-                return ESP_ERR_NOT_FOUND;
+            if (!slot.optional && resolved_path.empty()) {
+                return fail_launch(ESP_ERR_NOT_FOUND, "Missing required: " + slot.label);
+            }
+            if (slot.read_only && !resolved_path.empty() && !file_exists(resolved_path)) {
+                if (!slot.optional) {
+                    return fail_launch(ESP_ERR_NOT_FOUND, "Cannot open " + slot.label);
+                }
+                // Optional missing read-only slot: skip registering so core gets FILE_STATUS_ERR_INVALID_FILE
+                continue;
             }
             if (!resolved_path.empty()) {
                 on_demand_files_.push_back({
@@ -1946,81 +2138,149 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core, const
                     slot.max_size,
                     slot.max_transfer_khz,
                 });
+                ESP_LOGI(TAG, "Registered on-demand slot %u (%s) -> %s (ro=%d)",
+                         static_cast<unsigned>(slot.id), slot.label.c_str(),
+                         resolved_path.c_str(), slot.read_only ? 1 : 0);
             }
             continue;
         }
 
-        if (slot.id == 0) {
+        const uint32_t clear_len = std::max(slot.max_size, slot.exact_size);
+
+        // No file path selected/resolved
+        if (resolved_path.empty()) {
+            if (slot.optional) {
+                if (slot.initialize && clear_len > 0) {
+                    if (static_cast<uint64_t>(slot.address) + clear_len > 0xF000'0000ULL) {
+                        return fail_launch(ESP_ERR_INVALID_SIZE, "Slot address overflow: " + slot.label);
+                    }
+                    ESP_LOGI(TAG, "No file selected for '%s' (id=%u), clearing %lu B",
+                             slot.label.c_str(), static_cast<unsigned>(slot.id),
+                             static_cast<unsigned long>(clear_len));
+                    if ((err = clear_file_slot(slot.id, slot.address, clear_len, max_hz, slot.word_size)) != ESP_OK) {
+                        return fail_launch(err, "Failed clearing " + slot.label);
+                    }
+                }
+                continue;
+            }
+            return fail_launch(ESP_ERR_NOT_FOUND, "Missing required: " + slot.label);
+        }
+
+        // Resolve source file: if missing (or 0 bytes when a blank template is declared), fall back
+        // to the core's blank template asset while keeping resolved_path as the writable save target.
+        // Use unsigned 32-bit stat_size_u64() + S_ISREG() so 2-4 GiB files never look negative/missing!
+        std::string load_path = resolved_path;
+        struct stat fst{};
+        bool have_file = (stat(load_path.c_str(), &fst) == 0 && S_ISREG(fst.st_mode));
+        uint64_t fsz64 = have_file ? stat_size_u64(fst) : 0ULL;
+        if (have_file && !slot.blank_filename.empty() && fsz64 == 0ULL) {
+            have_file = false;
+        }
+        if (!have_file && !slot.blank_filename.empty()) {
+            const std::string blank_path = core.dir_path + "/" + slot.blank_filename;
+            if (stat(blank_path.c_str(), &fst) == 0 && S_ISREG(fst.st_mode)) {
+                ESP_LOGI(TAG, "Slot %u (%s) absent/empty -> loading blank template %s",
+                         static_cast<unsigned>(slot.id), slot.label.c_str(),
+                         slot.blank_filename.c_str());
+                load_path = blank_path;
+                fsz64     = stat_size_u64(fst);
+                have_file = true;
+            }
+        }
+
+        // File does not yet exist on SD (and no blank template available)
+        if (!have_file) {
+            if (slot.optional) {
+                if (slot.initialize && clear_len > 0) {
+                    if (static_cast<uint64_t>(slot.address) + clear_len > 0xF000'0000ULL) {
+                        return fail_launch(ESP_ERR_INVALID_SIZE, "Slot address overflow: " + slot.label);
+                    }
+                    ESP_LOGI(TAG, "Initializing slot %u (%s) with %lu B of 0xFF",
+                             static_cast<unsigned>(slot.id), slot.label.c_str(),
+                             static_cast<unsigned long>(clear_len));
+                    if ((err = clear_file_slot(slot.id, slot.address, clear_len, max_hz, slot.word_size)) != ESP_OK) {
+                        return fail_launch(err, "Failed clearing " + slot.label);
+                    }
+                }
+                if (!slot.read_only) {
+                    active_ext_writable_slots_.push_back({
+                        slot.id,
+                        slot.label,
+                        resolved_path,
+                        slot.address,
+                        clear_len,
+                        slot.word_size,
+                        std::min<uint32_t>(max_hz, 10'000'000u),
+                        slot.save_on_pause,
+                    });
+                }
+                continue;
+            }
+            return fail_launch(ESP_ERR_NOT_FOUND, "Cannot open " + slot.label);
+        }
+
+        // Validate exact_size, max_size, and FPGA SDRAM upper bound (< 0xF000_0000)
+        if (slot.exact_size != 0 && fsz64 != static_cast<uint64_t>(slot.exact_size)) {
+            char msg[64];
+            std::snprintf(msg, sizeof(msg), "%s: need %lu B, got %llu B",
+                          slot.label.c_str(),
+                          static_cast<unsigned long>(slot.exact_size),
+                          static_cast<unsigned long long>(fsz64));
+            return fail_launch(ESP_ERR_INVALID_SIZE, msg);
+        }
+        if (slot.max_size != 0 && fsz64 > static_cast<uint64_t>(slot.max_size)) {
+            char msg[64];
+            std::snprintf(msg, sizeof(msg), "%s: max %lu B, got %llu B",
+                          slot.label.c_str(),
+                          static_cast<unsigned long>(slot.max_size),
+                          static_cast<unsigned long long>(fsz64));
+            return fail_launch(ESP_ERR_INVALID_SIZE, msg);
+        }
+        if (static_cast<uint64_t>(slot.address) + fsz64 > 0xF000'0000ULL) {
+            return fail_launch(ESP_ERR_INVALID_SIZE, slot.label + " exceeds FPGA memory");
+        }
+
+        // Record writable preloaded slot ONLY after file validation succeeds so rejected oversized files are never overwritten
+        if (!slot.read_only) {
+            active_ext_writable_slots_.push_back({
+                slot.id,
+                slot.label,
+                resolved_path,
+                slot.address,
+                clear_len,
+                slot.word_size,
+                std::min<uint32_t>(max_hz, 10'000'000u),
+                slot.save_on_pause,
+            });
+        }
+
+        // Stream-patch pre-enabled ROM cheats in volatile RAM for single-ROM console cores (NES/SNES/MD)
+        std::vector<std::pair<uint32_t, uint8_t>> rom_overrides;
+        const bool is_cheat_rom_slot = (slot.id == 0 && slot.user_selected && !slot.on_demand &&
+                                        CheatEngine::is_system_supported(eff_sys, resolved_path));
+        if (is_cheat_rom_slot) {
             if (core.id == "jeremy.NES" ||
                 (eff_sys == SystemType::NES && slot.address == 0x3040'0000u)) {
-                // jeremy.NES stages the raw iNES file at 0x3040_0000 and unpacks PRG-ROM to 0x3000_0000
+                // jeremy.NES stages raw iNES at 0x3040_0000 and unpacks PRG-ROM to 0x3000_0000
                 active_rom_sdram_base_ = 0x3000'0000u;
             } else {
                 active_rom_sdram_base_ = slot.address;
             }
-
-            // Stream-patch pre-enabled ROM cheats in volatile RAM during upload so both
-            // jeremy.* and danisla (regRomLoading-gated) cores boot cleanly with cheats active
-            struct stat rst{};
-            const uint32_t rom_file_sz = (stat(rom_path.c_str(), &rst) == 0 && rst.st_size > 0)
-                                             ? static_cast<uint32_t>(rst.st_size)
-                                             : 0;
-            std::vector<std::pair<uint32_t, uint8_t>> rom_overrides;
-            if (rom_file_sz > 0) {
-                prepare_stream_rom_cheats(eff_sys, rom_path, active_rom_sdram_base_,
-                                          rom_file_sz, est_sav_sz, snes_wram, rom_overrides);
+            if (fsz64 > 0 && fsz64 <= UINT32_MAX) {
+                prepare_stream_rom_cheats(eff_sys, resolved_path, active_rom_sdram_base_,
+                                          static_cast<uint32_t>(fsz64), est_sav_sz, snes_wram, rom_overrides);
             }
+        }
 
-            uint32_t loaded_sz = 0;
-            if ((err = load_file_to_fpga(0, rom_path, slot.address, max_hz, slot.word_size,
-                                         &loaded_sz, nullptr, nullptr, 0, true,
-                                         rom_overrides.empty() ? nullptr : &rom_overrides)) != ESP_OK) {
-                load_boot_menu();
-                return err;
-            }
+        uint32_t loaded_sz = 0;
+        const bool show_prog = (fsz64 >= 64ULL * 1024ULL);
+        if ((err = load_file_to_fpga(slot.id, load_path, slot.address, max_hz, slot.word_size,
+                                     &loaded_sz, nullptr, nullptr, 0, show_prog,
+                                     rom_overrides.empty() ? nullptr : &rom_overrides)) != ESP_OK) {
+            return fail_launch(err, "Failed loading " + slot.label);
+        }
+        if (is_cheat_rom_slot) {
             active_rom_size_ = loaded_sz;
-        } else if (!slot.filename.empty()) {
-            if (file_exists(resolved_path)) {
-                uint32_t slot_len = slot.max_size ? slot.max_size : slot.exact_size;
-                if ((err = load_file_to_fpga(slot.id, resolved_path, slot.address, max_hz,
-                                             slot.word_size, nullptr, nullptr, nullptr, slot_len)) != ESP_OK) {
-                    load_boot_menu();
-                    return err;
-                }
-            } else if (!slot.optional) {
-                ESP_LOGE(TAG, "Missing required core asset: %s", resolved_path.c_str());
-                load_boot_menu();
-                return ESP_ERR_NOT_FOUND;
-            } else if (slot.initialize) {
-                uint32_t slot_len = slot.max_size ? slot.max_size : slot.exact_size;
-                if (slot_len > 0) {
-                    clear_file_slot(slot.id, slot.address, slot_len, max_hz, slot.word_size);
-                }
-            }
-        } else if (slot.dependent_on_0 && !slot.extensions.empty()) {
-            uint32_t slot_len = slot.max_size ? slot.max_size : slot.exact_size;
-            if (!slot.read_only) {
-                active_sav_path_      = resolved_path;
-                active_sav_size_      = slot_len;
-                active_sav_file_id_   = slot.id;
-                active_sav_addr_      = slot.address;
-                active_sav_word_size_ = slot.word_size;
-                active_sav_max_hz_    = std::min<uint32_t>(max_hz, 10'000'000u);
-            }
-            if (file_exists(resolved_path)) {
-                if ((err = load_file_to_fpga(slot.id, resolved_path, slot.address, max_hz,
-                                             slot.word_size, nullptr, nullptr, nullptr, slot_len)) != ESP_OK) {
-                    load_boot_menu();
-                    return err;
-                }
-            } else if (slot.initialize && slot_len > 0) {
-                if ((err = clear_file_slot(slot.id, slot.address, slot_len, max_hz, slot.word_size)) != ESP_OK) {
-                    load_boot_menu();
-                    return err;
-                }
-            }
-        } else if (!resolved_path.empty() && file_exists(resolved_path)) {
-            load_file_to_fpga(slot.id, resolved_path, slot.address, max_hz, slot.word_size);
         }
     }
 
@@ -2049,10 +2309,17 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core, const
         cheats_.clear();
     }
 
-    if ((err = start_core_execution(1000)) != ESP_OK) { load_boot_menu(); return err; }
+    if ((err = start_core_execution(3000)) != ESP_OK) {
+        return fail_launch(err, "Core failed to start");
+    }
 
-    active_rom_path_         = rom_path;
-    active_rom_title_        = make_rom_title(rom_path);
+    // Persist chosen file_paths & settings immediately so paths are remembered even after sudden power loss
+    save_external_core_state(active_ext_core_id_, active_ext_file_paths_, active_ext_setting_vals_);
+
+    active_rom_path_         = primary_rom_path;
+    active_rom_title_        = !display_title.empty()
+                                   ? display_title
+                                   : (!primary_rom_path.empty() ? make_rom_title(primary_rom_path) : core.name);
     active_is_physical_cart_ = false;
     active_cart_cfg_base_    = 0;
     active_has_rumble_       = false;
@@ -2060,7 +2327,7 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core, const
     active_rtc_override_     = RtcOverride::Auto;
     active_has_rtc_ = active_has_accel_ = active_has_gyro_ = false;
     running_ = true;
-    active_sys_ = SystemType::External;
+    active_sys_ = (eff_sys == SystemType::MegaDrive) ? SystemType::MegaDrive : SystemType::External;
     return ESP_OK;
 }
 
@@ -2615,9 +2882,128 @@ bool CoreLauncher::is_gb_in_bios_window() const {
     return total_us < 3'500'000LL;
 }
 
+bool CoreLauncher::persist_external_writable_slots(
+    bool only_save_on_pause,
+    const std::function<void(const char* title, const char* subtitle)>& status_cb,
+    std::vector<std::string>* out_saved_labels) {
+    if (active_ext_writable_slots_.empty()) return true;
+
+    bool any_to_check = false;
+    for (const auto& ws : active_ext_writable_slots_) {
+        if (!ws.path.empty() && (!only_save_on_pause || ws.save_on_pause)) {
+            any_to_check = true;
+            break;
+        }
+    }
+    if (!any_to_check) return true;
+
+    constexpr size_t CHUNK = 8 * 1024;
+    auto* buf = static_cast<uint8_t*>(heap_caps_malloc(CHUNK, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+    if (!buf) {
+        ESP_LOGE(TAG, "Out of DMA memory persisting writable core slots");
+        return false;
+    }
+
+    bool all_ok = true;
+    for (const auto& ws : active_ext_writable_slots_) {
+        if (ws.path.empty()) continue;
+        if (only_save_on_pause && !ws.save_on_pause) continue;
+
+        // 5000 ms timeout matches neutralinsomniac FILE_READ_TIMEOUT (PSX holds
+        // FILE_READ_START busy while finishing an in-progress save state).
+        uint32_t rstart[2] = {cmd::FILE_READ_START, ws.id};
+        uint32_t reported_sz[1] = {0};
+        if (run_cmd(rstart, reported_sz, 5000) != ESP_OK) {
+            ESP_LOGW(TAG, "FILE_READ_START failed for slot %u (%s)",
+                     static_cast<unsigned>(ws.id), ws.label.c_str());
+            all_ok = false;
+            continue;
+        }
+
+        const uint32_t save_len = reported_sz[0];
+        if (save_len > 0) {
+            if ((ws.max_size > 0 && save_len > ws.max_size) ||
+                static_cast<uint64_t>(ws.address) + save_len > 0xF000'0000ULL) {
+                ESP_LOGE(TAG, "Slot %u (%s) reported out-of-bounds save size %lu (max=%lu, addr=0x%08lX)",
+                         static_cast<unsigned>(ws.id), ws.label.c_str(),
+                         static_cast<unsigned long>(save_len),
+                         static_cast<unsigned long>(ws.max_size),
+                         static_cast<unsigned long>(ws.address));
+                all_ok = false;
+                uint32_t rend[2] = {cmd::FILE_READ_END, ws.id};
+                run_cmd(rend, {}, 1000);
+                continue;
+            }
+            if (status_cb) {
+                status_cb("SAVING CORE DATA...", ws.label.c_str());
+            }
+            fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_RESP_UNDERFLOW);
+
+            const std::string tmp_sav = ws.path + ".tmp";
+            bool save_ok = false;
+            {
+                ScopedFile f(std::fopen(tmp_sav.c_str(), "wb"));
+                if (f) {
+                    save_ok = true;
+                    uint32_t pos = 0;
+                    uint32_t next_yield = 256u * 1024u;
+                    while (pos < save_len) {
+                        size_t n = std::min<size_t>(CHUNK, save_len - pos);
+                        if (fpga_.read_block(ws.max_hz, ws.word_size, ws.address + pos, {buf, n}) != ESP_OK ||
+                            std::fwrite(buf, 1, n, f.get()) != n) {
+                            save_ok = false;
+                            break;
+                        }
+                        pos += static_cast<uint32_t>(n);
+                        if (pos >= next_yield) {
+                            next_yield += 256u * 1024u;
+                            vTaskDelay(1); // Keep IDLE1 WDT fed on multi-MB saves/states
+                        }
+                    }
+                    uint32_t irq_pending = 0;
+                    if (save_ok &&
+                        fpga_.read_u32(reg::CTRL_IRQ_PENDING, irq_pending) == ESP_OK &&
+                        (irq_pending & reg::irq::SPI_RESP_UNDERFLOW)) {
+                        ESP_LOGE(TAG, "SPI response underflow saving slot %u (%s)",
+                                 static_cast<unsigned>(ws.id), ws.path.c_str());
+                        fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_RESP_UNDERFLOW);
+                        save_ok = false;
+                    }
+                    if (save_ok && std::fflush(f.get()) != 0) save_ok = false;
+                }
+            }
+            if (save_ok) {
+                std::remove(ws.path.c_str());
+                if (std::rename(tmp_sav.c_str(), ws.path.c_str()) == 0) {
+                    ESP_LOGI(TAG, "Saved slot %u (%s): %lu bytes -> %s",
+                             static_cast<unsigned>(ws.id), ws.label.c_str(),
+                             static_cast<unsigned long>(save_len), ws.path.c_str());
+                    if (out_saved_labels) out_saved_labels->push_back(ws.label);
+                } else {
+                    ESP_LOGE(TAG, "Failed finalizing slot %u save -> %s",
+                             static_cast<unsigned>(ws.id), ws.path.c_str());
+                    std::remove(tmp_sav.c_str());
+                    all_ok = false;
+                }
+            } else {
+                ESP_LOGE(TAG, "Failed saving slot %u (%s)",
+                         static_cast<unsigned>(ws.id), ws.path.c_str());
+                std::remove(tmp_sav.c_str());
+                all_ok = false;
+            }
+        }
+
+        uint32_t rend[2] = {cmd::FILE_READ_END, ws.id};
+        run_cmd(rend, {}, 1000);
+    }
+    heap_caps_free(buf);
+    return all_ok;
+}
+
 esp_err_t CoreLauncher::exit_game(bool sync_gb_cart,
                                   bool skip_save_read,
-                                  const std::function<void(const char* title, const char* subtitle)>& status_cb) {
+                                  const std::function<void(const char* title, const char* subtitle)>& status_cb,
+                                  bool reload_boot_menu) {
     if (!running_) return ESP_OK;
 
     const bool was_gb_shadow              = active_gb_cart_shadow_;
@@ -2640,6 +3026,9 @@ esp_err_t CoreLauncher::exit_game(bool sync_gb_cart,
     uint32_t halt_req[1] = {cmd::CORE_HALT};
     run_cmd(halt_req, {}, 500);
     vTaskDelay(pdMS_TO_TICKS(5));
+
+    // Match stock persist_files(): sync & close any open on-demand file BEFORE opening other save files
+    close_on_demand_file();
 
     if (!skip_save_read && active_sav_size_ > 0 && !active_sav_path_.empty()) {
         uint32_t rstart[2] = {cmd::FILE_READ_START, active_sav_file_id_};
@@ -2729,6 +3118,11 @@ esp_err_t CoreLauncher::exit_game(bool sync_gb_cart,
         }
     }
 
+    // Persist ALL writable preloaded slots for external cores (floppies, SRAM, Controller Pak, PRAM, states)
+    if (!skip_save_read && !active_ext_writable_slots_.empty()) {
+        persist_external_writable_slots(/*only_save_on_pause=*/false, status_cb, nullptr);
+    }
+
     if (want_cart_sync && save_finalized && !exit_backup_path.empty()) {
         // Persist durable raw-SRAM backup on SD BEFORE unloading gameboy.bit.hs or touching cart
         if (!copy_file_atomic(active_sav_path_, exit_backup_path, exit_hdr.sram_size)) {
@@ -2741,25 +3135,37 @@ esp_err_t CoreLauncher::exit_game(bool sync_gb_cart,
         imu_->enable_accel(false);
         imu_->enable_gyro(false);
     }
-    if (!active_ext_core_id_.empty() && !active_ext_setting_vals_.empty()) {
-        save_external_core_settings(active_ext_core_id_, active_ext_setting_vals_);
+    if (!active_ext_core_id_.empty()) {
+        save_external_core_state(active_ext_core_id_, active_ext_file_paths_, active_ext_setting_vals_);
     }
-    close_on_demand_file();
     on_demand_files_.clear();
     active_ext_core_id_.clear();
     active_ext_settings_.clear();
     active_ext_setting_vals_.clear();
+    active_ext_file_paths_.clear();
+    active_ext_writable_slots_.clear();
 
     const bool was_phys = active_is_physical_cart_;
+    const bool was_ext_cart_pwr = active_cart_powered_;
+    active_cart_powered_ = false;
     active_has_rtc_ = active_has_accel_ = active_has_gyro_ = false;
     active_gb_cart_shadow_ = false;
-    if (was_phys && !was_gb_shadow) {
+    if ((was_phys && !was_gb_shadow) || was_ext_cart_pwr) {
         cart_power_off_and_discharge(60);
     } else {
         gpio_set_level(PIN_CART_POWER, 0);
     }
 
-    const esp_err_t boot_err = load_boot_menu();
+    // Skip boot.bit.hs reprogram during Reboot/Power Off unless physical cart SRAM sync needs LkCartClient
+    const bool need_boot = reload_boot_menu || want_cart_sync;
+    esp_err_t boot_err = ESP_OK;
+    if (need_boot) {
+        boot_err = load_boot_menu();
+    } else {
+        running_     = false;
+        active_sys_  = SystemType::Unknown;
+        cheats_.clear();
+    }
 
     if (was_gb_shadow) {
         // Ephemeral temp ROM + temp .sav are always cleaned up on exit (durable backup lives in cart_saves/)
@@ -2833,21 +3239,100 @@ void CoreLauncher::poll_imu() {
     }
 }
 
-void CoreLauncher::close_on_demand_file() {
-    if (open_od_fd_ >= 0) {
-        for (const auto& e : on_demand_files_) {
-            if (e.id == open_od_id_) {
-                if (!e.read_only) ::fsync(open_od_fd_);
-                break;
+struct CoreLauncher::OnDemandHandle {
+    uint16_t    id{0xFFFFu};
+    uint32_t    last_used{0};
+    std::string path;
+    bool        use_fatfs{false};
+    bool        read_only{true};
+    bool        dirty{false};
+    FIL         fil{};
+    DWORD*      cltbl{nullptr};
+    int         fd{-1};
+
+    void detach_cltbl() {
+#if FF_USE_FASTSEEK
+        fil.cltbl = nullptr;
+        if (cltbl) {
+            ff_memfree(cltbl);
+            cltbl = nullptr;
+        }
+#endif
+    }
+};
+
+void CoreLauncher::sync_on_demand_file() {
+    for (auto*& h : od_handles_) {
+        if (!h || h->read_only) continue;
+        if (h->use_fatfs) {
+            if (h->dirty) {
+                if (f_sync(&h->fil) == FR_OK) {
+                    h->dirty = false;
+                } else if (f_error(&h->fil) != 0) {
+                    close_on_demand_handle(h);
+                }
+            }
+        } else if (h->fd >= 0 && h->dirty) {
+            if (::fsync(h->fd) == 0) {
+                h->dirty = false;
             }
         }
-        ::close(open_od_fd_);
-        open_od_fd_ = -1;
     }
-    open_od_id_ = 0xFFFFu;
 }
 
-int CoreLauncher::ensure_on_demand_open(uint16_t file_id, const OnDemandEntry*& out_entry, uint32_t& out_err_status) {
+void CoreLauncher::close_on_demand_handle(OnDemandHandle*& slot_ptr) {
+    OnDemandHandle* h = slot_ptr;
+    if (!h) return;
+    slot_ptr = nullptr;
+    if (h->use_fatfs) {
+        if (!h->read_only && h->dirty && f_error(&h->fil) == 0) {
+            f_sync(&h->fil);
+        }
+        h->detach_cltbl();
+        f_close(&h->fil);
+    } else if (h->fd >= 0) {
+        if (!h->read_only && h->dirty) {
+            ::fsync(h->fd);
+        }
+        ::close(h->fd);
+        h->fd = -1;
+    }
+    delete h;
+}
+
+void CoreLauncher::close_on_demand_file() {
+    for (auto*& h : od_handles_) {
+        close_on_demand_handle(h);
+    }
+    od_lru_seq_ = 0;
+}
+
+bool CoreLauncher::ensure_od_dma_buf() {
+    if (od_dma_buf_ && od_dma_buf_sz_ > 0) return true;
+    static constexpr size_t kTrySizes[] = {16 * 1024, 8 * 1024, 4 * 1024, 1024};
+    for (size_t sz : kTrySizes) {
+        auto* p = static_cast<uint8_t*>(heap_caps_malloc(sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+        if (p) {
+            od_dma_buf_    = p;
+            od_dma_buf_sz_ = sz;
+            return true;
+        }
+    }
+    ESP_LOGE(TAG, "Failed to allocate on-demand DMA buffer");
+    return false;
+}
+
+void CoreLauncher::free_od_dma_buf() {
+    if (od_dma_buf_) {
+        heap_caps_free(od_dma_buf_);
+        od_dma_buf_    = nullptr;
+        od_dma_buf_sz_ = 0;
+    }
+}
+
+CoreLauncher::OnDemandHandle* CoreLauncher::ensure_on_demand_open(uint16_t file_id,
+                                                                  const OnDemandEntry*& out_entry,
+                                                                  uint32_t& out_err_status) {
     out_entry = nullptr;
     for (const auto& e : on_demand_files_) {
         if (e.id == file_id) {
@@ -2857,34 +3342,148 @@ int CoreLauncher::ensure_on_demand_open(uint16_t file_id, const OnDemandEntry*& 
     }
     if (!out_entry || out_entry->path.empty()) {
         out_err_status = cmd::FILE_STATUS_ERR_INVALID_FILE;
-        return -1;
-    }
-    if (open_od_fd_ >= 0 && open_od_id_ == file_id) {
-        out_err_status = cmd::FILE_STATUS_OK;
-        return open_od_fd_;
+        return nullptr;
     }
 
-    close_on_demand_file();
-    int flags = out_entry->read_only ? O_RDONLY : (O_RDWR | O_CREAT);
-    int fd = ::open(out_entry->path.c_str(), flags, 0644);
-    if (fd < 0) {
-        ESP_LOGE(TAG, "Failed to open on-demand file id=%u (%s)", file_id, out_entry->path.c_str());
-        out_err_status = cmd::FILE_STATUS_ERR_IO;
-        return -1;
+    // Cache hit in 4-slot LRU handle table
+    for (auto*& slot : od_handles_) {
+        if (slot && slot->id == file_id) {
+            if (slot->use_fatfs && f_error(&slot->fil) != 0) {
+                // Evict poisoned FatFs handle so it cleanly re-opens below
+                close_on_demand_handle(slot);
+                break;
+            }
+            slot->last_used = ++od_lru_seq_;
+            out_err_status  = cmd::FILE_STATUS_OK;
+            return slot;
+        }
     }
-    open_od_fd_ = fd;
-    open_od_id_ = file_id;
+
+    // Evict any cached handle pointing at the same SD path (CONFIG_FATFS_FS_LOCK=0 forbids aliasing)
+    for (auto*& slot : od_handles_) {
+        if (slot && slot->path == out_entry->path) {
+            close_on_demand_handle(slot);
+        }
+    }
+
+    // Pick a free slot or evict the least-recently-used handle
+    size_t target_idx = MAX_OPEN_OD;
+    for (size_t i = 0; i < MAX_OPEN_OD; ++i) {
+        if (!od_handles_[i]) { target_idx = i; break; }
+    }
+    if (target_idx == MAX_OPEN_OD) {
+        target_idx = 0;
+        for (size_t i = 1; i < MAX_OPEN_OD; ++i) {
+            if (od_handles_[i]->last_used < od_handles_[target_idx]->last_used) {
+                target_idx = i;
+            }
+        }
+        close_on_demand_handle(od_handles_[target_idx]);
+    }
+
+    auto* h = new (std::nothrow) OnDemandHandle{};
+    if (!h) {
+        out_err_status = cmd::FILE_STATUS_ERR_IO;
+        return nullptr;
+    }
+    h->id        = file_id;
+    h->last_used = ++od_lru_seq_;
+    h->path      = out_entry->path;
+    h->read_only = out_entry->read_only;
+
+    // Prefer native FatFs FIL on /sdcard so unsigned 32-bit FSIZE_t handles full 0..4 GiB-1
+    // FAT32 images (e.g. 3.2 GB AmigaVision .hdf) without ESP32-S3 signed 32-bit off_t overflow.
+    std::string fat_path;
+    if (hal::SdCard::to_fatfs_path(out_entry->path, fat_path)) {
+        const BYTE mode = out_entry->read_only
+                              ? static_cast<BYTE>(FA_READ | FA_OPEN_EXISTING)
+                              : static_cast<BYTE>(FA_READ | FA_WRITE | FA_OPEN_ALWAYS);
+        std::memset(&h->fil, 0, sizeof(FIL));
+        FRESULT fr = f_open(&h->fil, fat_path.c_str(), mode);
+        if (fr != FR_OK) {
+            ESP_LOGE(TAG, "f_open on-demand id=%u (%s) failed: fr=%d",
+                     file_id, fat_path.c_str(), static_cast<int>(fr));
+            delete h;
+            out_err_status = (out_entry->read_only && (fr == FR_NO_FILE || fr == FR_NO_PATH))
+                                 ? cmd::FILE_STATUS_ERR_INVALID_FILE
+                                 : cmd::FILE_STATUS_ERR_IO;
+            return nullptr;
+        }
+        h->use_fatfs = true;
+
+#if FF_USE_FASTSEEK
+        // Build a FastSeek Cluster Link Map Table for O(1) random seeks across multi-GB images.
+        // Safe for read-write fixed-size images (.hdf) as long as cltbl is detached before growth/truncate.
+        if (f_size(&h->fil) > 0) {
+            static constexpr DWORD kInitClmt = 64u;   // 256 B (handles up to 30 fragments; grows on demand)
+            static constexpr DWORD kMaxClmt  = 2048u; // Up to 8 KiB (~1,022 fragments)
+            auto* tbl = static_cast<DWORD*>(ff_memalloc(sizeof(DWORD) * kInitClmt));
+            if (tbl) {
+                tbl[0]       = kInitClmt;
+                h->fil.cltbl = tbl;
+                FRESULT lr   = f_lseek(&h->fil, CREATE_LINKMAP);
+                if (lr == FR_NOT_ENOUGH_CORE) {
+                    const DWORD needed = tbl[0];
+                    h->fil.cltbl = nullptr;
+                    ff_memfree(tbl);
+                    tbl = nullptr;
+                    if (needed > kInitClmt && needed <= kMaxClmt) {
+                        tbl = static_cast<DWORD*>(ff_memalloc(sizeof(DWORD) * needed));
+                        if (tbl) {
+                            tbl[0]       = needed;
+                            h->fil.cltbl = tbl;
+                            lr = f_lseek(&h->fil, CREATE_LINKMAP);
+                        }
+                    }
+                }
+                if (lr == FR_OK && tbl) {
+                    h->cltbl = tbl;
+                    ESP_LOGI(TAG, "On-demand id=%u (%lu B): FastSeek CLMT active (%lu entries)",
+                             file_id, static_cast<unsigned long>(f_size(&h->fil)),
+                             static_cast<unsigned long>(tbl[0]));
+                } else {
+                    h->fil.cltbl = nullptr;
+                    if (tbl) ff_memfree(tbl);
+                    // In FatFs R0.16, FR_DISK_ERR/FR_INT_ERR latches fil.err permanently; never cache an aborted FIL!
+                    if (lr != FR_NOT_ENOUGH_CORE || f_error(&h->fil) != 0) {
+                        ESP_LOGE(TAG, "On-demand id=%u: FastSeek CLMT I/O error (fr=%d, err=%d)",
+                                 file_id, static_cast<int>(lr), static_cast<int>(f_error(&h->fil)));
+                        f_close(&h->fil);
+                        delete h;
+                        out_err_status = cmd::FILE_STATUS_ERR_IO;
+                        return nullptr;
+                    }
+                    ESP_LOGW(TAG, "On-demand id=%u: FastSeek CLMT skipped (fragmented), using normal seek",
+                             file_id);
+                }
+            }
+        }
+#endif
+    } else {
+        const int flags = out_entry->read_only ? O_RDONLY : (O_RDWR | O_CREAT);
+        const int fd    = ::open(out_entry->path.c_str(), flags, 0644);
+        if (fd < 0) {
+            ESP_LOGE(TAG, "Failed to open on-demand file id=%u (%s)", file_id, out_entry->path.c_str());
+            delete h;
+            out_err_status = cmd::FILE_STATUS_ERR_IO;
+            return nullptr;
+        }
+        h->use_fatfs = false;
+        h->fd        = fd;
+    }
+
+    od_handles_[target_idx] = h;
     out_err_status = cmd::FILE_STATUS_OK;
-    return open_od_fd_;
+    return h;
 }
 
 void CoreLauncher::handle_single_core_request() {
     uint32_t status = 0;
-    if (fpga_.read_u32(reg::CTRL_CMD_CORE, status) != ESP_OK || (status & 0b1000u) == 0) {
+    if (fpga_.read_u32(reg::CTRL_CMD_CORE, status) != ESP_OK || (status & 0b1011u) != 0b1000u) {
         return;
     }
 
-    uint32_t words[6]{};
+    alignas(4) uint32_t words[6]{};
     if (fpga_.read_block(10'000'000, hal::WordSize::Bits32, reg::CMD_CORE_BASE,
                          {reinterpret_cast<uint8_t*>(words), sizeof(words)}) != ESP_OK) {
         fpga_.write_u32(reg::CTRL_CMD_CORE, 0b1011u);
@@ -2893,7 +3492,7 @@ void CoreLauncher::handle_single_core_request() {
 
     const uint32_t cmd_id = words[0];
     const uint32_t* p     = words + 1;
-    uint32_t res[3]{0, 0, 0};
+    alignas(4) uint32_t res[3]{0, 0, 0};
     bool ok = false;
 
     if (cmd_id < cmd::FILE_GET_SIZE || cmd_id > cmd::FILE_FLUSH) {
@@ -2905,133 +3504,400 @@ void CoreLauncher::handle_single_core_request() {
     // Mark command as BUSY (0b1100) while servicing file I/O
     fpga_.write_u32(reg::CTRL_CMD_CORE, 0b1100u);
 
-    const uint16_t file_id = static_cast<uint16_t>(p[0] & 0xFFFFu);
     const OnDemandEntry* entry = nullptr;
     uint32_t err_st = cmd::FILE_STATUS_OK;
-    int fd = ensure_on_demand_open(file_id, entry, err_st);
+    OnDemandHandle* h = nullptr;
+    if (p[0] > 0xFFFFu) {
+        err_st = cmd::FILE_STATUS_ERR_INVALID_FILE;
+    } else {
+        const uint16_t file_id = static_cast<uint16_t>(p[0]);
+        h = ensure_on_demand_open(file_id, entry, err_st);
+    }
 
-    if (fd < 0 || !entry) {
+    // Checked FPGA block write with SPI_REQ_OVERFLOW guard + half-clock retry
+    auto checked_fpga_write = [&](uint32_t base_hz, uint32_t dst_addr, const uint8_t* data, size_t len) -> bool {
+        uint32_t cur_hz = base_hz;
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            if (attempt > 0) cur_hz = std::max<uint32_t>(2'000'000u, cur_hz / 2u);
+            fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_REQ_OVERFLOW);
+            if (fpga_.write_block(cur_hz, hal::WordSize::Bits32, dst_addr, {data, len}) != ESP_OK) {
+                continue;
+            }
+            uint32_t irq_p = 0;
+            if (fpga_.read_u32(reg::CTRL_IRQ_PENDING, irq_p) == ESP_OK &&
+                (irq_p & reg::irq::SPI_REQ_OVERFLOW)) {
+                fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_REQ_OVERFLOW);
+                ESP_LOGW(TAG, "On-demand FILE_READ SPI_REQ_OVERFLOW @ %lu Hz (retry %d)",
+                         static_cast<unsigned long>(cur_hz), attempt + 1);
+                continue;
+            }
+            return true;
+        }
+        return false;
+    };
+
+    // Checked FPGA block read with SPI_RESP_UNDERFLOW guard + half-clock retry BEFORE writing to SD
+    auto checked_fpga_read = [&](uint32_t base_hz, uint32_t src_addr, uint8_t* dst, size_t len) -> bool {
+        uint32_t cur_hz = base_hz;
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            if (attempt > 0) cur_hz = std::max<uint32_t>(2'000'000u, cur_hz / 2u);
+            fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_RESP_UNDERFLOW);
+            if (fpga_.read_block(cur_hz, hal::WordSize::Bits32, src_addr, {dst, len}) != ESP_OK) {
+                continue;
+            }
+            uint32_t irq_p = 0;
+            if (fpga_.read_u32(reg::CTRL_IRQ_PENDING, irq_p) == ESP_OK &&
+                (irq_p & reg::irq::SPI_RESP_UNDERFLOW)) {
+                fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_RESP_UNDERFLOW);
+                ESP_LOGW(TAG, "On-demand FILE_WRITE SPI_RESP_UNDERFLOW @ %lu Hz (retry %d)",
+                         static_cast<unsigned long>(cur_hz), attempt + 1);
+                continue;
+            }
+            return true;
+        }
+        return false;
+    };
+
+    if (!h || !entry) {
         res[0] = err_st;
         ok = false;
     } else if (cmd_id == cmd::FILE_GET_SIZE) {
-        struct stat st{};
-        if (::fstat(fd, &st) == 0 && st.st_size >= 0) {
-            const uint64_t sz = static_cast<uint64_t>(st.st_size);
+        if (h->use_fatfs) {
+            const uint64_t sz = static_cast<uint64_t>(f_size(&h->fil));
             res[0] = cmd::FILE_STATUS_OK;
             res[1] = static_cast<uint32_t>(sz & 0xFFFFFFFFu);
             res[2] = static_cast<uint32_t>(sz >> 32);
             ok = true;
         } else {
-            res[0] = cmd::FILE_STATUS_ERR_IO;
+            struct stat st{};
+            if (::fstat(h->fd, &st) == 0) {
+                const uint64_t sz = (sizeof(st.st_size) == 4)
+                                        ? static_cast<uint64_t>(static_cast<uint32_t>(st.st_size))
+                                        : ((st.st_size >= 0) ? static_cast<uint64_t>(st.st_size) : 0ULL);
+                res[0] = cmd::FILE_STATUS_OK;
+                res[1] = static_cast<uint32_t>(sz & 0xFFFFFFFFu);
+                res[2] = static_cast<uint32_t>(sz >> 32);
+                ok = true;
+            } else {
+                res[0] = cmd::FILE_STATUS_ERR_IO;
+            }
         }
     } else if (cmd_id == cmd::FILE_SET_SIZE) {
+        const uint64_t max_off = h->use_fatfs
+                                     ? static_cast<uint64_t>(UINT32_MAX)
+                                     : ((sizeof(off_t) >= 8) ? (UINT64_MAX / 2ULL)
+                                                             : static_cast<uint64_t>(INT32_MAX));
         const uint64_t new_sz = (static_cast<uint64_t>(p[2]) << 32) | p[1];
         if (entry->read_only) {
             res[0] = cmd::FILE_STATUS_ERR_INVALID_FILE;
-        } else if ((entry->max_size != 0 && new_sz > entry->max_size) ||
+        } else if (new_sz > max_off ||
+                   (entry->max_size != 0 && new_sz > entry->max_size) ||
                    (entry->exact_size != 0 && new_sz != entry->exact_size)) {
             res[0] = cmd::FILE_STATUS_ERR_BOUNDS;
-        } else if (::ftruncate(fd, static_cast<off_t>(new_sz)) == 0) {
+        } else if (h->use_fatfs) {
+            const FSIZE_t cur_sz = f_size(&h->fil);
+            const FSIZE_t target = static_cast<FSIZE_t>(new_sz);
+            if (target == cur_sz) {
+                res[0] = cmd::FILE_STATUS_OK;
+                ok = true;
+            } else if (target < cur_sz) {
+                h->detach_cltbl();
+                if (f_lseek(&h->fil, target) == FR_OK && f_truncate(&h->fil) == FR_OK) {
+                    h->dirty = true;
+                    res[0] = cmd::FILE_STATUS_OK;
+                    ok = true;
+                } else {
+                    res[0] = cmd::FILE_STATUS_ERR_IO;
+                }
+            } else if (!ensure_od_dma_buf()) {
+                res[0] = cmd::FILE_STATUS_ERR_IO;
+            } else {
+                h->detach_cltbl();
+                if (f_lseek(&h->fil, cur_sz) != FR_OK) {
+                    res[0] = cmd::FILE_STATUS_ERR_IO;
+                } else {
+                    std::memset(od_dma_buf_, 0, od_dma_buf_sz_);
+                    uint32_t rem = static_cast<uint32_t>(target - cur_sz);
+                    uint32_t since_yield = 0;
+                    ok = true;
+                    while (rem > 0) {
+                        const UINT chunk = static_cast<UINT>(std::min<uint32_t>(
+                            static_cast<uint32_t>(od_dma_buf_sz_), rem));
+                        UINT bw = 0;
+                        if (f_write(&h->fil, od_dma_buf_, chunk, &bw) != FR_OK || bw != chunk) {
+                            if (bw > 0) h->dirty = true;
+                            ok = false;
+                            break;
+                        }
+                        h->dirty = true;
+                        rem -= bw;
+                        since_yield += bw;
+                        if (since_yield >= 1024u * 1024u) {
+                            since_yield = 0;
+                            vTaskDelay(1);
+                        }
+                    }
+                    res[0] = ok ? cmd::FILE_STATUS_OK : cmd::FILE_STATUS_ERR_IO;
+                }
+            }
+        } else if (::ftruncate(h->fd, static_cast<off_t>(new_sz)) == 0) {
+            h->dirty = true;
             res[0] = cmd::FILE_STATUS_OK;
             ok = true;
         } else {
             res[0] = cmd::FILE_STATUS_ERR_IO;
         }
     } else if (cmd_id == cmd::FILE_READ) {
+        const uint64_t max_off = h->use_fatfs
+                                     ? static_cast<uint64_t>(UINT32_MAX)
+                                     : ((sizeof(off_t) >= 8) ? (UINT64_MAX / 2ULL)
+                                                             : static_cast<uint64_t>(INT32_MAX));
         const uint32_t addr   = p[1];
         const uint64_t offset = (static_cast<uint64_t>(p[3]) << 32) | p[2];
         const uint32_t length = p[4];
         res[0] = cmd::FILE_STATUS_OK;
         res[1] = 0;
 
-        if (::lseek(fd, static_cast<off_t>(offset), SEEK_SET) < 0) {
-            res[0] = cmd::FILE_STATUS_ERR_IO;
-        } else {
-            constexpr size_t CHUNK = 16 * 1024;
-            auto* buf = static_cast<uint8_t*>(heap_caps_malloc(CHUNK, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
-            if (!buf) {
+        if (offset > max_off || static_cast<uint64_t>(addr) + length > 0xF000'0000ULL) {
+            res[0] = cmd::FILE_STATUS_ERR_BOUNDS;
+        } else if (length == 0) {
+            ok = true;
+        } else if (h->use_fatfs) {
+            // Check EOF BEFORE f_lseek so reading at/past EOF on a writable file never expands it.
+            const uint64_t cur_sz = static_cast<uint64_t>(f_size(&h->fil));
+            if (offset >= cur_sz) {
+                ok = true;
+            } else if (!ensure_od_dma_buf()) {
+                res[0] = cmd::FILE_STATUS_ERR_IO;
+            } else if (f_lseek(&h->fil, static_cast<FSIZE_t>(offset)) != FR_OK) {
                 res[0] = cmd::FILE_STATUS_ERR_IO;
             } else {
                 const uint64_t hz64 = static_cast<uint64_t>(entry->max_transfer_khz) * 2000ULL;
                 const uint32_t max_hz = static_cast<uint32_t>(std::clamp<uint64_t>(hz64, 1'000'000ULL, 20'000'000ULL));
                 uint32_t transferred = 0;
+                uint32_t since_yield = 0;
                 ok = true;
                 while (transferred < length) {
-                    const size_t want = std::min<size_t>(CHUNK, length - transferred);
-                    const ssize_t got = ::read(fd, buf, want);
-                    if (got < 0) {
+                    const UINT want = static_cast<UINT>(std::min<size_t>(od_dma_buf_sz_, length - transferred));
+                    UINT br = 0;
+                    if (f_read(&h->fil, od_dma_buf_, want, &br) != FR_OK) {
                         res[0] = cmd::FILE_STATUS_ERR_IO;
                         ok = false;
                         break;
                     }
-                    if (got == 0) break; // Natural EOF
-                    if (fpga_.write_block(max_hz, hal::WordSize::Bits32, addr + transferred,
-                                          {buf, static_cast<size_t>(got)}) != ESP_OK) {
+                    if (br == 0) break; // Natural EOF
+                    // SpiReceiverFifo commits Bits32 words every 4 bytes; pad trailing 1-3 bytes with 0
+                    // so final bytes of unaligned files (.cue, n64savedb.txt, etc.) are never dropped.
+                    size_t tx_len = static_cast<size_t>(br);
+                    if ((tx_len & 3u) != 0u) {
+                        const size_t pad = 4u - (tx_len & 3u);
+                        std::memset(od_dma_buf_ + tx_len, 0, pad);
+                        tx_len += pad;
+                    }
+                    if (!checked_fpga_write(max_hz, addr + transferred, od_dma_buf_, tx_len)) {
+                        res[0] = cmd::FILE_STATUS_ERR_IO;
+                        ok = false;
+                        break;
+                    }
+                    transferred += static_cast<uint32_t>(br);
+                    since_yield += static_cast<uint32_t>(br);
+                    if (br < want) break; // Hit EOF after transmitting final padded chunk
+                    if (since_yield >= 1024u * 1024u) {
+                        since_yield = 0;
+                        vTaskDelay(1);
+                    }
+                }
+                res[1] = transferred;
+            }
+        } else {
+            struct stat st{};
+            const uint64_t cur_sz = (::fstat(h->fd, &st) == 0 && st.st_size >= 0)
+                                        ? static_cast<uint64_t>(st.st_size)
+                                        : 0ULL;
+            if (offset >= cur_sz) {
+                ok = true;
+            } else if (!ensure_od_dma_buf()) {
+                res[0] = cmd::FILE_STATUS_ERR_IO;
+            } else if (::lseek(h->fd, static_cast<off_t>(offset), SEEK_SET) < 0) {
+                res[0] = cmd::FILE_STATUS_ERR_IO;
+            } else {
+                const uint64_t hz64 = static_cast<uint64_t>(entry->max_transfer_khz) * 2000ULL;
+                const uint32_t max_hz = static_cast<uint32_t>(std::clamp<uint64_t>(hz64, 1'000'000ULL, 20'000'000ULL));
+                uint32_t transferred = 0;
+                uint32_t since_yield = 0;
+                ok = true;
+                while (transferred < length) {
+                    const size_t want = std::min<size_t>(od_dma_buf_sz_, length - transferred);
+                    size_t got = 0;
+                    bool read_err = false;
+                    while (got < want) {
+                        const ssize_t r = ::read(h->fd, od_dma_buf_ + got, want - got);
+                        if (r < 0) { read_err = true; break; }
+                        if (r == 0) break; // Natural EOF
+                        got += static_cast<size_t>(r);
+                    }
+                    if (read_err) {
+                        res[0] = cmd::FILE_STATUS_ERR_IO;
+                        ok = false;
+                        break;
+                    }
+                    if (got == 0) break;
+                    size_t tx_len = got;
+                    if ((tx_len & 3u) != 0u) {
+                        const size_t pad = 4u - (tx_len & 3u);
+                        std::memset(od_dma_buf_ + tx_len, 0, pad);
+                        tx_len += pad;
+                    }
+                    if (!checked_fpga_write(max_hz, addr + transferred, od_dma_buf_, tx_len)) {
                         res[0] = cmd::FILE_STATUS_ERR_IO;
                         ok = false;
                         break;
                     }
                     transferred += static_cast<uint32_t>(got);
+                    since_yield += static_cast<uint32_t>(got);
+                    if (got < want) break;
+                    if (since_yield >= 1024u * 1024u) {
+                        since_yield = 0;
+                        vTaskDelay(1);
+                    }
                 }
                 res[1] = transferred;
-                heap_caps_free(buf);
             }
         }
     } else if (cmd_id == cmd::FILE_WRITE) {
+        const uint64_t max_off = h->use_fatfs
+                                     ? static_cast<uint64_t>(UINT32_MAX)
+                                     : ((sizeof(off_t) >= 8) ? (UINT64_MAX / 2ULL)
+                                                             : static_cast<uint64_t>(INT32_MAX));
         const uint32_t addr   = p[1];
         const uint64_t offset = (static_cast<uint64_t>(p[3]) << 32) | p[2];
         const uint32_t length = p[4];
-        const uint64_t end    = offset + length;
+        const uint64_t end    = offset + static_cast<uint64_t>(length);
+        const bool     ovf    = (end < offset);
         res[0] = cmd::FILE_STATUS_OK;
         res[1] = 0;
 
         if (entry->read_only) {
             res[0] = cmd::FILE_STATUS_ERR_INVALID_FILE;
-        } else if ((entry->max_size != 0 && end > entry->max_size) ||
+        } else if (ovf || end > max_off ||
+                   static_cast<uint64_t>(addr) + length > 0xF000'0000ULL ||
+                   (entry->max_size != 0 && end > entry->max_size) ||
                    (entry->exact_size != 0 && end > entry->exact_size)) {
             res[0] = cmd::FILE_STATUS_ERR_BOUNDS;
-        } else if (::lseek(fd, static_cast<off_t>(offset), SEEK_SET) < 0) {
-            res[0] = cmd::FILE_STATUS_ERR_IO;
-        } else {
-            constexpr size_t CHUNK = 16 * 1024;
-            auto* buf = static_cast<uint8_t*>(heap_caps_malloc(CHUNK, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
-            if (!buf) {
+        } else if (length == 0) {
+            ok = true;
+        } else if (h->use_fatfs) {
+            // Allocate DMA buffer BEFORE f_lseek so an OOM failure can never expand the file on disk.
+            if (!ensure_od_dma_buf()) {
                 res[0] = cmd::FILE_STATUS_ERR_IO;
             } else {
-                const uint64_t hz64 = static_cast<uint64_t>(entry->max_transfer_khz) * 2000ULL;
-                const uint32_t max_hz = static_cast<uint32_t>(std::clamp<uint64_t>(hz64, 1'000'000ULL, 10'000'000ULL));
-                uint32_t transferred = 0;
-                ok = true;
-                while (transferred < length) {
-                    const size_t want = std::min<size_t>(CHUNK, length - transferred);
-                    if (fpga_.read_block(max_hz, hal::WordSize::Bits32, addr + transferred, {buf, want}) != ESP_OK) {
-                        res[0] = cmd::FILE_STATUS_ERR_IO;
-                        ok = false;
-                        break;
-                    }
-                    size_t written = 0;
-                    while (written < want) {
-                        ssize_t w = ::write(fd, buf + written, want - written);
-                        if (w <= 0) {
+                const uint64_t prev_sz = static_cast<uint64_t>(f_size(&h->fil));
+                // FastSeek CLMT covers only the existing cluster chain; detach if this write grows the file.
+                if (h->cltbl && end > prev_sz) {
+                    h->detach_cltbl();
+                }
+                const FSIZE_t target_ofs = static_cast<FSIZE_t>(offset);
+                if (f_lseek(&h->fil, target_ofs) != FR_OK || f_tell(&h->fil) != target_ofs) {
+                    if (static_cast<uint64_t>(f_size(&h->fil)) != prev_sz) h->dirty = true;
+                    res[0] = cmd::FILE_STATUS_ERR_IO;
+                } else {
+                    if (static_cast<uint64_t>(f_size(&h->fil)) != prev_sz) h->dirty = true;
+                    const uint64_t hz64 = static_cast<uint64_t>(entry->max_transfer_khz) * 2000ULL;
+                    const uint32_t max_hz = static_cast<uint32_t>(std::clamp<uint64_t>(hz64, 1'000'000ULL, 10'000'000ULL));
+                    uint32_t transferred = 0;
+                    uint32_t since_yield = 0;
+                    ok = true;
+                    while (transferred < length) {
+                        const UINT want = static_cast<UINT>(std::min<size_t>(od_dma_buf_sz_, length - transferred));
+                        if (!checked_fpga_read(max_hz, addr + transferred, od_dma_buf_, static_cast<size_t>(want))) {
                             res[0] = cmd::FILE_STATUS_ERR_IO;
                             ok = false;
                             break;
                         }
-                        written += static_cast<size_t>(w);
+                        UINT bw = 0;
+                        if (f_write(&h->fil, od_dma_buf_, want, &bw) != FR_OK || bw != want) {
+                            if (bw > 0) {
+                                h->dirty = true;
+                                transferred += static_cast<uint32_t>(bw);
+                            }
+                            res[0] = cmd::FILE_STATUS_ERR_IO;
+                            ok = false;
+                            break;
+                        }
+                        h->dirty = true;
+                        transferred += static_cast<uint32_t>(want);
+                        since_yield += static_cast<uint32_t>(want);
+                        if (since_yield >= 1024u * 1024u) {
+                            since_yield = 0;
+                            vTaskDelay(1);
+                        }
                     }
-                    if (!ok) break;
-                    transferred += static_cast<uint32_t>(want);
+                    res[1] = transferred;
                 }
-                res[1] = transferred;
-                heap_caps_free(buf);
             }
+        } else if (!ensure_od_dma_buf()) {
+            res[0] = cmd::FILE_STATUS_ERR_IO;
+        } else if (::lseek(h->fd, static_cast<off_t>(offset), SEEK_SET) < 0) {
+            res[0] = cmd::FILE_STATUS_ERR_IO;
+        } else {
+            const uint64_t hz64 = static_cast<uint64_t>(entry->max_transfer_khz) * 2000ULL;
+            const uint32_t max_hz = static_cast<uint32_t>(std::clamp<uint64_t>(hz64, 1'000'000ULL, 10'000'000ULL));
+            uint32_t transferred = 0;
+            uint32_t since_yield = 0;
+            ok = true;
+            while (transferred < length) {
+                const size_t want = std::min<size_t>(od_dma_buf_sz_, length - transferred);
+                if (!checked_fpga_read(max_hz, addr + transferred, od_dma_buf_, want)) {
+                    res[0] = cmd::FILE_STATUS_ERR_IO;
+                    ok = false;
+                    break;
+                }
+                size_t written = 0;
+                while (written < want) {
+                    ssize_t w = ::write(h->fd, od_dma_buf_ + written, want - written);
+                    if (w <= 0) {
+                        res[0] = cmd::FILE_STATUS_ERR_IO;
+                        ok = false;
+                        break;
+                    }
+                    h->dirty = true;
+                    written += static_cast<size_t>(w);
+                }
+                transferred += static_cast<uint32_t>(written);
+                if (!ok) break;
+                since_yield += static_cast<uint32_t>(want);
+                if (since_yield >= 1024u * 1024u) {
+                    since_yield = 0;
+                    vTaskDelay(1);
+                }
+            }
+            res[1] = transferred;
         }
     } else if (cmd_id == cmd::FILE_FLUSH) {
-        if (::fsync(fd) == 0) {
+        if (h->use_fatfs) {
+            if (f_sync(&h->fil) == FR_OK) {
+                h->dirty = false;
+                res[0] = cmd::FILE_STATUS_OK;
+                ok = true;
+            } else {
+                res[0] = cmd::FILE_STATUS_ERR_IO;
+            }
+        } else if (::fsync(h->fd) == 0) {
+            h->dirty = false;
             res[0] = cmd::FILE_STATUS_OK;
             ok = true;
         } else {
             res[0] = cmd::FILE_STATUS_ERR_IO;
+        }
+    }
+
+    // If a transient FatFs I/O error latched FIL.err != 0, evict the handle so the core's next retry re-opens cleanly
+    if (h && h->use_fatfs && f_error(&h->fil) != 0) {
+        for (auto*& slot : od_handles_) {
+            if (slot == h) {
+                close_on_demand_handle(slot);
+                break;
+            }
         }
     }
 
@@ -3193,13 +4059,14 @@ void CoreLauncher::tick_live_cheats(int32_t merged_gba_keyinput) {
     }
 }
 
-void CoreLauncher::poll_core_requests(bool* out_button_activity, uint32_t* out_vblank_count) {
+bool CoreLauncher::poll_core_requests(bool* out_button_activity, uint32_t* out_vblank_count) {
     if (out_button_activity) *out_button_activity = false;
     if (out_vblank_count)    *out_vblank_count    = 0;
-    if (!running_) return;
+    if (!running_) return false;
 
+    bool handled_req = false;
     // Fast path: PIN_IRQ is active-low; skip SPI reads entirely when deasserted
-    for (int iter = 0; iter < 16; ++iter) {
+    for (int iter = 0; iter < 64; ++iter) {
         if (gpio_get_level(PIN_IRQ) != 0) break;
 
         uint32_t pending = 0;
@@ -3216,22 +4083,26 @@ void CoreLauncher::poll_core_requests(bool* out_button_activity, uint32_t* out_v
             (*out_vblank_count)++;
         }
         if (pending & reg::irq::CORE_REQUEST) {
+            handled_req = true;
             handle_single_core_request();
         } else {
             break;
         }
     }
+    return handled_req && (gpio_get_level(PIN_IRQ) == 0);
 }
 
 void CoreLauncher::send_external_setting(const CoreSettingSpec& spec, uint32_t val) {
-    uint32_t base = 0;
+    uint32_t out_val = val;
     if (spec.mask != 0) {
         uint32_t cur = 0;
         if (fpga_.read_u32(spec.address, cur) == ESP_OK) {
-            base = cur & spec.mask;
+            out_val = (cur & spec.mask) | (val & ~spec.mask);
+        } else {
+            out_val = (val & ~spec.mask);
         }
     }
-    fpga_.write_u32(spec.address, base | val);
+    fpga_.write_u32(spec.address, out_val);
 }
 
 std::string CoreLauncher::external_setting_label(size_t idx) const {
@@ -3242,6 +4113,147 @@ std::string CoreLauncher::external_setting_label(size_t idx) const {
 bool CoreLauncher::external_setting_is_action(size_t idx) const {
     if (idx >= active_ext_settings_.size()) return false;
     return active_ext_settings_[idx].kind == CoreSettingKind::Action;
+}
+
+bool CoreLauncher::external_setting_save_after(size_t idx) const {
+    if (idx >= active_ext_settings_.size()) return false;
+    const auto& s = active_ext_settings_[idx];
+    return s.kind == CoreSettingKind::Action && s.save_after;
+}
+
+bool CoreLauncher::external_setting_resume_after(size_t idx) const {
+    if (idx >= active_ext_settings_.size()) return false;
+    const auto& s = active_ext_settings_[idx];
+    return s.kind == CoreSettingKind::Action && s.resume_after;
+}
+
+bool CoreLauncher::external_setting_has_result(size_t idx) const {
+    if (idx >= active_ext_settings_.size()) return false;
+    const auto& s = active_ext_settings_[idx];
+    return s.kind == CoreSettingKind::Action && s.has_result;
+}
+
+std::string CoreLauncher::poll_external_action_result(size_t idx) {
+    if (!running_ || idx >= active_ext_settings_.size()) return {};
+    const auto& spec = active_ext_settings_[idx];
+    if (spec.kind != CoreSettingKind::Action || !spec.has_result) return {};
+
+    const uint32_t timeout_ms = std::clamp<uint32_t>(spec.result_timeout_ms, 50u, 15000u);
+    const int64_t deadline = esp_timer_get_time() + static_cast<int64_t>(timeout_ms) * 1000LL;
+    uint32_t value = 0;
+    while (true) {
+        if (gpio_get_level(PIN_IRQ) == 0) {
+            poll_core_requests();
+        }
+        if (fpga_.read_u32(spec.result_address, value) == ESP_OK && value != 0) {
+            break;
+        }
+        if (esp_timer_get_time() >= deadline) break;
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    ESP_LOGI(TAG, "Action '%s' result=%lu", spec.label.c_str(), static_cast<unsigned long>(value));
+
+    for (const auto& rm : spec.result_messages) {
+        if (rm.value == value) {
+            // Substitute "{N}" placeholders with the active item label (or numeric value) of setting id N
+            std::string out;
+            const std::string& tmpl = rm.text;
+            size_t pos = 0;
+            while (pos < tmpl.size()) {
+                const size_t open = tmpl.find('{', pos);
+                if (open == std::string::npos) {
+                    out.append(tmpl, pos, std::string::npos);
+                    break;
+                }
+                out.append(tmpl, pos, open - pos);
+                const size_t close = tmpl.find('}', open + 1);
+                bool replaced = false;
+                if (close != std::string::npos && close > open + 1) {
+                    uint32_t ref_id = 0;
+                    bool all_digits = true;
+                    for (size_t k = open + 1; k < close; ++k) {
+                        const char ch = tmpl[k];
+                        if (ch < '0' || ch > '9') { all_digits = false; break; }
+                        ref_id = ref_id * 10u + static_cast<uint32_t>(ch - '0');
+                        if (ref_id > 0xFFFFu) { all_digits = false; break; }
+                    }
+                    if (all_digits) {
+                        uint32_t ref_val = 0;
+                        for (const auto& kv : active_ext_setting_vals_) {
+                            if (kv.first == static_cast<uint16_t>(ref_id)) {
+                                ref_val = kv.second;
+                                break;
+                            }
+                        }
+                        std::string label_val;
+                        for (const auto& s : active_ext_settings_) {
+                            if (s.id == static_cast<uint16_t>(ref_id) && s.kind == CoreSettingKind::List) {
+                                for (const auto& item : s.items) {
+                                    if (item.value == ref_val) {
+                                        label_val = item.label;
+                                        break;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                        if (label_val.empty()) {
+                            char nbuf[16];
+                            std::snprintf(nbuf, sizeof(nbuf), "%lu", static_cast<unsigned long>(ref_val));
+                            label_val = nbuf;
+                        }
+                        out += label_val;
+                        pos = close + 1;
+                        replaced = true;
+                    }
+                }
+                if (!replaced) {
+                    out.push_back('{');
+                    pos = open + 1;
+                }
+            }
+            return out;
+        }
+    }
+    if (value == 0) {
+        return spec.label + ": no answer";
+    }
+    char rbuf[24];
+    std::snprintf(rbuf, sizeof(rbuf), ": result %lu", static_cast<unsigned long>(value));
+    return spec.label + rbuf;
+}
+
+bool CoreLauncher::has_save_on_pause_slots() const {
+    for (const auto& ws : active_ext_writable_slots_) {
+        if (ws.save_on_pause && !ws.path.empty()) return true;
+    }
+    return false;
+}
+
+bool CoreLauncher::persist_pause_saves(std::string* out_summary) {
+    if (!running_) return false;
+
+    // Flush any dirty writable on-demand file (e.g. .hdf) while keeping its handle and
+    // FatFs FastSeek CLMT open so resume stays instant.
+    sync_on_demand_file();
+
+    std::vector<std::string> saved;
+    const bool ok = persist_external_writable_slots(/*only_save_on_pause=*/true, nullptr, &saved);
+    if (out_summary) {
+        if (!ok) {
+            *out_summary = "Save failed";
+        } else if (saved.empty()) {
+            *out_summary = "Nothing saved";
+        } else {
+            std::string s;
+            for (size_t i = 0; i < saved.size(); ++i) {
+                if (i > 0) s += ", ";
+                s += saved[i] + " saved";
+            }
+            *out_summary = std::move(s);
+        }
+    }
+    return ok;
 }
 
 std::string CoreLauncher::external_setting_value_label(size_t idx) const {
@@ -3303,7 +4315,11 @@ esp_err_t CoreLauncher::pause_game(bool darken_video) {
     fpga_.write_u32(reg::CTRL_FOCUS, 0);
     fpga_.write_u32(reg::CTRL_VIDEO_FILTER, darken_video ? 1u : 0u);
     uint32_t focus_req[2] = {cmd::NOTIFY_FOCUS, 0};
-    return run_cmd(focus_req, {}, 500);
+    esp_err_t err = run_cmd(focus_req, {}, 500);
+    // Flush any dirty writable on-demand file (e.g. .hdf) on every pause/Power Menu/sleep
+    // without tearing down the FatFs FastSeek CLMT (instant O(1) no-op when clean).
+    sync_on_demand_file();
+    return err;
 }
 
 esp_err_t CoreLauncher::resume_game() {
@@ -3333,6 +4349,7 @@ esp_err_t CoreLauncher::restart_core() {
     uint32_t halt_req[1] = {cmd::CORE_HALT};
     esp_err_t err = run_cmd(halt_req, {}, 500);
     if (err != ESP_OK) return err;
+    sync_on_demand_file();
     vTaskDelay(pdMS_TO_TICKS(5));
 
     // Re-apply cartridge config, RTC, and any active session cheats while core is held in reset

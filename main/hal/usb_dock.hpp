@@ -19,7 +19,21 @@ enum class UsbMode : uint8_t {
     FlashGbx,
 };
 
+// Optional extended dock HID marker bits (sent only by custom dock firmware such as
+// apolkosnik/dock-firmware; stock dock firmware leaves bits 29..31 == 0).
+constexpr uint32_t DOCK_BTN_KEYBOARD = (1u << 29);
+constexpr uint32_t DOCK_BTN_MOUSE    = (1u << 30);
+constexpr uint32_t DOCK_BTN_LIGHTGUN = (1u << 31);
+
+enum class DockDeviceKind : uint8_t {
+    Gamepad = 0,
+    Mouse,
+    Keyboard,
+    LightGun,
+};
+
 struct GamepadInput {
+    uint32_t raw_buttons{0};
     bool a{false};
     bool b{false};
     bool x{false};
@@ -47,11 +61,20 @@ struct GamepadInput {
 };
 
 struct DockGamepad {
-    uint32_t     id{0};
-    bool         connected{false};
-    bool         has_analog{false};
-    char         model[33]{};
-    GamepadInput state{};
+    uint32_t       id{0};
+    bool           connected{false};
+    bool           has_analog{false};
+    DockDeviceKind kind{DockDeviceKind::Gamepad};
+    char           model[33]{};
+    GamepadInput   state{};
+};
+
+struct DockMouseDelta {
+    int32_t dx{0};
+    int32_t dy{0};
+    int32_t wheel{0};
+    uint8_t buttons{0}; // bit 0: left, bit 1: right, bit 2: middle
+    bool    connected{false};
 };
 
 struct DockInfo {
@@ -65,11 +88,15 @@ struct DockSnapshot {
     static constexpr size_t MAX_GAMEPADS = 8;
     static constexpr size_t MAX_SLOTS    = 4;
 
-    DockInfo                          dock{};
+    DockInfo                              dock{};
     std::array<DockGamepad, MAX_GAMEPADS> gamepads{};
-    std::array<uint32_t, MAX_SLOTS>   slot_ids{}; // 0 = unassigned
-    uint32_t                          gamepad_count{0};
-    uint32_t                          input_seq{0};
+    std::array<uint32_t, MAX_SLOTS>       slot_ids{};       // 0 = unassigned (real Gamepads only)
+    std::array<uint32_t, 2>               mouse_slot_ids{}; // 0 = unassigned (persistent Mouse ports 0..1)
+    uint32_t                              gamepad_count{0};
+    uint32_t                              mouse_count{0};
+    uint32_t                              keyboard_count{0};
+    uint32_t                              lightgun_count{0};
+    uint32_t                              input_seq{0};
 };
 
 struct PendingUsbActions {
@@ -111,6 +138,8 @@ public:
     // Called from ui_task to check physical VBUS loss and fetch latest dock/gamepad state
     void              poll_vbus_undock();
     void              get_snapshot(DockSnapshot& out) const;
+    void              consume_mouse_deltas(std::array<DockMouseDelta, 2>& out);
+    void              clear_mouse_deltas();
     PendingUsbActions consume_pending_actions();
     bool              is_docked() const;
 

@@ -57,9 +57,77 @@ SemaphoreHandle_t s_mutex    = nullptr;
 
 DockSnapshot      s_snap{};
 PendingUsbActions s_pending{};
-int64_t           s_deferred_reboot_us = 0;
-bool              s_deferred_reboot_dfu = false;
-int64_t           s_deferred_debug_us  = 0;
+std::array<int32_t, DockSnapshot::MAX_GAMEPADS> s_mouse_dx{};
+std::array<int32_t, DockSnapshot::MAX_GAMEPADS> s_mouse_dy{};
+std::array<int32_t, DockSnapshot::MAX_GAMEPADS> s_mouse_wheel{};
+int64_t           s_last_mouse_notify_us = 0;
+int64_t           s_deferred_reboot_us   = 0;
+bool              s_deferred_reboot_dfu  = false;
+int64_t           s_deferred_debug_us    = 0;
+
+void recount_and_assign_slots_locked() {
+    s_snap.gamepad_count  = 0;
+    s_snap.mouse_count    = 0;
+    s_snap.keyboard_count = 0;
+    s_snap.lightgun_count = 0;
+
+    // Remove disconnected or non-gamepad devices from controller slots 0..3
+    for (auto& sid : s_snap.slot_ids) {
+        if (sid == 0) continue;
+        bool valid_pad = false;
+        for (const auto& gp : s_snap.gamepads) {
+            if (gp.connected && gp.id == sid && gp.kind == DockDeviceKind::Gamepad) {
+                valid_pad = true;
+                break;
+            }
+        }
+        if (!valid_pad) sid = 0;
+    }
+
+    // Remove disconnected or non-mouse devices from persistent mouse ports 0..1
+    for (auto& msid : s_snap.mouse_slot_ids) {
+        if (msid == 0) continue;
+        bool valid_mouse = false;
+        for (const auto& gp : s_snap.gamepads) {
+            if (gp.connected && gp.id == msid && gp.kind == DockDeviceKind::Mouse) {
+                valid_mouse = true;
+                break;
+            }
+        }
+        if (!valid_mouse) msid = 0;
+    }
+
+    for (const auto& gp : s_snap.gamepads) {
+        if (!gp.connected) continue;
+        if (gp.kind == DockDeviceKind::Mouse) {
+            ++s_snap.mouse_count;
+            bool assigned = false;
+            for (const auto msid : s_snap.mouse_slot_ids) {
+                if (msid == gp.id) { assigned = true; break; }
+            }
+            if (!assigned) {
+                for (auto& msid : s_snap.mouse_slot_ids) {
+                    if (msid == 0) { msid = gp.id; break; }
+                }
+            }
+        } else if (gp.kind == DockDeviceKind::Keyboard) {
+            ++s_snap.keyboard_count;
+        } else if (gp.kind == DockDeviceKind::LightGun) {
+            ++s_snap.lightgun_count;
+        } else if (gp.kind == DockDeviceKind::Gamepad) {
+            ++s_snap.gamepad_count;
+            bool assigned = false;
+            for (const auto sid : s_snap.slot_ids) {
+                if (sid == gp.id) { assigned = true; break; }
+            }
+            if (!assigned) {
+                for (auto& sid : s_snap.slot_ids) {
+                    if (sid == 0) { sid = gp.id; break; }
+                }
+            }
+        }
+    }
+}
 // VBUS edge tracking (stock interrupt.rs: DockEnd only on a PGOOD good->lost transition)
 bool              s_vbus_prev          = false;
 int64_t           s_vbus_fall_us       = 0;  // time VBUS was seen going good->lost (0 = none pending)
@@ -1132,7 +1200,14 @@ void UsbDock::handle_dock_end_locked() {
     s_dock_active.store(false, std::memory_order_release);
     for (auto& gp : s_snap.gamepads) gp = DockGamepad{};
     s_snap.slot_ids.fill(0);
-    s_snap.gamepad_count = 0;
+    s_snap.mouse_slot_ids.fill(0);
+    s_snap.gamepad_count  = 0;
+    s_snap.mouse_count    = 0;
+    s_snap.keyboard_count = 0;
+    s_snap.lightgun_count = 0;
+    s_mouse_dx.fill(0);
+    s_mouse_dy.fill(0);
+    s_mouse_wheel.fill(0);
     ++s_snap.input_seq;
     s_pending.dock_changed = true;
     s_pending.now_docked   = false;
@@ -1162,6 +1237,7 @@ void UsbDock::poll_vbus_undock() {
     const int64_t t    = esp_timer_get_time();
 
     bool docked_now = false;
+    bool logged_undock = false;
     if (s_mutex && xSemaphoreTake(s_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
         // Edge semantics (stock interrupt.rs): only a good->lost transition counts. When hot-docking,
         // DOCK_BEGIN can arrive before the charger qualifies VBUS (PGOOD still high), so a plain level
@@ -1181,7 +1257,9 @@ void UsbDock::poll_vbus_undock() {
         const bool susp_no_vbus = !vbus && mode_ == UsbMode::DockAndConsole && tud_suspended();
         if (!susp_no_vbus) s_susp_since_us = 0;
 
-        const bool active = s_snap.dock.docked || s_snap.gamepad_count > 0;
+        const bool active = s_snap.dock.docked || s_snap.gamepad_count > 0 ||
+                            s_snap.mouse_count > 0 || s_snap.keyboard_count > 0 ||
+                            s_snap.lightgun_count > 0;
         if (active && !lost && susp_no_vbus) {
             if (s_susp_since_us == 0) s_susp_since_us = t;
             else if ((t - s_susp_since_us) >= kSuspendUndockUs) lost = true;
@@ -1189,10 +1267,13 @@ void UsbDock::poll_vbus_undock() {
         if (active && lost) {
             handle_dock_end_locked();
             s_susp_since_us = 0;
-            ESP_LOGI(TAG, "VBUS lost: undocked");
+            logged_undock   = true;
         }
         docked_now = s_snap.dock.docked;
         xSemaphoreGive(s_mutex);
+    }
+    if (logged_undock) {
+        ESP_LOGI(TAG, "VBUS lost: undocked");
     }
 
     // Replay buffered boot/recent logs once a host serial monitor connects and settles
@@ -1230,6 +1311,41 @@ void UsbDock::get_snapshot(DockSnapshot& out) const {
     } else {
         out = DockSnapshot{};
     }
+}
+
+void UsbDock::consume_mouse_deltas(std::array<DockMouseDelta, 2>& out) {
+    out[0] = DockMouseDelta{};
+    out[1] = DockMouseDelta{};
+    if (!s_mutex || xSemaphoreTake(s_mutex, pdMS_TO_TICKS(10)) != pdTRUE) return;
+    for (size_t m = 0; m < 2; ++m) {
+        const uint32_t msid = s_snap.mouse_slot_ids[m];
+        if (msid == 0) continue;
+        for (size_t i = 0; i < s_snap.gamepads.size(); ++i) {
+            const auto& gp = s_snap.gamepads[i];
+            if (!gp.connected || gp.kind != DockDeviceKind::Mouse || gp.id != msid) continue;
+            const int32_t step_dx = std::clamp<int32_t>(s_mouse_dx[i], -255, 255);
+            const int32_t step_dy = std::clamp<int32_t>(s_mouse_dy[i], -255, 255);
+            const int32_t step_w  = std::clamp<int32_t>(s_mouse_wheel[i], -127, 127);
+            out[m].connected = true;
+            out[m].dx        = step_dx;
+            out[m].dy        = step_dy;
+            out[m].wheel     = step_w;
+            out[m].buttons   = static_cast<uint8_t>(gp.state.raw_buttons & 0x07u);
+            s_mouse_dx[i]    -= step_dx;
+            s_mouse_dy[i]    -= step_dy;
+            s_mouse_wheel[i] -= step_w;
+            break;
+        }
+    }
+    xSemaphoreGive(s_mutex);
+}
+
+void UsbDock::clear_mouse_deltas() {
+    if (!s_mutex || xSemaphoreTake(s_mutex, pdMS_TO_TICKS(10)) != pdTRUE) return;
+    s_mouse_dx.fill(0);
+    s_mouse_dy.fill(0);
+    s_mouse_wheel.fill(0);
+    xSemaphoreGive(s_mutex);
 }
 
 PendingUsbActions UsbDock::consume_pending_actions() {
@@ -1324,10 +1440,17 @@ bool UsbDock::handle_control_out(uint8_t req, uint16_t wValue, const uint8_t* da
             }
 
             if (s_mutex && xSemaphoreTake(s_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-                // Clear stale gamepads just like official worker/mod.rs on DockBegin
+                // Clear stale devices just like official worker/mod.rs on DockBegin
                 for (auto& gp : s_snap.gamepads) gp = DockGamepad{};
                 s_snap.slot_ids.fill(0);
-                s_snap.gamepad_count = 0;
+                s_snap.mouse_slot_ids.fill(0);
+                s_snap.gamepad_count  = 0;
+                s_snap.mouse_count    = 0;
+                s_snap.keyboard_count = 0;
+                s_snap.lightgun_count = 0;
+                s_mouse_dx.fill(0);
+                s_mouse_dy.fill(0);
+                s_mouse_wheel.fill(0);
                 ++s_snap.input_seq;
 
                 s_snap.dock.docked           = true;
@@ -1368,31 +1491,31 @@ bool UsbDock::handle_control_out(uint8_t req, uint16_t wValue, const uint8_t* da
                 }
                 if (!exists) {
                     bool added = false;
-                    for (auto& gp : s_snap.gamepads) {
+                    for (size_t i = 0; i < s_snap.gamepads.size(); ++i) {
+                        auto& gp = s_snap.gamepads[i];
                         if (!gp.connected) {
                             gp = DockGamepad{};
                             gp.id         = id;
                             gp.connected  = true;
                             gp.has_analog = has_analog;
+                            gp.kind       = DockDeviceKind::Gamepad;
                             std::memcpy(gp.model, model, mlen + 1);
-                            ++s_snap.gamepad_count;
+                            s_mouse_dx[i] = s_mouse_dy[i] = s_mouse_wheel[i] = 0;
                             added = true;
                             break;
                         }
                     }
                     if (added) {
-                        for (auto& sid : s_snap.slot_ids) {
-                            if (sid == 0) { sid = id; break; }
-                        }
+                        recount_and_assign_slots_locked();
                         ++s_snap.input_seq;
                         s_pending.gamepad_toast_valid = true;
                         std::snprintf(s_pending.gamepad_toast, sizeof(s_pending.gamepad_toast),
-                                      "Gamepad connected");
+                                      "USB device connected");
                     }
                 }
                 xSemaphoreGive(s_mutex);
             }
-            ESP_LOGI(TAG, "Gamepad connected: id=%lu analog=%d model='%s'",
+            ESP_LOGI(TAG, "Dock device connected: id=%lu analog=%d model='%s'",
                      static_cast<unsigned long>(id), has_analog ? 1 : 0, model);
             notify_ui();
             return true;
@@ -1403,26 +1526,30 @@ bool UsbDock::handle_control_out(uint8_t req, uint16_t wValue, const uint8_t* da
             const uint32_t id = read_le32(data + 0);
             if (s_mutex && xSemaphoreTake(s_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
                 bool removed = false;
-                for (auto& gp : s_snap.gamepads) {
+                DockDeviceKind old_kind = DockDeviceKind::Gamepad;
+                for (size_t i = 0; i < s_snap.gamepads.size(); ++i) {
+                    auto& gp = s_snap.gamepads[i];
                     if (gp.connected && gp.id == id) {
+                        old_kind = gp.kind;
                         gp = DockGamepad{};
-                        if (s_snap.gamepad_count > 0) --s_snap.gamepad_count;
+                        s_mouse_dx[i] = s_mouse_dy[i] = s_mouse_wheel[i] = 0;
                         removed = true;
                         break;
                     }
                 }
-                for (auto& sid : s_snap.slot_ids) {
-                    if (sid == id) sid = 0;
-                }
                 if (removed) {
+                    recount_and_assign_slots_locked();
                     ++s_snap.input_seq;
                     s_pending.gamepad_toast_valid = true;
-                    std::snprintf(s_pending.gamepad_toast, sizeof(s_pending.gamepad_toast),
-                                  "Gamepad disconnected");
+                    const char* lbl = (old_kind == DockDeviceKind::Mouse)    ? "USB mouse disconnected"
+                                    : (old_kind == DockDeviceKind::Keyboard) ? "USB keyboard disconnected"
+                                    : (old_kind == DockDeviceKind::LightGun) ? "Light gun disconnected"
+                                                                             : "Gamepad disconnected";
+                    std::snprintf(s_pending.gamepad_toast, sizeof(s_pending.gamepad_toast), "%s", lbl);
                 }
                 xSemaphoreGive(s_mutex);
             }
-            ESP_LOGI(TAG, "Gamepad disconnected: id=%lu", static_cast<unsigned long>(id));
+            ESP_LOGI(TAG, "Dock device disconnected: id=%lu", static_cast<unsigned long>(id));
             notify_ui();
             return true;
         }
@@ -1431,8 +1558,10 @@ bool UsbDock::handle_control_out(uint8_t req, uint16_t wValue, const uint8_t* da
             if (len < 20) return false;
             const uint32_t id = read_le32(data + 0);
             const uint8_t* d  = data + 4;
+            const uint32_t raw_buttons = read_le32(d + 0);
 
             GamepadInput in{};
+            in.raw_buttons = raw_buttons;
             in.a       = (d[0] & 0x01u) != 0;
             in.b       = (d[0] & 0x02u) != 0;
             in.x       = (d[0] & 0x04u) != 0;
@@ -1458,11 +1587,31 @@ bool UsbDock::handle_control_out(uint8_t req, uint16_t wValue, const uint8_t* da
             in.axis_ry = read_le16s(d + 12);
             in.axis_rz = read_le16s(d + 14);
 
+            DockDeviceKind pkt_kind = DockDeviceKind::Gamepad;
+            if ((raw_buttons & DOCK_BTN_MOUSE) != 0)         pkt_kind = DockDeviceKind::Mouse;
+            else if ((raw_buttons & DOCK_BTN_KEYBOARD) != 0) pkt_kind = DockDeviceKind::Keyboard;
+            else if ((raw_buttons & DOCK_BTN_LIGHTGUN) != 0) pkt_kind = DockDeviceKind::LightGun;
+
             bool updated = false;
+            bool kind_changed = false;
+            bool urgent_notify = true;
             if (s_mutex && xSemaphoreTake(s_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
-                for (auto& gp : s_snap.gamepads) {
+                for (size_t i = 0; i < s_snap.gamepads.size(); ++i) {
+                    auto& gp = s_snap.gamepads[i];
                     if (gp.connected && gp.id == id) {
+                        if (gp.kind != pkt_kind) {
+                            gp.kind = pkt_kind;
+                            recount_and_assign_slots_locked();
+                            kind_changed = true;
+                        }
+                        const uint32_t prev_raw_btn = gp.state.raw_buttons;
                         gp.state = in;
+                        if (pkt_kind == DockDeviceKind::Mouse) {
+                            s_mouse_dx[i]    = std::clamp<int32_t>(s_mouse_dx[i] + in.axis_lx, -32767, 32767);
+                            s_mouse_dy[i]    = std::clamp<int32_t>(s_mouse_dy[i] + in.axis_ly, -32767, 32767);
+                            s_mouse_wheel[i] = std::clamp<int32_t>(s_mouse_wheel[i] + in.axis_lz, -127, 127);
+                            urgent_notify = kind_changed || ((prev_raw_btn & 0x07u) != (raw_buttons & 0x07u));
+                        }
                         ++s_snap.input_seq;
                         updated = true;
                         break;
@@ -1470,7 +1619,24 @@ bool UsbDock::handle_control_out(uint8_t req, uint16_t wValue, const uint8_t* da
                 }
                 xSemaphoreGive(s_mutex);
             }
-            if (updated) notify_ui();
+            if (kind_changed) {
+                ESP_LOGI(TAG, "Dock device id=%lu active as %s",
+                         static_cast<unsigned long>(id),
+                         pkt_kind == DockDeviceKind::Mouse    ? "USB Mouse"
+                         : pkt_kind == DockDeviceKind::Keyboard ? "USB Keyboard"
+                         : pkt_kind == DockDeviceKind::LightGun ? "Light Gun" : "Gamepad");
+            }
+            if (updated) {
+                if (urgent_notify) {
+                    notify_ui();
+                } else {
+                    const int64_t now = esp_timer_get_time();
+                    if ((now - s_last_mouse_notify_us) >= 8'000) {
+                        s_last_mouse_notify_us = now;
+                        notify_ui();
+                    }
+                }
+            }
             return true;
         }
 
