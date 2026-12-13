@@ -9,4 +9,9 @@
   python3 pack_uf2.py
   ```
 - Stage and commit the updated `gem_os.uf2` at the repository root alongside your code changes.
-- Merging or pushing an updated `gem_os.uf2` (or `VERSION`) to `main` automatically publishes a new GitHub Release (`v<VERSION>`) with `gem_os.uf2` attached via `.github/workflows/release.yml` (and can also be triggered manually with `workflow_dispatch`).
+- Develop and test pre-release betas on the private `beta-remote` (`maturin44/GemOS-beta`, branch `beta`). Public `origin` (`maturin44/GemOS`, branch `main`) is PR-protected—promote releases to `main` via a Pull Request for owner review and merge.
+- `README.md` does not need to be updated during beta iterations, but **must always be updated before opening a release PR to `main`**:
+  - Keep **Highlights** near the top calling out the major new changes most interesting to everyday users in that release.
+  - Maintain an overall **Features** section summarizing GEM OS's full feature set.
+  - Include a **What's New in v`<VERSION>` (Technical Recap)** section below for deeper technical details of the release.
+- Merging an updated `gem_os.uf2` (or `VERSION`) into `main` automatically publishes a new GitHub Release (`v<VERSION>`) with `gem_os.uf2` attached via `.github/workflows/release.yml` (and can also be triggered manually with `workflow_dispatch`).

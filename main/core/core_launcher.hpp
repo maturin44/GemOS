@@ -53,6 +53,7 @@ public:
     using LoadProgressCallback = std::function<void(uint8_t pct, bool bar_only)>;
 
     CoreLauncher(hal::FpgaBus& fpga, hal::LcdIli9806e& lcd, hal::Backlight& bl);
+    ~CoreLauncher();
 
     // Resolves /sdcard/system/<name> first, then internal flash /system/<name>
     static std::string resolve_system_file(const char* filename);
@@ -63,6 +64,10 @@ public:
     // Launches a GB/GBC or GBA ROM from SD card
     esp_err_t launch_rom(SystemType sys, const std::string& rom_path);
     esp_err_t launch_external_core(const ExternalCoreInfo& core, const std::string& rom_path);
+    esp_err_t launch_external_core(const ExternalCoreInfo& core,
+                                   const std::vector<std::string>& selected_files,
+                                   const std::string& display_title = {});
+    const std::string& last_launch_error() const { return last_launch_error_; }
 
     // Physical cartridge identification probe (GB/GBC via LK header+CRC32, GBA via ARM7TDMI probe)
     // and stock-faithful direct hardware boot (zero pre-boot probe when preprobed == nullptr).
@@ -91,7 +96,8 @@ public:
     // Halts active core, optionally saves .sav / syncs physical GB cart SRAM, and reloads boot.bit.hs
     esp_err_t exit_game(bool sync_gb_cart = true,
                         bool skip_save_read = false,
-                        const std::function<void(const char* title, const char* subtitle)>& status_cb = {});
+                        const std::function<void(const char* title, const char* subtitle)>& status_cb = {},
+                        bool reload_boot_menu = true);
     esp_err_t pause_game(bool darken_video = false);
     esp_err_t resume_game();
     esp_err_t restart_core();
@@ -116,11 +122,18 @@ public:
     void      reload_overrides() { overrides_.load(); }
 
     // External community core settings.json exposed live in the Home menu
-    size_t      external_settings_count() const { return active_ext_settings_.size(); }
-    std::string external_setting_label(size_t idx) const;
-    std::string external_setting_value_label(size_t idx) const;
-    bool        external_setting_is_action(size_t idx) const;
-    esp_err_t   adjust_external_setting_live(size_t idx, int delta);
+    const std::string& active_external_core_id() const { return active_ext_core_id_; }
+    size_t             external_settings_count() const { return active_ext_settings_.size(); }
+    std::string        external_setting_label(size_t idx) const;
+    std::string        external_setting_value_label(size_t idx) const;
+    bool               external_setting_is_action(size_t idx) const;
+    bool               external_setting_save_after(size_t idx) const;
+    bool               external_setting_resume_after(size_t idx) const;
+    bool               external_setting_has_result(size_t idx) const;
+    std::string        poll_external_action_result(size_t idx);
+    esp_err_t          adjust_external_setting_live(size_t idx, int delta);
+    bool               has_save_on_pause_slots() const;
+    bool               persist_pause_saves(std::string* out_summary = nullptr);
 
     void set_imu(hal::ImuLsm6ds3trc* imu) { imu_ = imu; }
     void set_dmg_palette(int idx)      { dmg_palette_ = idx; }
@@ -136,8 +149,10 @@ public:
     // Read hardware FPGA bus stall % (x10, e.g. 12 => "1.2%") for GB/GBC/GBA, or -1 if unsupported
     int  read_core_stall_pct_x10();
 
-    // Fast-path poll (checks PIN_IRQ GPIO first) for on-demand core file requests, button IRQ & VBlank IRQ
-    void poll_core_requests(bool* out_button_activity = nullptr, uint32_t* out_vblank_count = nullptr);
+    // Fast-path poll (checks PIN_IRQ GPIO first) for on-demand core file requests, button IRQ & VBlank IRQ.
+    // Returns true if a CORE_REQUEST was serviced and PIN_IRQ remains asserted (more requests ready).
+    bool poll_core_requests(bool* out_button_activity = nullptr, uint32_t* out_vblank_count = nullptr);
+    bool has_on_demand_files() const { return !on_demand_files_.empty(); }
 
     // Session cheats (SD ROMs + native physical GBA EWRAM/BIOS cheats; physical GB/GBC runs pure stock hardware)
     void                    set_pending_cheats(const std::string& rom_path, std::vector<uint16_t> indices);
@@ -156,7 +171,14 @@ public:
     SystemType active_system() const { return active_sys_; }
     bool is_physical_cart() const { return active_is_physical_cart_; }
     bool is_gb_cart_shadow() const { return active_gb_cart_shadow_; }
-    bool has_save_file() const { return active_sav_size_ > 0 && !active_sav_path_.empty(); }
+    bool has_save_file() const {
+        if (active_sav_size_ > 0 && !active_sav_path_.empty()) return true;
+        if (!active_ext_writable_slots_.empty()) return true;
+        for (const auto& e : on_demand_files_) {
+            if (!e.read_only) return true;
+        }
+        return false;
+    }
     bool supports_color_correction() const {
         return active_sys_ == SystemType::GB || active_sys_ == SystemType::GBC || active_sys_ == SystemType::GBA;
     }
@@ -269,26 +291,52 @@ private:
                                                     bool snes_wram_direct,
                                                     std::vector<std::pair<uint32_t, uint8_t>>& out_overrides);
 
-    // External community core active settings & on-demand file I/O state
-    std::string                                active_ext_core_id_;
-    std::vector<CoreSettingSpec>               active_ext_settings_;
-    std::vector<std::pair<uint16_t, uint32_t>> active_ext_setting_vals_;
-    std::vector<OnDemandEntry>                 on_demand_files_;
-    int                                        open_od_fd_{-1};
-    uint16_t                                   open_od_id_{0xFFFFu};
+    // External community core active settings, writable slots & on-demand file I/O state
+    struct WritableSlot {
+        uint16_t      id{0};
+        std::string   label;
+        std::string   path;
+        uint32_t      address{0};
+        uint32_t      max_size{0};
+        hal::WordSize word_size{hal::WordSize::Bits32};
+        uint32_t      max_hz{10'000'000};
+        bool          save_on_pause{false};
+    };
+    std::string                                   last_launch_error_;
+    std::string                                   active_ext_core_id_;
+    std::vector<CoreSettingSpec>                  active_ext_settings_;
+    std::vector<std::pair<uint16_t, uint32_t>>    active_ext_setting_vals_;
+    std::vector<std::pair<uint16_t, std::string>> active_ext_file_paths_;
+    std::vector<WritableSlot>                     active_ext_writable_slots_;
+    struct OnDemandHandle;
+    static constexpr size_t                       MAX_OPEN_OD = 4;
+    std::vector<OnDemandEntry>                    on_demand_files_;
+    OnDemandHandle*                               od_handles_[MAX_OPEN_OD]{};
+    uint32_t                                      od_lru_seq_{0};
+    uint8_t*                                      od_dma_buf_{nullptr};
+    size_t                                        od_dma_buf_sz_{0};
+    bool                                          active_cart_powered_{false};
 
     esp_err_t reprogram_with_lcd_guard(const std::string& bit_path, uint32_t sysclk_hz,
                                        bool defer_backlight = false);
     void      apply_dock_fpga_reg();
     void      ensure_lcd_backlight_ready();
     void      clear_overlay_fast();
+    void      sync_on_demand_file();
+    void      close_on_demand_handle(OnDemandHandle*& slot_ptr);
     void      close_on_demand_file();
-    int       ensure_on_demand_open(uint16_t file_id, const OnDemandEntry*& out_entry, uint32_t& out_err_status);
+    bool      ensure_od_dma_buf();
+    void      free_od_dma_buf();
+    OnDemandHandle* ensure_on_demand_open(uint16_t file_id, const OnDemandEntry*& out_entry, uint32_t& out_err_status);
     void      handle_single_core_request();
     void      send_external_setting(const CoreSettingSpec& spec, uint32_t val);
+    bool      persist_external_writable_slots(
+                  bool only_save_on_pause,
+                  const std::function<void(const char* title, const char* subtitle)>& status_cb,
+                  std::vector<std::string>* out_saved_labels = nullptr);
 
     esp_err_t run_cmd(std::span<const uint32_t> req, std::span<uint32_t> resp = {}, uint32_t timeout_ms = 100);
-    esp_err_t poll_status(uint32_t expected, uint32_t timeout_ms = 200);
+    esp_err_t poll_status(uint32_t expected, uint32_t timeout_ms = 200, bool service_core_requests = false);
     esp_err_t start_core_execution(uint32_t setup_timeout_ms = 500, bool already_running = false);
     esp_err_t load_file_to_fpga(uint16_t file_id, const std::string& path,
                                 uint32_t addr, uint32_t max_hz, hal::WordSize ws,

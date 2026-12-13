@@ -4,6 +4,7 @@
 #include "hal/usb_dock.hpp"
 #include <array>
 #include <cstdint>
+#include <string>
 #include <esp_err.h>
 
 namespace gamebub::hal {
@@ -50,14 +51,26 @@ public:
     // Syncs connected dock gamepads to the active FPGA core's input registers (zero SPI writes if unchanged)
     void sync_fpga(FpgaBus& fpga, const DockSnapshot& dock);
 
+    // Optional backwards-compatible USB Mouse / Keyboard passthrough for cores supporting
+    // apolkosnik's dock HID convention (Minimig, Minimig040, 3DO). Complete no-op on stock dock firmware.
+    void sync_dock_hid(FpgaBus& fpga, UsbDock& usb, const DockSnapshot& dock,
+                       const std::string& active_core_id, bool has_focus);
+    void reset_dock_hid();
+
 private:
     enum class CoreInputMode : uint8_t { None, Legacy, Basic, Extended };
 
-    bool                              swap_abxy_{false};
-    CoreInputMode                     core_mode_{CoreInputMode::None};
-    size_t                            ext_num_slots_{0};
-    uint32_t                          prev_basic_{0};
+    bool                                   swap_abxy_{false};
+    CoreInputMode                          core_mode_{CoreInputMode::None};
+    size_t                                 ext_num_slots_{0};
+    uint32_t                               prev_basic_{0};
     std::array<std::array<uint32_t, 3>, 4> prev_ext_{};
+    std::array<uint32_t, 2>                prev_mouse_btn_{0, 0};
+    std::array<uint32_t, 8>                kb_held_{};
+    bool                                   hid_had_active_{false};
+    bool                                   last_synced_valid_{false};
+    uint32_t                               last_synced_seq_{0};
+    bool                                   last_synced_swap_{false};
 };
 
 } // namespace gamebub::hal

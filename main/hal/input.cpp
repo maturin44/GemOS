@@ -121,7 +121,7 @@ bool Input::is_home_pressed(const DockSnapshot* dock) const {
     if (gpio_get_level(PIN_BTN_HOME) == 0) return true;
     if (dock && dock->gamepad_count > 0) {
         for (const auto& gp : dock->gamepads) {
-            if (gp.connected && gp.state.system) return true;
+            if (gp.connected && gp.kind == DockDeviceKind::Gamepad && gp.state.system) return true;
         }
     }
     return false;
@@ -130,7 +130,7 @@ bool Input::is_home_pressed(const DockSnapshot* dock) const {
 bool Input::is_capture_pressed(const DockSnapshot* dock) const {
     if (dock && dock->gamepad_count > 0) {
         for (const auto& gp : dock->gamepads) {
-            if (gp.connected && gp.state.capture) return true;
+            if (gp.connected && gp.kind == DockDeviceKind::Gamepad && gp.state.capture) return true;
         }
     }
     return false;
@@ -161,7 +161,7 @@ InputState Input::poll(FpgaBus& fpga, const DockSnapshot* dock) {
     if (dock && dock->gamepad_count > 0) {
         GamepadInput merged{};
         for (const auto& gp : dock->gamepads) {
-            if (!gp.connected) continue;
+            if (!gp.connected || gp.kind != DockDeviceKind::Gamepad) continue;
             merge_gamepad_into(merged, apply_remap(gp.state, swap_abxy_), /*stick_to_dpad=*/true);
         }
         s.a       |= merged.a;
@@ -202,7 +202,9 @@ InputState Input::poll(FpgaBus& fpga, const DockSnapshot* dock) {
 void Input::set_core_runtime_info(FpgaBus& fpga, uint32_t framework_ver, uint32_t input_caps, const DockSnapshot* dock) {
     prev_basic_ = 0;
     for (auto& arr : prev_ext_) arr.fill(0);
-    ext_num_slots_ = 0;
+    ext_num_slots_     = 0;
+    last_synced_valid_ = false;
+    reset_dock_hid();
 
     if (framework_ver < 0xB000'0003u) {
         core_mode_ = CoreInputMode::Legacy;
@@ -230,13 +232,29 @@ void Input::set_core_runtime_info(FpgaBus& fpga, uint32_t framework_ver, uint32_
 }
 
 void Input::clear_core_runtime_info() {
-    core_mode_     = CoreInputMode::None;
-    ext_num_slots_ = 0;
-    prev_basic_    = 0;
+    core_mode_         = CoreInputMode::None;
+    ext_num_slots_     = 0;
+    prev_basic_        = 0;
+    last_synced_valid_ = false;
     for (auto& arr : prev_ext_) arr.fill(0);
+    reset_dock_hid();
+}
+
+void Input::reset_dock_hid() {
+    prev_mouse_btn_.fill(0);
+    kb_held_.fill(0);
+    hid_had_active_ = false;
 }
 
 void Input::sync_fpga(FpgaBus& fpga, const DockSnapshot& dock) {
+    if (core_mode_ == CoreInputMode::None) return;
+    if (last_synced_valid_ && dock.input_seq == last_synced_seq_ && swap_abxy_ == last_synced_swap_) {
+        return;
+    }
+    last_synced_valid_ = true;
+    last_synced_seq_   = dock.input_seq;
+    last_synced_swap_  = swap_abxy_;
+
     switch (core_mode_) {
         case CoreInputMode::None:
             return;
@@ -244,7 +262,7 @@ void Input::sync_fpga(FpgaBus& fpga, const DockSnapshot& dock) {
         case CoreInputMode::Legacy: {
             GamepadInput merged{};
             for (const auto& gp : dock.gamepads) {
-                if (!gp.connected) continue;
+                if (!gp.connected || gp.kind != DockDeviceKind::Gamepad) continue;
                 merge_gamepad_into(merged, apply_remap(gp.state, swap_abxy_), /*stick_to_dpad=*/true);
             }
             const uint32_t packed = pack_legacy_buttons(merged);
@@ -258,7 +276,7 @@ void Input::sync_fpga(FpgaBus& fpga, const DockSnapshot& dock) {
         case CoreInputMode::Basic: {
             GamepadInput merged{};
             for (const auto& gp : dock.gamepads) {
-                if (!gp.connected) continue;
+                if (!gp.connected || gp.kind != DockDeviceKind::Gamepad) continue;
                 merge_gamepad_into(merged, apply_remap(gp.state, swap_abxy_), /*stick_to_dpad=*/true);
             }
             const uint32_t packed = pack_buttons_16(merged);
@@ -275,7 +293,7 @@ void Input::sync_fpga(FpgaBus& fpga, const DockSnapshot& dock) {
                 const uint32_t sid = dock.slot_ids[s];
                 if (sid != 0) {
                     for (const auto& gp : dock.gamepads) {
-                        if (gp.connected && gp.id == sid) {
+                        if (gp.connected && gp.kind == DockDeviceKind::Gamepad && gp.id == sid) {
                             words = pack_extended_slot(gp, swap_abxy_);
                             break;
                         }
@@ -289,6 +307,160 @@ void Input::sync_fpga(FpgaBus& fpga, const DockSnapshot& dock) {
             return;
         }
     }
+}
+
+namespace {
+
+bool is_minimig_core_id(const std::string& id) {
+    static constexpr const char kPrefix[] = "apolkosnik.Minimig";
+    static constexpr size_t kLen = sizeof(kPrefix) - 1;
+    if (id.size() < kLen || id.compare(0, kLen, kPrefix) != 0) return false;
+    for (size_t i = kLen; i < id.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(id[i]);
+        const bool is_alnum = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+        if (!is_alnum) return false;
+    }
+    return true;
+}
+
+} // namespace
+
+void Input::sync_dock_hid(FpgaBus& fpga, UsbDock& usb, const DockSnapshot& dock,
+                          const std::string& active_core_id, bool has_focus) {
+    if (active_core_id.empty()) return;
+
+    // Fast path: stock dock firmware never reports USB mice or keyboards -> zero SPI overhead.
+    if (dock.mouse_count == 0 && dock.keyboard_count == 0 && !hid_had_active_) return;
+
+    const bool is_minimig = is_minimig_core_id(active_core_id);
+    const bool is_3do     = (active_core_id == "apolkosnik.3DO");
+    if (!is_minimig && !is_3do) return;
+
+    struct MouseTarget {
+        uint32_t motion_reg;
+        uint32_t button_reg;
+        uint32_t wheel_reg;    // 0 if unsupported
+        uint32_t conn_bit;
+    };
+    const std::array<MouseTarget, 2> targets = is_minimig
+        ? std::array<MouseTarget, 2>{{
+              {0x0000'1030u, 0x0000'1034u, 0x0000'103Cu, 0u},
+              {0x0000'1020u, 0x0000'1024u, 0x0000'1028u, (1u << 16)},
+          }}
+        : std::array<MouseTarget, 2>{{
+              {0x0000'1030u, 0x0000'1034u, 0u, 0u},
+              {0x0000'1038u, 0x0000'103Cu, 0u, (1u << 16)},
+          }};
+
+    if (!has_focus) {
+        // Discard any mouse movement while paused and release stuck buttons/keys
+        std::array<DockMouseDelta, 2> deltas{};
+        if (dock.mouse_count > 0) {
+            usb.consume_mouse_deltas(deltas);
+        }
+        for (size_t m = 0; m < 2; ++m) {
+            const uint32_t want_btn = deltas[m].connected ? targets[m].conn_bit : 0u;
+            if (prev_mouse_btn_[m] != want_btn) {
+                prev_mouse_btn_[m] = want_btn;
+                fpga.write_u32(targets[m].button_reg, want_btn);
+            }
+        }
+        if (is_minimig) {
+            for (uint32_t w = 0; w < 8; ++w) {
+                uint32_t mask = kb_held_[w];
+                while (mask != 0) {
+                    const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(mask));
+                    mask &= (mask - 1u);
+                    const uint32_t usage = (w << 5) | bit;
+                    fpga.write_u32(0x0000'1038u, usage); // Release (bit 8 = 0)
+                }
+                kb_held_[w] = 0;
+            }
+        }
+        hid_had_active_ = (dock.mouse_count > 0 || dock.keyboard_count > 0 ||
+                           prev_mouse_btn_[0] != 0 || prev_mouse_btn_[1] != 0);
+        return;
+    }
+
+    bool any_active = false;
+
+    // 1. Sync up to 2 USB/BT mice (dx/dy/wheel accumulated losslessly inside UsbDock)
+    if (dock.mouse_count > 0 || prev_mouse_btn_[0] != 0 || prev_mouse_btn_[1] != 0) {
+        std::array<DockMouseDelta, 2> deltas{};
+        usb.consume_mouse_deltas(deltas);
+        for (size_t m = 0; m < 2; ++m) {
+            const auto& d = deltas[m];
+            const auto& t = targets[m];
+            if (d.connected) any_active = true;
+
+            if (d.dx != 0 || d.dy != 0) {
+                const int16_t dx16 = static_cast<int16_t>(std::clamp<int32_t>(d.dx, -255, 255));
+                const int16_t dy16 = static_cast<int16_t>(std::clamp<int32_t>(d.dy, -255, 255));
+                const uint32_t packed = (static_cast<uint32_t>(static_cast<uint16_t>(dy16)) << 16) |
+                                         static_cast<uint32_t>(static_cast<uint16_t>(dx16));
+                fpga.write_u32(t.motion_reg, packed);
+            }
+
+            const uint32_t btn_word = d.connected
+                ? (static_cast<uint32_t>(d.buttons & 0x07u) | t.conn_bit)
+                : 0u;
+            if (btn_word != prev_mouse_btn_[m]) {
+                prev_mouse_btn_[m] = btn_word;
+                fpga.write_u32(t.button_reg, btn_word);
+            }
+
+            if (t.wheel_reg != 0 && d.wheel != 0) {
+                const int8_t w8 = static_cast<int8_t>(std::clamp<int32_t>(d.wheel, -127, 127));
+                fpga.write_u32(t.wheel_reg, static_cast<uint32_t>(static_cast<uint8_t>(w8)));
+            }
+        }
+    }
+
+    // 2. Sync USB keyboard(s) on Minimig / Minimig040 (0x1038: bit 8 pressed, bits 7:0 HID usage)
+    if (is_minimig) {
+        std::array<uint32_t, 8> down{};
+        for (const auto& gp : dock.gamepads) {
+            if (!gp.connected || gp.kind != DockDeviceKind::Keyboard) continue;
+            any_active = true;
+            const uint8_t mods = static_cast<uint8_t>(gp.state.raw_buttons & 0xFFu);
+            for (uint8_t b = 0; b < 8; ++b) {
+                if (mods & (1u << b)) {
+                    const uint8_t u = static_cast<uint8_t>(0xE0u + b);
+                    down[u >> 5] |= (1u << (u & 31u));
+                }
+            }
+            const uint16_t axes[3] = {
+                static_cast<uint16_t>(gp.state.axis_lx),
+                static_cast<uint16_t>(gp.state.axis_ly),
+                static_cast<uint16_t>(gp.state.axis_lz),
+            };
+            for (uint16_t a : axes) {
+                const uint8_t k0 = static_cast<uint8_t>(a & 0xFFu);
+                const uint8_t k1 = static_cast<uint8_t>((a >> 8) & 0xFFu);
+                if (k0 > 3u) down[k0 >> 5] |= (1u << (k0 & 31u));
+                if (k1 > 3u) down[k1 >> 5] |= (1u << (k1 & 31u));
+            }
+        }
+
+        if (down != kb_held_) {
+            // Emit releases first, then presses (matches apolkosnik keyboard.rs)
+            for (int pass = 0; pass < 2; ++pass) {
+                const bool want_pressed = (pass == 1);
+                for (uint32_t w = 0; w < 8; ++w) {
+                    uint32_t diff = want_pressed ? (down[w] & ~kb_held_[w]) : (kb_held_[w] & ~down[w]);
+                    while (diff != 0) {
+                        const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(diff));
+                        diff &= (diff - 1u);
+                        const uint32_t usage = (w << 5) | bit;
+                        fpga.write_u32(0x0000'1038u, (want_pressed ? 0x100u : 0u) | usage);
+                    }
+                }
+            }
+            kb_held_ = down;
+        }
+    }
+
+    hid_had_active_ = any_active;
 }
 
 } // namespace gamebub::hal
