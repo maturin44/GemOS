@@ -100,6 +100,29 @@ namespace reg {
         constexpr uint32_t SPI_RESP_UNDERFLOW = 1u << 3;
         constexpr uint32_t CORE_REQUEST       = 1u << 4;
     } // namespace irq
+
+    // Custom Pip-Boy CRT menu bitstream (boot_crt.bit.hs) hardware audio synth
+    namespace crt_audio {
+        constexpr uint32_t BASE           = 0x0700'0000;
+        constexpr uint32_t MAGIC          = BASE + 0x00;
+        constexpr uint32_t CTRL           = BASE + 0x04;
+        constexpr uint32_t VOL            = BASE + 0x08;
+        constexpr uint32_t TRIG           = BASE + 0x0C;
+        constexpr uint32_t STATUS         = BASE + 0x10;
+
+        constexpr uint32_t MAGIC_EXPECTED = 0x4352'5431; // "CRT1"
+        constexpr uint32_t CTRL_MASTER    = 1u << 0;
+        constexpr uint32_t CTRL_HUM       = 1u << 1;
+        constexpr uint32_t CTRL_SFX       = 1u << 2;
+        constexpr uint32_t DEFAULT_VOL    = 0x0000'E600; // static=0x00, sfx=0xE6, hum=0x00 (SFX only, zero idle hiss)
+
+        constexpr uint32_t SFX_STOP       = 0u;
+        constexpr uint32_t SFX_POWER_ON   = 1u;
+        constexpr uint32_t SFX_POWER_OFF  = 2u;
+        constexpr uint32_t SFX_NAV_TICK   = 3u;
+        constexpr uint32_t SFX_CONFIRM    = 4u;
+        constexpr uint32_t SFX_BACK       = 5u;
+    } // namespace crt_audio
 } // namespace reg
 
 // --- ARGB1555 Pixel Helper ---

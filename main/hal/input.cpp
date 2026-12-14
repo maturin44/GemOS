@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <driver/gpio.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 
 namespace gamebub::hal {
 
@@ -138,25 +139,28 @@ bool Input::is_capture_pressed(const DockSnapshot* dock) const {
 
 InputState Input::poll(FpgaBus& fpga, const DockSnapshot* dock) {
     InputState s{};
-    uint32_t b = 0;
+    uint32_t b = last_raw_fpga_;
     if (fpga.read_u32(reg::STATUS_BUTTON, b) == ESP_OK) {
-        s.raw_fpga = b;
-        s.select = (b & (1u << 0))  != 0;
-        s.start  = (b & (1u << 1))  != 0;
-        s.r1     = (b & (1u << 2))  != 0;
-        s.l1     = (b & (1u << 3))  != 0;
-        s.right  = (b & (1u << 4))  != 0;
-        s.left   = (b & (1u << 5))  != 0;
-        s.down   = (b & (1u << 6))  != 0;
-        s.up     = (b & (1u << 7))  != 0;
-        s.y      = (b & (1u << 8))  != 0;
-        s.x      = (b & (1u << 9))  != 0;
-        s.b      = (b & (1u << 10)) != 0;
-        s.a      = (b & (1u << 11)) != 0;
+        last_raw_fpga_ = b;
     }
-    s.home     = (gpio_get_level(PIN_BTN_HOME) == 0);
-    s.vol_up   = (gpio_get_level(PIN_BTN_VOL_UP) == 0);
-    s.vol_down = (gpio_get_level(PIN_BTN_VOL_DOWN) == 0);
+    s.raw_fpga = b;
+
+    bool raw_select   = (b & (1u << 0))  != 0;
+    bool raw_start    = (b & (1u << 1))  != 0;
+    bool raw_r1       = (b & (1u << 2))  != 0;
+    bool raw_l1       = (b & (1u << 3))  != 0;
+    bool raw_right    = (b & (1u << 4))  != 0;
+    bool raw_left     = (b & (1u << 5))  != 0;
+    bool raw_down     = (b & (1u << 6))  != 0;
+    bool raw_up       = (b & (1u << 7))  != 0;
+    bool raw_y        = (b & (1u << 8))  != 0;
+    bool raw_x        = (b & (1u << 9))  != 0;
+    bool raw_b        = (b & (1u << 10)) != 0;
+    bool raw_a        = (b & (1u << 11)) != 0;
+    bool raw_home     = (gpio_get_level(PIN_BTN_HOME) == 0);
+    bool raw_capture  = false;
+    bool raw_vol_up   = (gpio_get_level(PIN_BTN_VOL_UP) == 0);
+    bool raw_vol_down = (gpio_get_level(PIN_BTN_VOL_DOWN) == 0);
 
     if (dock && dock->gamepad_count > 0) {
         GamepadInput merged{};
@@ -164,38 +168,117 @@ InputState Input::poll(FpgaBus& fpga, const DockSnapshot* dock) {
             if (!gp.connected || gp.kind != DockDeviceKind::Gamepad) continue;
             merge_gamepad_into(merged, apply_remap(gp.state, swap_abxy_), /*stick_to_dpad=*/true);
         }
-        s.a       |= merged.a;
-        s.b       |= merged.b;
-        s.x       |= merged.x;
-        s.y       |= merged.y;
-        s.up      |= merged.up;
-        s.down    |= merged.down;
-        s.left    |= merged.left;
-        s.right   |= merged.right;
-        s.start   |= merged.start;
-        s.select  |= merged.select;
-        s.l1      |= merged.l1;
-        s.r1      |= merged.r1;
-        s.home    |= merged.system;
-        s.capture |= merged.capture;
+        raw_a       |= merged.a;
+        raw_b       |= merged.b;
+        raw_x       |= merged.x;
+        raw_y       |= merged.y;
+        raw_up      |= merged.up;
+        raw_down    |= merged.down;
+        raw_left    |= merged.left;
+        raw_right   |= merged.right;
+        raw_start   |= merged.start;
+        raw_select  |= merged.select;
+        raw_l1      |= merged.l1;
+        raw_r1      |= merged.r1;
+        raw_home    |= merged.system;
+        raw_capture |= merged.capture;
     }
 
-    s.merged_mask = (s.a        ? (1u << 0)  : 0u)
-                  | (s.b        ? (1u << 1)  : 0u)
-                  | (s.x        ? (1u << 2)  : 0u)
-                  | (s.y        ? (1u << 3)  : 0u)
-                  | (s.up       ? (1u << 4)  : 0u)
-                  | (s.down     ? (1u << 5)  : 0u)
-                  | (s.left     ? (1u << 6)  : 0u)
-                  | (s.right    ? (1u << 7)  : 0u)
-                  | (s.start    ? (1u << 8)  : 0u)
-                  | (s.select   ? (1u << 9)  : 0u)
-                  | (s.l1       ? (1u << 10) : 0u)
-                  | (s.r1       ? (1u << 11) : 0u)
-                  | (s.home     ? (1u << 12) : 0u)
-                  | (s.capture  ? (1u << 13) : 0u)
-                  | (s.vol_up   ? (1u << 14) : 0u)
-                  | (s.vol_down ? (1u << 15) : 0u);
+    const uint32_t raw_mask = (raw_a        ? (1u << 0)  : 0u)
+                            | (raw_b        ? (1u << 1)  : 0u)
+                            | (raw_x        ? (1u << 2)  : 0u)
+                            | (raw_y        ? (1u << 3)  : 0u)
+                            | (raw_up       ? (1u << 4)  : 0u)
+                            | (raw_down     ? (1u << 5)  : 0u)
+                            | (raw_left     ? (1u << 6)  : 0u)
+                            | (raw_right    ? (1u << 7)  : 0u)
+                            | (raw_start    ? (1u << 8)  : 0u)
+                            | (raw_select   ? (1u << 9)  : 0u)
+                            | (raw_l1       ? (1u << 10) : 0u)
+                            | (raw_r1       ? (1u << 11) : 0u)
+                            | (raw_home     ? (1u << 12) : 0u)
+                            | (raw_capture  ? (1u << 13) : 0u)
+                            | (raw_vol_up   ? (1u << 14) : 0u)
+                            | (raw_vol_down ? (1u << 15) : 0u);
+
+    // Zero-latency eager-press + sustained-release debouncer:
+    // FPGA STATUS_BUTTON is a raw 2-FF synchronized tactile switch snapshot with no hardware debounce,
+    // and buttonEdge IRQ wakes the MCU in <0.1 ms on both rising and falling contact bounces.
+    //   - 0 -> 1: fires immediately (0 ms latency), then locks out press-edge bounce for 25 ms.
+    //   - 1 -> 0: requires 15 ms of continuous unpressed state (resets on any release-bounce spike),
+    //             then locks out residual bounce for 20 ms before the next 0 -> 1 edge.
+    static constexpr int64_t kPressLockoutUs   = 25'000;
+    static constexpr int64_t kReleaseHoldUs    = 15'000;
+    static constexpr int64_t kReleaseLockoutUs = 20'000;
+    static constexpr int64_t kPollGapResetUs   = 300'000;
+
+    const int64_t now_us  = esp_timer_get_time();
+    const bool poll_gap   = (last_poll_us_ != 0 && (now_us - last_poll_us_) > kPollGapResetUs);
+    last_poll_us_         = now_us;
+    bool pending          = false;
+
+    for (size_t i = 0; i < NUM_MENU_BUTTONS; ++i) {
+        const uint32_t bit = 1u << i;
+        const bool raw_on  = (raw_mask & bit) != 0;
+        const bool cur_on  = (debounced_mask_ & bit) != 0;
+
+        if (poll_gap && cur_on && !raw_on) {
+            // Polling was suspended (gameplay, sleep, or long modal): drop stale released bits immediately
+            debounced_mask_      &= ~bit;
+            release_since_us_[i]  = 0;
+            lockout_until_us_[i]  = 0;
+            continue;
+        }
+
+        if (!cur_on) {
+            release_since_us_[i] = 0;
+            if (raw_on) {
+                if (now_us >= lockout_until_us_[i]) {
+                    debounced_mask_     |= bit;
+                    lockout_until_us_[i] = now_us + kPressLockoutUs;
+                } else {
+                    pending = true;
+                }
+            }
+        } else {
+            if (raw_on) {
+                release_since_us_[i] = 0;
+            } else if (now_us < lockout_until_us_[i]) {
+                pending = true;
+            } else {
+                if (release_since_us_[i] == 0) {
+                    release_since_us_[i] = now_us;
+                    pending = true;
+                } else if (now_us - release_since_us_[i] >= kReleaseHoldUs) {
+                    debounced_mask_     &= ~bit;
+                    release_since_us_[i] = 0;
+                    lockout_until_us_[i] = now_us + kReleaseLockoutUs;
+                } else {
+                    pending = true;
+                }
+            }
+        }
+    }
+    debounce_pending_ = pending;
+
+    const uint32_t m = debounced_mask_;
+    s.merged_mask = m;
+    s.a        = (m & (1u << 0))  != 0;
+    s.b        = (m & (1u << 1))  != 0;
+    s.x        = (m & (1u << 2))  != 0;
+    s.y        = (m & (1u << 3))  != 0;
+    s.up       = (m & (1u << 4))  != 0;
+    s.down     = (m & (1u << 5))  != 0;
+    s.left     = (m & (1u << 6))  != 0;
+    s.right    = (m & (1u << 7))  != 0;
+    s.start    = (m & (1u << 8))  != 0;
+    s.select   = (m & (1u << 9))  != 0;
+    s.l1       = (m & (1u << 10)) != 0;
+    s.r1       = (m & (1u << 11)) != 0;
+    s.home     = (m & (1u << 12)) != 0;
+    s.capture  = (m & (1u << 13)) != 0;
+    s.vol_up   = (m & (1u << 14)) != 0;
+    s.vol_down = (m & (1u << 15)) != 0;
     return s;
 }
 

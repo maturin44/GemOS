@@ -223,9 +223,11 @@ esp_err_t FpgaBus::write_input_slot(size_t slot_idx, const uint32_t words[3]) {
 }
 
 esp_err_t FpgaBus::write_overlay(uint32_t byte_offset, std::span<const uint16_t> pixels) {
-    // 16 bits/transfer, 2 sysclk cycles/transfer -> keep >= 1.5x margin below sysclk*2
-    const uint32_t max_hz = (sysclk_hz_ >= 12'000'000u) ? 16'000'000u
-                          : (sysclk_hz_ >= 8'000'000u  ? 10'000'000u : 4'000'000u);
+    // 16 bits/transfer (4 QSPI clocks), 2 sysclk cycles/transfer -> keep >= 1.5x margin below sysclk/2.
+    // At 16.78 MHz (boot/boot_crt/GBA), 20 MHz QSPI = 5.0 M px/s vs 8.39 M px/s drain (1.68x margin).
+    const uint32_t max_hz = (sysclk_hz_ >= 16'000'000u) ? 20'000'000u
+                          : (sysclk_hz_ >= 12'000'000u ? 16'000'000u
+                          : (sysclk_hz_ >=  8'000'000u ? 10'000'000u : 4'000'000u));
     const auto* bytes = reinterpret_cast<const uint8_t*>(pixels.data());
     return write_block(max_hz, WordSize::Bits16, reg::OVERLAY_BASE | byte_offset, {bytes, pixels.size_bytes()});
 }

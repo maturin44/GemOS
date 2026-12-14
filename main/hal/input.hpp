@@ -35,7 +35,9 @@ public:
     esp_err_t init();
 
     // Polls handheld buttons + optionally merges all connected dock gamepads (with swap_abxy_).
+    // Applies zero-latency eager-press + sustained-release debouncing to eliminate tactile dome bounce.
     InputState poll(FpgaBus& fpga, const DockSnapshot* dock = nullptr);
+    bool has_pending_debounce() const { return debounce_pending_; }
 
     // Checks physical HOME button OR System/Guide button on any connected dock controller.
     bool is_home_pressed(const DockSnapshot* dock = nullptr) const;
@@ -59,10 +61,17 @@ public:
 
 private:
     enum class CoreInputMode : uint8_t { None, Legacy, Basic, Extended };
+    static constexpr size_t NUM_MENU_BUTTONS = 16;
 
     bool                                   swap_abxy_{false};
     CoreInputMode                          core_mode_{CoreInputMode::None};
     size_t                                 ext_num_slots_{0};
+    uint32_t                               last_raw_fpga_{0};
+    uint32_t                               debounced_mask_{0};
+    std::array<int64_t, NUM_MENU_BUTTONS>  lockout_until_us_{};
+    std::array<int64_t, NUM_MENU_BUTTONS>  release_since_us_{};
+    int64_t                                last_poll_us_{0};
+    bool                                   debounce_pending_{false};
     uint32_t                               prev_basic_{0};
     std::array<std::array<uint32_t, 3>, 4> prev_ext_{};
     std::array<uint32_t, 2>                prev_mouse_btn_{0, 0};
