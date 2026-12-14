@@ -58,7 +58,11 @@ public:
     // Resolves /sdcard/system/<name> first, then internal flash /system/<name>
     static std::string resolve_system_file(const char* filename);
 
-    // Programs boot.bit.hs (with LCD sleep/wake guard when on internal display)
+    // Programs boot.bit.hs (or embedded boot_crt.bit.hs when Pip-Boy CRT theme is active)
+    void      set_use_crt_boot(bool enable) { use_crt_boot_ = enable; }
+    bool      use_crt_boot() const { return use_crt_boot_; }
+    bool      is_crt_boot_active() const { return crt_boot_active_; }
+    uint32_t  crt_boot_generation() const { return crt_boot_gen_; }
     esp_err_t load_boot_menu();
 
     // Launches a GB/GBC or GBA ROM from SD card
@@ -316,9 +320,18 @@ private:
     uint8_t*                                      od_dma_buf_{nullptr};
     size_t                                        od_dma_buf_sz_{0};
     bool                                          active_cart_powered_{false};
+    bool                                          use_crt_boot_{false};
+    bool                                          crt_boot_active_{false};
+    uint32_t                                      crt_boot_gen_{0};
 
+    esp_err_t reprogram_with_lcd_guard_impl(const std::function<esp_err_t()>& prog_fn,
+                                            bool is_boot_core, uint32_t sysclk_hz,
+                                            bool defer_backlight = false);
     esp_err_t reprogram_with_lcd_guard(const std::string& bit_path, uint32_t sysclk_hz,
                                        bool defer_backlight = false);
+    esp_err_t reprogram_with_lcd_guard_mem(const uint8_t* data, size_t size, bool is_hs,
+                                           const char* label, bool is_boot_core,
+                                           uint32_t sysclk_hz, bool defer_backlight = false);
     void      apply_dock_fpga_reg();
     void      ensure_lcd_backlight_ready();
     void      clear_overlay_fast();

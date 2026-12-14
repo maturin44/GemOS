@@ -25,6 +25,8 @@ idf_component_register(
         "net/scraper.cpp"
         "ui/menu_renderer.cpp"
     INCLUDE_DIRS "."
+    EMBED_FILES
+        "assets/boot_crt.bit.hs"
     REQUIRES
         efuse
         esp_driver_gpio

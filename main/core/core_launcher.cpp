@@ -373,8 +373,21 @@ void CoreLauncher::set_dock_state(bool docked, bool use_builtin_screen) {
     }
 }
 
-esp_err_t CoreLauncher::reprogram_with_lcd_guard(const std::string& bit_path, uint32_t sysclk_hz,
-                                                 bool defer_backlight) {
+extern "C" {
+extern const uint8_t _binary_boot_crt_bit_hs_start[];
+extern const uint8_t _binary_boot_crt_bit_hs_end[];
+}
+
+esp_err_t CoreLauncher::reprogram_with_lcd_guard_impl(const std::function<esp_err_t()>& prog_fn,
+                                                      bool is_boot_core, uint32_t sysclk_hz,
+                                                      bool defer_backlight) {
+    if (crt_boot_active_) {
+        fpga_.write_u32(reg::crt_audio::CTRL, 0u);
+        vTaskDelay(pdMS_TO_TICKS(25));
+        if (dac_) dac_->set_power_down(0, true);
+    }
+    crt_boot_active_ = false;
+
     if (display_mode_ == DisplayMode::None) {
         display_mode_ = (docked_ && !dock_use_builtin_screen_)
                             ? DisplayMode::External
@@ -390,7 +403,7 @@ esp_err_t CoreLauncher::reprogram_with_lcd_guard(const std::string& bit_path, ui
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 
-    esp_err_t err = fpga_.program_from_file(bit_path.c_str());
+    esp_err_t err = prog_fn();
     if (err != ESP_OK) {
         return err;
     }
@@ -398,7 +411,7 @@ esp_err_t CoreLauncher::reprogram_with_lcd_guard(const std::string& bit_path, ui
     fpga_.set_system_clock_hz(sysclk_hz);
     apply_dock_fpga_reg();
     fpga_.write_u32(reg::CTRL_IRQ_ENABLE, reg::irq::BUTTON);
-    if (bit_path.find("boot.bit") != std::string::npos) {
+    if (is_boot_core) {
         // Push stock GameBub logo off-screen before LCD/HDMI shows menu
         fpga_.write_u32(0x0000'0000, 0u);   // REG_LOGO_ANIM = 0
         fpga_.write_u32(0x0000'0004, 480u); // REG_LOGO_Y = 480 (hidden)
@@ -425,6 +438,22 @@ esp_err_t CoreLauncher::reprogram_with_lcd_guard(const std::string& bit_path, ui
         backlight_deferred_ = false;
     }
     return ESP_OK;
+}
+
+esp_err_t CoreLauncher::reprogram_with_lcd_guard(const std::string& bit_path, uint32_t sysclk_hz,
+                                                 bool defer_backlight) {
+    const bool is_boot = (bit_path.find("boot.bit") != std::string::npos);
+    return reprogram_with_lcd_guard_impl(
+        [&]() { return fpga_.program_from_file(bit_path.c_str()); },
+        is_boot, sysclk_hz, defer_backlight);
+}
+
+esp_err_t CoreLauncher::reprogram_with_lcd_guard_mem(const uint8_t* data, size_t size, bool is_hs,
+                                                     const char* label, bool is_boot_core,
+                                                     uint32_t sysclk_hz, bool defer_backlight) {
+    return reprogram_with_lcd_guard_impl(
+        [&]() { return fpga_.program_from_memory(data, size, is_hs, label); },
+        is_boot_core, sysclk_hz, defer_backlight);
 }
 
 void CoreLauncher::ensure_lcd_backlight_ready() {
@@ -496,6 +525,32 @@ esp_err_t CoreLauncher::load_boot_menu() {
     active_sys_ = SystemType::Unknown;
     gb_unpaused_run_us_      = 0;
     gb_run_segment_start_us_ = 0;
+
+    if (use_crt_boot_) {
+        const size_t crt_sz = static_cast<size_t>(_binary_boot_crt_bit_hs_end - _binary_boot_crt_bit_hs_start);
+        esp_err_t crt_err = reprogram_with_lcd_guard_mem(
+            _binary_boot_crt_bit_hs_start, crt_sz, true, "boot_crt.bit.hs",
+            /*is_boot_core=*/true, 8 * 1024 * 1024, false);
+        if (crt_err == ESP_OK) {
+            sync_hw_sysclk_and_runtime_info();
+            uint32_t magic = 0;
+            if (fpga_.read_u32(reg::crt_audio::MAGIC, magic) == ESP_OK &&
+                magic == reg::crt_audio::MAGIC_EXPECTED) {
+                crt_boot_active_ = true;
+                ++crt_boot_gen_;
+                fpga_.write_u32(reg::crt_audio::VOL, reg::crt_audio::DEFAULT_VOL);
+                fpga_.write_u32(reg::crt_audio::CTRL, 0u);
+                ESP_LOGI(TAG, "Loaded Pip-Boy CRT boot bitstream (CRT1 audio synth ready)");
+                return ESP_OK;
+            }
+            ESP_LOGW(TAG, "boot_crt.bit.hs MAGIC mismatch (0x%08lX); falling back to stock boot.bit.hs",
+                     static_cast<unsigned long>(magic));
+        } else {
+            ESP_LOGW(TAG, "boot_crt.bit.hs program failed (%s); falling back to stock boot.bit.hs",
+                     esp_err_to_name(crt_err));
+        }
+    }
+
     esp_err_t err = reprogram_with_lcd_guard(resolve_system_file("boot.bit.hs"), 8 * 1024 * 1024, false);
     if (err == ESP_OK) {
         sync_hw_sysclk_and_runtime_info();

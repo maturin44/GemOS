@@ -4,6 +4,7 @@
 #include "hal/fpga_bus.hpp"
 #include "hal/perf_osd.hpp"
 #include "net/wifi_mgr.hpp"
+#include "ui/ui_theme.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -27,6 +28,8 @@ enum class SettingsItem : int {
     AutoDim,
     PerfHudConfig,
     HomeStyle,
+    UiTheme,
+    PipBoyOptions,
     TimeZone,
     DmgPalette,
     ColorProfile,
@@ -64,6 +67,8 @@ struct SettingsViewState {
     bool        power_on_hold{false};
     bool        usb_jtag_mode{false};
     bool        ui_classic{false};
+    UiTheme     ui_theme{UiTheme::Synthwave};
+    std::string pipboy_opts_summary;
     bool        perf_osd_enabled{false};
     std::string perf_osd_summary;
     bool           docked{false};
@@ -145,6 +150,42 @@ public:
     MenuRenderer& operator=(const MenuRenderer&) = delete;
 
     bool init();
+
+    void set_theme(UiTheme t);
+    UiTheme theme() const { return theme_; }
+    void set_pipboy_color(PipBoyColor c) {
+        if (static_cast<uint8_t>(c) >= static_cast<uint8_t>(PipBoyColor::Count)) {
+            c = PipBoyColor::Green;
+        }
+        pipboy_color_ = c;
+    }
+    PipBoyColor pipboy_color() const { return pipboy_color_; }
+    void set_pipboy_banner(PipBoyBanner b) {
+        if (static_cast<uint8_t>(b) >= static_cast<uint8_t>(PipBoyBanner::Count)) {
+            b = PipBoyBanner::VaultTecStat;
+        }
+        pipboy_banner_ = b;
+    }
+    PipBoyBanner pipboy_banner() const { return pipboy_banner_; }
+    void set_pipboy_vault_num(const char* num) {
+        size_t len = 0;
+        if (num) {
+            for (const char* s = num; *s && len < 3; ++s) {
+                if (*s >= '0' && *s <= '9') {
+                    pipboy_vault_num_[len++] = *s;
+                }
+            }
+        }
+        if (len == 0) {
+            pipboy_vault_num_[0] = '3';
+            pipboy_vault_num_[1] = '3';
+            len = 2;
+        }
+        pipboy_vault_num_[len] = '\0';
+    }
+    const char* pipboy_vault_num() const { return pipboy_vault_num_; }
+    void set_pipboy_art_filter(bool enabled) { pipboy_art_filter_ = enabled; }
+    bool pipboy_art_filter() const { return pipboy_art_filter_; }
 
     // Streaming PNG screenshot capture (zero full-frame SRAM buffer).
     // Call begin_screenshot(), re-render the current screen, then end_screenshot().
@@ -342,6 +383,16 @@ public:
     void render_hud_config(hal::FpgaBus& fpga,
                            const PerfOsdConfig& cfg,
                            int selected_row);
+    void render_theme_picker(hal::FpgaBus& fpga,
+                             int selected_row,
+                             UiTheme saved_theme);
+    void render_pipboy_options(hal::FpgaBus& fpga,
+                               int selected_row,
+                               PipBoyColor color,
+                               PipBoyBanner banner,
+                               const char* vault_num,
+                               bool crt_sound_on,
+                               bool art_filter_on);
 
     void render_settings(hal::FpgaBus& fpga,
                          int selected_row,
@@ -372,6 +423,50 @@ public:
     bool is_marquee_animating() const { return marquee_.active && !marquee_.finished; }
     bool tick_marquee(hal::FpgaBus& fpga, int64_t now_us);
 
+    // Pip-Boy CRT animated rolling phosphor scanline sweep (active ONLY on UiTheme::PipBoy)
+    bool is_crt_animating() const { return ui_theme_has_crt_curve(theme_) && strip_ != nullptr; }
+    bool is_crt_sweep_active() const { return is_crt_animating() && crt_sweep_y_ >= 0; }
+    bool advance_crt_scanline(int64_t now_us);
+    uint32_t next_anim_wait_ms(int64_t now_us, bool allow_crt_sweep) const;
+    void arm_crt_sweep_dirty_band();
+    void arm_crt_marquee_dirty_band();
+    void expand_crt_marquee_dirty_band();
+    void set_crt_dirty_band(int y0, int y1);
+    void set_crt_dirty_src_band(int src_y0, int src_y1);
+    void expand_crt_dirty_src_band(int src_y0, int src_y1);
+    void clear_crt_dirty_band() { crt_dirty_y0_ = 0; crt_dirty_y1_ = HEIGHT - 1; }
+    void set_crt_scanline_y(int y) {
+        if (y >= 0) {
+            crt_sweep_y_    = y % (HEIGHT + 28);
+            crt_sweep_y_q4_ = crt_sweep_y_ << 4;
+        } else {
+            crt_sweep_y_    = -1;
+            crt_sweep_y_q4_ = -16;
+        }
+    }
+    void trigger_crt_sweep_now(int64_t now_us) {
+        crt_prev_sweep_y_  = -1;
+        crt_sweep_y_       = 0;
+        crt_sweep_y_q4_    = 0;
+        crt_sweep_step_q4_ = 28;
+        crt_last_step_us_  = now_us;
+        crt_next_sweep_us_ = 0;
+    }
+
+    // Pip-Boy CRT vintage tube collapse (sleep / power-off) & warm-up bloom (wake) animations
+    void render_crt_standby_blank(hal::FpgaBus& fpga, bool show_standby_hint = false);
+    void play_crt_sleep_anim(hal::FpgaBus& fpga, bool show_standby_hint = false);
+    void play_crt_wake_anim(hal::FpgaBus& fpga);
+    void render_crt_power_frame(hal::FpgaBus& fpga,
+                                int half_w, int half_h,
+                                int beam_boost_q8,
+                                int dot_radius_px, int dot_bright_q8,
+                                int y_lo = 0, int y_hi = HEIGHT - 1);
+    // Pip-Boy CRT full-boot sequence (replaces normal GEM OS splash on cold boot only)
+    void render_pipboy_boot_terminal(hal::FpgaBus& fpga, int visible_lines, bool show_cursor,
+                                     int last_line_chars = -1);
+    void render_pipboy_boot_mascot(hal::FpgaBus& fpga, int title_chars = -1, bool show_sub = true);
+
 private:
     struct MarqueeState {
         enum class Phase : uint8_t { HoldStart, ScrollForward, HoldEnd, ScrollBack };
@@ -391,14 +486,36 @@ private:
         int         cycles_done{0};
     };
 
+    static constexpr int CRT_PREV_H = 8; // Max 6 prior rows needed across 16-row strip boundary
+    static constexpr int CRT_OUT_H  = 8; // Transient DMA batch (5,760 B live / 720 B capture; 0 B idle)
+
     uint16_t* strip_{nullptr};
-    bool      osd_visible_{false};
-    bool      osd_is_bri_{false};
-    uint8_t   osd_volume_{179};
-    bool      osd_hp_{false};
-    float     osd_bri_{0.75f};
-    bool      toast_visible_{false};
-    std::string toast_msg_;
+    uint16_t* crt_prev_{nullptr};       // Transient per-frame 8-row history (5,760 B; 0 B idle)
+    uint16_t* crt_out_{nullptr};        // Transient per-frame warped output (5,760 B / 720 B; 0 B idle)
+    int       crt_out_cap_{0};
+    bool      crt_frame_active_{false};
+    int       crt_next_emit_y_{0};
+    int       crt_sweep_y_{48};
+    int       crt_sweep_y_q4_{48 << 4};
+    int       crt_prev_sweep_y_{-1};
+    int       crt_dirty_y0_{0};
+    int       crt_dirty_y1_{HEIGHT - 1};
+    int       crt_sweep_step_q4_{24};
+    int64_t   crt_last_step_us_{0};
+    int64_t   crt_next_sweep_us_{0};
+    uint32_t  crt_rng_{0x51A7BEEFu};
+    UiTheme      theme_{UiTheme::Synthwave};
+    PipBoyColor  pipboy_color_{PipBoyColor::Green};
+    PipBoyBanner pipboy_banner_{PipBoyBanner::VaultTecStat};
+    char         pipboy_vault_num_[4]{"33"};
+    bool         pipboy_art_filter_{true};
+    bool         osd_visible_{false};
+    bool         osd_is_bri_{false};
+    uint8_t      osd_volume_{179};
+    bool         osd_hp_{false};
+    float        osd_bri_{0.75f};
+    bool         toast_visible_{false};
+    std::string  toast_msg_;
 
     MarqueeState marquee_{};
     bool         marquee_frame_armed_{false};
@@ -416,14 +533,28 @@ private:
     std::string cap_tmp_path_;
     std::string cap_final_path_;
 
+    const ThemePalette& pal() const { return theme_palette(theme_, pipboy_color_); }
+    void sync_crt_buffer();
+    void release_crt_frame_buffers();
     void fill_rect_in_strip(int strip_y, int x, int y, int w, int h, uint16_t color);
+    void draw_sprite_4bpp_in_strip(int strip_y, int x, int y, int w, int h,
+                                   const uint8_t* data4bpp, const uint16_t* palette16);
+    void draw_sprite_4bpp_scaled_in_strip(int strip_y, int x, int y, int w, int h,
+                                          const uint8_t* data4bpp, const uint16_t* palette16,
+                                          int scale);
     void draw_char_in_strip(int strip_y, int x, int y, char c, uint16_t fg);
     void draw_text_in_strip(int strip_y, int x, int y, const char* text, uint16_t fg, int max_chars);
+    void draw_micro_text_in_strip(int strip_y, int x, int y, const char* text, uint16_t fg);
     void draw_text_clipped_in_strip(int strip_y, int clip_x, int clip_w,
                                     int text_x, int y, const char* text, uint16_t fg);
     void configure_marquee(const std::string& text, int clip_x, int clip_w, int y, uint16_t fg, uint16_t bg);
     int  active_marquee_offset() const { return (cap_fp_ || !marquee_.active) ? 0 : marquee_.offset_px; }
     void paint_marquee_box(hal::FpgaBus& fpga);
+    void draw_header_divider(int strip_y, int y, uint16_t left_col, uint16_t right_col);
+    void draw_header_theme_badge_right(int strip_y);
+    void draw_pipboy_hero_banner_at(int strip_y, int y_off, const char* hero_sub,
+                                    PipBoyBanner banner, const char* vault_num);
+    void draw_home_hero_banner(int strip_y, const char* hero_sub);
     void draw_header_bar(int strip_y, const char* title, uint16_t title_col, int max_chars = 36);
     void draw_footer_bar(int strip_y, const char* hint, int max_chars = 42);
     void draw_meter_osd_in_strip(int strip_y, const char* prefix, int pct, bool warn_zero, bool mono_2bit);
@@ -432,7 +563,11 @@ private:
     void draw_toast_in_strip(int strip_y, bool mono_2bit = false);
     void draw_overlays_in_strip(int strip_y, bool mono_2bit = false);
     void draw_settings_row_in_strip(int sy, int ry, SettingsItem item, bool sel, const SettingsViewState& st);
-    void flush_strip(hal::FpgaBus& fpga, int sy);
+    void write_strip_raw(hal::FpgaBus& fpga, int y_start, int rows, const uint16_t* buf);
+    bool crt_src_range_needed(int src_y0, int src_y1) const;
+    void crt_src_to_out_band(int src_y0, int src_y1, int& out_y0, int& out_y1) const;
+    void warp_crt_row(int y_out, int cur_sy, int cur_rows, uint16_t* dst_row) const;
+    void flush_strip(hal::FpgaBus& fpga, int sy, bool allow_crt = true);
 };
 
 } // namespace gamebub::ui

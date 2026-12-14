@@ -1,4 +1,7 @@
 #include "ui/menu_renderer.hpp"
+#include "ui/crt_warp_lut.hpp"
+#include "ui/mascot_art.hpp"
+#include "ui/theme_art.hpp"
 #include "ui/splash_art.hpp"
 #include "ui/font8x8.hpp"
 #include "core/heatshrink.hpp"
@@ -9,6 +12,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -18,6 +22,10 @@
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_timer.h>
+#ifdef ESP_PLATFORM
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#endif
 #include <png.h>
 
 namespace gamebub::ui {
@@ -26,48 +34,21 @@ using namespace gamebub::rev4;
 
 static constexpr const char* TAG = "menu_renderer";
 
-namespace theme {
-    constexpr uint16_t BG      = rgb888_to_argb1555(16, 19, 27);
-    constexpr uint16_t BG_DARK = rgb888_to_argb1555(10, 13, 22);
-    constexpr uint16_t BAR     = rgb888_to_argb1555(28, 34, 50);
-    constexpr uint16_t BAR_DK  = rgb888_to_argb1555(18, 24, 40);
-    constexpr uint16_t KEY     = rgb888_to_argb1555(34, 42, 62);
-    constexpr uint16_t SEL     = rgb888_to_argb1555(48, 108, 214);
-    constexpr uint16_t SEL_DK  = rgb888_to_argb1555(30, 58, 110);
-    constexpr uint16_t PANEL   = rgb888_to_argb1555(16, 21, 36);
-    constexpr uint16_t BORDER  = rgb888_to_argb1555(52, 62, 88);
-    constexpr uint16_t TRACK   = rgb888_to_argb1555(44, 52, 72);
-    constexpr uint16_t TRACK_D = rgb888_to_argb1555(24, 32, 52);
-    constexpr uint16_t FILL    = rgb888_to_argb1555(72, 220, 128);
-    constexpr uint16_t TEXT    = rgb888_to_argb1555(236, 240, 248);
-    constexpr uint16_t DIM     = rgb888_to_argb1555(145, 155, 175);
-    constexpr uint16_t ACCENT  = rgb888_to_argb1555(0, 216, 255);
-    constexpr uint16_t ACCENT2 = rgb888_to_argb1555(255, 46, 151);
-    constexpr uint16_t WARN    = rgb888_to_argb1555(255, 110, 90);
-    constexpr uint16_t AMBER   = rgb888_to_argb1555(255, 202, 74);
-    constexpr uint16_t GREEN   = rgb888_to_argb1555(72, 220, 128);
-    constexpr uint16_t GB      = rgb888_to_argb1555(120, 216, 132);
-    constexpr uint16_t GBC     = rgb888_to_argb1555(214, 112, 255);
-    constexpr uint16_t MD      = rgb888_to_argb1555(96, 176, 255);
-    constexpr uint16_t WIFI_ON = rgb888_to_argb1555(64, 228, 144);
-    constexpr uint16_t WIFI_OF = rgb888_to_argb1555(100, 110, 132);
-} // namespace theme
-
 // Game core FPGA bitstreams (gba.bit, gameboy.bit, external cores) compile HandheldTop
 // with overlayFullDepth = false, packing the overlay framebuffer into 2 bits per pixel
 // keyed solely off R[7:6] (a=0 -> transparent, R 0..63 -> black, R 64..191 -> gray,
-// R 192..255 -> white). Blue/cyan colors with R < 64 (ACCENT, SEL, BORDER, TRACK) would
-// collapse to black on black, so in-game overlays map GemOS's dark theme onto these
-// three hardware levels (which are also GemOS's own BG_DARK / DIM / TEXT neutrals).
+// R 192..255 -> white). Blue/cyan colors with R < 64 would collapse to black on black,
+// so in-game overlays always use these three hardware-safe levels regardless of UI theme.
 namespace osd_theme {
     constexpr uint16_t TRANS = 0x0000;
-    constexpr uint16_t BLACK = theme::BG_DARK; // R=10  -> #000000
-    constexpr uint16_t GRAY  = theme::DIM;     // R=145 -> #808080
-    constexpr uint16_t WHITE = theme::TEXT;    // R=236 -> #FFFFFF
+    constexpr uint16_t BLACK = rgb888_to_argb1555(10, 13, 22);    // R=10  -> #000000
+    constexpr uint16_t GRAY  = rgb888_to_argb1555(145, 155, 175); // R=145 -> #808080
+    constexpr uint16_t WHITE = rgb888_to_argb1555(236, 240, 248); // R=236 -> #FFFFFF
 } // namespace osd_theme
 
 MenuRenderer::~MenuRenderer() {
     if (cap_fp_) end_screenshot();
+    release_crt_frame_buffers();
     if (strip_) {
         heap_caps_free(strip_);
         strip_ = nullptr;
@@ -75,22 +56,77 @@ MenuRenderer::~MenuRenderer() {
 }
 
 bool MenuRenderer::init() {
-    if (strip_) return true;
-    strip_ = static_cast<uint16_t*>(
-        heap_caps_calloc(static_cast<size_t>(WIDTH) * STRIP_H, sizeof(uint16_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
-    return strip_ != nullptr;
+    if (!strip_) {
+        strip_ = static_cast<uint16_t*>(
+            heap_caps_calloc(static_cast<size_t>(WIDTH) * STRIP_H, sizeof(uint16_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+    }
+    if (!strip_) return false;
+    sync_crt_buffer();
+    return true;
+}
+
+void MenuRenderer::release_crt_frame_buffers() {
+    if (crt_out_) {
+        heap_caps_free(crt_out_);
+        crt_out_ = nullptr;
+    }
+    crt_out_cap_ = 0;
+    if (crt_prev_) {
+        heap_caps_free(crt_prev_);
+        crt_prev_ = nullptr;
+    }
+    crt_frame_active_ = false;
+    crt_next_emit_y_  = 0;
+}
+
+void MenuRenderer::sync_crt_buffer() {
+    release_crt_frame_buffers();
+    clear_crt_dirty_band();
+    crt_prev_sweep_y_ = -1;
+    if (ui_theme_has_crt_curve(theme_)) {
+        crt_sweep_y_       = 48;
+        crt_sweep_y_q4_    = 48 << 4;
+        crt_sweep_step_q4_ = 24;
+        crt_last_step_us_  = 0;
+        crt_next_sweep_us_ = 0;
+    } else {
+        crt_sweep_y_       = -1;
+        crt_sweep_y_q4_    = -16;
+        crt_last_step_us_  = 0;
+        crt_next_sweep_us_ = 0;
+    }
+}
+
+void MenuRenderer::set_theme(UiTheme t) {
+    if (static_cast<uint8_t>(t) >= static_cast<uint8_t>(UiTheme::Count)) {
+        t = UiTheme::Synthwave;
+    }
+    if (theme_ != t) {
+        theme_ = t;
+        clear_marquee();
+        sync_crt_buffer();
+    }
 }
 
 bool MenuRenderer::begin_screenshot(const std::string& path) {
     if (cap_fp_ || path.empty()) return false;
+    release_crt_frame_buffers();
+    clear_crt_dirty_band();
 
     cap_final_path_ = path;
     cap_tmp_path_   = path + ".tmp";
     cap_fp_ = std::fopen(cap_tmp_path_.c_str(), "wb");
-    if (!cap_fp_) return false;
+    if (!cap_fp_) {
+        ESP_LOGW(TAG, "Screenshot fopen failed: %s (free=%u)",
+                 cap_tmp_path_.c_str(),
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
+        return false;
+    }
 
     cap_row_rgb_ = static_cast<uint8_t*>(std::malloc(static_cast<size_t>(WIDTH) * 3));
     if (!cap_row_rgb_) {
+        ESP_LOGW(TAG, "Screenshot row buffer alloc failed (free=%u)",
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
         std::fclose(cap_fp_);
         cap_fp_ = nullptr;
         std::remove(cap_tmp_path_.c_str());
@@ -99,6 +135,9 @@ bool MenuRenderer::begin_screenshot(const std::string& path) {
 
     png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
     if (!png) {
+        ESP_LOGW(TAG, "Screenshot png_create_write_struct failed (free=%u, largest=%u)",
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
         std::free(cap_row_rgb_); cap_row_rgb_ = nullptr;
         std::fclose(cap_fp_);    cap_fp_ = nullptr;
         std::remove(cap_tmp_path_.c_str());
@@ -106,6 +145,9 @@ bool MenuRenderer::begin_screenshot(const std::string& path) {
     }
     png_infop info = png_create_info_struct(png);
     if (!info) {
+        ESP_LOGW(TAG, "Screenshot png_create_info_struct failed (free=%u, largest=%u)",
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
         png_destroy_write_struct(&png, nullptr);
         std::free(cap_row_rgb_); cap_row_rgb_ = nullptr;
         std::fclose(cap_fp_);    cap_fp_ = nullptr;
@@ -114,6 +156,9 @@ bool MenuRenderer::begin_screenshot(const std::string& path) {
     }
 
     if (setjmp(png_jmpbuf(png))) {
+        ESP_LOGW(TAG, "Screenshot png_write_info error (free=%u, largest=%u)",
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
         png_destroy_write_struct(&png, &info);
         std::free(cap_row_rgb_); cap_row_rgb_ = nullptr;
         std::fclose(cap_fp_);    cap_fp_ = nullptr;
@@ -122,7 +167,8 @@ bool MenuRenderer::begin_screenshot(const std::string& path) {
     }
 
     png_init_io(png, cap_fp_);
-    // Low-memory zlib settings (~12 KB temporary heap) safe for 512 KB internal SRAM
+    // Low-memory zlib + single-filter PNG settings safe for 512 KB internal SRAM
+    png_set_filter(png, 0, PNG_FILTER_SUB);
     png_set_compression_level(png, 1);
     png_set_compression_mem_level(png, 4);
     png_set_compression_window_bits(png, 11);
@@ -137,12 +183,15 @@ bool MenuRenderer::begin_screenshot(const std::string& path) {
 }
 
 bool MenuRenderer::end_screenshot() {
+    release_crt_frame_buffers();
     if (!cap_fp_) return false;
     auto png  = static_cast<png_structp>(cap_png_);
     auto info = static_cast<png_infop>(cap_info_);
 
     if (cap_ok_ && png && info) {
         if (setjmp(png_jmpbuf(png))) {
+            ESP_LOGW(TAG, "Screenshot png_write_end error (free=%u)",
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
             cap_ok_ = false;
         } else {
             png_write_end(png, info);
@@ -167,12 +216,15 @@ bool MenuRenderer::end_screenshot() {
     if (ok) {
         std::remove(cap_final_path_.c_str());
         if (std::rename(cap_tmp_path_.c_str(), cap_final_path_.c_str()) != 0) {
+            ESP_LOGW(TAG, "Screenshot rename failed: %s -> %s",
+                     cap_tmp_path_.c_str(), cap_final_path_.c_str());
             std::remove(cap_tmp_path_.c_str());
             return false;
         }
         ESP_LOGI(TAG, "Saved menu screenshot: %s", cap_final_path_.c_str());
         return true;
     }
+    ESP_LOGW(TAG, "Screenshot capture aborted (flushed=%d)", flushed ? 1 : 0);
     std::remove(cap_tmp_path_.c_str());
     return false;
 }
@@ -185,6 +237,75 @@ void MenuRenderer::fill_rect_in_strip(int strip_y, int x, int y, int w, int h, u
     for (int py = y0; py < y1; ++py) {
         uint16_t* row = strip_ + (py - strip_y) * WIDTH;
         for (int px = x0; px < x1; ++px) row[px] = color;
+    }
+}
+
+void MenuRenderer::draw_sprite_4bpp_in_strip(int strip_y, int x, int y, int w, int h,
+                                             const uint8_t* data4bpp, const uint16_t* palette16) {
+    if (!data4bpp || !palette16 || w <= 0 || h <= 0) return;
+    const int y0 = std::max(y, strip_y);
+    const int y1 = std::min(y + h, strip_y + static_cast<int>(STRIP_H));
+    if (y0 >= y1) return;
+    const int x0 = std::max(x, 0);
+    const int x1 = std::min(x + w, static_cast<int>(WIDTH));
+    if (x0 >= x1) return;
+
+    const int row_bytes = (w + 1) / 2;
+    for (int py = y0; py < y1; ++py) {
+        const uint8_t* src_row = data4bpp + static_cast<size_t>(py - y) * row_bytes;
+        uint16_t* dst_row      = strip_ + static_cast<size_t>(py - strip_y) * WIDTH;
+        for (int px = x0; px < x1; ++px) {
+            const int sx  = px - x;
+            const uint8_t b = src_row[sx >> 1];
+            const uint8_t idx = (sx & 1) ? (b & 0x0Fu) : (b >> 4);
+            if (idx != 0) dst_row[px] = palette16[idx];
+        }
+    }
+}
+
+static const theme_art::ThemeSpriteSet* get_theme_art(UiTheme t, PipBoyColor pb_color = PipBoyColor::Green) {
+    switch (t) {
+        case UiTheme::DmgClassic:     return &theme_art::kSetDmg;
+        case UiTheme::SuperFamicom:   return &theme_art::kSetSfc;
+        case UiTheme::AtomicPurple:   return &theme_art::kSetAtomic;
+        case UiTheme::GbaIndigo:      return &theme_art::kSetIndigo;
+        case UiTheme::AmberCrt:       return &theme_art::kSetAmber;
+        case UiTheme::QuestRpg:       return &theme_art::kSetQuest;
+        case UiTheme::SakuraTwilight: return &theme_art::kSetSakura;
+        case UiTheme::ArcadeCabinet:  return &theme_art::kSetArcade;
+        case UiTheme::PipBoy:         return &theme_art::pipboy_sprite_set(pb_color);
+        default:                      return nullptr;
+    }
+}
+
+void MenuRenderer::draw_sprite_4bpp_scaled_in_strip(int strip_y, int x, int y, int w, int h,
+                                                    const uint8_t* data4bpp, const uint16_t* palette16,
+                                                    int scale) {
+    if (!data4bpp || !palette16 || w <= 0 || h <= 0 || scale <= 0) return;
+    if (scale == 1) {
+        draw_sprite_4bpp_in_strip(strip_y, x, y, w, h, data4bpp, palette16);
+        return;
+    }
+    const int dst_w = w * scale;
+    const int dst_h = h * scale;
+    const int y0 = std::max(y, strip_y);
+    const int y1 = std::min(y + dst_h, strip_y + static_cast<int>(STRIP_H));
+    if (y0 >= y1) return;
+    const int x0 = std::max(x, 0);
+    const int x1 = std::min(x + dst_w, static_cast<int>(WIDTH));
+    if (x0 >= x1) return;
+
+    const int row_bytes = (w + 1) / 2;
+    for (int py = y0; py < y1; ++py) {
+        const int sy_src = (py - y) / scale;
+        const uint8_t* src_row = data4bpp + static_cast<size_t>(sy_src) * row_bytes;
+        uint16_t* dst_row      = strip_ + static_cast<size_t>(py - strip_y) * WIDTH;
+        for (int px = x0; px < x1; ++px) {
+            const int sx_src = (px - x) / scale;
+            const uint8_t b  = src_row[sx_src >> 1];
+            const uint8_t idx = (sx_src & 1) ? (b & 0x0Fu) : (b >> 4);
+            if (idx != 0) dst_row[px] = palette16[idx];
+        }
     }
 }
 
@@ -208,6 +329,76 @@ void MenuRenderer::draw_char_in_strip(int strip_y, int x, int y, char c, uint16_
 
 void MenuRenderer::draw_text_in_strip(int strip_y, int x, int y, const char* text, uint16_t fg, int max_chars) {
     for (int i = 0; text[i] && i < max_chars; ++i) draw_char_in_strip(strip_y, x + i * 8, y, text[i], fg);
+}
+
+void MenuRenderer::draw_micro_text_in_strip(int strip_y, int x, int y, const char* text, uint16_t fg) {
+    if (!text) return;
+    if (y + 5 <= strip_y || y >= strip_y + static_cast<int>(STRIP_H)) return;
+    auto glyph3x5 = [](char ch) -> uint16_t {
+        // 15-bit packed 3x5 glyph: row r in 0..4, bit (14 - r*3 - c)
+        switch (ch) {
+            case '0': return 0b111'101'101'101'111;
+            case '1': return 0b010'110'010'010'111;
+            case '2': return 0b111'001'111'100'111;
+            case '3': return 0b111'001'111'001'111;
+            case '4': return 0b101'101'111'001'001;
+            case '5': return 0b111'100'111'001'111;
+            case '6': return 0b111'100'111'101'111;
+            case '7': return 0b111'001'010'010'010;
+            case '8': return 0b111'101'111'101'111;
+            case '9': return 0b111'101'111'001'111;
+            case 'A': return 0b010'101'111'101'101;
+            case 'B': return 0b110'101'110'101'110;
+            case 'C': return 0b111'100'100'100'111;
+            case 'D': return 0b110'101'101'101'110;
+            case 'E': return 0b111'100'110'100'111;
+            case 'F': return 0b111'100'110'100'100;
+            case 'G': return 0b111'100'101'101'111;
+            case 'H': return 0b101'101'111'101'101;
+            case 'I': return 0b111'010'010'010'111;
+            case 'K': return 0b101'101'110'101'101;
+            case 'L': return 0b100'100'100'100'111;
+            case 'M': return 0b101'111'101'101'101;
+            case 'N': return 0b101'111'111'101'101;
+            case 'O': return 0b111'101'101'101'111;
+            case 'P': return 0b111'101'111'100'100;
+            case 'R': return 0b110'101'110'101'101;
+            case 'S': return 0b111'100'111'001'111;
+            case 'T': return 0b111'010'010'010'010;
+            case 'U': return 0b101'101'101'101'111;
+            case 'V': return 0b101'101'101'101'010;
+            case 'W': return 0b101'101'101'111'101;
+            case 'X': return 0b101'101'010'101'101;
+            case 'Y': return 0b101'101'010'010'010;
+            case '%': return 0b101'001'010'100'101;
+            case '.': return 0b000'000'000'000'010;
+            case '-': return 0b000'000'111'000'000;
+            case '!': return 0b010'010'010'000'010;
+            case '#': return 0b101'111'101'111'101;
+            default:  return 0;
+        }
+    };
+    int cx = x;
+    for (int i = 0; text[i]; ++i) {
+        char ch = text[i];
+        if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+        const uint16_t bits = glyph3x5(ch);
+        if (bits != 0) {
+            for (int r = 0; r < 5; ++r) {
+                const int py = y + r;
+                if (py < strip_y || py >= strip_y + static_cast<int>(STRIP_H)) continue;
+                uint16_t* dst = strip_ + (py - strip_y) * WIDTH;
+                const int shift = (4 - r) * 3;
+                for (int c = 0; c < 3; ++c) {
+                    if (bits & (1u << (shift + (2 - c)))) {
+                        const int px = cx + c;
+                        if (px >= 0 && px < WIDTH) dst[px] = fg;
+                    }
+                }
+            }
+        }
+        cx += 4;
+    }
 }
 
 static std::string format_truncated_end(const std::string& text, int max_chars) {
@@ -263,6 +454,11 @@ void MenuRenderer::draw_text_clipped_in_strip(int strip_y, int clip_x, int clip_
 void MenuRenderer::configure_marquee(const std::string& text, int clip_x, int clip_w,
                                      int y, uint16_t fg, uint16_t bg) {
     if (cap_fp_) return; // Never perturb live marquee state during screenshot capture
+    if (ui_theme_has_crt_curve(theme_)) {
+        marquee_.active   = false;
+        marquee_.finished = false;
+        return;
+    }
     marquee_frame_armed_ = true;
 
     // Enforce even pixel alignment for 4-byte DMA-aligned partial scanline writes
@@ -359,8 +555,8 @@ bool MenuRenderer::tick_marquee(hal::FpgaBus& fpga, int64_t now_us) {
 
     static constexpr int64_t kHoldStartUs = 850'000;
     static constexpr int64_t kHoldEndUs   = 950'000;
-    static constexpr int64_t kStepUs      = 45'000; // ~44 px/sec (2 px per 45 ms)
-    static constexpr int     kStepPx      = 2;
+    static constexpr int64_t kStepUs      = 20'000; // 50 FPS smooth 1-px scroll (50 px/sec)
+    static constexpr int     kStepPx      = 1;
     static constexpr int     kMaxCycles   = 3;
 
     const int prev_offset = m.offset_px;
@@ -377,6 +573,7 @@ bool MenuRenderer::tick_marquee(hal::FpgaBus& fpga, int64_t now_us) {
             if (now_us - m.last_step_us >= kStepUs) {
                 const int steps = std::min<int>(4, static_cast<int>((now_us - m.last_step_us) / kStepUs));
                 m.last_step_us += static_cast<int64_t>(steps) * kStepUs;
+                if (now_us - m.last_step_us > kStepUs * 2) m.last_step_us = now_us;
                 m.offset_px += steps * kStepPx;
                 if (m.offset_px >= m.overflow_px) {
                     m.offset_px      = m.overflow_px;
@@ -397,6 +594,7 @@ bool MenuRenderer::tick_marquee(hal::FpgaBus& fpga, int64_t now_us) {
             if (now_us - m.last_step_us >= kStepUs) {
                 const int steps = std::min<int>(4, static_cast<int>((now_us - m.last_step_us) / kStepUs));
                 m.last_step_us += static_cast<int64_t>(steps) * kStepUs;
+                if (now_us - m.last_step_us > kStepUs * 2) m.last_step_us = now_us;
                 m.offset_px -= steps * kStepPx;
                 if (m.offset_px <= 0) {
                     m.offset_px      = 0;
@@ -412,22 +610,899 @@ bool MenuRenderer::tick_marquee(hal::FpgaBus& fpga, int64_t now_us) {
     }
 
     if (m.offset_px != prev_offset) {
-        paint_marquee_box(fpga);
+        if (!ui_theme_has_crt_curve(theme_)) {
+            paint_marquee_box(fpga);
+        }
         return true;
     }
     return false;
 }
 
+void MenuRenderer::draw_header_divider(int strip_y, int y, uint16_t left_col, uint16_t right_col) {
+    const auto& p = pal();
+    if (p.dual_header_divider) {
+        fill_rect_in_strip(strip_y, 0, y, WIDTH / 2, 1, left_col);
+        fill_rect_in_strip(strip_y, WIDTH / 2, y, WIDTH - WIDTH / 2, 1, right_col);
+    } else {
+        fill_rect_in_strip(strip_y, 0, y, WIDTH, 1, p.border);
+    }
+}
+
+void MenuRenderer::draw_header_theme_badge_right(int strip_y) {
+    if (theme_ == UiTheme::Mascot) {
+        draw_sprite_4bpp_in_strip(strip_y, WIDTH - 19, 4,
+                                  mascot::kBadgeW, mascot::kBadgeH,
+                                  mascot::kBadge4bpp, mascot::kPalette);
+    } else if (const auto* art = get_theme_art(theme_, pipboy_color_)) {
+        draw_sprite_4bpp_in_strip(strip_y, WIDTH - 19, 4,
+                                  theme_art::kBadgeW, theme_art::kBadgeH,
+                                  art->badge14_4bpp, art->palette);
+    }
+}
+
+void MenuRenderer::draw_pipboy_hero_banner_at(int strip_y, int y_off, const char* hero_sub,
+                                              PipBoyBanner banner, const char* vault_num) {
+    const int top_y = 25 + y_off;
+    if (top_y + 39 <= strip_y || top_y >= strip_y + static_cast<int>(STRIP_H)) return;
+
+    const auto& p = pal();
+    const uint16_t* const vt_pal = theme_art::pipboy_palette(pipboy_color_);
+    auto fy = [y_off](int y) { return y + y_off; };
+
+    auto draw_brackets = [&]() {
+        fill_rect_in_strip(strip_y, 12,  fy(25), 336, 1, p.accent);
+        fill_rect_in_strip(strip_y, 12,  fy(63), 336, 1, p.accent);
+        fill_rect_in_strip(strip_y, 12,  fy(25), 2, 12, p.accent2);
+        fill_rect_in_strip(strip_y, 12,  fy(52), 2, 12, p.accent2);
+        fill_rect_in_strip(strip_y, 12,  fy(37), 1, 15, p.border);
+        fill_rect_in_strip(strip_y, 346, fy(25), 2, 12, p.accent2);
+        fill_rect_in_strip(strip_y, 346, fy(52), 2, 12, p.accent2);
+        fill_rect_in_strip(strip_y, 347, fy(37), 1, 15, p.border);
+    };
+
+    fill_rect_in_strip(strip_y, 12, fy(25), 336, 39, p.panel);
+
+    switch (banner) {
+        case PipBoyBanner::GemBoyStat: {
+            // GemBoy STAT-3000: Phosphor Bub mascot + limb condition bars + HP/AP/LVL
+            fill_rect_in_strip(strip_y, 216, fy(27), 129, 35, p.bg_dark);
+            for (int gy = 30; gy <= 58; gy += 6) {
+                fill_rect_in_strip(strip_y, 218, fy(gy), 125, 1, p.track_d);
+            }
+            fill_rect_in_strip(strip_y, 216, fy(27), 1, 35, p.border);
+
+            fill_rect_in_strip(strip_y, 220, fy(27), 21, 7, p.accent);
+            draw_micro_text_in_strip(strip_y, 223, fy(28), "STAT", p.sel_text);
+            draw_micro_text_in_strip(strip_y, 245, fy(28), "INV",  p.dim);
+            draw_micro_text_in_strip(strip_y, 261, fy(28), "DATA", p.track);
+
+            draw_micro_text_in_strip(strip_y, 221, fy(37), "HP", p.accent2);
+            for (int i = 0; i < 6; ++i) {
+                fill_rect_in_strip(strip_y, 231 + i * 6, fy(38), 4, 4, p.accent);
+            }
+            draw_micro_text_in_strip(strip_y, 221, fy(46), "AP", p.accent);
+            for (int i = 0; i < 6; ++i) {
+                fill_rect_in_strip(strip_y, 231 + i * 6, fy(47), 4, 4, (i < 5) ? p.accent : p.track);
+            }
+            draw_micro_text_in_strip(strip_y, 221, fy(55), "LVL 04 RAD 00", p.dim);
+
+            // Limb condition bars pointing to Bub
+            fill_rect_in_strip(strip_y, 285, fy(32), 13, 3, p.accent2);
+            fill_rect_in_strip(strip_y, 298, fy(33),  6, 1, p.border);
+            fill_rect_in_strip(strip_y, 282, fy(44), 15, 3, p.accent);
+            fill_rect_in_strip(strip_y, 297, fy(45),  7, 1, p.border);
+            fill_rect_in_strip(strip_y, 285, fy(55), 13, 3, p.accent);
+            fill_rect_in_strip(strip_y, 298, fy(56),  6, 1, p.border);
+
+            draw_sprite_4bpp_in_strip(strip_y, 307, fy(27),
+                                      mascot::kBannerW, mascot::kBannerH,
+                                      mascot::kBanner4bpp, mascot::pipboy_palette(pipboy_color_));
+
+            fill_rect_in_strip(strip_y, 20,  fy(50), 190, 1, p.border);
+            fill_rect_in_strip(strip_y, 12,  fy(25), 206, 1, p.accent);
+            fill_rect_in_strip(strip_y, 282, fy(25),  66, 1, p.accent);
+            fill_rect_in_strip(strip_y, 218, fy(25),   1, 3, p.accent);
+            fill_rect_in_strip(strip_y, 282, fy(25),   1, 3, p.accent);
+            fill_rect_in_strip(strip_y, 12,  fy(63), 336, 1, p.accent);
+            fill_rect_in_strip(strip_y, 12,  fy(25),   2, 39, p.accent2);
+            fill_rect_in_strip(strip_y, 346, fy(25),   2, 12, p.accent2);
+            fill_rect_in_strip(strip_y, 346, fy(52),   2, 12, p.accent2);
+            fill_rect_in_strip(strip_y, 347, fy(37),   1, 15, p.border);
+            break;
+        }
+
+        case PipBoyBanner::VaultBoy: {
+            // Close-up winking Vault Boy face portrait + clean S.P.E.C.I.A.L. status deck
+            fill_rect_in_strip(strip_y, 214, fy(26), 132, 37, p.bg_dark);
+            fill_rect_in_strip(strip_y, 214, fy(26),   1, 37, p.border);
+            for (int gy = 31; gy <= 59; gy += 7) {
+                fill_rect_in_strip(strip_y, 216, fy(gy), 129, 1, p.track_d);
+            }
+
+            // Clean S.P.E.C.I.A.L. stat bar deck (letters aligned cleanly over 7 phosphor gauges)
+            static constexpr const char kSpec[8] = "SPECIAL";
+            for (int i = 0; i < 7; ++i) {
+                const int lx = 221 + i * 11;
+                char ch[2] = { kSpec[i], '\0' };
+                draw_micro_text_in_strip(strip_y, lx + 2, fy(31), ch, (i == 6) ? p.accent2 : p.accent);
+                fill_rect_in_strip(strip_y, lx,     fy(39), 8, 6, (i < 6) ? p.accent : p.accent2);
+                fill_rect_in_strip(strip_y, lx + 1, fy(40), 6, 1, (i == 6) ? p.text  : p.accent2);
+            }
+            fill_rect_in_strip(strip_y, 221, fy(49), 74, 1, p.border);
+            draw_micro_text_in_strip(strip_y, 222, fy(53), "VAULT-TEC APPROVED", p.dim);
+
+            // 30x36 Close-up winking Vault Boy face portrait
+            draw_sprite_4bpp_in_strip(strip_y, 309, fy(27),
+                                      theme_art::kPipBoyVaultBoyW, theme_art::kPipBoyVaultBoyH,
+                                      theme_art::kPipBoyVaultBoy4bpp, vt_pal);
+
+            fill_rect_in_strip(strip_y, 20, fy(50), 190, 1, p.border);
+            draw_brackets();
+            break;
+        }
+
+        case PipBoyBanner::VaultDoor: {
+            // Fallout 8-tooth Vault Gear Blast Door with customizable 1-3 digit Vault #
+            fill_rect_in_strip(strip_y, 214, fy(26), 132, 37, p.bg_dark);
+            fill_rect_in_strip(strip_y, 214, fy(41), 132,  7, p.track_d);
+            fill_rect_in_strip(strip_y, 214, fy(40), 132,  1, p.border);
+            fill_rect_in_strip(strip_y, 214, fy(48), 132,  1, p.border);
+
+            // Diagonal industrial hazard stripes (bottom-right telemetry strip)
+            for (int hy = 0; hy < 5; ++hy) {
+                const int py = fy(55 + hy);
+                if (py < strip_y || py >= strip_y + static_cast<int>(STRIP_H)) continue;
+                uint16_t* row = strip_ + (py - strip_y) * WIDTH;
+                for (int hx = 218; hx < 292; ++hx) {
+                    const bool stripe = (((hx + hy) >> 2) & 1) != 0;
+                    row[hx] = stripe ? p.border : p.track_d;
+                }
+            }
+            fill_rect_in_strip(strip_y, 218, fy(54), 74, 1, p.dim);
+
+            // Compact 14x14 Vault-Tec winged seal + status
+            draw_sprite_4bpp_in_strip(strip_y, 219, fy(27),
+                                      theme_art::kBadgeW, theme_art::kBadgeH,
+                                      theme_art::kBadgePipBoy4bpp, vt_pal);
+            draw_micro_text_in_strip(strip_y, 237, fy(29), "VAULT-TEC", p.accent2);
+            draw_micro_text_in_strip(strip_y, 237, fy(36), "SEALED OK", p.dim);
+
+            // Vertical hydraulic lock pressure ticks
+            for (int i = 0; i < 5; ++i) {
+                fill_rect_in_strip(strip_y, 284, fy(30 + i * 4), 8, 2, (i >= 1) ? p.accent : p.track);
+            }
+
+            // Precomputed 35x35 Vault Gear Door cog centered at (324, 44)
+            draw_sprite_4bpp_in_strip(strip_y, 307, fy(27),
+                                      theme_art::kPipBoyVaultDoorW, theme_art::kPipBoyVaultDoorH,
+                                      theme_art::kPipBoyVaultDoor4bpp, vt_pal);
+
+            // Dynamically stamp customizable 1-3 digit Vault Number cleanly in the door hub
+            char digits[4]{};
+            int dlen = 0;
+            if (vault_num) {
+                for (const char* s = vault_num; *s && dlen < 3; ++s) {
+                    if (*s >= '0' && *s <= '9') digits[dlen++] = *s;
+                }
+            }
+            if (dlen == 0) {
+                digits[0] = '3';
+                digits[1] = '3';
+                dlen = 2;
+            }
+            digits[dlen] = '\0';
+
+            const uint16_t num_col = vt_pal[7];
+            if (dlen <= 2) {
+                // Bold 5x7 stencil digits (5x7 for 1 digit, 11x7 for 2 digits)
+                static constexpr uint8_t kDig5x7[10][7] = {
+                    {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E}, // 0
+                    {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E}, // 1
+                    {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F}, // 2
+                    {0x0E,0x11,0x01,0x06,0x01,0x11,0x0E}, // 3
+                    {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02}, // 4
+                    {0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E}, // 5
+                    {0x0E,0x10,0x1E,0x11,0x11,0x11,0x0E}, // 6
+                    {0x1F,0x01,0x02,0x04,0x08,0x08,0x08}, // 7
+                    {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E}, // 8
+                    {0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C}, // 9
+                };
+                const int tot_w = dlen * 5 + (dlen - 1);
+                const int x0 = 324 - tot_w / 2;
+                const int y0 = fy(41);
+                for (int di = 0; di < dlen; ++di) {
+                    const uint8_t* bmp = kDig5x7[digits[di] - '0'];
+                    for (int r = 0; r < 7; ++r) {
+                        const int py = y0 + r;
+                        if (py < strip_y || py >= strip_y + static_cast<int>(STRIP_H)) continue;
+                        uint16_t* row = strip_ + (py - strip_y) * WIDTH;
+                        const uint8_t bits = bmp[r];
+                        for (int c = 0; c < 5; ++c) {
+                            if (bits & (1u << (4 - c))) {
+                                row[x0 + di * 6 + c] = num_col;
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Crisp 3x5 stencil digits (11x5 total) centered symmetrically inside hub
+                draw_micro_text_in_strip(strip_y, 319, fy(42), digits, num_col);
+            }
+
+            // Industrial double-rail border + corner bolted rivets
+            fill_rect_in_strip(strip_y, 20,  fy(50), 190, 1, p.border);
+            fill_rect_in_strip(strip_y, 12,  fy(25), 336, 1, p.accent);
+            fill_rect_in_strip(strip_y, 12,  fy(63), 336, 1, p.accent);
+            fill_rect_in_strip(strip_y, 12,  fy(25),   1, 39, p.accent);
+            fill_rect_in_strip(strip_y, 347, fy(25),   1, 39, p.accent);
+            fill_rect_in_strip(strip_y, 214, fy(26),   1, 37, p.border);
+            fill_rect_in_strip(strip_y, 14,  fy(27),   2,  2, p.accent2);
+            fill_rect_in_strip(strip_y, 14,  fy(60),   2,  2, p.accent2);
+            fill_rect_in_strip(strip_y, 344, fy(27),   2,  2, p.accent2);
+            fill_rect_in_strip(strip_y, 344, fy(60),   2,  2, p.accent2);
+            break;
+        }
+
+        case PipBoyBanner::WastelandRadio: {
+            // Pip-Boy counterpart to Synthwave: oscilloscope wave, sliced sun, horizon & radio tower
+            fill_rect_in_strip(strip_y, 13, fy(26), 334, 12, p.bg_dark);
+            fill_rect_in_strip(strip_y, 13, fy(38), 334, 12, p.panel);
+            fill_rect_in_strip(strip_y, 13, fy(50), 334, 13, p.bg_dark);
+
+            // Sliced phosphor sun behind right horizon (integer half-width LUT for r=17)
+            static constexpr uint8_t kSunHw[17] = {
+                0, 5, 8, 9, 11, 12, 13, 14, 15, 15, 16, 16, 16, 16, 17, 17, 17
+            };
+            for (int sy_sun = 33; sy_sun <= 49; ++sy_sun) {
+                if (sy_sun == 43 || sy_sun == 46 || sy_sun == 48) continue;
+                const int hw = kSunHw[sy_sun - 33];
+                const uint16_t col = (sy_sun < 39) ? p.accent2 : ((sy_sun < 44) ? p.accent : p.dim);
+                fill_rect_in_strip(strip_y, 280 - hw, fy(sy_sun), hw * 2 + 1, 1, col);
+            }
+
+            // Jagged Wasteland horizon crags & ruined overpass silhouette
+            struct Crag { int16_t x, y, w; };
+            static constexpr Crag kCrags[12] = {
+                {206, 48, 8}, {214, 46, 6}, {220, 44, 5}, {225, 47, 9},
+                {234, 45, 7}, {241, 48, 12},{253, 47, 8}, {261, 49, 10},
+                {294, 48, 9}, {303, 45, 8}, {311, 47, 10},{332, 46, 14},
+            };
+            for (const auto& c : kCrags) {
+                fill_rect_in_strip(strip_y, c.x, fy(c.y), c.w, 51 - c.y, p.bg_dark);
+                fill_rect_in_strip(strip_y, c.x, fy(c.y), c.w, 1, p.border);
+            }
+
+            // Perspective CRT floor grid below horizon
+            fill_rect_in_strip(strip_y, 13, fy(50), 334, 1, p.accent);
+            fill_rect_in_strip(strip_y, 13, fy(54), 334, 1, p.track);
+            fill_rect_in_strip(strip_y, 13, fy(59), 334, 1, p.border);
+            for (int gx = 212; gx <= 340; gx += 18) {
+                fill_rect_in_strip(strip_y, gx, fy(51), 1, 12, p.track);
+            }
+
+            // Broadcast radio tower on far right (x=326, y=28..50)
+            fill_rect_in_strip(strip_y, 326, fy(29), 1, 21, p.accent2);
+            fill_rect_in_strip(strip_y, 325, fy(34), 3,  1, p.accent);
+            fill_rect_in_strip(strip_y, 324, fy(39), 5,  1, p.accent);
+            fill_rect_in_strip(strip_y, 323, fy(44), 7,  1, p.accent);
+            fill_rect_in_strip(strip_y, 322, fy(49), 9,  1, p.accent);
+            for (int ty = 34; ty < 50; ++ty) {
+                const int spx = (ty - 32) / 4;
+                fill_rect_in_strip(strip_y, 326 - spx, fy(ty), 1, 1, p.accent);
+                fill_rect_in_strip(strip_y, 326 + spx, fy(ty), 1, 1, p.accent);
+            }
+            fill_rect_in_strip(strip_y, 325, fy(28), 3, 2, vt_pal[7]);
+            // Compact radio signal arcs pulsing from tower beacon
+            static constexpr int8_t kArcPts[][2] = {
+                {-5,-3},{-5,-1},{-5,1},{-5,3}, {5,-3},{5,-1},{5,1},{5,3},
+                {-8,-5},{-9,-2},{-9,0},{-9,2},{-8,5}, {8,-5},{9,-2},{9,0},{9,2},{8,5},
+                {-11,-6},{-12,-3},{-13,0},{-12,3},{-11,6}, {11,-6},{12,-3},{13,0},{12,3},{11,6},
+            };
+            for (size_t i = 0; i < sizeof(kArcPts) / sizeof(kArcPts[0]); ++i) {
+                const int ax = 326 + kArcPts[i][0];
+                const int ay = 30  + kArcPts[i][1];
+                if (ax >= 13 && ax < 346 && ay >= 26 && ay <= 46) {
+                    const uint16_t acol = (i < 8) ? p.accent2 : ((i < 18) ? p.accent : p.dim);
+                    fill_rect_in_strip(strip_y, ax, fy(ay), 1, 1, acol);
+                }
+            }
+
+            // Oscilloscope carrier waveform (zero float math via kPipBoyRadioWave[94])
+            for (int gx = 208; gx <= 302; gx += 4) {
+                fill_rect_in_strip(strip_y, gx, fy(37), 1, 1, p.track);
+            }
+            int prev_wy = 37;
+            for (int wx = 0; wx < 94; ++wx) {
+                const int wy = 37 - theme_art::kPipBoyRadioWave[wx];
+                const int y0 = std::min(prev_wy, wy);
+                const int y1 = std::max(prev_wy, wy);
+                fill_rect_in_strip(strip_y, 208 + wx, fy(y0 + 1), 1, y1 - y0 + 1, p.track);
+                fill_rect_in_strip(strip_y, 208 + wx, fy(y0),     1, y1 - y0 + 1, p.accent2);
+                prev_wy = wy;
+            }
+            draw_micro_text_in_strip(strip_y, 210, fy(27), "GNR 107.7", p.dim);
+            draw_brackets();
+            break;
+        }
+
+        case PipBoyBanner::VatsArmor: {
+            // V.A.T.S. 95% targeting HUD + custom 32x32 T-51b Power Armor helmet
+            fill_rect_in_strip(strip_y, 214, fy(27), 131, 35, p.bg_dark);
+            for (int gx = 224; gx <= 340; gx += 16) {
+                fill_rect_in_strip(strip_y, gx, fy(28), 1, 33, p.track_d);
+            }
+
+            // V.A.T.S. target callout box
+            fill_rect_in_strip(strip_y, 219, fy(30), 54, 19, p.panel);
+            fill_rect_in_strip(strip_y, 219, fy(30), 54,  1, p.accent);
+            fill_rect_in_strip(strip_y, 219, fy(48), 54,  1, p.accent);
+            fill_rect_in_strip(strip_y, 219, fy(30),  1, 19, p.accent);
+            fill_rect_in_strip(strip_y, 272, fy(30),  1, 19, p.accent);
+            fill_rect_in_strip(strip_y, 220, fy(31), 52,  7, p.accent);
+            draw_micro_text_in_strip(strip_y, 223, fy(32), "VATS", p.sel_text);
+            draw_micro_text_in_strip(strip_y, 252, fy(32), "HEAD", p.sel_text);
+            draw_micro_text_in_strip(strip_y, 223, fy(41), "95%",  p.accent2);
+            for (int s = 0; s < 5; ++s) {
+                fill_rect_in_strip(strip_y, 240 + s * 6, fy(41), 4, 5, (s < 4) ? p.accent : p.track);
+            }
+
+            // Leader line to visor + bottom rangefinder ticks
+            fill_rect_in_strip(strip_y, 273, fy(40), 22, 1, p.accent2);
+            fill_rect_in_strip(strip_y, 295, fy(39),  3, 3, p.accent2);
+            fill_rect_in_strip(strip_y, 219, fy(57), 74, 1, p.border);
+            for (int tx = 219; tx <= 293; tx += 6) {
+                const bool tall = ((tx - 219) % 18 == 0);
+                fill_rect_in_strip(strip_y, tx, fy(tall ? 53 : 55), 1, tall ? 4 : 2, tall ? p.accent : p.dim);
+            }
+
+            // 4-corner targeting reticle brackets around helmet
+            fill_rect_in_strip(strip_y, 301, fy(27), 6, 1, p.accent2);
+            fill_rect_in_strip(strip_y, 301, fy(27), 1, 6, p.accent2);
+            fill_rect_in_strip(strip_y, 337, fy(27), 6, 1, p.accent2);
+            fill_rect_in_strip(strip_y, 342, fy(27), 1, 6, p.accent2);
+            fill_rect_in_strip(strip_y, 301, fy(61), 6, 1, p.accent2);
+            fill_rect_in_strip(strip_y, 301, fy(56), 1, 6, p.accent2);
+            fill_rect_in_strip(strip_y, 337, fy(61), 6, 1, p.accent2);
+            fill_rect_in_strip(strip_y, 342, fy(56), 1, 6, p.accent2);
+
+            draw_sprite_4bpp_in_strip(strip_y, 306, fy(28),
+                                      theme_art::kPipBoyPowerArmorW, theme_art::kPipBoyPowerArmorH,
+                                      theme_art::kPipBoyPowerArmor4bpp, vt_pal);
+
+            fill_rect_in_strip(strip_y, 20, fy(50), 190, 1, p.border);
+            draw_brackets();
+            break;
+        }
+
+        case PipBoyBanner::RadarCompass: {
+            // Circular CRT radar scope + Fallout compass bar + S.P.E.C.I.A.L. bar equalizer
+            fill_rect_in_strip(strip_y, 212, fy(26), 134, 37, p.bg_dark);
+            fill_rect_in_strip(strip_y, 212, fy(26),   1, 37, p.border);
+
+            static constexpr const char kSpec[8] = "SPECIAL";
+            static constexpr int8_t kSpecH[7] = { 7, 5, 8, 6, 9, 6, 8 };
+            for (int i = 0; i < 7; ++i) {
+                const int lx = 221 + i * 11;
+                const int h  = kSpecH[i];
+                fill_rect_in_strip(strip_y, lx, fy(29),     5, 10, p.track_d);
+                fill_rect_in_strip(strip_y, lx, fy(39 - h), 5,  h, (i == 4) ? p.accent2 : p.accent);
+                char ch[2] = { kSpec[i], '\0' };
+                draw_micro_text_in_strip(strip_y, lx + 1, fy(41), ch, p.dim);
+            }
+
+            // Fallout bottom compass ruler (W .. N .. E + quest & waypoint markers)
+            fill_rect_in_strip(strip_y, 217, fy(50), 81, 1, p.accent);
+            for (int tx = 219; tx <= 295; tx += 4) {
+                const bool maj = ((tx - 219) % 16 == 0);
+                fill_rect_in_strip(strip_y, tx, fy(51), 1, maj ? 3 : 2, maj ? p.accent2 : p.dim);
+            }
+            fill_rect_in_strip(strip_y, 239, fy(48), 4, 4, p.accent2);
+            fill_rect_in_strip(strip_y, 240, fy(49), 2, 2, p.bg_dark);
+            fill_rect_in_strip(strip_y, 275, fy(48), 3, 3, p.accent2);
+            draw_micro_text_in_strip(strip_y, 219, fy(55), "W", p.dim);
+            draw_micro_text_in_strip(strip_y, 255, fy(55), "N", p.accent2);
+            draw_micro_text_in_strip(strip_y, 291, fy(55), "E", p.dim);
+
+            // Precomputed 33x33 circular CRT radar scope centered at (324, 44)
+            draw_sprite_4bpp_in_strip(strip_y, 308, fy(28),
+                                      theme_art::kPipBoyRadarW, theme_art::kPipBoyRadarH,
+                                      theme_art::kPipBoyRadar4bpp, vt_pal);
+
+            fill_rect_in_strip(strip_y, 20, fy(50), 188, 1, p.border);
+            draw_brackets();
+            break;
+        }
+
+        case PipBoyBanner::VaultTecStat:
+        default: {
+            // Wide Fallout VAULT-TEC corporate wordmark emblem (84x28) + Pip-Boy 3000 mini-CRT monitor (32x32)
+            fill_rect_in_strip(strip_y, 214, fy(26), 90, 37, p.bg_dark);
+            fill_rect_in_strip(strip_y, 214, fy(26),  1, 37, p.border);
+            for (int gy = 31; gy <= 59; gy += 7) {
+                fill_rect_in_strip(strip_y, 216, fy(gy), 87, 1, p.track_d);
+            }
+            draw_sprite_4bpp_in_strip(strip_y, 217, fy(30),
+                                      theme_art::kPipBoyVaultTecWideW, theme_art::kPipBoyVaultTecWideH,
+                                      theme_art::kPipBoyVaultTecWide4bpp, vt_pal);
+
+            // Square far-right slot: Pip-Boy 3000 mini-CRT EKG terminal monitor (32x32)
+            fill_rect_in_strip(strip_y, 305, fy(26), 41, 37, p.bg_dark);
+            fill_rect_in_strip(strip_y, 304, fy(26),  1, 37, p.border);
+            draw_sprite_4bpp_in_strip(strip_y, 309, fy(28),
+                                      theme_art::kPipBoyCrtTileW, theme_art::kPipBoyCrtTileH,
+                                      theme_art::kPipBoyCrtTile4bpp, vt_pal);
+
+            fill_rect_in_strip(strip_y, 20, fy(50), 190, 1, p.border);
+            draw_brackets();
+            break;
+        }
+    }
+
+    draw_text_in_strip(strip_y, 22, fy(29), "GAME BUB // GEM OS", p.text, 24);
+    draw_text_in_strip(strip_y, 22, fy(40), "v" GEM_OS_VERSION, p.accent2, 20);
+    draw_text_in_strip(strip_y, 22, fy(53), hero_sub, p.accent, 31);
+}
+
+void MenuRenderer::draw_home_hero_banner(int strip_y, const char* hero_sub) {
+    const auto& p = pal();
+
+    if (theme_ == UiTheme::Synthwave) {
+        // Original Retro Synthwave Hero Banner (y = 25..63)
+        fill_rect_in_strip(strip_y, 12, 25, 336, 39, p.panel);
+        fill_rect_in_strip(strip_y, 13, 26, 334, 9,  p.bg_dark);
+        fill_rect_in_strip(strip_y, 13, 35, 334, 8,  p.bar_dk);
+        fill_rect_in_strip(strip_y, 13, 43, 334, 7,  rgb888_to_argb1555(36, 20, 56));
+        // Sliced synthwave sunset sun on the right
+        fill_rect_in_strip(strip_y, 294, 28, 24, 4, p.amber);
+        fill_rect_in_strip(strip_y, 288, 32, 36, 4, p.amber);
+        fill_rect_in_strip(strip_y, 284, 37, 44, 4, rgb888_to_argb1555(255, 128, 72));
+        fill_rect_in_strip(strip_y, 282, 42, 48, 3, p.accent2);
+        fill_rect_in_strip(strip_y, 282, 46, 48, 3, p.accent2);
+        // Horizon neon bar + retro floor grid lines
+        fill_rect_in_strip(strip_y, 13, 50, 334, 1, p.accent2);
+        fill_rect_in_strip(strip_y, 13, 54, 334, 1, p.track_d);
+        fill_rect_in_strip(strip_y, 13, 59, 334, 1, p.border);
+        for (int gx = 38; gx <= 326; gx += 36) {
+            fill_rect_in_strip(strip_y, gx, 51, 1, 12, p.track_d);
+        }
+        // Outer neon banner frame
+        fill_rect_in_strip(strip_y, 12, 25, 336, 1, p.border);
+        fill_rect_in_strip(strip_y, 12, 63, 336, 1, p.accent);
+        fill_rect_in_strip(strip_y, 12, 25, 1, 39, p.border);
+        fill_rect_in_strip(strip_y, 347, 25, 1, 39, p.border);
+        // Hero banner branding text
+        draw_text_in_strip(strip_y, 22, 29, "GAME BUB // GEM OS", p.text, 24);
+        draw_text_in_strip(strip_y, 22, 40, "v" GEM_OS_VERSION, p.amber, 20);
+        draw_text_in_strip(strip_y, 22, 52, hero_sub, p.accent, 34);
+    } else if (theme_ == UiTheme::Mascot) {
+        // Gem Mascot Emerald Circuit Hero Banner (y = 25..63)
+        constexpr uint16_t kSky0    = rgb888_to_argb1555(10, 26, 19);
+        constexpr uint16_t kSky1    = rgb888_to_argb1555(14, 36, 26);
+        constexpr uint16_t kSky2    = rgb888_to_argb1555(18, 48, 34);
+        constexpr uint16_t kTrace   = rgb888_to_argb1555(30, 86, 58);
+        constexpr uint16_t kTraceHi = rgb888_to_argb1555(56, 168, 96);
+
+        fill_rect_in_strip(strip_y, 12, 25, 336, 39, p.panel);
+        fill_rect_in_strip(strip_y, 13, 26, 334, 12, kSky0);
+        fill_rect_in_strip(strip_y, 13, 38, 334, 12, kSky1);
+        fill_rect_in_strip(strip_y, 13, 50, 334, 13, kSky2);
+
+        // PCB circuit trace pattern behind the mascot (inspired by boot_splash.png)
+        fill_rect_in_strip(strip_y, 248, 31, 44, 1, kTrace);
+        fill_rect_in_strip(strip_y, 244, 30, 3, 3, kTraceHi);
+        fill_rect_in_strip(strip_y, 264, 37, 36, 1, kTrace);
+        fill_rect_in_strip(strip_y, 260, 36, 3, 3, kTraceHi);
+        fill_rect_in_strip(strip_y, 252, 43, 48, 1, kTrace);
+        fill_rect_in_strip(strip_y, 248, 42, 3, 3, kTraceHi);
+        fill_rect_in_strip(strip_y, 270, 56, 28, 1, kTrace);
+        fill_rect_in_strip(strip_y, 266, 55, 3, 3, kTraceHi);
+        // Decorative pixel stars (gold, cyan, spike-orange)
+        fill_rect_in_strip(strip_y, 232, 32, 1, 5, p.amber);
+        fill_rect_in_strip(strip_y, 230, 34, 5, 1, p.amber);
+        fill_rect_in_strip(strip_y, 290, 29, 1, 3, p.gbc);
+        fill_rect_in_strip(strip_y, 289, 30, 3, 1, p.gbc);
+        fill_rect_in_strip(strip_y, 282, 46, 1, 3, p.accent2);
+        fill_rect_in_strip(strip_y, 281, 47, 3, 1, p.accent2);
+
+        // Horizon rule separating title and status
+        fill_rect_in_strip(strip_y, 13, 50, 286, 1, kTrace);
+
+        // Outer frame with dino-green / spike-orange trim
+        fill_rect_in_strip(strip_y, 12, 25, 336, 1, p.border);
+        fill_rect_in_strip(strip_y, 12, 63, 168, 1, p.accent);
+        fill_rect_in_strip(strip_y, 180, 63, 168, 1, p.accent2);
+        fill_rect_in_strip(strip_y, 12, 25, 3, 39, p.accent);
+        fill_rect_in_strip(strip_y, 347, 25, 1, 39, p.border);
+
+        // Mascot pixel-art sprite (Bub with thumbs-up & rainbow Game Bub!)
+        draw_sprite_4bpp_in_strip(strip_y, 304, 27,
+                                  mascot::kBannerW, mascot::kBannerH,
+                                  mascot::kBanner4bpp, mascot::kPalette);
+
+        // Hero banner branding text
+        draw_text_in_strip(strip_y, 22, 29, "GAME BUB // GEM OS", p.amber, 24);
+        draw_text_in_strip(strip_y, 22, 40, "v" GEM_OS_VERSION, p.accent2, 20);
+        draw_text_in_strip(strip_y, 22, 53, hero_sub, p.accent, 30);
+    } else if (theme_ == UiTheme::DmgClassic) {
+        // 1989 DMG-01 Olive Dot-Matrix LCD Hero Banner
+        constexpr uint16_t kLcdGrid   = rgb888_to_argb1555(128, 160, 16);
+        constexpr uint16_t kDmgMaroon = rgb888_to_argb1555(144, 32, 88);
+        constexpr uint16_t kDmgNavy   = rgb888_to_argb1555(40, 48, 120);
+        constexpr uint16_t kLedRed    = rgb888_to_argb1555(216, 36, 56);
+        constexpr uint16_t kLedGlow   = rgb888_to_argb1555(255, 168, 168);
+
+        fill_rect_in_strip(strip_y, 12, 25, 336, 39, p.panel);
+        // Subtle dot-matrix vertical grid in the right field
+        for (int gx = 204; gx <= 296; gx += 6) {
+            fill_rect_in_strip(strip_y, gx, 33, 1, 27, kLcdGrid);
+        }
+        // Iconic DMG lens twin pin-stripes (maroon + navy) along top-right
+        fill_rect_in_strip(strip_y, 188, 28, 108, 1, kDmgMaroon);
+        fill_rect_in_strip(strip_y, 188, 30, 108, 1, kDmgNavy);
+        // Left bezel frame + tiny glowing red BATTERY LED
+        fill_rect_in_strip(strip_y, 12, 25, 336, 1, p.accent);
+        fill_rect_in_strip(strip_y, 12, 62, 336, 2, p.accent);
+        fill_rect_in_strip(strip_y, 12, 25, 2, 39, p.accent);
+        fill_rect_in_strip(strip_y, 346, 25, 2, 39, p.accent);
+        fill_rect_in_strip(strip_y, 16, 42, 3, 3, kLedRed);
+        fill_rect_in_strip(strip_y, 16, 42, 1, 1, kLedGlow);
+        fill_rect_in_strip(strip_y, 23, 50, 274, 1, p.border);
+
+        draw_sprite_4bpp_in_strip(strip_y, 306, 28,
+                                  theme_art::kIconW, theme_art::kIconH,
+                                  theme_art::kIconDmg4bpp, theme_art::kPalDmg);
+
+        draw_text_in_strip(strip_y, 23, 29, "GAME BUB // GEM OS", p.text, 20);
+        draw_text_in_strip(strip_y, 23, 40, "v" GEM_OS_VERSION, kDmgMaroon, 20);
+        draw_text_in_strip(strip_y, 23, 53, hero_sub, p.text, 31);
+    } else if (theme_ == UiTheme::SuperFamicom) {
+        // Super Famicom 16-Bit Warm Shell + 4-Color Button Bar Hero Banner
+        constexpr uint16_t kRecess  = rgb888_to_argb1555(224, 220, 212);
+        constexpr uint16_t kVent    = rgb888_to_argb1555(192, 188, 180);
+        constexpr uint16_t kSfcRed  = rgb888_to_argb1555(216, 36, 40);
+        constexpr uint16_t kSfcYel  = rgb888_to_argb1555(232, 180, 16);
+        constexpr uint16_t kSfcGrn  = rgb888_to_argb1555(24, 148, 72);
+        constexpr uint16_t kSfcBlu  = rgb888_to_argb1555(28, 92, 216);
+
+        fill_rect_in_strip(strip_y, 12, 25, 336, 39, p.panel);
+        fill_rect_in_strip(strip_y, 294, 26, 53, 36, kRecess);
+        // Subtle 16-bit console cooling vent grooves
+        fill_rect_in_strip(strip_y, 220, 31, 66, 2, kVent);
+        fill_rect_in_strip(strip_y, 220, 36, 66, 2, kVent);
+        fill_rect_in_strip(strip_y, 220, 41, 66, 2, kVent);
+        fill_rect_in_strip(strip_y, 22, 50, 268, 1, p.border);
+
+        // Outer frame + 4-color left vertical rail + 4-color bottom stripe
+        fill_rect_in_strip(strip_y, 12, 25, 336, 1, p.border);
+        fill_rect_in_strip(strip_y, 347, 25, 1, 39, p.border);
+        fill_rect_in_strip(strip_y, 12, 26, 3, 9,  kSfcRed);
+        fill_rect_in_strip(strip_y, 12, 35, 3, 9,  kSfcYel);
+        fill_rect_in_strip(strip_y, 12, 44, 3, 9,  kSfcGrn);
+        fill_rect_in_strip(strip_y, 12, 53, 3, 9,  kSfcBlu);
+        fill_rect_in_strip(strip_y, 12,  62, 84, 2, kSfcRed);
+        fill_rect_in_strip(strip_y, 96,  62, 84, 2, kSfcYel);
+        fill_rect_in_strip(strip_y, 180, 62, 84, 2, kSfcGrn);
+        fill_rect_in_strip(strip_y, 264, 62, 84, 2, kSfcBlu);
+
+        draw_sprite_4bpp_in_strip(strip_y, 305, 28,
+                                  theme_art::kIconW, theme_art::kIconH,
+                                  theme_art::kIconSfc4bpp, theme_art::kPalSfc);
+
+        draw_text_in_strip(strip_y, 22, 29, "GAME BUB // GEM OS", p.text, 24);
+        draw_text_in_strip(strip_y, 22, 40, "v" GEM_OS_VERSION, p.accent, 20);
+        draw_text_in_strip(strip_y, 22, 52, hero_sub, p.green, 31);
+    } else if (theme_ == UiTheme::AtomicPurple) {
+        // 90s Atomic Purple Translucent Shell + Gold Copper PCB Traces
+        constexpr uint16_t kLay0   = rgb888_to_argb1555(20, 10, 38);
+        constexpr uint16_t kLay1   = rgb888_to_argb1555(30, 16, 54);
+        constexpr uint16_t kLay2   = rgb888_to_argb1555(42, 22, 74);
+        constexpr uint16_t kTrace  = rgb888_to_argb1555(136, 100, 32);
+        constexpr uint16_t kPad    = rgb888_to_argb1555(244, 196, 64);
+        constexpr uint16_t kSheen  = rgb888_to_argb1555(132, 88, 200);
+
+        fill_rect_in_strip(strip_y, 12, 25, 336, 39, p.panel);
+        fill_rect_in_strip(strip_y, 13, 26, 334, 12, kLay0);
+        fill_rect_in_strip(strip_y, 13, 38, 334, 12, kLay1);
+        fill_rect_in_strip(strip_y, 13, 50, 334, 13, kLay2);
+
+        // Exposed gold PCB traces & copper via pads
+        fill_rect_in_strip(strip_y, 232, 31, 64, 1, kTrace);
+        fill_rect_in_strip(strip_y, 228, 30, 3, 3, kPad);
+        fill_rect_in_strip(strip_y, 248, 37, 48, 1, kTrace);
+        fill_rect_in_strip(strip_y, 244, 36, 3, 3, kPad);
+        fill_rect_in_strip(strip_y, 236, 44, 60, 1, kTrace);
+        fill_rect_in_strip(strip_y, 232, 43, 3, 3, kPad);
+        fill_rect_in_strip(strip_y, 262, 56, 34, 1, kTrace);
+        fill_rect_in_strip(strip_y, 258, 55, 3, 3, kPad);
+        // Subtle translucent plastic gloss highlight
+        fill_rect_in_strip(strip_y, 272, 27, 22, 1, kSheen);
+        fill_rect_in_strip(strip_y, 278, 29, 14, 1, kSheen);
+        fill_rect_in_strip(strip_y, 13, 50, 286, 1, p.border);
+
+        // Outer frame with electric lime rail + lavender/gold bottom border
+        fill_rect_in_strip(strip_y, 12, 25, 336, 1, p.border);
+        fill_rect_in_strip(strip_y, 12, 63, 168, 1, p.accent);
+        fill_rect_in_strip(strip_y, 180, 63, 168, 1, p.accent2);
+        fill_rect_in_strip(strip_y, 12, 25, 3, 39, p.fill);
+        fill_rect_in_strip(strip_y, 347, 25, 1, 39, p.border);
+
+        draw_sprite_4bpp_in_strip(strip_y, 306, 28,
+                                  theme_art::kIconW, theme_art::kIconH,
+                                  theme_art::kIconAtomic4bpp, theme_art::kPalAtomic);
+
+        draw_text_in_strip(strip_y, 22, 29, "GAME BUB // GEM OS", p.text, 24);
+        draw_text_in_strip(strip_y, 22, 40, "v" GEM_OS_VERSION, p.accent2, 20);
+        draw_text_in_strip(strip_y, 22, 53, hero_sub, p.fill, 31);
+    } else if (theme_ == UiTheme::GbaIndigo) {
+        // 2001 GBA Royal Indigo Shell + Light-Gray Trim + Green Power LED
+        constexpr uint16_t kInd0   = rgb888_to_argb1555(24, 24, 72);
+        constexpr uint16_t kInd1   = rgb888_to_argb1555(36, 36, 102);
+        constexpr uint16_t kInd2   = rgb888_to_argb1555(48, 46, 128);
+        constexpr uint16_t kSpkDot = rgb888_to_argb1555(16, 16, 48);
+        constexpr uint16_t kLedHi  = rgb888_to_argb1555(200, 255, 212);
+
+        fill_rect_in_strip(strip_y, 12, 25, 336, 39, p.panel);
+        fill_rect_in_strip(strip_y, 13, 26, 334, 12, kInd0);
+        fill_rect_in_strip(strip_y, 13, 38, 334, 12, kInd1);
+        fill_rect_in_strip(strip_y, 13, 50, 334, 13, kInd2);
+
+        // Glowing emerald GBA Power LED + tiny speaker grille dots
+        fill_rect_in_strip(strip_y, 286, 30, 4, 4, p.green);
+        fill_rect_in_strip(strip_y, 287, 31, 2, 2, kLedHi);
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 4; ++c) {
+                fill_rect_in_strip(strip_y, 274 + c * 5, 39 + r * 4, 2, 2, kSpkDot);
+            }
+        }
+        // Light-gray shoulder accent trim along upper-right
+        fill_rect_in_strip(strip_y, 256, 26, 42, 2, p.accent2);
+        fill_rect_in_strip(strip_y, 13, 50, 286, 1, p.border);
+
+        // Outer frame with GBA light-gray rail + periwinkle/green bottom trim
+        fill_rect_in_strip(strip_y, 12, 25, 336, 1, p.border);
+        fill_rect_in_strip(strip_y, 12, 63, 168, 1, p.accent);
+        fill_rect_in_strip(strip_y, 180, 63, 168, 1, p.green);
+        fill_rect_in_strip(strip_y, 12, 25, 3, 39, p.accent2);
+        fill_rect_in_strip(strip_y, 347, 25, 1, 39, p.border);
+
+        draw_sprite_4bpp_in_strip(strip_y, 306, 28,
+                                  theme_art::kIconW, theme_art::kIconH,
+                                  theme_art::kIconIndigo4bpp, theme_art::kPalIndigo);
+
+        draw_text_in_strip(strip_y, 22, 29, "GAME BUB // GEM OS", p.text, 24);
+        draw_text_in_strip(strip_y, 22, 40, "v" GEM_OS_VERSION, p.accent2, 20);
+        draw_text_in_strip(strip_y, 22, 53, hero_sub, p.green, 31);
+    } else if (theme_ == UiTheme::AmberCrt) {
+        // Warm Zero-Blue-Light Amber Phosphor CRT Monitor Hero Banner
+        constexpr uint16_t kCrtBg   = rgb888_to_argb1555(8, 4, 0);
+        constexpr uint16_t kScan    = rgb888_to_argb1555(22, 12, 0);
+        constexpr uint16_t kGridDim = rgb888_to_argb1555(72, 40, 4);
+        constexpr uint16_t kWave    = rgb888_to_argb1555(255, 200, 64);
+
+        fill_rect_in_strip(strip_y, 12, 25, 336, 39, kCrtBg);
+        // Subtle horizontal CRT phosphor scanlines
+        for (int ly = 27; ly < 63; ly += 2) {
+            fill_rect_in_strip(strip_y, 13, ly, 334, 1, kScan);
+        }
+        // Subtle oscilloscope reticle + amber waveform pulse on right
+        fill_rect_in_strip(strip_y, 224, 41, 72, 1, kGridDim);
+        for (int gx = 232; gx <= 288; gx += 14) {
+            fill_rect_in_strip(strip_y, gx, 37, 1, 9, kGridDim);
+        }
+        // Crisp phosphor oscilloscope wave trace
+        fill_rect_in_strip(strip_y, 226, 41, 10, 1, p.accent2);
+        fill_rect_in_strip(strip_y, 236, 37, 2, 5, kWave);
+        fill_rect_in_strip(strip_y, 238, 35, 5, 2, kWave);
+        fill_rect_in_strip(strip_y, 243, 37, 2, 9, kWave);
+        fill_rect_in_strip(strip_y, 245, 45, 5, 2, kWave);
+        fill_rect_in_strip(strip_y, 250, 41, 2, 5, kWave);
+        fill_rect_in_strip(strip_y, 252, 41, 12, 1, p.accent2);
+        fill_rect_in_strip(strip_y, 264, 38, 2, 4, kWave);
+        fill_rect_in_strip(strip_y, 266, 36, 6, 2, kWave);
+        fill_rect_in_strip(strip_y, 272, 38, 2, 7, kWave);
+        fill_rect_in_strip(strip_y, 274, 44, 6, 2, kWave);
+        fill_rect_in_strip(strip_y, 280, 41, 14, 1, p.accent2);
+
+        fill_rect_in_strip(strip_y, 13, 50, 286, 1, kGridDim);
+
+        // Crisp amber CRT bezel border
+        fill_rect_in_strip(strip_y, 12, 25, 336, 1, p.border);
+        fill_rect_in_strip(strip_y, 12, 63, 336, 1, p.accent);
+        fill_rect_in_strip(strip_y, 12, 25, 3, 39, p.accent);
+        fill_rect_in_strip(strip_y, 347, 25, 1, 39, p.border);
+
+        draw_sprite_4bpp_in_strip(strip_y, 306, 28,
+                                  theme_art::kIconW, theme_art::kIconH,
+                                  theme_art::kIconAmber4bpp, theme_art::kPalAmber);
+
+        draw_text_in_strip(strip_y, 22, 29, "GAME BUB // GEM OS", p.text, 24);
+        draw_text_in_strip(strip_y, 22, 40, "v" GEM_OS_VERSION, p.accent2, 20);
+        draw_text_in_strip(strip_y, 22, 53, hero_sub, p.accent, 31);
+    } else if (theme_ == UiTheme::QuestRpg) {
+        // Classic 8-Bit / 16-Bit RPG Royal Blue Dialogue Box with Double White Frame
+        constexpr uint16_t kRpg0 = rgb888_to_argb1555(24, 56, 168);
+        constexpr uint16_t kRpg1 = rgb888_to_argb1555(16, 40, 128);
+        constexpr uint16_t kRpg2 = rgb888_to_argb1555(10, 24, 88);
+
+        fill_rect_in_strip(strip_y, 12, 25, 336, 39, kRpg2);
+        fill_rect_in_strip(strip_y, 14, 27, 332, 12, kRpg0);
+        fill_rect_in_strip(strip_y, 14, 39, 332, 12, kRpg1);
+        fill_rect_in_strip(strip_y, 14, 51, 332, 11, kRpg2);
+
+        // Twinkling RPG magic sparkles
+        fill_rect_in_strip(strip_y, 236, 31, 1, 5, p.accent);
+        fill_rect_in_strip(strip_y, 234, 33, 5, 1, p.accent);
+        fill_rect_in_strip(strip_y, 278, 35, 1, 3, p.gbc);
+        fill_rect_in_strip(strip_y, 277, 36, 3, 1, p.gbc);
+        fill_rect_in_strip(strip_y, 256, 43, 1, 3, p.text);
+        fill_rect_in_strip(strip_y, 255, 44, 3, 1, p.text);
+        fill_rect_in_strip(strip_y, 22, 50, 272, 1, rgb888_to_argb1555(64, 108, 208));
+
+        // Authentic double-pixel crisp white RPG window frame + golden corner studs
+        fill_rect_in_strip(strip_y, 13, 25, 334, 1, p.border);
+        fill_rect_in_strip(strip_y, 13, 63, 334, 1, p.border);
+        fill_rect_in_strip(strip_y, 12, 26, 1, 37, p.border);
+        fill_rect_in_strip(strip_y, 347, 26, 1, 37, p.border);
+        // Inner white rule
+        fill_rect_in_strip(strip_y, 15, 27, 330, 1, p.text);
+        fill_rect_in_strip(strip_y, 15, 61, 330, 1, p.text);
+        fill_rect_in_strip(strip_y, 14, 28, 1, 33, p.text);
+        fill_rect_in_strip(strip_y, 345, 28, 1, 33, p.text);
+        // Gold corner gems
+        fill_rect_in_strip(strip_y, 13, 26, 2, 2, p.accent);
+        fill_rect_in_strip(strip_y, 345, 26, 2, 2, p.accent);
+        fill_rect_in_strip(strip_y, 13, 61, 2, 2, p.accent);
+        fill_rect_in_strip(strip_y, 345, 61, 2, 2, p.accent);
+
+        draw_sprite_4bpp_in_strip(strip_y, 306, 28,
+                                  theme_art::kIconW, theme_art::kIconH,
+                                  theme_art::kIconQuest4bpp, theme_art::kPalQuest);
+
+        draw_text_in_strip(strip_y, 22, 30, "GAME BUB // GEM OS", p.text, 24);
+        draw_text_in_strip(strip_y, 22, 40, "v" GEM_OS_VERSION, p.accent, 20);
+        draw_text_in_strip(strip_y, 22, 52, hero_sub, p.gbc, 31);
+    } else if (theme_ == UiTheme::SakuraTwilight) {
+        // Cozy Twilight Plum Dusk + Distant Ridge + Drifting Cherry Blossoms
+        constexpr uint16_t kDusk0  = rgb888_to_argb1555(28, 18, 46);
+        constexpr uint16_t kDusk1  = rgb888_to_argb1555(46, 26, 64);
+        constexpr uint16_t kDusk2  = rgb888_to_argb1555(72, 36, 76);
+        constexpr uint16_t kRidge  = rgb888_to_argb1555(26, 16, 40);
+        constexpr uint16_t kPetalW = rgb888_to_argb1555(255, 224, 236);
+
+        fill_rect_in_strip(strip_y, 12, 25, 336, 39, p.panel);
+        fill_rect_in_strip(strip_y, 13, 26, 334, 12, kDusk0);
+        fill_rect_in_strip(strip_y, 13, 38, 334, 12, kDusk1);
+        fill_rect_in_strip(strip_y, 13, 50, 334, 13, kDusk2);
+
+        // Soft twilight mountain ridge silhouette along lower right
+        fill_rect_in_strip(strip_y, 210, 56, 86, 7, kRidge);
+        fill_rect_in_strip(strip_y, 222, 53, 56, 3, kRidge);
+        fill_rect_in_strip(strip_y, 236, 50, 26, 3, kRidge);
+        fill_rect_in_strip(strip_y, 274, 52, 26, 4, kRidge);
+
+        // Drifting pink cherry-blossom petals & lantern-gold twilight stars
+        fill_rect_in_strip(strip_y, 220, 32, 3, 2, p.accent);
+        fill_rect_in_strip(strip_y, 222, 33, 2, 2, kPetalW);
+        fill_rect_in_strip(strip_y, 246, 40, 3, 2, p.accent);
+        fill_rect_in_strip(strip_y, 268, 30, 2, 2, kPetalW);
+        fill_rect_in_strip(strip_y, 286, 45, 3, 2, p.accent);
+        fill_rect_in_strip(strip_y, 262, 48, 2, 2, p.accent);
+        fill_rect_in_strip(strip_y, 236, 29, 1, 3, p.accent2);
+        fill_rect_in_strip(strip_y, 235, 30, 3, 1, p.accent2);
+        fill_rect_in_strip(strip_y, 282, 34, 1, 3, p.accent2);
+        fill_rect_in_strip(strip_y, 281, 35, 3, 1, p.accent2);
+
+        fill_rect_in_strip(strip_y, 13, 50, 222, 1, p.border);
+
+        // Frame with sakura-pink rail + pink/gold bottom trim
+        fill_rect_in_strip(strip_y, 12, 25, 336, 1, p.border);
+        fill_rect_in_strip(strip_y, 12, 63, 168, 1, p.accent);
+        fill_rect_in_strip(strip_y, 180, 63, 168, 1, p.accent2);
+        fill_rect_in_strip(strip_y, 12, 25, 3, 39, p.accent);
+        fill_rect_in_strip(strip_y, 347, 25, 1, 39, p.border);
+
+        draw_sprite_4bpp_in_strip(strip_y, 306, 28,
+                                  theme_art::kIconW, theme_art::kIconH,
+                                  theme_art::kIconSakura4bpp, theme_art::kPalSakura);
+
+        draw_text_in_strip(strip_y, 22, 29, "GAME BUB // GEM OS", p.text, 24);
+        draw_text_in_strip(strip_y, 22, 40, "v" GEM_OS_VERSION, p.accent2, 20);
+        draw_text_in_strip(strip_y, 22, 53, hero_sub, p.accent, 31);
+    } else if (theme_ == UiTheme::ArcadeCabinet) {
+        // Midnight Coin-Op Arcade Cabinet Marquee Hero Banner
+        constexpr uint16_t kArc0 = rgb888_to_argb1555(10, 10, 22);
+        constexpr uint16_t kArc1 = rgb888_to_argb1555(20, 16, 38);
+
+        fill_rect_in_strip(strip_y, 12, 25, 336, 39, kArc0);
+        fill_rect_in_strip(strip_y, 13, 38, 334, 24, kArc1);
+
+        // Glowing coin-op marquee top header bar (yellow + red)
+        fill_rect_in_strip(strip_y, 12, 25, 336, 2, p.accent);
+        fill_rect_in_strip(strip_y, 15, 27, 332, 1, p.accent2);
+
+        // Arcade checkerboard racing accent strip near right horizon
+        for (int cx = 216; cx < 296; cx += 8) {
+            fill_rect_in_strip(strip_y, cx,     48, 4, 2, p.accent);
+            fill_rect_in_strip(strip_y, cx + 4, 50, 4, 2, p.accent2);
+        }
+        // Neon arcade stars
+        fill_rect_in_strip(strip_y, 238, 33, 1, 5, p.accent);
+        fill_rect_in_strip(strip_y, 236, 35, 5, 1, p.accent);
+        fill_rect_in_strip(strip_y, 272, 36, 1, 3, p.gbc);
+        fill_rect_in_strip(strip_y, 271, 37, 3, 1, p.gbc);
+        fill_rect_in_strip(strip_y, 288, 32, 2, 2, p.fill);
+
+        fill_rect_in_strip(strip_y, 15, 50, 198, 1, p.border);
+
+        // Frame with marquee red left rail + cobalt right rail + red/yellow/cobalt bottom trim
+        fill_rect_in_strip(strip_y, 12, 25, 3, 39, p.accent2);
+        fill_rect_in_strip(strip_y, 346, 25, 2, 39, p.gbc);
+        fill_rect_in_strip(strip_y, 12,  62, 112, 2, p.accent2);
+        fill_rect_in_strip(strip_y, 124, 62, 112, 2, p.accent);
+        fill_rect_in_strip(strip_y, 236, 62, 112, 2, p.gbc);
+
+        draw_sprite_4bpp_in_strip(strip_y, 306, 28,
+                                  theme_art::kIconW, theme_art::kIconH,
+                                  theme_art::kIconArcade4bpp, theme_art::kPalArcade);
+
+        draw_text_in_strip(strip_y, 22, 30, "GAME BUB // GEM OS", p.text, 24);
+        draw_text_in_strip(strip_y, 22, 40, "v" GEM_OS_VERSION, p.accent, 20);
+        draw_text_in_strip(strip_y, 22, 52, hero_sub, p.fill, 31);
+    } else if (theme_ == UiTheme::PipBoy) {
+        draw_pipboy_hero_banner_at(strip_y, 0, hero_sub, pipboy_banner_, pipboy_vault_num_);
+    } else {
+        // Minimalistic Monochrome Hero Banner (Light / Dark)
+        fill_rect_in_strip(strip_y, 12, 25, 336, 39, p.panel);
+        fill_rect_in_strip(strip_y, 12, 25, 336, 1, p.border);
+        fill_rect_in_strip(strip_y, 12, 63, 336, 1, p.accent);
+        fill_rect_in_strip(strip_y, 12, 25, 3, 39, p.accent);
+        fill_rect_in_strip(strip_y, 347, 25, 1, 39, p.border);
+        fill_rect_in_strip(strip_y, 22, 50, 260, 1, p.border);
+
+        // Minimalist geometric Game Bub handheld emblem on the right (44x26)
+        constexpr int hx = 294;
+        constexpr int hy = 31;
+        // Shoulder buttons
+        fill_rect_in_strip(strip_y, hx + 4,  hy,     10, 2, p.border);
+        fill_rect_in_strip(strip_y, hx + 30, hy,     10, 2, p.border);
+        // Handheld shell outline & body
+        fill_rect_in_strip(strip_y, hx + 1,  hy + 2, 42, 23, p.accent);
+        fill_rect_in_strip(strip_y, hx,      hy + 3, 44, 21, p.accent);
+        fill_rect_in_strip(strip_y, hx + 2,  hy + 4, 40, 19, p.bg_dark);
+        // Centered screen bezel
+        fill_rect_in_strip(strip_y, hx + 12, hy + 6, 20, 14, p.accent);
+        fill_rect_in_strip(strip_y, hx + 14, hy + 8, 16, 10, p.panel);
+        // Left D-pad
+        fill_rect_in_strip(strip_y, hx + 4,  hy + 12, 6, 2, p.accent);
+        fill_rect_in_strip(strip_y, hx + 6,  hy + 10, 2, 6, p.accent);
+        // Right ABXY buttons
+        fill_rect_in_strip(strip_y, hx + 36, hy + 10, 2, 2, p.accent);
+        fill_rect_in_strip(strip_y, hx + 38, hy + 12, 2, 2, p.accent);
+        fill_rect_in_strip(strip_y, hx + 34, hy + 12, 2, 2, p.dim);
+        fill_rect_in_strip(strip_y, hx + 36, hy + 14, 2, 2, p.dim);
+
+        // Hero banner branding text
+        draw_text_in_strip(strip_y, 22, 29, "GAME BUB // GEM OS", p.text, 24);
+        draw_text_in_strip(strip_y, 22, 40, "v" GEM_OS_VERSION, p.dim, 20);
+        draw_text_in_strip(strip_y, 22, 53, hero_sub, p.text, 31);
+    }
+}
+
 void MenuRenderer::draw_header_bar(int strip_y, const char* title, uint16_t title_col, int max_chars) {
-    fill_rect_in_strip(strip_y, 0, 0, WIDTH, 22, theme::BAR);
-    fill_rect_in_strip(strip_y, 0, 22, WIDTH, 1, theme::BORDER);
+    const auto& p = pal();
+    fill_rect_in_strip(strip_y, 0, 0, WIDTH, 22, p.bar);
+    fill_rect_in_strip(strip_y, 0, 22, WIDTH, 1, p.border);
     draw_text_in_strip(strip_y, 8, 7, title, title_col, max_chars);
+    if (max_chars <= 38) {
+        draw_header_theme_badge_right(strip_y);
+    }
 }
 
 void MenuRenderer::draw_footer_bar(int strip_y, const char* hint, int max_chars) {
-    fill_rect_in_strip(strip_y, 0, 220, WIDTH, 20, theme::BAR);
-    fill_rect_in_strip(strip_y, 0, 219, WIDTH, 1, theme::BORDER);
-    draw_text_in_strip(strip_y, 8, 226, hint, theme::DIM, max_chars);
+    const auto& p = pal();
+    fill_rect_in_strip(strip_y, 0, 220, WIDTH, 20, p.bar);
+    fill_rect_in_strip(strip_y, 0, 219, WIDTH, 1, p.border);
+    draw_text_in_strip(strip_y, 8, 226, hint, p.dim, max_chars);
 }
 
 void MenuRenderer::draw_meter_osd_in_strip(int strip_y, const char* prefix, int pct, bool warn_zero, bool mono_2bit) {
@@ -437,13 +1512,14 @@ void MenuRenderer::draw_meter_osd_in_strip(int strip_y, const char* prefix, int 
     constexpr int OSD_W = 180;
     if (strip_y >= OSD_Y + OSD_H || strip_y + STRIP_H <= OSD_Y) return;
 
+    const auto& p = pal();
     pct = std::clamp(pct, 0, 100);
-    const uint16_t col_bg     = mono_2bit ? osd_theme::BLACK : theme::BAR_DK;
-    const uint16_t col_border = mono_2bit ? osd_theme::WHITE : theme::ACCENT;
-    const uint16_t col_text   = mono_2bit ? osd_theme::WHITE : theme::TEXT;
-    const uint16_t col_track  = mono_2bit ? osd_theme::GRAY  : theme::TRACK;
+    const uint16_t col_bg     = mono_2bit ? osd_theme::BLACK : p.bar_dk;
+    const uint16_t col_border = mono_2bit ? osd_theme::WHITE : p.accent;
+    const uint16_t col_text   = mono_2bit ? osd_theme::WHITE : p.text;
+    const uint16_t col_track  = mono_2bit ? osd_theme::GRAY  : p.track;
     const uint16_t col_fill   = mono_2bit ? osd_theme::WHITE
-                                          : ((warn_zero && pct == 0) ? theme::WARN : theme::FILL);
+                                          : ((warn_zero && pct == 0) ? p.warn : p.fill);
 
     char label[24];
     std::snprintf(label, sizeof(label), "%s %3d%%", prefix, pct);
@@ -483,13 +1559,14 @@ void MenuRenderer::draw_toast_in_strip(int strip_y, bool mono_2bit) {
     constexpr int TOAST_H = 22;
     if (strip_y >= TOAST_Y + TOAST_H || strip_y + STRIP_H <= TOAST_Y) return;
 
+    const auto& p = pal();
     int chars = std::min<int>(static_cast<int>(toast_msg_.size()), 38);
     int w = chars * 8 + 20;
     int x = (WIDTH - w) / 2;
 
-    const uint16_t col_bg     = mono_2bit ? osd_theme::BLACK : theme::BAR_DK;
-    const uint16_t col_border = mono_2bit ? osd_theme::WHITE : theme::ACCENT;
-    const uint16_t col_text   = mono_2bit ? osd_theme::WHITE : theme::TEXT;
+    const uint16_t col_bg     = mono_2bit ? osd_theme::BLACK : p.bar_dk;
+    const uint16_t col_border = mono_2bit ? osd_theme::WHITE : p.accent;
+    const uint16_t col_text   = mono_2bit ? osd_theme::WHITE : p.text;
 
     fill_rect_in_strip(strip_y, x, TOAST_Y, w, TOAST_H, col_bg);
     fill_rect_in_strip(strip_y, x, TOAST_Y, w, 1, col_border);
@@ -508,15 +1585,20 @@ void MenuRenderer::draw_overlays_in_strip(int strip_y, bool mono_2bit) {
     if (toast_visible_) draw_toast_in_strip(strip_y, mono_2bit);
 }
 
-void MenuRenderer::flush_strip(hal::FpgaBus& fpga, int sy) {
+void MenuRenderer::write_strip_raw(hal::FpgaBus& fpga, int y_start, int rows, const uint16_t* buf) {
+    if (rows <= 0 || !buf) return;
     if (cap_fp_) {
         if (cap_ok_ && cap_png_ && cap_row_rgb_) {
             auto png = static_cast<png_structp>(cap_png_);
             if (setjmp(png_jmpbuf(png))) {
+                ESP_LOGW(TAG, "Screenshot png_write_row failed at y=%d (free=%u, largest=%u)",
+                         y_start,
+                         static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                         static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
                 cap_ok_ = false;
             } else {
-                for (int row = 0; row < STRIP_H && (sy + row) < HEIGHT; ++row) {
-                    const uint16_t* src = strip_ + static_cast<size_t>(row) * WIDTH;
+                for (int row = 0; row < rows && (y_start + row) < HEIGHT; ++row) {
+                    const uint16_t* src = buf + static_cast<size_t>(row) * WIDTH;
                     uint8_t* dst = cap_row_rgb_;
                     for (int x = 0; x < WIDTH; ++x) {
                         uint16_t p = src[x];
@@ -534,7 +1616,910 @@ void MenuRenderer::flush_strip(hal::FpgaBus& fpga, int sy) {
         return;
     }
 
-    if (sy == 0) {
+    const uint32_t off = static_cast<uint32_t>(y_start) * WIDTH * sizeof(uint16_t);
+    fpga.write_overlay(off, {buf, static_cast<size_t>(rows) * WIDTH});
+}
+
+static inline uint16_t crt_bezel_pixel(int x, int y_out, int32_t ux, int32_t vy,
+                                       int32_t edge_px_q4, int32_t brush) {
+    const int32_t d_out_q4 = -edge_px_q4;
+    const int32_t light_q8 = (-ux * 140 - vy * 192) >> 14; // +top-left, -bottom-right
+    int32_t lvl = 0;
+    if (d_out_q4 < 26) {
+        // Inner beveled glass lip catchlight
+        lvl = 38 + ((light_q8 * 22) >> 8);
+    } else if (d_out_q4 < 56) {
+        // Deep recessed gasket groove
+        lvl = 14 + ((light_q8 * 6) >> 8);
+    } else {
+        // Brushed olive-gunmetal outer casing + subtle 4-corner hex screws
+        lvl = 28 + ((light_q8 * 10) >> 8) + brush;
+        if (d_out_q4 >= 72) {
+            const int cx_s = (x < MenuRenderer::WIDTH / 2) ? 4 : (MenuRenderer::WIDTH - 5);
+            const int cy_s = (y_out < MenuRenderer::HEIGHT / 2) ? 4 : (MenuRenderer::HEIGHT - 5);
+            const int dx_s = x - cx_s;
+            const int dy_s = y_out - cy_s;
+            if (dx_s == 0 && dy_s == 0) {
+                lvl -= 14;
+            } else if (dx_s == -1 && dy_s == -1) {
+                lvl += 12;
+            }
+        }
+    }
+    lvl = std::clamp<int32_t>(lvl, 4, 96);
+    const uint8_t r8 = static_cast<uint8_t>((lvl * 204) >> 8);
+    const uint8_t g8 = static_cast<uint8_t>(lvl);
+    const uint8_t b8 = static_cast<uint8_t>((lvl * 194) >> 8);
+    return rgb888_to_argb1555(r8, g8, b8);
+}
+
+static inline void crt_pace_frame(int64_t t0_us, int target_ms) {
+#ifdef ESP_PLATFORM
+    const int64_t elapsed_ms = (esp_timer_get_time() - t0_us) / 1000;
+    if (elapsed_ms < target_ms) {
+        vTaskDelay(pdMS_TO_TICKS(static_cast<uint32_t>(target_ms - elapsed_ms)));
+    }
+#else
+    (void)t0_us;
+    (void)target_ms;
+#endif
+}
+
+bool MenuRenderer::advance_crt_scanline(int64_t now_us) {
+    if (!is_crt_animating()) return false;
+
+    auto next_rand = [&]() -> uint32_t {
+        uint32_t x = crt_rng_ ^ static_cast<uint32_t>(now_us & 0xFFFF'FFFFu);
+        if (x == 0u) x = 0x51A7BEEFu;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        crt_rng_ = x;
+        return x;
+    };
+
+    auto schedule_next_pause = [&]() {
+        const uint32_t r = next_rand();
+        // ~15% chance of a brief Pip-Boy voltage-hiccup follow-up roll (0.9-1.7s),
+        // otherwise an organic calm pause every few seconds (2.5-7.5s).
+        const int64_t pause_us = ((r & 0xFFu) < 38u)
+                                     ? (900'000LL + static_cast<int64_t>((r >> 8) % 800'000u))
+                                     : (2'500'000LL + static_cast<int64_t>((r >> 8) % 5'000'000u));
+        crt_next_sweep_us_ = now_us + pause_us;
+    };
+
+    // Calm interval between sweeps: stay off-screen until the next randomized trigger
+    if (crt_sweep_y_ < 0) {
+        if (crt_next_sweep_us_ == 0) {
+            schedule_next_pause();
+            return false;
+        }
+        if (now_us < crt_next_sweep_us_) return false;
+        const uint32_t r    = next_rand();
+        crt_prev_sweep_y_   = -1;
+        crt_sweep_y_q4_     = 0;
+        crt_sweep_y_        = 0;
+        // 1.125..2.0625 px/frame @ 60 Hz (~2.2-4.0s silky-smooth phosphor roll)
+        crt_sweep_step_q4_  = 18 + static_cast<int>(r & 15u);
+        crt_last_step_us_   = now_us;
+        return true;
+    }
+
+    if (crt_last_step_us_ == 0) {
+        crt_last_step_us_ = now_us;
+        return false;
+    }
+    static constexpr int64_t kStepUs = 16'667; // 60 FPS smooth vertical phosphor roll
+    if (now_us - crt_last_step_us_ < kStepUs) return false;
+    crt_prev_sweep_y_ = crt_sweep_y_;
+    const int steps = std::min<int>(4, static_cast<int>((now_us - crt_last_step_us_) / kStepUs));
+    crt_last_step_us_ += static_cast<int64_t>(steps) * kStepUs;
+    if (now_us - crt_last_step_us_ > kStepUs * 2) {
+        crt_last_step_us_ = now_us;
+    }
+    crt_sweep_y_q4_ += steps * crt_sweep_step_q4_;
+    crt_sweep_y_ = crt_sweep_y_q4_ >> 4;
+    if (crt_sweep_y_ >= HEIGHT + 28) {
+        // Leading edge and full 28px upward phosphor trail have cleanly exited below the bottom bezel
+        crt_sweep_y_    = -1;
+        crt_sweep_y_q4_ = -16;
+        schedule_next_pause();
+    }
+    return true;
+}
+
+uint32_t MenuRenderer::next_anim_wait_ms(int64_t now_us, bool allow_crt_sweep) const {
+    uint32_t wait_ms = 100u;
+    if (allow_crt_sweep && is_crt_sweep_active()) {
+        static constexpr int64_t kCrtStepUs = 16'667;
+        if (crt_last_step_us_ == 0) {
+            wait_ms = std::min<uint32_t>(wait_ms, 16u);
+        } else {
+            const int64_t rem_us = (crt_last_step_us_ + kCrtStepUs) - now_us;
+            const uint32_t rem_ms = (rem_us <= 0) ? 1u : static_cast<uint32_t>((rem_us + 999) / 1000);
+            wait_ms = std::min(wait_ms, std::clamp<uint32_t>(rem_ms, 1u, 17u));
+        }
+    }
+    if (is_marquee_animating()) {
+        const auto& m = marquee_;
+        if (m.phase == MarqueeState::Phase::ScrollForward ||
+            m.phase == MarqueeState::Phase::ScrollBack) {
+            static constexpr int64_t kMarqStepUs = 20'000;
+            const int64_t rem_us = (m.last_step_us + kMarqStepUs) - now_us;
+            const uint32_t rem_ms = (rem_us <= 0) ? 1u : static_cast<uint32_t>((rem_us + 999) / 1000);
+            wait_ms = std::min(wait_ms, std::clamp<uint32_t>(rem_ms, 1u, 20u));
+        } else {
+            const int64_t hold_us = (m.phase == MarqueeState::Phase::HoldStart) ? 850'000 : 950'000;
+            const int64_t rem_us  = (m.phase_since_us + hold_us) - now_us;
+            const uint32_t rem_ms = (rem_us <= 0) ? 1u : static_cast<uint32_t>((rem_us + 999) / 1000);
+            wait_ms = std::min(wait_ms, std::clamp<uint32_t>(rem_ms, 1u, 30u));
+        }
+    }
+    return wait_ms;
+}
+
+void MenuRenderer::set_crt_dirty_band(int y0, int y1) {
+    if (cap_fp_) {
+        clear_crt_dirty_band();
+        return;
+    }
+    y0 = std::clamp(y0, 0, static_cast<int>(HEIGHT) - 1);
+    y1 = std::clamp(y1, 0, static_cast<int>(HEIGHT) - 1);
+    if (y0 <= y1) {
+        crt_dirty_y0_ = y0;
+        crt_dirty_y1_ = y1;
+    } else {
+        clear_crt_dirty_band();
+    }
+}
+
+void MenuRenderer::crt_src_to_out_band(int src_y0, int src_y1, int& out_y0, int& out_y1) const {
+    src_y0 = std::clamp(src_y0, 0, static_cast<int>(HEIGHT) - 1);
+    src_y1 = std::clamp(src_y1, 0, static_cast<int>(HEIGHT) - 1);
+    int y0 = HEIGHT;
+    int y1 = -1;
+    for (int y = 0; y < HEIGHT; ++y) {
+        const int hi = static_cast<int>(crt_lut::max_src_y[y]);
+        const int lo = std::max(0, (static_cast<int>(HEIGHT) - 1) -
+                                       static_cast<int>(crt_lut::max_src_y[(HEIGHT - 1) - y]) - 1);
+        if (hi >= src_y0 && lo <= src_y1) {
+            if (y < y0) y0 = y;
+            if (y > y1) y1 = y;
+        }
+    }
+    if (y0 <= y1) {
+        out_y0 = std::max(0, y0 - 1);
+        out_y1 = std::min(static_cast<int>(HEIGHT) - 1, y1 + 1);
+    } else {
+        out_y0 = 0;
+        out_y1 = HEIGHT - 1;
+    }
+}
+
+void MenuRenderer::set_crt_dirty_src_band(int src_y0, int src_y1) {
+    if (cap_fp_) {
+        clear_crt_dirty_band();
+        return;
+    }
+    int y0 = 0, y1 = HEIGHT - 1;
+    crt_src_to_out_band(src_y0, src_y1, y0, y1);
+    set_crt_dirty_band(y0, y1);
+}
+
+void MenuRenderer::expand_crt_dirty_src_band(int src_y0, int src_y1) {
+    if (cap_fp_) {
+        clear_crt_dirty_band();
+        return;
+    }
+    int y0 = 0, y1 = HEIGHT - 1;
+    crt_src_to_out_band(src_y0, src_y1, y0, y1);
+    crt_dirty_y0_ = std::min(crt_dirty_y0_, y0);
+    crt_dirty_y1_ = std::max(crt_dirty_y1_, y1);
+}
+
+bool MenuRenderer::crt_src_range_needed(int src_y0, int src_y1) const {
+    if (cap_fp_ || !ui_theme_has_crt_curve(theme_)) return true;
+    const int d0 = std::clamp(crt_dirty_y0_, 0, static_cast<int>(HEIGHT) - 1);
+    const int d1 = std::clamp(crt_dirty_y1_, 0, static_cast<int>(HEIGHT) - 1);
+    if (d0 <= 0 && d1 >= static_cast<int>(HEIGHT) - 1) return true;
+    const int req_y0 = (d0 == 0)
+                           ? 0
+                           : std::max(0, (static_cast<int>(HEIGHT) - 1) -
+                                             static_cast<int>(crt_lut::max_src_y[(HEIGHT - 1) - d0]) - 2);
+    const int req_y1 = (d1 >= static_cast<int>(HEIGHT) - 1)
+                           ? (static_cast<int>(HEIGHT) - 1)
+                           : std::min<int>(static_cast<int>(HEIGHT) - 1,
+                                           static_cast<int>(crt_lut::max_src_y[d1]) + 1);
+    return (src_y1 >= req_y0) && (src_y0 <= req_y1);
+}
+
+void MenuRenderer::arm_crt_sweep_dirty_band() {
+    if (cap_fp_) {
+        clear_crt_dirty_band();
+        return;
+    }
+    int y0 = HEIGHT;
+    int y1 = -1;
+    auto expand = [&](int sy) {
+        if (sy >= 0) {
+            y0 = std::min(y0, std::max(0, sy - 27));
+            y1 = std::max(y1, std::min(static_cast<int>(HEIGHT) - 1, sy));
+        }
+    };
+    expand(crt_prev_sweep_y_);
+    expand(crt_sweep_y_);
+    if (y0 <= y1) {
+        crt_dirty_y0_ = y0;
+        crt_dirty_y1_ = y1;
+    } else {
+        clear_crt_dirty_band();
+    }
+}
+
+void MenuRenderer::arm_crt_marquee_dirty_band() {
+    if (cap_fp_ || !marquee_.active) {
+        clear_crt_dirty_band();
+        return;
+    }
+    set_crt_dirty_src_band(marquee_.y - 1, marquee_.y + 8);
+}
+
+void MenuRenderer::expand_crt_marquee_dirty_band() {
+    if (cap_fp_ || !marquee_.active) return;
+    expand_crt_dirty_src_band(marquee_.y - 1, marquee_.y + 8);
+}
+
+void MenuRenderer::warp_crt_row(int y_out, int cur_sy, int cur_rows, uint16_t* dst_row) const {
+    const int32_t  vy       = crt_lut::v_q14[y_out];
+    const int32_t  vscale_i = static_cast<int32_t>(crt_lut::v_scale_q14[y_out]);
+    const uint32_t v2       = crt_lut::v2_q10[y_out];
+    const uint32_t gy2      = crt_lut::gy2_q10[y_out];
+    const int32_t  brush    = (y_out & 1) ? 2 : 0;
+    const uint16_t* const mul_tbl = (y_out & 1) ? crt_lut::mul_odd_q8 : crt_lut::mul_even_q8;
+
+    auto paint_bezel_span = [&](int x_lo, int x_hi) {
+        for (int x = x_lo; x <= x_hi; ++x) {
+            const int32_t ux = crt_lut::u_q14[x];
+            const int32_t us = (ux * vscale_i) >> 14;
+            const int32_t vs = (vy * static_cast<int32_t>(crt_lut::u_scale_q14[x])) >> 14;
+            const int32_t ax = (us < 0) ? -us : us;
+            const int32_t ay = (vs < 0) ? -vs : vs;
+            const int32_t edge_px_q4 = crt_lut::calc_edge_px_q4(ax, ay);
+            dst_row[x] = crt_bezel_pixel(x, y_out, ux, vy, edge_px_q4, brush);
+        }
+    };
+
+    const int gx0 = crt_lut::glass_x0[y_out];
+    if (gx0 == 255) {
+        paint_bezel_span(0, WIDTH - 1);
+        return;
+    }
+    const int gx1 = (WIDTH - 1) - static_cast<int>(crt_lut::glass_x1_off[y_out]);
+    if (gx0 > 0) paint_bezel_span(0, gx0 - 1);
+    if (gx1 < WIDTH - 1) paint_bezel_span(gx1 + 1, WIDTH - 1);
+
+    // Animated Pip-Boy rolling phosphor refresh bar (28px soft translucent upward trail)
+    const auto& tint = pipboy_crt_tint(pipboy_color_);
+    const uint32_t t_gl_r = tint.glare_r_q8;
+    const uint32_t t_gl_g = tint.glare_g_q8;
+    const uint32_t t_gl_b = tint.glare_b_q8;
+    uint32_t sweep_r_q8 = 0;
+    uint32_t sweep_g_q8 = 0;
+    uint32_t sweep_b_q8 = 0;
+    bool     has_sweep  = false;
+    if (crt_sweep_y_ >= 0) {
+        const int dist = crt_sweep_y_ - y_out;
+        if (dist >= 0 && dist < 28) {
+            static constexpr uint16_t kSweepG[28] = {
+                1220, 1024, 860, 740, 650, 580, 520, 465,
+                 415,  370, 330, 292, 258, 226, 198, 172,
+                 148,  126, 106,  88,  72,  58,  46,  36,
+                  27,   20,  14,   8
+            };
+            const uint32_t sw   = kSweepG[dist];
+            const uint32_t core = (dist <= 2) ? (sw >> 3) : 0u;
+            sweep_r_q8 = ((sw * tint.sweep_r_q8) >> 8) + core;
+            sweep_g_q8 = ((sw * tint.sweep_g_q8) >> 8) + core;
+            sweep_b_q8 = ((sw * tint.sweep_b_q8) >> 8) + core;
+            has_sweep  = true;
+        }
+    }
+
+    // Build 24-entry source row pointer table once per row (zero branch/mul in X loop)
+    const int win_lo  = std::max(0, cur_sy - CRT_PREV_H);
+    const int win_hi  = cur_sy + cur_rows - 1;
+    const int win_len = win_hi - win_lo + 1;
+    const uint16_t* row_ptrs[CRT_PREV_H + STRIP_H];
+    for (int i = 0; i < win_len; ++i) {
+        const int y = win_lo + i;
+        row_ptrs[i] = (y >= cur_sy)
+                          ? (strip_ + static_cast<size_t>(y - cur_sy) * WIDTH)
+                          : (crt_prev_ + static_cast<size_t>(y - (cur_sy - CRT_PREV_H)) * WIDTH);
+    }
+    const int max_row_idx = win_len - 1;
+
+    // Narrow curved inner-bezel rim shadow pixels (~5.3% of frame)
+    auto paint_rim_span = [&](int x_lo, int x_hi) {
+        for (int x = x_lo; x <= x_hi; ++x) {
+            const int32_t ux = crt_lut::u_q14[x];
+            const int32_t us = (ux * vscale_i) >> 14;
+            const int32_t vs = (vy * static_cast<int32_t>(crt_lut::u_scale_q14[x])) >> 14;
+            const int32_t ax = (us < 0) ? -us : us;
+            const int32_t ay = (vs < 0) ? -vs : vs;
+
+            const int32_t edge_px_q4 = crt_lut::calc_edge_px_q4(ax, ay);
+            const uint32_t rim_q8 = (edge_px_q4 < 72)
+                                        ? static_cast<uint32_t>(108 + ((edge_px_q4 * 134711) >> 16))
+                                        : 256u;
+            const uint32_t mul_q8 = (static_cast<uint32_t>(mul_tbl[(crt_lut::u2_q10[x] + v2) >> 3]) * rim_q8) >> 8;
+
+            int32_t xs_q4 = ((us + 16384) * crt_lut::kCxQ4) >> 14;
+            int32_t ys_q4 = ((vs + 16384) * crt_lut::kCyQ4) >> 14;
+            xs_q4 = std::clamp<int32_t>(xs_q4, 0, (WIDTH - 1) * 16 - 1);
+            ys_q4 = std::clamp<int32_t>(ys_q4, 0, (HEIGHT - 1) * 16 - 1);
+
+            const int x0 = xs_q4 >> 4;
+            const int y0 = ys_q4 >> 4;
+            const int r0_idx = std::clamp(y0 - win_lo, 0, max_row_idx);
+            const int r1_idx = std::clamp(y0 + 1 - win_lo, 0, max_row_idx);
+            const uint16_t* const r0 = row_ptrs[r0_idx];
+            const uint16_t* const r1 = row_ptrs[r1_idx];
+            const uint16_t p00 = r0[x0];
+            const uint16_t p10 = r0[x0 + 1];
+            const uint16_t p01 = r1[x0];
+            const uint16_t p11 = r1[x0 + 1];
+
+            const uint32_t gd_idx  = (crt_lut::gx2_q10[x] + gy2) >> 6;
+            const uint32_t gl_base = (gd_idx < 64u) ? crt_lut::glare_g_q8[gd_idx] : 0u;
+            uint32_t gl_r_q8 = (gl_base * t_gl_r) >> 8;
+            uint32_t gl_g_q8 = (gl_base * t_gl_g) >> 8;
+            uint32_t gl_b_q8 = (gl_base * t_gl_b) >> 8;
+            if (has_sweep) {
+                gl_r_q8 += (sweep_r_q8 * rim_q8) >> 8;
+                gl_g_q8 += (sweep_g_q8 * rim_q8) >> 8;
+                gl_b_q8 += (sweep_b_q8 * rim_q8) >> 8;
+            }
+
+            if (((p00 ^ p10) | (p00 ^ p01) | (p00 ^ p11)) == 0) {
+                const uint32_t r5 = std::min<uint32_t>(31u, (static_cast<uint32_t>((p00 >> 10) & 31u) * mul_q8 + gl_r_q8 + 128u) >> 8);
+                const uint32_t g5 = std::min<uint32_t>(31u, (static_cast<uint32_t>((p00 >> 5)  & 31u) * mul_q8 + gl_g_q8 + 128u) >> 8);
+                const uint32_t b5 = std::min<uint32_t>(31u, (static_cast<uint32_t>(p00 & 31u)         * mul_q8 + gl_b_q8 + 128u) >> 8);
+                dst_row[x] = static_cast<uint16_t>(0x8000u | (r5 << 10) | (g5 << 5) | b5);
+            } else {
+                const uint32_t fx  = crt_lut::kSharpLut[xs_q4 & 15];
+                const uint32_t fy  = crt_lut::kSharpLut[ys_q4 & 15];
+                const uint32_t ifx = 16u - fx;
+                const uint32_t ify = 16u - fy;
+                const uint32_t w00 = ifx * ify;
+                const uint32_t w10 = fx  * ify;
+                const uint32_t w01 = ifx * fy;
+                const uint32_t w11 = fx  * fy;
+                const uint32_t rb_q8 =
+                    (((static_cast<uint32_t>(p00 & 0x7C00u) << 6) | (p00 & 0x001Fu)) * w00) +
+                    (((static_cast<uint32_t>(p10 & 0x7C00u) << 6) | (p10 & 0x001Fu)) * w10) +
+                    (((static_cast<uint32_t>(p01 & 0x7C00u) << 6) | (p01 & 0x001Fu)) * w01) +
+                    (((static_cast<uint32_t>(p11 & 0x7C00u) << 6) | (p11 & 0x001Fu)) * w11);
+                const uint32_t g_q8 =
+                    static_cast<uint32_t>((p00 >> 5) & 31u) * w00 +
+                    static_cast<uint32_t>((p10 >> 5) & 31u) * w10 +
+                    static_cast<uint32_t>((p01 >> 5) & 31u) * w01 +
+                    static_cast<uint32_t>((p11 >> 5) & 31u) * w11;
+                const uint32_t r5 = std::min<uint32_t>(31u, ((rb_q8 >> 16) * mul_q8 + (gl_r_q8 << 8) + 32768u) >> 16);
+                const uint32_t g5 = std::min<uint32_t>(31u, (g_q8          * mul_q8 + (gl_g_q8 << 8) + 32768u) >> 16);
+                const uint32_t b5 = std::min<uint32_t>(31u, ((rb_q8 & 0xFFFFu) * mul_q8 + (gl_b_q8 << 8) + 32768u) >> 16);
+                dst_row[x] = static_cast<uint16_t>(0x8000u | (r5 << 10) | (g5 << 5) | b5);
+            }
+        }
+    };
+
+    const int ix0 = crt_lut::inner_x0[y_out];
+    if (ix0 == 255) {
+        paint_rim_span(gx0, gx1);
+        return;
+    }
+    const int ix1 = (WIDTH - 1) - static_cast<int>(crt_lut::inner_x1_off[y_out]);
+    if (gx0 < ix0) paint_rim_span(gx0, ix0 - 1);
+    if (ix1 < gx1) paint_rim_span(ix1 + 1, gx1);
+
+    // Hot interior glass span (84.4% of frame): zero edge checks, zero divisions, zero clamps, SWAR solid-quad fast path
+    if (!has_sweep) {
+        for (int x = ix0; x <= ix1; ++x) {
+            const int32_t us = (static_cast<int32_t>(crt_lut::u_q14[x]) * vscale_i) >> 14;
+            const int32_t vs = (vy * static_cast<int32_t>(crt_lut::u_scale_q14[x])) >> 14;
+            const int32_t xs_q4 = ((us + 16384) * crt_lut::kCxQ4) >> 14;
+            const int32_t ys_q4 = ((vs + 16384) * crt_lut::kCyQ4) >> 14;
+
+            const int x0 = xs_q4 >> 4;
+            const int y0 = ys_q4 >> 4;
+            const uint16_t* const r0 = row_ptrs[y0 - win_lo];
+            const uint16_t* const r1 = row_ptrs[y0 + 1 - win_lo];
+            const uint16_t p00 = r0[x0];
+            const uint16_t p10 = r0[x0 + 1];
+            const uint16_t p01 = r1[x0];
+            const uint16_t p11 = r1[x0 + 1];
+
+            const uint32_t mul_q8 = mul_tbl[(crt_lut::u2_q10[x] + v2) >> 3];
+            const uint32_t gd_idx = (crt_lut::gx2_q10[x] + gy2) >> 6;
+
+            if (((p00 ^ p10) | (p00 ^ p01) | (p00 ^ p11)) == 0) {
+                if (gd_idx >= 64u) {
+                    uint32_t rb = (static_cast<uint32_t>(p00 & 0x7C00u) << 6) | (p00 & 0x001Fu);
+                    rb = rb * mul_q8 + 0x00800080u;
+                    const uint32_t g5 = (static_cast<uint32_t>((p00 >> 5) & 0x1Fu) * mul_q8 + 128u) >> 8;
+                    dst_row[x] = static_cast<uint16_t>(0x8000u | ((rb >> 14) & 0x7C00u) | (g5 << 5) | ((rb >> 8) & 0x1Fu));
+                } else {
+                    const uint32_t gl_base = crt_lut::glare_g_q8[gd_idx];
+                    const uint32_t r5 = std::min<uint32_t>(31u, (static_cast<uint32_t>((p00 >> 10) & 31u) * mul_q8 + ((gl_base * t_gl_r) >> 8) + 128u) >> 8);
+                    const uint32_t g5 = std::min<uint32_t>(31u, (static_cast<uint32_t>((p00 >> 5)  & 31u) * mul_q8 + ((gl_base * t_gl_g) >> 8) + 128u) >> 8);
+                    const uint32_t b5 = std::min<uint32_t>(31u, (static_cast<uint32_t>(p00 & 31u)         * mul_q8 + ((gl_base * t_gl_b) >> 8) + 128u) >> 8);
+                    dst_row[x] = static_cast<uint16_t>(0x8000u | (r5 << 10) | (g5 << 5) | b5);
+                }
+            } else {
+                const uint32_t fx  = crt_lut::kSharpLut[xs_q4 & 15];
+                const uint32_t fy  = crt_lut::kSharpLut[ys_q4 & 15];
+                const uint32_t ifx = 16u - fx;
+                const uint32_t ify = 16u - fy;
+                const uint32_t w00 = ifx * ify;
+                const uint32_t w10 = fx  * ify;
+                const uint32_t w01 = ifx * fy;
+                const uint32_t w11 = fx  * fy;
+                const uint32_t rb_q8 =
+                    (((static_cast<uint32_t>(p00 & 0x7C00u) << 6) | (p00 & 0x001Fu)) * w00) +
+                    (((static_cast<uint32_t>(p10 & 0x7C00u) << 6) | (p10 & 0x001Fu)) * w10) +
+                    (((static_cast<uint32_t>(p01 & 0x7C00u) << 6) | (p01 & 0x001Fu)) * w01) +
+                    (((static_cast<uint32_t>(p11 & 0x7C00u) << 6) | (p11 & 0x001Fu)) * w11);
+                const uint32_t g_q8 =
+                    static_cast<uint32_t>((p00 >> 5) & 31u) * w00 +
+                    static_cast<uint32_t>((p10 >> 5) & 31u) * w10 +
+                    static_cast<uint32_t>((p01 >> 5) & 31u) * w01 +
+                    static_cast<uint32_t>((p11 >> 5) & 31u) * w11;
+                if (gd_idx >= 64u) {
+                    const uint32_t r5 = ((rb_q8 >> 16)     * mul_q8 + 32768u) >> 16;
+                    const uint32_t g5 = (g_q8              * mul_q8 + 32768u) >> 16;
+                    const uint32_t b5 = ((rb_q8 & 0xFFFFu) * mul_q8 + 32768u) >> 16;
+                    dst_row[x] = static_cast<uint16_t>(0x8000u | (r5 << 10) | (g5 << 5) | b5);
+                } else {
+                    const uint32_t gl_base = crt_lut::glare_g_q8[gd_idx];
+                    const uint32_t r5 = std::min<uint32_t>(31u, ((rb_q8 >> 16)     * mul_q8 + (gl_base * t_gl_r) + 32768u) >> 16);
+                    const uint32_t g5 = std::min<uint32_t>(31u, (g_q8              * mul_q8 + (gl_base * t_gl_g) + 32768u) >> 16);
+                    const uint32_t b5 = std::min<uint32_t>(31u, ((rb_q8 & 0xFFFFu) * mul_q8 + (gl_base * t_gl_b) + 32768u) >> 16);
+                    dst_row[x] = static_cast<uint16_t>(0x8000u | (r5 << 10) | (g5 << 5) | b5);
+                }
+            }
+        }
+    } else {
+        for (int x = ix0; x <= ix1; ++x) {
+            const int32_t us = (static_cast<int32_t>(crt_lut::u_q14[x]) * vscale_i) >> 14;
+            const int32_t vs = (vy * static_cast<int32_t>(crt_lut::u_scale_q14[x])) >> 14;
+            const int32_t xs_q4 = ((us + 16384) * crt_lut::kCxQ4) >> 14;
+            const int32_t ys_q4 = ((vs + 16384) * crt_lut::kCyQ4) >> 14;
+
+            const int x0 = xs_q4 >> 4;
+            const int y0 = ys_q4 >> 4;
+            const uint16_t* const r0 = row_ptrs[y0 - win_lo];
+            const uint16_t* const r1 = row_ptrs[y0 + 1 - win_lo];
+            const uint16_t p00 = r0[x0];
+            const uint16_t p10 = r0[x0 + 1];
+            const uint16_t p01 = r1[x0];
+            const uint16_t p11 = r1[x0 + 1];
+
+            const uint32_t mul_q8  = mul_tbl[(crt_lut::u2_q10[x] + v2) >> 3];
+            const uint32_t gd_idx  = (crt_lut::gx2_q10[x] + gy2) >> 6;
+            const uint32_t gl_base = (gd_idx < 64u) ? crt_lut::glare_g_q8[gd_idx] : 0u;
+            const uint32_t gl_r_q8 = sweep_r_q8 + ((gl_base * t_gl_r) >> 8);
+            const uint32_t gl_g_q8 = sweep_g_q8 + ((gl_base * t_gl_g) >> 8);
+            const uint32_t gl_b_q8 = sweep_b_q8 + ((gl_base * t_gl_b) >> 8);
+
+            if (((p00 ^ p10) | (p00 ^ p01) | (p00 ^ p11)) == 0) {
+                const uint32_t r5 = std::min<uint32_t>(31u, (static_cast<uint32_t>((p00 >> 10) & 31u) * mul_q8 + gl_r_q8 + 128u) >> 8);
+                const uint32_t g5 = std::min<uint32_t>(31u, (static_cast<uint32_t>((p00 >> 5)  & 31u) * mul_q8 + gl_g_q8 + 128u) >> 8);
+                const uint32_t b5 = std::min<uint32_t>(31u, (static_cast<uint32_t>(p00 & 31u)         * mul_q8 + gl_b_q8 + 128u) >> 8);
+                dst_row[x] = static_cast<uint16_t>(0x8000u | (r5 << 10) | (g5 << 5) | b5);
+            } else {
+                const uint32_t fx  = crt_lut::kSharpLut[xs_q4 & 15];
+                const uint32_t fy  = crt_lut::kSharpLut[ys_q4 & 15];
+                const uint32_t ifx = 16u - fx;
+                const uint32_t ify = 16u - fy;
+                const uint32_t w00 = ifx * ify;
+                const uint32_t w10 = fx  * ify;
+                const uint32_t w01 = ifx * fy;
+                const uint32_t w11 = fx  * fy;
+                const uint32_t rb_q8 =
+                    (((static_cast<uint32_t>(p00 & 0x7C00u) << 6) | (p00 & 0x001Fu)) * w00) +
+                    (((static_cast<uint32_t>(p10 & 0x7C00u) << 6) | (p10 & 0x001Fu)) * w10) +
+                    (((static_cast<uint32_t>(p01 & 0x7C00u) << 6) | (p01 & 0x001Fu)) * w01) +
+                    (((static_cast<uint32_t>(p11 & 0x7C00u) << 6) | (p11 & 0x001Fu)) * w11);
+                const uint32_t g_q8 =
+                    static_cast<uint32_t>((p00 >> 5) & 31u) * w00 +
+                    static_cast<uint32_t>((p10 >> 5) & 31u) * w10 +
+                    static_cast<uint32_t>((p01 >> 5) & 31u) * w01 +
+                    static_cast<uint32_t>((p11 >> 5) & 31u) * w11;
+                const uint32_t r5 = std::min<uint32_t>(31u, ((rb_q8 >> 16)     * mul_q8 + (gl_r_q8 << 8) + 32768u) >> 16);
+                const uint32_t g5 = std::min<uint32_t>(31u, (g_q8              * mul_q8 + (gl_g_q8 << 8) + 32768u) >> 16);
+                const uint32_t b5 = std::min<uint32_t>(31u, ((rb_q8 & 0xFFFFu) * mul_q8 + (gl_b_q8 << 8) + 32768u) >> 16);
+                dst_row[x] = static_cast<uint16_t>(0x8000u | (r5 << 10) | (g5 << 5) | b5);
+            }
+        }
+    }
+}
+
+void MenuRenderer::render_crt_power_frame(hal::FpgaBus& fpga,
+                                          int half_w, int half_h,
+                                          int beam_boost_q8,
+                                          int dot_radius_px, int dot_bright_q8,
+                                          int y_lo, int y_hi) {
+    if (!strip_) return;
+
+    const auto& tint = pipboy_crt_tint(pipboy_color_);
+    const int32_t bm_r = static_cast<int32_t>(tint.beam_r_q8);
+    const int32_t bm_g = static_cast<int32_t>(tint.beam_g_q8);
+    const int32_t bm_b = static_cast<int32_t>(tint.beam_b_q8);
+    const int32_t gl_r = static_cast<int32_t>(tint.glare_r_q8);
+    const int32_t gl_g = static_cast<int32_t>(tint.glare_g_q8);
+    const int32_t gl_b = static_cast<int32_t>(tint.glare_b_q8);
+
+    const int y_start = std::clamp(y_lo, 0, static_cast<int>(HEIGHT) - 1);
+    const int y_end   = std::clamp(y_hi, y_start, static_cast<int>(HEIGHT) - 1);
+
+    const int32_t dot_r2  = (dot_radius_px > 0) ? (dot_radius_px * dot_radius_px) : 0;
+    const int32_t core_r2 = std::max<int32_t>(1, dot_r2 / 4);
+    const int32_t inv_hw_q16 = (half_w > 0) ? (65536 / half_w) : 0;
+    const int32_t inv_hh_q16 = (half_h > 0) ? (65536 / half_h) : 0;
+    const int32_t inv_dr2_q16 = (dot_r2 > 0) ? (65536 / dot_r2) : 0;
+    const int32_t inv_cr2_q16 = (dot_r2 > 0) ? (65536 / core_r2) : 0;
+
+    for (int sy = y_start; sy <= y_end; sy += STRIP_H) {
+        const int rows = std::min<int>(STRIP_H, y_end - sy + 1);
+        for (int r = 0; r < rows; ++r) {
+            const int y_out = sy + r;
+            uint16_t* dst_row = strip_ + static_cast<size_t>(r) * WIDTH;
+            const int32_t  vy       = crt_lut::v_q14[y_out];
+            const int32_t  vscale_i = static_cast<int32_t>(crt_lut::v_scale_q14[y_out]);
+            const uint32_t gy2      = crt_lut::gy2_q10[y_out];
+            const int32_t  scan_q8  = (y_out & 1) ? 216 : 256;
+            const int32_t  brush    = (y_out & 1) ? 2 : 0;
+            const int32_t  dy_dot   = y_out - (HEIGHT / 2);
+            const int32_t  dy_dot2  = dy_dot * dy_dot;
+            const int      gx0      = crt_lut::glass_x0[y_out];
+            const int      gx1      = (gx0 == 255) ? -1 : ((WIDTH - 1) - static_cast<int>(crt_lut::glass_x1_off[y_out]));
+            const int      ix0      = crt_lut::inner_x0[y_out];
+            const int      ix1      = (ix0 == 255) ? -1 : ((WIDTH - 1) - static_cast<int>(crt_lut::inner_x1_off[y_out]));
+
+            for (int x = 0; x < WIDTH; ++x) {
+                const int32_t ux = crt_lut::u_q14[x];
+                const int32_t us = (ux * vscale_i) >> 14;
+                const int32_t vs = (vy * static_cast<int32_t>(crt_lut::u_scale_q14[x])) >> 14;
+                const int32_t ax = (us < 0) ? -us : us;
+                const int32_t ay = (vs < 0) ? -vs : vs;
+
+                if (x < gx0 || x > gx1) {
+                    const int32_t edge_px_q4 = crt_lut::calc_edge_px_q4(ax, ay);
+                    dst_row[x] = crt_bezel_pixel(x, y_out, ux, vy, edge_px_q4, brush);
+                    continue;
+                }
+
+                // Base unlit dark CRT glass + subtle dome glass reflection (color-matched)
+                const uint32_t gd_idx = (crt_lut::gx2_q10[x] + gy2) >> 6;
+                const int32_t gl_5 = (gd_idx < 64u) ? ((static_cast<int32_t>(crt_lut::glare_g_q8[gd_idx]) * 180) >> 16) : 0;
+                int32_t r5 = static_cast<int32_t>(tint.unlit_r5) + ((gl_5 * gl_r) >> 8);
+                int32_t g5 = static_cast<int32_t>(tint.unlit_g5) + ((gl_5 * gl_g) >> 8);
+                int32_t b5 = static_cast<int32_t>(tint.unlit_b5) + ((gl_5 * gl_b) >> 8);
+
+                // Collapsing / expanding curved phosphor raster beam
+                if (half_w > 0 && half_h > 0 && beam_boost_q8 > 0) {
+                    const int32_t dx_px = (ax * crt_lut::kCxQ4) >> 18;
+                    const int32_t dy_px = (ay * crt_lut::kCyQ4) >> 18;
+                    if (dx_px <= half_w && dy_px <= half_h) {
+                        const int32_t x_fall = 256 - (((dx_px * 72) * inv_hw_q16) >> 16);
+                        const int32_t y_fall = 256 - (((dy_px * 96) * inv_hh_q16) >> 16);
+                        int32_t inten = (beam_boost_q8 * x_fall) >> 8;
+                        inten = (inten * y_fall) >> 8;
+                        if (half_h >= 14) {
+                            const int band = ((dy_px * 7) * inv_hh_q16) >> 16;
+                            const int32_t echo_q8 = ((band & 1) == 0) ? 256 : 168;
+                            inten = (inten * echo_q8) >> 8;
+                            inten = (inten * scan_q8) >> 8;
+                        }
+                        const int32_t p5 = (inten * 31) >> 8;
+                        r5 += (p5 * bm_r) >> 8;
+                        g5 += (p5 * bm_g) >> 8;
+                        b5 += (p5 * bm_b) >> 8;
+                        if (inten > 160) {
+                            const int32_t hot = ((inten - 160) * 28) >> 8;
+                            r5 += hot;
+                            g5 += hot;
+                            b5 += hot;
+                        }
+                    } else if (dx_px <= half_w && dy_px > half_h && dy_px <= half_h + 5) {
+                        const int32_t d_halo = dy_px - half_h;
+                        const int32_t x_taper = 256 - (((dx_px * 128) * inv_hw_q16) >> 16);
+                        const int32_t h_inten = ((((beam_boost_q8 * (6 - d_halo)) * 4681) >> 16) * x_taper) >> 8;
+                        const int32_t h5 = (h_inten * 20) >> 8;
+                        r5 += (h5 * bm_r) >> 8;
+                        g5 += (h5 * bm_g) >> 8;
+                        b5 += (h5 * bm_b) >> 8;
+                    }
+                }
+
+                // Central pinpoint CRT cathode phosphor dot + glow halo
+                if (dot_r2 > 0 && dot_bright_q8 > 0) {
+                    const int32_t dx_dot = x - (WIDTH / 2);
+                    const int32_t d2 = dx_dot * dx_dot + dy_dot2;
+                    if (d2 < dot_r2) {
+                        const int32_t fall = (((dot_r2 - d2) * dot_bright_q8) * inv_dr2_q16) >> 16;
+                        const int32_t f5 = (fall * 31) >> 8;
+                        r5 += (f5 * bm_r) >> 8;
+                        g5 += (f5 * bm_g) >> 8;
+                        b5 += (f5 * bm_b) >> 8;
+                        if (d2 < core_r2) {
+                            const int32_t core = (((core_r2 - d2) * dot_bright_q8) * inv_cr2_q16) >> 16;
+                            const int32_t c5 = (core * 28) >> 8;
+                            r5 += c5;
+                            g5 += c5;
+                            b5 += c5;
+                        }
+                    }
+                }
+
+                // Inner curved bezel rim drop shadow (skip for interior glass pixels)
+                if (x < ix0 || x > ix1) {
+                    const int32_t edge_px_q4 = crt_lut::calc_edge_px_q4(ax, ay);
+                    if (edge_px_q4 < 72) {
+                        const int32_t sh_q8 = 108 + ((edge_px_q4 * 134711) >> 16);
+                        r5 = (r5 * sh_q8) >> 8;
+                        g5 = (g5 * sh_q8) >> 8;
+                        b5 = (b5 * sh_q8) >> 8;
+                    }
+                }
+
+                r5 = std::clamp<int32_t>(r5, 0, 31);
+                g5 = std::clamp<int32_t>(g5, 0, 31);
+                b5 = std::clamp<int32_t>(b5, 0, 31);
+                dst_row[x] = static_cast<uint16_t>(0x8000u | (static_cast<uint16_t>(r5) << 10) |
+                                                   (static_cast<uint16_t>(g5) << 5) | static_cast<uint16_t>(b5));
+            }
+        }
+        write_strip_raw(fpga, sy, rows, strip_);
+    }
+}
+
+void MenuRenderer::render_crt_standby_blank(hal::FpgaBus& fpga, bool show_standby_hint) {
+    if (!show_standby_hint) {
+        render_crt_power_frame(fpga, 0, 0, 0, 0, 0);
+        return;
+    }
+    if (!strip_) return;
+    const auto& p = pal();
+    const int saved_sweep = crt_sweep_y_;
+    crt_sweep_y_ = -1; // Calm dark standby CRT with dim phosphor status text
+    for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg_dark);
+        draw_text_in_strip(sy, 120, 108, "PIP-BUB STANDBY", p.dim, 15);
+        draw_text_in_strip(sy, 104, 124, "Press POWER to wake", p.border, 19);
+        flush_strip(fpga, sy, /*allow_crt=*/true);
+    }
+    crt_sweep_y_ = saved_sweep;
+}
+
+void MenuRenderer::play_crt_sleep_anim(hal::FpgaBus& fpga, bool show_standby_hint) {
+    if (!strip_ || !ui_theme_has_crt_curve(theme_)) return;
+    struct KeyFrame { int hw, hh, beam, dr, db, ms; };
+    // Smooth ~60 FPS CRT raster collapse -> white-hot horizontal beam -> cathode dot decay (~305 ms total)
+    static constexpr KeyFrame kOffFrames[] = {
+        { 172, 104, 155,  0,   0, 17 },
+        { 172,  76, 185,  0,   0, 17 },
+        { 172,  48, 218,  0,   0, 17 },
+        { 172,  26, 250,  0,   0, 17 },
+        { 172,  12, 288,  0,   0, 17 },
+        { 170,   4, 330,  5, 130, 17 },
+        { 152,   2, 360,  8, 210, 17 },
+        { 108,   2, 348, 11, 268, 17 },
+        {  62,   2, 326, 13, 305, 17 },
+        {  24,   2, 295, 14, 330, 17 },
+        {   0,   0,   0, 14, 320, 20 },
+        {   0,   0,   0, 12, 260, 22 },
+        {   0,   0,   0, 10, 195, 22 },
+        {   0,   0,   0,  7, 130, 22 },
+        {   0,   0,   0,  5,  78, 22 },
+        {   0,   0,   0,  3,  38, 20 },
+    };
+    auto frame_ext = [](const KeyFrame& f) -> int {
+        const int beam_ext = (f.hh > 0) ? (f.hh + 8) : 0;
+        const int dot_ext  = (f.dr > 0) ? (f.dr + 2) : 0;
+        return std::max(beam_ext, dot_ext) + 10;
+    };
+    int prev_ext = HEIGHT;
+    for (size_t i = 0; i < sizeof(kOffFrames) / sizeof(kOffFrames[0]); ++i) {
+        const auto& f = kOffFrames[i];
+        const int cur_ext = frame_ext(f);
+        const int span = (i == 0) ? HEIGHT : std::max(prev_ext, cur_ext);
+        const int y0 = (span >= HEIGHT / 2) ? 0 : (HEIGHT / 2 - span);
+        const int y1 = (span >= HEIGHT / 2) ? (HEIGHT - 1) : (HEIGHT / 2 + span);
+        const int64_t t0 = esp_timer_get_time();
+        render_crt_power_frame(fpga, f.hw, f.hh, f.beam, f.dr, f.db, y0, y1);
+        crt_pace_frame(t0, f.ms);
+        prev_ext = cur_ext;
+    }
+    if (show_standby_hint) {
+        render_crt_standby_blank(fpga, true);
+    } else {
+        const int y0 = std::max(0, HEIGHT / 2 - prev_ext);
+        const int y1 = std::min(static_cast<int>(HEIGHT) - 1, HEIGHT / 2 + prev_ext);
+        render_crt_power_frame(fpga, 0, 0, 0, 0, 0, y0, y1);
+    }
+}
+
+void MenuRenderer::play_crt_wake_anim(hal::FpgaBus& fpga) {
+    if (!strip_ || !ui_theme_has_crt_curve(theme_)) return;
+    struct KeyFrame { int hw, hh, beam, dr, db, ms; };
+    // Smooth ~60 FPS CRT cathode warm-up dot -> horizontal beam flash -> vertical raster bloom (~230 ms total)
+    static constexpr KeyFrame kOnFrames[] = {
+        {   0,   0,   0,  4,  90, 18 },
+        {   0,   0,   0,  9, 210, 18 },
+        {   0,   0,   0, 13, 315, 18 },
+        {  36,   2, 315, 12, 285, 17 },
+        {  92,   2, 345,  9, 230, 17 },
+        { 148,   2, 355,  5, 145, 17 },
+        { 172,   5, 325,  0,   0, 17 },
+        { 172,  14, 282,  0,   0, 17 },
+        { 172,  28, 245,  0,   0, 17 },
+        { 172,  48, 210,  0,   0, 17 },
+        { 172,  72, 180,  0,   0, 17 },
+        { 172,  96, 150,  0,   0, 17 },
+        { 172, 114, 125,  0,   0, 17 },
+    };
+    auto frame_ext = [](const KeyFrame& f) -> int {
+        const int beam_ext = (f.hh > 0) ? (f.hh + 8) : 0;
+        const int dot_ext  = (f.dr > 0) ? (f.dr + 2) : 0;
+        return std::max(beam_ext, dot_ext) + 10;
+    };
+    int prev_ext = HEIGHT;
+    for (size_t i = 0; i < sizeof(kOnFrames) / sizeof(kOnFrames[0]); ++i) {
+        const auto& f = kOnFrames[i];
+        const int cur_ext = frame_ext(f);
+        const int span = (i == 0) ? HEIGHT : std::max(prev_ext, cur_ext);
+        const int y0 = (span >= HEIGHT / 2) ? 0 : (HEIGHT / 2 - span);
+        const int y1 = (span >= HEIGHT / 2) ? (HEIGHT - 1) : (HEIGHT / 2 + span);
+        const int64_t t0 = esp_timer_get_time();
+        render_crt_power_frame(fpga, f.hw, f.hh, f.beam, f.dr, f.db, y0, y1);
+        crt_pace_frame(t0, f.ms);
+        prev_ext = cur_ext;
+    }
+    crt_prev_sweep_y_  = -1;
+    crt_sweep_y_       = 0;
+    crt_sweep_y_q4_    = 0;
+    crt_sweep_step_q4_ = 24;
+    crt_last_step_us_  = esp_timer_get_time();
+    crt_next_sweep_us_ = 0;
+}
+
+void MenuRenderer::render_pipboy_boot_terminal(hal::FpgaBus& fpga, int visible_lines, bool show_cursor,
+                                               int last_line_chars) {
+    if (!strip_) return;
+    const auto& p = pal();
+    struct BootLine { const char* text; int y; bool centered; uint16_t col; };
+    const BootLine kLines[] = {
+        { "******* PIP-OS(R) V7.1.0.8 *******",        28,  true,  p.accent2 },
+        { "COPYRIGHT 2075 ROBCO(R)",                   60,  false, p.accent  },
+        { "LOADER V1.1 // GEM OS v" GEM_OS_VERSION,    76,  false, p.accent  },
+        { "EXEC VERSION 41.10",                        92,  false, p.accent  },
+        { "64K RAM SYSTEM // XC7A100T FPGA OK",       108,  false, p.accent  },
+        { "38911 BYTES FREE",                         124,  false, p.dim     },
+        { "NO HOLOTAPE FOUND",                        140,  false, p.dim     },
+        { "LOAD ROM(1): DEITRIX 303",                 156,  false, p.accent  },
+        { "> INITIALIZING GEMBOY BIOS... [OK]",       188,  false, p.accent2 },
+    };
+    constexpr int kTotal = static_cast<int>(sizeof(kLines) / sizeof(kLines[0]));
+    const int n = std::clamp(visible_lines, 0, kTotal);
+
+    int cur_x = 26;
+    int cur_y = 60;
+    int last_shown_len = 0;
+    if (n > 0) {
+        const auto& last = kLines[n - 1];
+        const int full_len = static_cast<int>(std::strlen(last.text));
+        last_shown_len = (last_line_chars < 0) ? full_len : std::clamp(last_line_chars, 0, full_len);
+        const int lx = last.centered ? (WIDTH - full_len * 8) / 2 : 26;
+        cur_x = std::min(WIDTH - 30, lx + last_shown_len * 8 + 2);
+        cur_y = last.y;
+    }
+
+    for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
+        if (!crt_src_range_needed(sy, sy + STRIP_H - 1)) {
+            flush_strip(fpga, sy, /*allow_crt=*/true);
+            continue;
+        }
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg_dark);
+
+        // Pip-Boy curved terminal corner brackets
+        fill_rect_in_strip(sy, 18,  16, 324, 1, p.border);
+        fill_rect_in_strip(sy, 18, 222, 324, 1, p.border);
+        fill_rect_in_strip(sy, 18,  16,   2, 10, p.accent);
+        fill_rect_in_strip(sy, 340, 16,   2, 10, p.accent);
+        fill_rect_in_strip(sy, 18, 213,   2, 10, p.accent);
+        fill_rect_in_strip(sy, 340, 213,  2, 10, p.accent);
+
+        for (int i = 0; i < n; ++i) {
+            const int len = static_cast<int>(std::strlen(kLines[i].text));
+            const int lx  = kLines[i].centered ? (WIDTH - len * 8) / 2 : 26;
+            const int mc  = (i == n - 1) ? std::min(39, last_shown_len) : 39;
+            if (mc > 0) {
+                draw_text_in_strip(sy, lx, kLines[i].y, kLines[i].text, kLines[i].col, mc);
+            }
+        }
+        if (show_cursor) {
+            fill_rect_in_strip(sy, cur_x, cur_y, 7, 8, p.accent2);
+        }
+
+        flush_strip(fpga, sy, /*allow_crt=*/true);
+    }
+}
+
+void MenuRenderer::render_pipboy_boot_mascot(hal::FpgaBus& fpga, int title_chars, bool show_sub) {
+    if (!strip_) return;
+    const auto& p = pal();
+    const uint16_t kRadar = p.track;
+    const uint16_t* const vt_pal   = theme_art::pipboy_palette(pipboy_color_);
+    const uint16_t* const bub_pal  = mascot::pipboy_palette(pipboy_color_);
+    constexpr int kMascotW = mascot::kCardW * 2; // 112 px
+    constexpr int kMascotX = (WIDTH - kMascotW) / 2;
+    constexpr int kMascotY = 28;
+    const char* kTitle = "GemBoy, by Vault-Tec";
+    const char* kSub   = "ROBCO PIP-OS  //  GEM OS READY";
+    const int title_len   = static_cast<int>(std::strlen(kTitle));
+    const int shown_title = (title_chars < 0) ? title_len : std::clamp(title_chars, 0, title_len);
+    const int title_x     = (WIDTH - title_len * 8) / 2;
+    const int sub_x       = (WIDTH - static_cast<int>(std::strlen(kSub)) * 8) / 2;
+
+    for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
+        if (!crt_src_range_needed(sy, sy + STRIP_H - 1)) {
+            flush_strip(fpga, sy, /*allow_crt=*/true);
+            continue;
+        }
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg_dark);
+
+        // Pip-Boy curved CRT outer corner brackets
+        fill_rect_in_strip(sy, 18,  16, 324, 1, p.border);
+        fill_rect_in_strip(sy, 18, 222, 324, 1, p.border);
+        fill_rect_in_strip(sy, 18,  16,   2, 14, p.accent2);
+        fill_rect_in_strip(sy, 340, 16,   2, 14, p.accent2);
+        fill_rect_in_strip(sy, 18, 209,   2, 14, p.accent2);
+        fill_rect_in_strip(sy, 340, 209,  2, 14, p.accent2);
+
+        // Flanking Vault-Tec winged ring emblems + subtle radar horizon lines
+        draw_sprite_4bpp_in_strip(sy, 34, 72,
+                                  theme_art::kIconW, theme_art::kIconH,
+                                  theme_art::kIconPipBoy4bpp, vt_pal);
+        draw_sprite_4bpp_in_strip(sy, WIDTH - 34 - theme_art::kIconW, 72,
+                                  theme_art::kIconW, theme_art::kIconH,
+                                  theme_art::kIconPipBoy4bpp, vt_pal);
+        fill_rect_in_strip(sy, 34, 110, 44, 1, kRadar);
+        fill_rect_in_strip(sy, WIDTH - 34 - 44, 110, 44, 1, kRadar);
+
+        // 2x scaled Pip-Boy phosphor Bub mascot giving thumbs-up
+        draw_sprite_4bpp_scaled_in_strip(sy, kMascotX, kMascotY,
+                                         mascot::kCardW, mascot::kCardH,
+                                         mascot::kCard4bpp, bub_pal, 2);
+
+        // Phosphor pedestal divider + "GemBoy, by Vault-Tec" title
+        fill_rect_in_strip(sy, 72, 156, 216, 1, p.accent);
+        fill_rect_in_strip(sy, 96, 158, 168, 1, p.dim);
+        if (shown_title > 0) {
+            draw_text_in_strip(sy, title_x, 169, kTitle, p.accent2, shown_title);
+        }
+        if (title_chars >= 0 && shown_title < title_len) {
+            fill_rect_in_strip(sy, title_x + shown_title * 8 + 2, 169, 7, 8, p.accent2);
+        }
+        if (show_sub) {
+            draw_text_in_strip(sy, sub_x, 189, kSub, p.dim, 34);
+        }
+
+        flush_strip(fpga, sy, /*allow_crt=*/true);
+    }
+}
+
+void MenuRenderer::flush_strip(hal::FpgaBus& fpga, int sy, bool allow_crt) {
+    if (sy == 0 && !cap_fp_) {
         if (!marquee_frame_armed_) {
             marquee_.active   = false;
             marquee_.finished = false;
@@ -544,8 +2529,98 @@ void MenuRenderer::flush_strip(hal::FpgaBus& fpga, int sy) {
 
     const int rows = std::min<int>(STRIP_H, static_cast<int>(HEIGHT) - sy);
     if (rows <= 0) return;
-    const uint32_t off = static_cast<uint32_t>(sy) * WIDTH * sizeof(uint16_t);
-    fpga.write_overlay(off, {strip_, static_cast<size_t>(rows) * WIDTH});
+
+    if (allow_crt && ui_theme_has_crt_curve(theme_)) {
+        const int have_end = sy + rows;
+        const int dirty_y0 = cap_fp_ ? 0 : std::clamp(crt_dirty_y0_, 0, static_cast<int>(HEIGHT) - 1);
+        const int dirty_y1 = cap_fp_ ? (static_cast<int>(HEIGHT) - 1)
+                                     : std::clamp(crt_dirty_y1_, 0, static_cast<int>(HEIGHT) - 1);
+        const bool partial_band = (dirty_y0 > 0 || dirty_y1 < static_cast<int>(HEIGHT) - 1);
+
+        if (sy == 0) {
+            release_crt_frame_buffers();
+            const int want_out_h = cap_fp_ ? 1 : CRT_OUT_H;
+            const uint32_t out_caps = cap_fp_ ? MALLOC_CAP_INTERNAL
+                                              : (MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+            crt_prev_ = static_cast<uint16_t*>(
+                heap_caps_malloc(static_cast<size_t>(WIDTH) * CRT_PREV_H * sizeof(uint16_t),
+                                 MALLOC_CAP_INTERNAL));
+            crt_out_ = static_cast<uint16_t*>(
+                heap_caps_malloc(static_cast<size_t>(WIDTH) * static_cast<size_t>(want_out_h) * sizeof(uint16_t),
+                                 out_caps));
+            if (crt_prev_ && crt_out_) {
+                crt_out_cap_      = want_out_h;
+                crt_frame_active_ = true;
+                crt_next_emit_y_  = 0;
+            } else {
+                ESP_LOGW(TAG, "CRT transient alloc failed (cap=%d, free=%u, largest=%u); falling back to flat strip",
+                         cap_fp_ ? 1 : 0,
+                         static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                         static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+                release_crt_frame_buffers();
+            }
+        }
+
+        if (crt_frame_active_ && crt_prev_ && crt_out_) {
+            while (crt_next_emit_y_ < HEIGHT &&
+                   (have_end >= HEIGHT || static_cast<int>(crt_lut::max_src_y[crt_next_emit_y_]) < have_end)) {
+                while (crt_next_emit_y_ < HEIGHT &&
+                       (have_end >= HEIGHT || static_cast<int>(crt_lut::max_src_y[crt_next_emit_y_]) < have_end) &&
+                       (crt_next_emit_y_ < dirty_y0 || crt_next_emit_y_ > dirty_y1)) {
+                    ++crt_next_emit_y_;
+                }
+                int batch = 0;
+                const int batch_y0 = crt_next_emit_y_;
+                while (batch < crt_out_cap_ &&
+                       crt_next_emit_y_ < HEIGHT &&
+                       crt_next_emit_y_ >= dirty_y0 &&
+                       crt_next_emit_y_ <= dirty_y1 &&
+                       (have_end >= HEIGHT || static_cast<int>(crt_lut::max_src_y[crt_next_emit_y_]) < have_end)) {
+                    warp_crt_row(crt_next_emit_y_, sy, rows,
+                                 crt_out_ + static_cast<size_t>(batch) * WIDTH);
+                    ++crt_next_emit_y_;
+                    ++batch;
+                }
+                if (batch > 0) {
+                    write_strip_raw(fpga, batch_y0, batch, crt_out_);
+                }
+            }
+
+            if (have_end < HEIGHT) {
+                const int req_y0 = (dirty_y0 == 0)
+                                       ? 0
+                                       : std::max(0, (static_cast<int>(HEIGHT) - 1) -
+                                                         static_cast<int>(crt_lut::max_src_y[(HEIGHT - 1) - dirty_y0]) - 2);
+                if (crt_next_emit_y_ <= dirty_y1 && have_end > req_y0) {
+                    if (rows >= CRT_PREV_H) {
+                        std::memcpy(crt_prev_,
+                                    strip_ + static_cast<size_t>(rows - CRT_PREV_H) * WIDTH,
+                                    static_cast<size_t>(CRT_PREV_H) * WIDTH * sizeof(uint16_t));
+                    } else {
+                        const int keep = CRT_PREV_H - rows;
+                        std::memmove(crt_prev_,
+                                     crt_prev_ + static_cast<size_t>(rows) * WIDTH,
+                                     static_cast<size_t>(keep) * WIDTH * sizeof(uint16_t));
+                        std::memcpy(crt_prev_ + static_cast<size_t>(keep) * WIDTH,
+                                    strip_,
+                                    static_cast<size_t>(rows) * WIDTH * sizeof(uint16_t));
+                    }
+                }
+            } else {
+                release_crt_frame_buffers();
+                clear_crt_dirty_band();
+            }
+            return;
+        }
+        if (partial_band) {
+            if (have_end >= HEIGHT) {
+                clear_crt_dirty_band();
+            }
+            return;
+        }
+    }
+
+    write_strip_raw(fpga, sy, rows, strip_);
 }
 
 void MenuRenderer::render_volume_osd_ingame(hal::FpgaBus& fpga, uint8_t volume, bool headphones, bool clear_transparent) {
@@ -555,7 +2630,7 @@ void MenuRenderer::render_volume_osd_ingame(hal::FpgaBus& fpga, uint8_t volume, 
         if (!clear_transparent) {
             draw_volume_osd_in_strip(sy, volume, headphones, /*mono_2bit=*/true);
         }
-        flush_strip(fpga, sy);
+        flush_strip(fpga, sy, /*allow_crt=*/false);
     }
 }
 
@@ -566,7 +2641,7 @@ void MenuRenderer::render_brightness_osd_ingame(hal::FpgaBus& fpga, float bright
         if (!clear_transparent) {
             draw_brightness_osd_in_strip(sy, brightness, /*mono_2bit=*/true);
         }
-        flush_strip(fpga, sy);
+        flush_strip(fpga, sy, /*allow_crt=*/false);
     }
 }
 
@@ -577,7 +2652,7 @@ void MenuRenderer::render_toast_ingame(hal::FpgaBus& fpga, bool clear_transparen
         if (!clear_transparent) {
             draw_toast_in_strip(sy, /*mono_2bit=*/true);
         }
-        flush_strip(fpga, sy);
+        flush_strip(fpga, sy, /*allow_crt=*/false);
     }
 }
 
@@ -589,7 +2664,7 @@ void MenuRenderer::clear_perf_osd_ingame(hal::FpgaBus& fpga) {
             if (osd_is_bri_) draw_brightness_osd_in_strip(sy, osd_bri_, true);
             else             draw_volume_osd_in_strip(sy, osd_volume_, osd_hp_, true);
         }
-        flush_strip(fpga, sy);
+        flush_strip(fpga, sy, /*allow_crt=*/false);
     }
     last_hud_y0_ = -1;
     last_hud_y1_ = -1;
@@ -740,7 +2815,7 @@ void MenuRenderer::render_perf_osd_ingame(hal::FpgaBus& fpga,
                 if (osd_is_bri_) draw_brightness_osd_in_strip(sy, osd_bri_, true);
                 else             draw_volume_osd_in_strip(sy, osd_volume_, osd_hp_, true);
             }
-            flush_strip(fpga, sy);
+            flush_strip(fpga, sy, /*allow_crt=*/false);
         }
     }
 
@@ -768,7 +2843,7 @@ void MenuRenderer::render_perf_osd_ingame(hal::FpgaBus& fpga,
             if (osd_is_bri_) draw_brightness_osd_in_strip(sy, osd_bri_, true);
             else             draw_volume_osd_in_strip(sy, osd_volume_, osd_hp_, true);
         }
-        flush_strip(fpga, sy);
+        flush_strip(fpga, sy, /*allow_crt=*/false);
     }
 
     last_hud_y0_ = new_y0;
@@ -811,32 +2886,33 @@ void MenuRenderer::render_splash(hal::FpgaBus& fpga) {
                 strip_[static_cast<size_t>(dy) * WIDTH + x] = next_pixel_argb1555();
             }
         }
-        flush_strip(fpga, sy);
+        flush_strip(fpga, sy, /*allow_crt=*/false);
     }
 }
 
 void MenuRenderer::render_about(hal::FpgaBus& fpga, int scroll_offset, int& out_max_scroll) {
     if (!strip_) return;
+    const auto& p = pal();
     struct AboutLine { const char* text; uint16_t col; };
-    static constexpr AboutLine kLines[] = {
-        { "GEM OS v" GEM_OS_VERSION,                    theme::ACCENT },
-        { "Community Firmware for Game Bub (Rev 4)",    theme::TEXT },
-        { "Target: ESP32-S3 + Xilinx XC7A35T FPGA",     theme::DIM },
-        { "",                                           theme::DIM },
-        { "CREDITS",                                    theme::GREEN },
-        { "Created by the Game Bub Community",          theme::TEXT },
-        { "Co-developed with Gemini (Google)",          theme::TEXT },
-        { "",                                           theme::DIM },
-        { "STOCK HARDWARE & FIRMWARE ATTRIBUTION",      theme::GREEN },
-        { "Game Bub Open-Source FPGA Handheld",         theme::TEXT },
-        { "by Eli Lipsitz (github.com/elipsitz/gamebub)", theme::DIM },
-        { "Hardware bring-up, FPGA bus, GB/GBA cores",  theme::DIM },
-        { "",                                           theme::DIM },
-        { "LIBRARIES & LICENSES",                       theme::GREEN },
-        { "SameBoy Boot ROMs & Cult-of-GBA-BIOS - MIT", theme::DIM },
-        { "ESP-IDF (Espressif Systems) - Apache-2.0",   theme::DIM },
-        { "Heatshrink (Scott Vokes) - ISC License",     theme::DIM },
-        { "GEM OS Release License: GPL-3.0-or-later",   theme::TEXT },
+    const AboutLine kLines[] = {
+        { "GEM OS v" GEM_OS_VERSION,                    p.accent },
+        { "Community Firmware for Game Bub (Rev 4)",    p.text },
+        { "Target: ESP32-S3 + Xilinx XC7A35T FPGA",     p.dim },
+        { "",                                           p.dim },
+        { "CREDITS",                                    p.green },
+        { "Created by the Game Bub Community",          p.text },
+        { "Co-developed with Gemini (Google)",          p.text },
+        { "",                                           p.dim },
+        { "STOCK HARDWARE & FIRMWARE ATTRIBUTION",      p.green },
+        { "Game Bub Open-Source FPGA Handheld",         p.text },
+        { "by Eli Lipsitz (github.com/elipsitz/gamebub)", p.dim },
+        { "Hardware bring-up, FPGA bus, GB/GBA cores",  p.dim },
+        { "",                                           p.dim },
+        { "LIBRARIES & LICENSES",                       p.green },
+        { "SameBoy Boot ROMs & Cult-of-GBA-BIOS - MIT", p.dim },
+        { "ESP-IDF (Espressif Systems) - Apache-2.0",   p.dim },
+        { "Heatshrink (Scott Vokes) - ISC License",     p.dim },
+        { "GEM OS Release License: GPL-3.0-or-later",   p.text },
     };
     constexpr int kTotalLines = static_cast<int>(sizeof(kLines) / sizeof(kLines[0]));
     constexpr int kVisible    = 13;
@@ -844,8 +2920,8 @@ void MenuRenderer::render_about(hal::FpgaBus& fpga, int scroll_offset, int& out_
     int start = std::clamp(scroll_offset, 0, out_max_scroll);
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
-        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG);
-        draw_header_bar(sy, "ABOUT & CREDITS", theme::ACCENT, 24);
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg);
+        draw_header_bar(sy, "ABOUT & CREDITS", p.accent, 24);
 
         for (int i = 0; i < kVisible && (start + i) < kTotalLines; ++i) {
             int ry = 28 + i * 14;
@@ -860,26 +2936,26 @@ void MenuRenderer::render_about(hal::FpgaBus& fpga, int scroll_offset, int& out_
 
 void MenuRenderer::render_diagnostics_warning(hal::FpgaBus& fpga) {
     if (!strip_) return;
+    const auto& p = pal();
 
-    constexpr uint16_t COL_WARN_BG = rgb888_to_argb1555(54, 24, 24);
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
-        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG);
-        draw_header_bar(sy, "SYSTEM DIAGNOSTICS - NOTICE", theme::AMBER, 34);
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg);
+        draw_header_bar(sy, "SYSTEM DIAGNOSTICS - NOTICE", p.amber, 34);
 
-        fill_rect_in_strip(sy, 16, 40, 328, 126, COL_WARN_BG);
-        fill_rect_in_strip(sy, 16, 40, 328, 2, theme::WARN);
-        fill_rect_in_strip(sy, 16, 165, 328, 1, theme::WARN);
-        fill_rect_in_strip(sy, 16, 40, 1, 126, theme::WARN);
-        fill_rect_in_strip(sy, 343, 40, 1, 126, theme::WARN);
+        fill_rect_in_strip(sy, 16, 40, 328, 126, p.warn_bg);
+        fill_rect_in_strip(sy, 16, 40, 328, 2, p.warn);
+        fill_rect_in_strip(sy, 16, 165, 328, 1, p.warn);
+        fill_rect_in_strip(sy, 16, 40, 1, 126, p.warn);
+        fill_rect_in_strip(sy, 343, 40, 1, 126, p.warn);
 
-        draw_text_in_strip(sy, 28,  52, "ADVANCED HARDWARE TELEMETRY MENU", theme::AMBER, 38);
-        draw_text_in_strip(sy, 28,  72, "Displays live SRAM, CPU load,", theme::TEXT, 38);
-        draw_text_in_strip(sy, 28,  86, "battery voltage, power draw,", theme::TEXT, 38);
-        draw_text_in_strip(sy, 28, 100, "uptime, Wi-Fi IP, and USB JTAG.", theme::TEXT, 38);
-        draw_text_in_strip(sy, 28, 124, "Intended for troubleshooting and", theme::DIM, 38);
-        draw_text_in_strip(sy, 28, 138, "hardware performance monitoring.", theme::DIM, 38);
+        draw_text_in_strip(sy, 28,  52, "ADVANCED HARDWARE TELEMETRY MENU", p.amber, 38);
+        draw_text_in_strip(sy, 28,  72, "Displays live SRAM, CPU load,", p.text, 38);
+        draw_text_in_strip(sy, 28,  86, "battery voltage, power draw,", p.text, 38);
+        draw_text_in_strip(sy, 28, 100, "uptime, Wi-Fi IP, and USB JTAG.", p.text, 38);
+        draw_text_in_strip(sy, 28, 124, "Intended for troubleshooting and", p.dim, 38);
+        draw_text_in_strip(sy, 28, 138, "hardware performance monitoring.", p.dim, 38);
 
-        draw_text_in_strip(sy, 56, 180, "Proceed to System Diagnostics?", theme::ACCENT, 34);
+        draw_text_in_strip(sy, 56, 180, "Proceed to System Diagnostics?", p.accent, 34);
 
         draw_footer_bar(sy, "A:Continue  B:Cancel");
         draw_overlays_in_strip(sy);
@@ -899,6 +2975,7 @@ void MenuRenderer::render_diagnostics(hal::FpgaBus& fpga,
                                       uint16_t batt_flags,
                                       bool usb_jtag_mode) {
     if (!strip_) return;
+    const auto& p = pal();
 
     char l_sram[48], l_smin[48], l_lrg[48], l_cpu[48], l_batt[48], l_pwr[48], l_up[48], l_wifi[48], l_dock[48], l_usb[48], l_bld[48];
     std::snprintf(l_sram, sizeof(l_sram), "SRAM Free : %u / %u KB",
@@ -918,7 +2995,7 @@ void MenuRenderer::render_diagnostics(hal::FpgaBus& fpga,
     const bool temp_valid = (batt_temp_c >= -30.0f && batt_temp_c <= 110.0f);
     const bool batt_hot   = ((batt_flags & (1u << 15)) != 0) || (temp_valid && batt_temp_c >= 55.0f);
     const bool batt_full  = ((batt_flags & (1u << 9)) != 0);
-    const uint16_t batt_col = batt_hot ? theme::WARN : theme::TEXT;
+    const uint16_t batt_col = batt_hot ? p.warn : p.text;
 
     if (batt_pct >= 0) {
         const char* st_tag = batt_hot      ? "HOT!"
@@ -953,23 +3030,23 @@ void MenuRenderer::render_diagnostics(hal::FpgaBus& fpga,
                   hw_serial.empty() ? "--------" : hw_serial.c_str());
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
-        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG);
-        draw_header_bar(sy, "GEM OS v" GEM_OS_VERSION " - DIAGNOSTICS", theme::GREEN, 30);
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg);
+        draw_header_bar(sy, "GEM OS v" GEM_OS_VERSION " - DIAGNOSTICS", p.green, 34);
 
-        draw_text_in_strip(sy, 14,  26, "MEMORY", theme::ACCENT, 20);
-        draw_text_in_strip(sy, 14,  39, l_sram,  theme::TEXT, 40);
-        draw_text_in_strip(sy, 14,  52, l_smin,  theme::DIM,  40);
-        draw_text_in_strip(sy, 14,  65, l_lrg,   theme::TEXT, 40);
+        draw_text_in_strip(sy, 14,  26, "MEMORY", p.accent, 20);
+        draw_text_in_strip(sy, 14,  39, l_sram,  p.text, 40);
+        draw_text_in_strip(sy, 14,  52, l_smin,  p.dim,  40);
+        draw_text_in_strip(sy, 14,  65, l_lrg,   p.text, 40);
 
-        draw_text_in_strip(sy, 14,  82, "CPU, POWER & USB", theme::ACCENT, 24);
-        draw_text_in_strip(sy, 14,  95, l_cpu,   theme::TEXT, 40);
+        draw_text_in_strip(sy, 14,  82, "CPU, POWER & USB", p.accent, 24);
+        draw_text_in_strip(sy, 14,  95, l_cpu,   p.text, 40);
         draw_text_in_strip(sy, 14, 108, l_batt,  batt_col,    40);
-        draw_text_in_strip(sy, 14, 121, l_pwr,   theme::TEXT, 40);
-        draw_text_in_strip(sy, 14, 134, l_up,    theme::TEXT, 40);
-        draw_text_in_strip(sy, 14, 147, l_wifi,  theme::TEXT, 40);
-        draw_text_in_strip(sy, 14, 160, l_dock,  theme::ACCENT, 40);
-        draw_text_in_strip(sy, 14, 173, l_usb,   usb_jtag_mode ? theme::AMBER : theme::TEXT, 40);
-        draw_text_in_strip(sy, 14, 194, l_bld,   theme::DIM, 40);
+        draw_text_in_strip(sy, 14, 121, l_pwr,   p.text, 40);
+        draw_text_in_strip(sy, 14, 134, l_up,    p.text, 40);
+        draw_text_in_strip(sy, 14, 147, l_wifi,  p.text, 40);
+        draw_text_in_strip(sy, 14, 160, l_dock,  p.accent, 40);
+        draw_text_in_strip(sy, 14, 173, l_usb,   usb_jtag_mode ? p.amber : p.text, 40);
+        draw_text_in_strip(sy, 14, 194, l_bld,   p.dim, 40);
 
         draw_footer_bar(sy, "X:USB-JTAG  SEL:Shot  B:Back");
         draw_overlays_in_strip(sy);
@@ -985,6 +3062,7 @@ void MenuRenderer::render_flashgbx(hal::FpgaBus& fpga,
                                    uint64_t tx_bytes,
                                    uint64_t rx_bytes) {
     if (!strip_) return;
+    const auto& p = pal();
 
     auto fmt_bytes = [](uint64_t bytes, char* buf, size_t sz) {
         if (bytes >= 1024ULL * 1024ULL) {
@@ -1003,9 +3081,9 @@ void MenuRenderer::render_flashgbx(hal::FpgaBus& fpga,
     const char* usb_label = usb_connected ? "Connected (FlashGBX)"
                           : usb_ready     ? "USB Ready (Open FlashGBX)"
                                           : "Waiting for USB cable...";
-    const uint16_t usb_col = usb_connected ? theme::GREEN
-                           : usb_ready     ? theme::ACCENT
-                                           : theme::AMBER;
+    const uint16_t usb_col = usb_connected ? p.green
+                           : usb_ready     ? p.accent
+                                           : p.amber;
 
     char l_usb[48], l_slot[48], l_pwr[48], l_rx[48], l_tx[48];
     std::snprintf(l_usb,  sizeof(l_usb),  "USB Link    : %s", usb_label);
@@ -1017,32 +3095,32 @@ void MenuRenderer::render_flashgbx(hal::FpgaBus& fpga,
     std::snprintf(l_tx,   sizeof(l_tx),   "Cart -> PC  : %s", tx_str);
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
-        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG_DARK);
-        draw_header_bar(sy, "FLASHGBX CARTRIDGE UTILITY", theme::ACCENT, 34);
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg_dark);
+        draw_header_bar(sy, "FLASHGBX CARTRIDGE UTILITY", p.accent, 34);
 
         // Live Bridge Status panel
-        fill_rect_in_strip(sy, 14, 30, 332, 102, theme::PANEL);
-        fill_rect_in_strip(sy, 14, 30, 332, 1, theme::BORDER);
-        fill_rect_in_strip(sy, 14, 131, 332, 1, theme::BORDER);
+        fill_rect_in_strip(sy, 14, 30, 332, 102, p.panel);
+        fill_rect_in_strip(sy, 14, 30, 332, 1, p.border);
+        fill_rect_in_strip(sy, 14, 131, 332, 1, p.border);
         fill_rect_in_strip(sy, 14, 30, 3, 102, usb_col);
 
-        draw_text_in_strip(sy, 24,  38, "BRIDGE STATUS", theme::ACCENT, 24);
+        draw_text_in_strip(sy, 24,  38, "BRIDGE STATUS", p.accent, 24);
         draw_text_in_strip(sy, 24,  54, l_usb,  usb_col, 40);
-        draw_text_in_strip(sy, 24,  70, l_slot, is_gb_slot ? theme::GBC : theme::ACCENT, 40);
-        draw_text_in_strip(sy, 24,  86, l_pwr,  cart_powered ? theme::GREEN : theme::DIM, 40);
-        draw_text_in_strip(sy, 24, 102, l_rx,   theme::TEXT, 40);
-        draw_text_in_strip(sy, 24, 116, l_tx,   theme::TEXT, 40);
+        draw_text_in_strip(sy, 24,  70, l_slot, is_gb_slot ? p.gbc : p.accent, 40);
+        draw_text_in_strip(sy, 24,  86, l_pwr,  cart_powered ? p.green : p.dim, 40);
+        draw_text_in_strip(sy, 24, 102, l_rx,   p.text, 40);
+        draw_text_in_strip(sy, 24, 116, l_tx,   p.text, 40);
 
         // Quick usage panel
-        fill_rect_in_strip(sy, 14, 140, 332, 72, theme::PANEL);
-        fill_rect_in_strip(sy, 14, 140, 332, 1, theme::BORDER);
-        fill_rect_in_strip(sy, 14, 211, 332, 1, theme::BORDER);
-        fill_rect_in_strip(sy, 14, 140, 3, 72, theme::ACCENT2);
+        fill_rect_in_strip(sy, 14, 140, 332, 72, p.panel);
+        fill_rect_in_strip(sy, 14, 140, 332, 1, p.border);
+        fill_rect_in_strip(sy, 14, 211, 332, 1, p.border);
+        fill_rect_in_strip(sy, 14, 140, 3, 72, p.accent2);
 
-        draw_text_in_strip(sy, 24, 148, "HOW TO USE", theme::ACCENT2, 24);
-        draw_text_in_strip(sy, 24, 164, "1. Connect USB-C cable to your PC", theme::TEXT, 40);
-        draw_text_in_strip(sy, 24, 178, "2. Open FlashGBX (v5.0+) -> Game Bub", theme::TEXT, 40);
-        draw_text_in_strip(sy, 24, 192, "3. Dump or flash ROMs and saves", theme::DIM, 40);
+        draw_text_in_strip(sy, 24, 148, "HOW TO USE", p.accent2, 24);
+        draw_text_in_strip(sy, 24, 164, "1. Connect USB-C cable to your PC", p.text, 40);
+        draw_text_in_strip(sy, 24, 178, "2. Open FlashGBX (v5.0+) -> Game Bub", p.text, 40);
+        draw_text_in_strip(sy, 24, 192, "3. Dump or flash ROMs and saves", p.dim, 40);
 
         draw_footer_bar(sy, "B / HOME: Exit FlashGBX Mode");
         draw_overlays_in_strip(sy);
@@ -1055,6 +3133,7 @@ void MenuRenderer::render_core_select(hal::FpgaBus& fpga,
                                       const std::vector<std::string>& core_names,
                                       int selected_idx) {
     if (!strip_) return;
+    const auto& p = pal();
     constexpr int kMaxVis = 9;
     const int total = static_cast<int>(core_names.size());
     int top = 0;
@@ -1065,27 +3144,27 @@ void MenuRenderer::render_core_select(hal::FpgaBus& fpga,
     for (int i = 0; i < kMaxVis && (top + i) < total; ++i) {
         const int idx = top + i;
         if (idx == selected_idx) {
-            configure_marquee(core_names[idx], 22, 40 * 8, 48 + i * 18 + 1, theme::TEXT, theme::SEL);
+            configure_marquee(core_names[idx], 22, 40 * 8, 48 + i * 18 + 1, p.sel_text, p.sel);
         } else {
             vis_names[i] = format_truncated_end(core_names[idx], 40);
         }
     }
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
-        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG);
-        draw_header_bar(sy, "SELECT CORE", theme::ACCENT, 24);
-        draw_text_in_strip(sy, 14, 30, disp_rom.c_str(), theme::DIM, 42);
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg);
+        draw_header_bar(sy, "SELECT CORE", p.accent, 24);
+        draw_text_in_strip(sy, 14, 30, disp_rom.c_str(), p.dim, 42);
 
         for (int i = 0; i < kMaxVis && (top + i) < total; ++i) {
             const int idx = top + i;
             const int ry  = 48 + i * 18;
             if (idx == selected_idx) {
-                fill_rect_in_strip(sy, 12, ry - 3, 336, 15, theme::SEL);
-                fill_rect_in_strip(sy, 12, ry - 3, 3, 15, theme::ACCENT);
+                fill_rect_in_strip(sy, 12, ry - 3, 336, 15, p.sel);
+                fill_rect_in_strip(sy, 12, ry - 3, 3, 15, p.sel_bar);
                 draw_text_clipped_in_strip(sy, 22, 40 * 8, 22 - active_marquee_offset(), ry + 1,
-                                           core_names[idx].c_str(), theme::TEXT);
+                                           core_names[idx].c_str(), p.sel_text);
             } else {
-                draw_text_in_strip(sy, 22, ry + 1, vis_names[i].c_str(), theme::TEXT, 40);
+                draw_text_in_strip(sy, 22, ry + 1, vis_names[i].c_str(), p.text, 40);
             }
         }
 
@@ -1099,6 +3178,7 @@ void MenuRenderer::render_launch_core(hal::FpgaBus& fpga,
                                       const std::vector<LaunchCoreViewItem>& items,
                                       int selected_idx) {
     if (!strip_) return;
+    const auto& p = pal();
     constexpr int kMaxVis = 5;
     const int total = static_cast<int>(items.size());
     int top = 0;
@@ -1127,7 +3207,7 @@ void MenuRenderer::render_launch_core(hal::FpgaBus& fpga,
         const int name_max = badge_w > 0 ? std::max(10, (342 - badge_w - 28) / 8) : 38;
         vis_name_max[i] = name_max;
         if (idx == selected_idx) {
-            configure_marquee(it.name, 22, name_max * 8, 28 + i * 36 + 6, theme::TEXT, theme::SEL_DK);
+            configure_marquee(it.name, 22, name_max * 8, 28 + i * 36 + 6, p.sel_text, p.sel_dk);
         } else {
             vis_names[i] = format_truncated_end(it.name, name_max);
         }
@@ -1135,46 +3215,46 @@ void MenuRenderer::render_launch_core(hal::FpgaBus& fpga,
     }
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
-        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG_DARK);
-        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, theme::BAR_DK);
-        fill_rect_in_strip(sy, 0, 21, WIDTH / 2, 1, theme::GREEN);
-        fill_rect_in_strip(sy, WIDTH / 2, 21, WIDTH - WIDTH / 2, 1, theme::ACCENT);
-        draw_text_in_strip(sy, 8, 7, "LAUNCH CORE", theme::GREEN, 20);
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg_dark);
+        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, p.bar_dk);
+        draw_header_divider(sy, 21, p.green, p.accent);
+        draw_text_in_strip(sy, 8, 7, "LAUNCH CORE", p.green, 20);
         const int cw = static_cast<int>(std::strlen(count_buf)) * 8;
-        draw_text_in_strip(sy, WIDTH - 10 - cw, 7, count_buf, theme::DIM, 10);
+        draw_text_in_strip(sy, WIDTH - 10 - cw, 7, count_buf, p.dim, 10);
 
         if (items.empty()) {
-            draw_text_in_strip(sy, 24, 96, "No cores found in /sdcard/cores/", theme::DIM, 38);
+            draw_text_in_strip(sy, 24, 96, "No cores found in /sdcard/cores/", p.dim, 38);
         } else {
             for (int i = 0; i < kMaxVis && (top + i) < total; ++i) {
                 const int idx = top + i;
                 const auto& it = items[idx];
                 const int cy = 28 + i * 36;
                 const bool sel = (idx == selected_idx);
-                const uint16_t accent = it.is_builtin ? theme::ACCENT : theme::GREEN;
+                const uint16_t accent = it.is_builtin ? p.accent : p.green;
+                const uint16_t rail   = sel ? p.sel_bar : accent;
 
-                fill_rect_in_strip(sy, 12, cy, 336, 32, sel ? theme::SEL_DK : theme::PANEL);
-                fill_rect_in_strip(sy, 12, cy, 336, sel ? 2 : 1, sel ? accent : theme::BORDER);
-                fill_rect_in_strip(sy, 12, cy + 31, 336, 1, sel ? accent : theme::BORDER);
-                fill_rect_in_strip(sy, 12, cy, sel ? 4 : 2, 32, accent);
-                fill_rect_in_strip(sy, 347, cy, 1, 32, sel ? accent : theme::BORDER);
+                fill_rect_in_strip(sy, 12, cy, 336, 32, sel ? p.sel_dk : p.panel);
+                fill_rect_in_strip(sy, 12, cy, 336, sel ? 2 : 1, sel ? accent : p.border);
+                fill_rect_in_strip(sy, 12, cy + 31, 336, 1, sel ? accent : p.border);
+                fill_rect_in_strip(sy, 12, cy, sel ? 4 : 2, 32, rail);
+                fill_rect_in_strip(sy, 347, cy, 1, 32, sel ? accent : p.border);
 
                 const int badge_chars = static_cast<int>(std::min<size_t>(it.badge.size(), 10));
                 const int badge_w = badge_chars > 0 ? (badge_chars * 8 + 8) : 0;
                 if (badge_w > 0) {
                     const int bx = 342 - badge_w;
-                    fill_rect_in_strip(sy, bx, cy + 4, badge_w, 11, theme::TRACK_D);
+                    fill_rect_in_strip(sy, bx, cy + 4, badge_w, 11, sel ? p.sel_pill_bg : p.track_d);
                     draw_text_in_strip(sy, bx + 4, cy + 6, it.badge.c_str(), accent, 10);
                 }
 
                 const int name_max = vis_name_max[i];
                 if (sel) {
                     draw_text_clipped_in_strip(sy, 22, name_max * 8, 22 - active_marquee_offset(),
-                                               cy + 6, it.name.c_str(), theme::TEXT);
+                                               cy + 6, it.name.c_str(), p.sel_text);
                 } else {
                     draw_text_in_strip(sy, 22, cy + 6, vis_names[i].c_str(), accent, name_max);
                 }
-                draw_text_in_strip(sy, 22, cy + 19, vis_auths[i].c_str(), sel ? theme::TEXT : theme::DIM, 39);
+                draw_text_in_strip(sy, 22, cy + 19, vis_auths[i].c_str(), sel ? p.sel_dim : p.dim, 39);
             }
         }
 
@@ -1191,6 +3271,7 @@ void MenuRenderer::render_core_slot_setup(hal::FpgaBus& fpga,
                                           const std::vector<CoreSlotViewRow>& rows,
                                           int selected_idx) {
     if (!strip_) return;
+    const auto& p = pal();
     constexpr int kMaxVis = 8;
     const int total = static_cast<int>(rows.size());
     int top = 0;
@@ -1200,7 +3281,7 @@ void MenuRenderer::render_core_slot_setup(hal::FpgaBus& fpga,
         if (top < 0) top = 0;
     }
 
-    const uint16_t st_col = ready_to_launch ? theme::GREEN : theme::AMBER;
+    const uint16_t st_col = ready_to_launch ? p.green : p.amber;
 
     std::string vis_labels[kMaxVis];
     std::string vis_values[kMaxVis];
@@ -1210,12 +3291,15 @@ void MenuRenderer::render_core_slot_setup(hal::FpgaBus& fpga,
         const bool sel = (idx == selected_idx);
         vis_labels[i] = format_truncated_end(r.label, 18);
         if (!r.value.empty()) {
-            const uint16_t val_col = r.is_launch  ? (ready_to_launch ? theme::GREEN : theme::AMBER)
-                                   : r.is_missing ? theme::ACCENT2
-                                   : (r.value == "<None>") ? theme::DIM
-                                                           : (sel ? theme::ACCENT : theme::TEXT);
+            const uint16_t val_col = sel
+                ? (r.is_launch ? (ready_to_launch ? p.sel_good : p.sel_accent)
+                   : r.is_missing ? p.sel_warn
+                   : (r.value == "<None>") ? p.sel_dim : p.sel_accent)
+                : (r.is_launch  ? (ready_to_launch ? p.green : p.amber)
+                   : r.is_missing ? p.accent2
+                   : (r.value == "<None>") ? p.dim : p.text);
             if (sel && !r.is_launch && r.value.size() > 21) {
-                configure_marquee(r.value, 176, 21 * 8, 46 + i * 21 + 3, val_col, theme::SEL_DK);
+                configure_marquee(r.value, 176, 21 * 8, 46 + i * 21 + 3, val_col, p.sel_dk);
             } else if (r.value.size() > 21) {
                 const bool is_filename = !r.is_launch && !r.is_missing && r.value != "<None>";
                 vis_values[i] = is_filename ? format_truncated_middle(r.value, 21)
@@ -1227,15 +3311,14 @@ void MenuRenderer::render_core_slot_setup(hal::FpgaBus& fpga,
     }
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
-        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG_DARK);
-        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, theme::BAR_DK);
-        fill_rect_in_strip(sy, 0, 21, WIDTH / 2, 1, theme::GREEN);
-        fill_rect_in_strip(sy, WIDTH / 2, 21, WIDTH - WIDTH / 2, 1, theme::ACCENT);
-        draw_text_in_strip(sy, 8, 7, core_name.c_str(), theme::TEXT, 32);
-        draw_text_in_strip(sy, 286, 7, "SETUP", theme::GREEN, 8);
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg_dark);
+        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, p.bar_dk);
+        draw_header_divider(sy, 21, p.green, p.accent);
+        draw_text_in_strip(sy, 8, 7, core_name.c_str(), p.text, 32);
+        draw_text_in_strip(sy, 286, 7, "SETUP", p.green, 8);
 
         // Status banner strip (y = 24..40)
-        fill_rect_in_strip(sy, 10, 25, 340, 15, theme::PANEL);
+        fill_rect_in_strip(sy, 10, 25, 340, 15, p.panel);
         fill_rect_in_strip(sy, 10, 25, 3, 15, st_col);
         draw_text_in_strip(sy, 18, 29, status_banner.c_str(), st_col, 40);
 
@@ -1245,29 +3328,34 @@ void MenuRenderer::render_core_slot_setup(hal::FpgaBus& fpga,
             const int ry = 46 + i * 21;
             const bool sel = (idx == selected_idx);
 
-            const uint16_t bar_col = r.is_launch ? (ready_to_launch ? theme::GREEN : theme::AMBER)
-                                   : r.is_missing ? theme::ACCENT2
-                                                  : theme::ACCENT;
+            const uint16_t bar_col = r.is_launch ? (ready_to_launch ? p.green : p.amber)
+                                   : r.is_missing ? p.accent2
+                                                  : p.accent;
             if (sel) {
-                fill_rect_in_strip(sy, 10, ry - 2, 340, 18, theme::SEL_DK);
+                fill_rect_in_strip(sy, 10, ry - 2, 340, 18, p.sel_dk);
                 fill_rect_in_strip(sy, 10, ry - 2, 340, 1, bar_col);
                 fill_rect_in_strip(sy, 10, ry + 15, 340, 1, bar_col);
-                fill_rect_in_strip(sy, 10, ry - 2, 3, 18, bar_col);
+                fill_rect_in_strip(sy, 10, ry - 2, 3, 18, p.sel_bar);
             } else if (r.is_launch) {
-                fill_rect_in_strip(sy, 10, ry - 2, 340, 18, theme::PANEL);
+                fill_rect_in_strip(sy, 10, ry - 2, 340, 18, p.panel);
                 fill_rect_in_strip(sy, 10, ry - 2, 2, 18, bar_col);
             }
 
-            const uint16_t lbl_col = r.is_launch ? (ready_to_launch ? theme::GREEN : theme::AMBER)
-                                   : r.is_missing ? theme::AMBER
-                                                  : theme::TEXT;
+            const uint16_t lbl_col = sel
+                ? (r.is_launch ? (ready_to_launch ? p.sel_good : p.sel_accent)
+                   : r.is_missing ? p.sel_warn : p.sel_text)
+                : (r.is_launch ? (ready_to_launch ? p.green : p.amber)
+                   : r.is_missing ? p.amber : p.text);
             draw_text_in_strip(sy, 18, ry + 3, vis_labels[i].c_str(), lbl_col, 18);
 
             if (!r.value.empty()) {
-                const uint16_t val_col = r.is_launch  ? (ready_to_launch ? theme::GREEN : theme::AMBER)
-                                       : r.is_missing ? theme::ACCENT2
-                                       : (r.value == "<None>") ? theme::DIM
-                                                               : (sel ? theme::ACCENT : theme::TEXT);
+                const uint16_t val_col = sel
+                    ? (r.is_launch ? (ready_to_launch ? p.sel_good : p.sel_accent)
+                       : r.is_missing ? p.sel_warn
+                       : (r.value == "<None>") ? p.sel_dim : p.sel_accent)
+                    : (r.is_launch  ? (ready_to_launch ? p.green : p.amber)
+                       : r.is_missing ? p.accent2
+                       : (r.value == "<None>") ? p.dim : p.text);
                 if (sel && !r.is_launch && r.value.size() > 21) {
                     draw_text_clipped_in_strip(sy, 176, 21 * 8, 176 - active_marquee_offset(),
                                                ry + 3, r.value.c_str(), val_col);
@@ -1293,6 +3381,7 @@ void MenuRenderer::render_core_file_picker(hal::FpgaBus& fpga,
                                            int cursor_idx,
                                            int scroll_top) {
     if (!strip_) return;
+    const auto& p = pal();
     constexpr int kMaxVis = 9;
     const int total = static_cast<int>(entries.size());
 
@@ -1311,7 +3400,7 @@ void MenuRenderer::render_core_file_picker(hal::FpgaBus& fpga,
         const int max_ch = e.is_none ? 34 : (e.is_dir ? 35 : 33);
         if (idx == cursor_idx) {
             const int clip_x = e.is_none ? 72 : (e.is_dir ? 64 : 16);
-            configure_marquee(e.name, clip_x, max_ch * 8, 44 + i * 19 + 2, theme::TEXT, theme::SEL_DK);
+            configure_marquee(e.name, clip_x, max_ch * 8, 44 + i * 19 + 2, p.sel_text, p.sel_dk);
         } else {
             vis_names[i] = e.is_none ? format_truncated_end(e.name, max_ch)
                                      : format_truncated_middle(e.name, max_ch);
@@ -1319,24 +3408,23 @@ void MenuRenderer::render_core_file_picker(hal::FpgaBus& fpga,
     }
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
-        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG_DARK);
-        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, theme::BAR_DK);
-        fill_rect_in_strip(sy, 0, 21, WIDTH / 2, 1, theme::ACCENT);
-        fill_rect_in_strip(sy, WIDTH / 2, 21, WIDTH - WIDTH / 2, 1, theme::GREEN);
-        draw_text_in_strip(sy, 8, 7, header.c_str(), theme::ACCENT, 32);
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg_dark);
+        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, p.bar_dk);
+        draw_header_divider(sy, 21, p.accent, p.green);
+        draw_text_in_strip(sy, 8, 7, header.c_str(), p.accent, 32);
 
         if (!exts_hint.empty()) {
             const int ew = static_cast<int>(std::min<size_t>(exts_hint.size(), 14)) * 8;
-            draw_text_in_strip(sy, WIDTH - 8 - ew, 7, exts_hint.c_str(), theme::AMBER, 14);
+            draw_text_in_strip(sy, WIDTH - 8 - ew, 7, exts_hint.c_str(), p.amber, 14);
         }
 
         // Current directory sub-bar
-        fill_rect_in_strip(sy, 0, 22, WIDTH, 16, theme::PANEL);
-        fill_rect_in_strip(sy, 0, 38, WIDTH, 1, theme::BORDER);
-        draw_text_in_strip(sy, 8, 26, shown_dir.c_str(), theme::DIM, 42);
+        fill_rect_in_strip(sy, 0, 22, WIDTH, 16, p.panel);
+        fill_rect_in_strip(sy, 0, 38, WIDTH, 1, p.border);
+        draw_text_in_strip(sy, 8, 26, shown_dir.c_str(), p.dim, 42);
 
         if (entries.empty()) {
-            draw_text_in_strip(sy, 24, 98, "No matching files in this folder", theme::DIM, 38);
+            draw_text_in_strip(sy, 24, 98, "No matching files in this folder", p.dim, 38);
         } else {
             for (int i = 0; i < kMaxVis && (scroll_top + i) < total; ++i) {
                 const int idx = scroll_top + i;
@@ -1345,26 +3433,25 @@ void MenuRenderer::render_core_file_picker(hal::FpgaBus& fpga,
                 const bool sel = (idx == cursor_idx);
 
                 if (sel) {
-                    fill_rect_in_strip(sy, 8, ry - 2, 344, 17, theme::SEL_DK);
-                    fill_rect_in_strip(sy, 8, ry - 2, 3, 17,
-                                       e.is_none ? theme::AMBER : (e.is_dir ? theme::ACCENT : theme::GREEN));
+                    fill_rect_in_strip(sy, 8, ry - 2, 344, 17, p.sel_dk);
+                    fill_rect_in_strip(sy, 8, ry - 2, 3, 17, p.sel_bar);
                 }
 
                 if (e.is_none) {
-                    draw_text_in_strip(sy, 16, ry + 2, "[NONE]", theme::AMBER, 6);
+                    draw_text_in_strip(sy, 16, ry + 2, "[NONE]", sel ? p.sel_accent : p.amber, 6);
                     if (sel) {
                         draw_text_clipped_in_strip(sy, 72, 34 * 8, 72 - active_marquee_offset(),
-                                                   ry + 2, e.name.c_str(), theme::TEXT);
+                                                   ry + 2, e.name.c_str(), p.sel_text);
                     } else {
-                        draw_text_in_strip(sy, 72, ry + 2, vis_names[i].c_str(), theme::AMBER, 34);
+                        draw_text_in_strip(sy, 72, ry + 2, vis_names[i].c_str(), p.amber, 34);
                     }
                 } else if (e.is_dir) {
-                    draw_text_in_strip(sy, 16, ry + 2, "[DIR]", theme::ACCENT, 5);
+                    draw_text_in_strip(sy, 16, ry + 2, "[DIR]", sel ? p.sel_accent : p.accent, 5);
                     if (sel) {
                         draw_text_clipped_in_strip(sy, 64, 35 * 8, 64 - active_marquee_offset(),
-                                                   ry + 2, e.name.c_str(), theme::TEXT);
+                                                   ry + 2, e.name.c_str(), p.sel_text);
                     } else {
-                        draw_text_in_strip(sy, 64, ry + 2, vis_names[i].c_str(), theme::ACCENT, 35);
+                        draw_text_in_strip(sy, 64, ry + 2, vis_names[i].c_str(), p.accent, 35);
                     }
                 } else {
                     char sz_buf[32]{};
@@ -1386,11 +3473,11 @@ void MenuRenderer::render_core_file_picker(hal::FpgaBus& fpga,
                     const int sw = static_cast<int>(std::strlen(sz_buf)) * 8;
                     if (sel) {
                         draw_text_clipped_in_strip(sy, 16, 33 * 8, 16 - active_marquee_offset(),
-                                                   ry + 2, e.name.c_str(), theme::TEXT);
+                                                   ry + 2, e.name.c_str(), p.sel_text);
                     } else {
-                        draw_text_in_strip(sy, 16, ry + 2, vis_names[i].c_str(), theme::TEXT, 33);
+                        draw_text_in_strip(sy, 16, ry + 2, vis_names[i].c_str(), p.text, 33);
                     }
-                    draw_text_in_strip(sy, 346 - sw, ry + 2, sz_buf, theme::DIM, 8);
+                    draw_text_in_strip(sy, 346 - sw, ry + 2, sz_buf, sel ? p.sel_dim : p.dim, 8);
                 }
             }
         }
@@ -1403,6 +3490,7 @@ void MenuRenderer::render_core_file_picker(hal::FpgaBus& fpga,
 
 void MenuRenderer::render_factory_reset_choice(hal::FpgaBus& fpga, int selected_opt) {
     if (!strip_) return;
+    const auto& p = pal();
     static constexpr const char* kOpts[3] = {
         "Reset OS Only (Keep SD Card)",
         "Reset OS + Wipe SD Card",
@@ -1410,20 +3498,20 @@ void MenuRenderer::render_factory_reset_choice(hal::FpgaBus& fpga, int selected_
     };
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
-        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG);
-        draw_header_bar(sy, "FACTORY RESET", theme::WARN, 24);
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg);
+        draw_header_bar(sy, "FACTORY RESET", p.warn, 24);
 
-        draw_text_in_strip(sy, 16, 38, "Clears saved Wi-Fi, timezone, volume,", theme::DIM, 42);
-        draw_text_in_strip(sy, 16, 52, "and brightness from internal flash.", theme::DIM, 42);
+        draw_text_in_strip(sy, 16, 38, "Clears saved Wi-Fi, timezone, volume,", p.dim, 42);
+        draw_text_in_strip(sy, 16, 52, "and brightness from internal flash.", p.dim, 42);
 
         for (int i = 0; i < 3; ++i) {
             int ry = 82 + i * 24;
             bool sel = (i == selected_opt);
             if (sel) {
-                fill_rect_in_strip(sy, 14, ry - 4, 332, 18, theme::SEL);
-                fill_rect_in_strip(sy, 14, ry - 4, 3, 18, theme::ACCENT);
+                fill_rect_in_strip(sy, 14, ry - 4, 332, 18, p.sel);
+                fill_rect_in_strip(sy, 14, ry - 4, 3, 18, p.sel_bar);
             }
-            uint16_t col = (i == 1 && !sel) ? theme::WARN : theme::TEXT;
+            uint16_t col = sel ? p.sel_text : ((i == 1) ? p.warn : p.text);
             draw_text_in_strip(sy, 24, ry + 1, kOpts[i], col, 38);
         }
 
@@ -1440,40 +3528,41 @@ void MenuRenderer::render_factory_reset_pin(hal::FpgaBus& fpga,
                                             int cursor_pos,
                                             bool mismatch) {
     if (!strip_) return;
+    const auto& p = pal();
 
     char code_line[32];
     std::snprintf(code_line, sizeof(code_line), "CODE:   %d   %d   %d   %d",
                   target_pin[0], target_pin[1], target_pin[2], target_pin[3]);
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
-        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG);
-        draw_header_bar(sy, "CONFIRM FACTORY RESET", theme::WARN, 28);
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg);
+        draw_header_bar(sy, "CONFIRM FACTORY RESET", p.warn, 28);
 
         if (wipe_sd) {
-            draw_text_in_strip(sy, 16, 36, "MODE: RESET OS + WIPE ENTIRE SD CARD!", theme::WARN, 42);
+            draw_text_in_strip(sy, 16, 36, "MODE: RESET OS + WIPE ENTIRE SD CARD!", p.warn, 42);
         } else {
-            draw_text_in_strip(sy, 16, 36, "MODE: RESET OS ONLY (SD CARD KEPT)", theme::ACCENT, 42);
+            draw_text_in_strip(sy, 16, 36, "MODE: RESET OS ONLY (SD CARD KEPT)", p.accent, 42);
         }
-        draw_text_in_strip(sy, 16, 54, "Enter this 4-digit code to proceed:", theme::DIM, 42);
-        draw_text_in_strip(sy, 76, 76, code_line, theme::TEXT, 28);
+        draw_text_in_strip(sy, 16, 54, "Enter this 4-digit code to proceed:", p.dim, 42);
+        draw_text_in_strip(sy, 76, 76, code_line, p.text, 28);
 
         for (int i = 0; i < 4; ++i) {
             int bx = 92 + i * 44;
             int by = 112;
             bool sel = (i == cursor_pos);
-            fill_rect_in_strip(sy, bx, by, 30, 28, sel ? theme::SEL : theme::BAR);
-            fill_rect_in_strip(sy, bx, by, 30, 1, sel ? theme::ACCENT : theme::BORDER);
-            fill_rect_in_strip(sy, bx, by + 27, 30, 1, sel ? theme::ACCENT : theme::BORDER);
+            fill_rect_in_strip(sy, bx, by, 30, 28, sel ? p.sel : p.bar);
+            fill_rect_in_strip(sy, bx, by, 30, 1, sel ? p.accent : p.border);
+            fill_rect_in_strip(sy, bx, by + 27, 30, 1, sel ? p.accent : p.border);
             char d[2] = { static_cast<char>('0' + (entered_pin[i] % 10)), '\0' };
-            draw_text_in_strip(sy, bx + 11, by + 10, d, theme::TEXT, 1);
+            draw_text_in_strip(sy, bx + 11, by + 10, d, sel ? p.sel_text : p.text, 1);
             if (sel) {
-                draw_text_in_strip(sy, bx + 11, by - 12, "^", theme::ACCENT, 1);
-                draw_text_in_strip(sy, bx + 11, by + 32, "v", theme::ACCENT, 1);
+                draw_text_in_strip(sy, bx + 11, by - 12, "^", p.accent, 1);
+                draw_text_in_strip(sy, bx + 11, by + 32, "v", p.accent, 1);
             }
         }
 
         if (mismatch) {
-            draw_text_in_strip(sy, 56, 172, "Code mismatch - please try again", theme::WARN, 38);
+            draw_text_in_strip(sy, 56, 172, "Code mismatch - please try again", p.warn, 38);
         }
 
         draw_footer_bar(sy, "U/D:Digit L/R:Move A:Confirm B:Back");
@@ -1484,10 +3573,11 @@ void MenuRenderer::render_factory_reset_pin(hal::FpgaBus& fpga,
 
 void MenuRenderer::render_message(hal::FpgaBus& fpga, const std::string& title, const std::string& subtitle) {
     if (!strip_) return;
+    const auto& p = pal();
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
-        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG);
-        draw_text_in_strip(sy, 24, 104, title.c_str(), theme::TEXT, 40);
-        draw_text_in_strip(sy, 24, 124, subtitle.c_str(), theme::DIM, 40);
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg);
+        draw_text_in_strip(sy, 24, 104, title.c_str(), p.text, 40);
+        draw_text_in_strip(sy, 24, 124, subtitle.c_str(), p.dim, 40);
         draw_overlays_in_strip(sy);
         flush_strip(fpga, sy);
     }
@@ -1532,7 +3622,7 @@ void MenuRenderer::render_loading_progress(hal::FpgaBus& fpga,
             fill_rect_in_strip(sy, BAR_X + 1, BAR_Y + 1, fill_w, BAR_H - 2, osd_theme::WHITE);
         }
         draw_text_in_strip(sy, BAR_X + BAR_W + 10, BAR_Y + 2, pct_buf, osd_theme::WHITE, 4);
-        flush_strip(fpga, sy);
+        flush_strip(fpga, sy, /*allow_crt=*/false);
     }
 }
 
@@ -1653,7 +3743,7 @@ void MenuRenderer::render_ingame_menu(hal::FpgaBus& fpga,
         draw_text_in_strip(sy, CARD_X + 12, footer_y + 5, ftxt, osd_theme::GRAY, 35);
 
         draw_overlays_in_strip(sy, /*mono_2bit=*/true);
-        flush_strip(fpga, sy);
+        flush_strip(fpga, sy, /*allow_crt=*/false);
     }
 }
 
@@ -1677,20 +3767,20 @@ static std::string clean_display_name(const char* raw) {
     return s.empty() ? std::string(raw ? raw : "") : s;
 }
 
-static void wifi_pill_spec(net::WifiState st, const char*& out_txt, uint16_t& out_col) {
+static void wifi_pill_spec(const ThemePalette& p, net::WifiState st, const char*& out_txt, uint16_t& out_col) {
     switch (st) {
         case net::WifiState::Active:
             out_txt = "NET";
-            out_col = theme::WIFI_ON;
+            out_col = p.wifi_on;
             break;
         case net::WifiState::Idle:
             out_txt = "NET-IDLE";
-            out_col = theme::AMBER;
+            out_col = p.amber;
             break;
         case net::WifiState::Off:
         default:
             out_txt = "NET-OFF";
-            out_col = theme::WIFI_OF;
+            out_col = p.wifi_of;
             break;
     }
 }
@@ -1712,22 +3802,23 @@ void MenuRenderer::render_menu(hal::FpgaBus& fpga,
                                uint32_t dock_gamepads,
                                const char* art_placeholder) {
     if (!strip_) return;
+    const auto& p = pal();
 
     const char* ph_txt = (art_placeholder && art_placeholder[0]) ? art_placeholder : "NO ART";
     const int ph_len   = static_cast<int>(std::min<size_t>(std::strlen(ph_txt), 14));
     const int ph_box_w = std::max(80, ph_len * 8 + 20);
     const int ph_box_x = 206 + (148 - ph_box_w) / 2;
     const int ph_txt_x = ph_box_x + (ph_box_w - ph_len * 8) / 2;
-    uint16_t  ph_col   = theme::DIM;
-    if (std::strcmp(ph_txt, "WAKING...") == 0)       ph_col = theme::AMBER;
-    else if (std::strcmp(ph_txt, "LOADING...") == 0) ph_col = theme::ACCENT;
+    uint16_t  ph_col   = p.dim;
+    if (std::strcmp(ph_txt, "WAKING...") == 0)       ph_col = p.amber;
+    else if (std::strcmp(ph_txt, "LOADING...") == 0) ph_col = p.accent;
 
     core::ScopedFile art_file;
     net::ArtHeader art_hdr{};
     int art_ox = 0, art_oy = 0;
     int art_next_row = 0;
     uint16_t art_line[148]{};
-    if (show_art_panel && !selected_art_path.empty()) {
+    if (show_art_panel && !selected_art_path.empty() && crt_src_range_needed(36, 206)) {
         art_file = core::ScopedFile(std::fopen(selected_art_path.c_str(), "rb"));
         if (art_file) {
             if (std::fread(&art_hdr, sizeof(art_hdr), 1, art_file.get()) == 1 &&
@@ -1743,8 +3834,8 @@ void MenuRenderer::render_menu(hal::FpgaBus& fpga,
     }
 
     const char* wifi_txt = "NET-OFF";
-    uint16_t wifi_col = theme::WIFI_OF;
-    wifi_pill_spec(wifi_state, wifi_txt, wifi_col);
+    uint16_t wifi_col = p.wifi_of;
+    wifi_pill_spec(p, wifi_state, wifi_txt, wifi_col);
     const int wifi_len = static_cast<int>(std::strlen(wifi_txt));
     const int wifi_pw  = 13 + wifi_len * 8;
     const int wifi_px  = WIDTH - 3 - wifi_pw;
@@ -1789,46 +3880,66 @@ void MenuRenderer::render_menu(hal::FpgaBus& fpga,
         const auto& r = visible_rows[i];
         std::string nm = (r.flags & 0x01) ? std::string(r.display_name) : clean_display_name(r.display_name);
         if (i == selected_in_window) {
-            const uint16_t sel_fg = (r.flags & 0x02) ? theme::DIM : theme::TEXT;
-            configure_marquee(nm, 10, max_chars * 8, 28 + static_cast<int>(i) * 14, sel_fg, theme::SEL_DK);
+            const uint16_t sel_fg = (r.flags & 0x02) ? p.sel_dim : p.sel_text;
+            configure_marquee(nm, 10, max_chars * 8, 28 + static_cast<int>(i) * 14, sel_fg, p.sel_dk);
             clean_names.push_back(std::move(nm));
         } else {
             clean_names.push_back(format_truncated_end(nm, max_chars));
         }
     }
 
-    for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
-        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG_DARK);
+    const bool is_mascot = (theme_ == UiTheme::Mascot);
+    const theme_art::ThemeSpriteSet* t_art = get_theme_art(theme_, pipboy_color_);
+    const uint16_t* const art_pb_ramp =
+        (theme_ == UiTheme::PipBoy && pipboy_art_filter_) ? pipboy_art_ramp(pipboy_color_) : nullptr;
 
-        // Top header bar with synthwave dual-tone accent line
-        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, theme::BAR_DK);
-        fill_rect_in_strip(sy, 0, 21, WIDTH / 2, 1, theme::ACCENT);
-        fill_rect_in_strip(sy, WIDTH / 2, 21, WIDTH - WIDTH / 2, 1, theme::ACCENT2);
-        draw_text_in_strip(sy, 8, 7, header_title.c_str(), theme::TEXT, docked ? 15 : 20);
+    for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
+        if (!crt_src_range_needed(sy, sy + STRIP_H - 1)) {
+            flush_strip(fpga, sy);
+            continue;
+        }
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg_dark);
+
+        // Top header bar
+        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, p.bar_dk);
+        draw_header_divider(sy, 21, p.accent, p.accent2);
+        if (is_mascot) {
+            draw_sprite_4bpp_in_strip(sy, 4, 4,
+                                      mascot::kBadgeW, mascot::kBadgeH,
+                                      mascot::kBadge4bpp, mascot::kPalette);
+            draw_text_in_strip(sy, 20, 7, header_title.c_str(), p.text, docked ? 14 : 19);
+        } else if (t_art) {
+            draw_sprite_4bpp_in_strip(sy, 4, 4,
+                                      theme_art::kBadgeW, theme_art::kBadgeH,
+                                      t_art->badge14_4bpp, t_art->palette);
+            draw_text_in_strip(sy, 20, 7, header_title.c_str(), p.text, docked ? 14 : 19);
+        } else {
+            draw_text_in_strip(sy, 8, 7, header_title.c_str(), p.text, docked ? 15 : 20);
+        }
 
         if (docked) {
-            fill_rect_in_strip(sy, 134, 4, 40, 13, theme::TRACK_D);
-            draw_text_in_strip(sy, 138, 7, dock_pill, theme::ACCENT, 4);
+            fill_rect_in_strip(sy, 134, 4, 40, 13, p.track_d);
+            draw_text_in_strip(sy, 138, 7, dock_pill, p.accent, 4);
         }
 
         if (!clock_str.empty()) {
-            draw_text_in_strip(sy, 178, 7, clock_str.c_str(), theme::ACCENT, 5);
+            draw_text_in_strip(sy, 178, 7, clock_str.c_str(), p.accent, 5);
         }
         // Battery icon + %
         if (batt_pct >= 0) {
-            uint16_t bcol = batt_charging ? theme::ACCENT : (batt_pct <= 15 ? theme::ACCENT2 : theme::WIFI_ON);
+            uint16_t bcol = batt_charging ? p.accent : (batt_pct <= 15 ? p.accent2 : p.wifi_on);
             constexpr int bx = 223;
-            fill_rect_in_strip(sy, bx, 6, 16, 9, theme::BORDER);
-            fill_rect_in_strip(sy, bx + 1, 7, 14, 7, theme::BAR_DK);
-            fill_rect_in_strip(sy, bx + 16, 8, 2, 5, theme::BORDER);
+            fill_rect_in_strip(sy, bx, 6, 16, 9, p.border);
+            fill_rect_in_strip(sy, bx + 1, 7, 14, 7, p.bar_dk);
+            fill_rect_in_strip(sy, bx + 16, 8, 2, 5, p.border);
             int fill_w = (std::clamp(batt_pct, 0, 100) * 12) / 100;
             if (fill_w > 0) fill_rect_in_strip(sy, bx + 2, 8, fill_w, 5, bcol);
             char bbuf[16];
             std::snprintf(bbuf, sizeof(bbuf), "%d%%", std::clamp(batt_pct, 0, 100));
             draw_text_in_strip(sy, bx + 20, 7, bbuf, bcol, 4);
         }
-        // 3-state Wi-Fi status pill (green NET / yellow NET-IDLE / red NET-OFF)
-        fill_rect_in_strip(sy, wifi_px, 4, wifi_pw, 13, theme::TRACK_D);
+        // 3-state Wi-Fi status pill
+        fill_rect_in_strip(sy, wifi_px, 4, wifi_pw, 13, p.track_d);
         fill_rect_in_strip(sy, wifi_px + 3, 8, 4, 5, wifi_col);
         draw_text_in_strip(sy, wifi_px + 10, 7, wifi_txt, wifi_col, wifi_len);
 
@@ -1839,43 +3950,43 @@ void MenuRenderer::render_menu(hal::FpgaBus& fpga,
             bool is_dir = (visible_rows[i].flags & 0x01) != 0;
             bool is_hid = (visible_rows[i].flags & 0x02) != 0;
             if (is_sel) {
-                fill_rect_in_strip(sy, 4, row_y - 2, list_w, 13, theme::SEL_DK);
-                fill_rect_in_strip(sy, 4, row_y - 2, 3, 13, theme::ACCENT);
+                fill_rect_in_strip(sy, 4, row_y - 2, list_w, 13, p.sel_dk);
+                fill_rect_in_strip(sy, 4, row_y - 2, 3, 13, p.sel_bar);
             }
             char ext_tag[4] = {' ', ' ', ' ', '\0'};
             const char* tag = ext_tag;
-            uint16_t tag_col = theme::DIM;
-            uint16_t name_col = is_sel ? theme::TEXT : theme::DIM;
+            uint16_t tag_col = p.dim;
+            uint16_t name_col = is_sel ? p.sel_text : p.dim;
             if (is_hid) {
                 tag = "HID";
-                tag_col = theme::ACCENT2;
-                name_col = theme::DIM;
+                tag_col = p.accent2;
+                name_col = is_sel ? p.sel_dim : p.dim;
             } else if (is_dir) {
                 tag = "DIR";
-                tag_col = theme::AMBER;
-                name_col = is_sel ? theme::TEXT : theme::AMBER;
+                tag_col = p.amber;
+                name_col = is_sel ? p.sel_text : p.amber;
             } else {
                 auto sys = static_cast<core::SystemType>(visible_rows[i].system);
-                if (sys == core::SystemType::GB)        { tag = "GB "; tag_col = theme::GB; }
-                else if (sys == core::SystemType::GBC)  { tag = "GBC"; tag_col = theme::GBC; }
-                else if (sys == core::SystemType::GBA)  { tag = "GBA"; tag_col = theme::ACCENT; }
-                else if (sys == core::SystemType::NES)  { tag = "NES"; tag_col = theme::ACCENT2; }
-                else if (sys == core::SystemType::SNES)      { tag = "SFC"; tag_col = theme::AMBER; }
-                else if (sys == core::SystemType::N64)       { tag = "N64"; tag_col = theme::ACCENT; }
-                else if (sys == core::SystemType::MegaDrive) { tag = "MD "; tag_col = theme::MD; }
+                if (sys == core::SystemType::GB)             { tag = "GB "; tag_col = p.gb; }
+                else if (sys == core::SystemType::GBC)       { tag = "GBC"; tag_col = p.gbc; }
+                else if (sys == core::SystemType::GBA)       { tag = "GBA"; tag_col = p.accent; }
+                else if (sys == core::SystemType::NES)       { tag = "NES"; tag_col = p.accent2; }
+                else if (sys == core::SystemType::SNES)      { tag = "SFC"; tag_col = p.amber; }
+                else if (sys == core::SystemType::N64)       { tag = "N64"; tag_col = p.accent; }
+                else if (sys == core::SystemType::MegaDrive) { tag = "MD "; tag_col = p.md; }
                 else {
                     const char* fn = visible_rows[i].filename;
                     const char* dot = std::strrchr(fn, '.');
                     if (dot && dot[1] != '\0') {
                         int k = 0;
-                        for (const char* p = dot + 1; *p && k < 3; ++p, ++k) {
-                            ext_tag[k] = static_cast<char>(std::toupper(static_cast<unsigned char>(*p)));
+                        for (const char* p_ext = dot + 1; *p_ext && k < 3; ++p_ext, ++k) {
+                            ext_tag[k] = static_cast<char>(std::toupper(static_cast<unsigned char>(*p_ext)));
                         }
                         while (k < 3) ext_tag[k++] = ' ';
                         ext_tag[3] = '\0';
                     }
                     tag = ext_tag;
-                    tag_col = theme::DIM;
+                    tag_col = p.dim;
                 }
             }
             if (is_sel) {
@@ -1884,22 +3995,22 @@ void MenuRenderer::render_menu(hal::FpgaBus& fpga,
             } else {
                 draw_text_in_strip(sy, 10, row_y, clean_names[i].c_str(), name_col, max_chars);
             }
-            fill_rect_in_strip(sy, pill_x, row_y - 1, 28, 10, is_sel ? theme::BAR_DK : theme::TRACK_D);
+            fill_rect_in_strip(sy, pill_x, row_y - 1, 28, 10, is_sel ? p.sel_pill_bg : p.track_d);
             draw_text_in_strip(sy, pill_x + 2, row_y, tag, tag_col, 3);
         }
 
         // Slim vertical scrollbar
-        fill_rect_in_strip(sy, scrollbar_x, SB_TOP, 3, SB_H, theme::TRACK_D);
-        fill_rect_in_strip(sy, scrollbar_x, thumb_y, 3, thumb_h, theme::ACCENT);
+        fill_rect_in_strip(sy, scrollbar_x, SB_TOP, 3, SB_H, p.track_d);
+        fill_rect_in_strip(sy, scrollbar_x, thumb_y, 3, thumb_h, p.accent);
 
         // Framed box-art card (only rendered for scraper-supported systems)
         if (show_art_panel) {
-            fill_rect_in_strip(sy, 206, 28, 148, 184, theme::PANEL);
-            fill_rect_in_strip(sy, 206, 28, 148, 1, theme::BORDER);
-            fill_rect_in_strip(sy, 206, 211, 148, 1, theme::BORDER);
-            fill_rect_in_strip(sy, 206, 28, 1, 184, theme::BORDER);
-            fill_rect_in_strip(sy, 353, 28, 1, 184, theme::BORDER);
-            fill_rect_in_strip(sy, 206, 28, 148, 2, theme::ACCENT);
+            fill_rect_in_strip(sy, 206, 28, 148, 184, p.panel);
+            fill_rect_in_strip(sy, 206, 28, 148, 1, p.border);
+            fill_rect_in_strip(sy, 206, 211, 148, 1, p.border);
+            fill_rect_in_strip(sy, 206, 28, 1, 184, p.border);
+            fill_rect_in_strip(sy, 353, 28, 1, 184, p.border);
+            fill_rect_in_strip(sy, 206, 28, 148, 2, p.accent);
 
             if (art_file) {
                 for (int row = 0; row < STRIP_H; ++row) {
@@ -1914,26 +4025,114 @@ void MenuRenderer::render_menu(hal::FpgaBus& fpga,
                         }
                         if (std::fread(art_line, 2, art_hdr.width, art_file.get()) == art_hdr.width) {
                             uint16_t* dst = &strip_[row * WIDTH + art_ox];
-                            std::memcpy(dst, art_line, art_hdr.width * 2);
+                            if (art_pb_ramp) {
+                                for (uint16_t ax = 0; ax < art_hdr.width; ++ax) {
+                                    dst[ax] = pipboy_filter_pixel(art_line[ax], art_pb_ramp);
+                                }
+                            } else {
+                                std::memcpy(dst, art_line, art_hdr.width * 2);
+                            }
                         }
                         ++art_next_row;
                     }
                 }
+            } else if (is_mascot) {
+                // Mascot theme: Bub happily hangs out in the art panel when no cover art is cached
+                const int mx = 206 + (148 - mascot::kCardW) / 2;
+                const int my = 52;
+                // Subtle emerald circuit traces + pixel stars flanking Bub
+                fill_rect_in_strip(sy, 218, 62, 24, 1, p.border);
+                fill_rect_in_strip(sy, 215, 61, 3, 3, p.accent);
+                fill_rect_in_strip(sy, 316, 70, 22, 1, p.border);
+                fill_rect_in_strip(sy, 338, 69, 3, 3, p.accent);
+                fill_rect_in_strip(sy, 228, 44, 1, 5, p.amber);
+                fill_rect_in_strip(sy, 226, 46, 5, 1, p.amber);
+                fill_rect_in_strip(sy, 326, 48, 1, 3, p.gbc);
+                fill_rect_in_strip(sy, 325, 49, 3, 1, p.gbc);
+                draw_sprite_4bpp_in_strip(sy, mx, my,
+                                          mascot::kCardW, mascot::kCardH,
+                                          mascot::kCard4bpp, mascot::kPalette);
+                fill_rect_in_strip(sy, ph_box_x, 132, ph_box_w, 22, p.track_d);
+                fill_rect_in_strip(sy, ph_box_x, 132, ph_box_w, 1, p.border);
+                fill_rect_in_strip(sy, ph_box_x, 153, ph_box_w, 1, p.border);
+                draw_text_in_strip(sy, ph_txt_x, 139, ph_txt, ph_col, ph_len);
+                draw_text_in_strip(sy, 244, 166, "GEM OS BUB", p.amber, 10);
+            } else if (t_art) {
+                // Theme-specific 2x pixel-art centerpiece (64x64) + themed accents
+                if (theme_ == UiTheme::AmberCrt) {
+                    constexpr uint16_t kScan = rgb888_to_argb1555(12, 6, 0);
+                    for (int ly = 32; ly < 209; ly += 3) {
+                        fill_rect_in_strip(sy, 208, ly, 144, 1, kScan);
+                    }
+                } else if (theme_ == UiTheme::SuperFamicom) {
+                    fill_rect_in_strip(sy, 207, 198, 36, 3, rgb888_to_argb1555(216, 36, 40));
+                    fill_rect_in_strip(sy, 243, 198, 37, 3, rgb888_to_argb1555(232, 180, 16));
+                    fill_rect_in_strip(sy, 280, 198, 36, 3, rgb888_to_argb1555(24, 148, 72));
+                    fill_rect_in_strip(sy, 316, 198, 36, 3, rgb888_to_argb1555(28, 92, 216));
+                } else if (theme_ == UiTheme::QuestRpg) {
+                    fill_rect_in_strip(sy, 209, 31, 142, 1, p.text);
+                    fill_rect_in_strip(sy, 209, 208, 142, 1, p.text);
+                    fill_rect_in_strip(sy, 209, 31, 1, 178, p.text);
+                    fill_rect_in_strip(sy, 350, 31, 1, 178, p.text);
+                    fill_rect_in_strip(sy, 208, 30, 2, 2, p.accent);
+                    fill_rect_in_strip(sy, 350, 30, 2, 2, p.accent);
+                    fill_rect_in_strip(sy, 208, 208, 2, 2, p.accent);
+                    fill_rect_in_strip(sy, 350, 208, 2, 2, p.accent);
+                } else if (theme_ == UiTheme::SakuraTwilight) {
+                    fill_rect_in_strip(sy, 218, 46, 3, 2, p.accent);
+                    fill_rect_in_strip(sy, 332, 54, 3, 2, p.accent);
+                    fill_rect_in_strip(sy, 226, 98, 2, 2, p.accent2);
+                    fill_rect_in_strip(sy, 336, 108, 3, 2, p.accent);
+                    fill_rect_in_strip(sy, 224, 186, 3, 2, p.accent);
+                    fill_rect_in_strip(sy, 330, 190, 2, 2, p.accent2);
+                } else if (theme_ == UiTheme::PipBoy) {
+                    // Pip-Boy 3000 telemetry corner L-brackets & condition bar
+                    fill_rect_in_strip(sy, 214, 36, 12, 2, p.accent2);
+                    fill_rect_in_strip(sy, 214, 36, 2, 12, p.accent2);
+                    fill_rect_in_strip(sy, 334, 36, 12, 2, p.accent2);
+                    fill_rect_in_strip(sy, 344, 36, 2, 12, p.accent2);
+                    fill_rect_in_strip(sy, 214, 198, 12, 2, p.accent2);
+                    fill_rect_in_strip(sy, 214, 188, 2, 12, p.accent2);
+                    fill_rect_in_strip(sy, 334, 198, 12, 2, p.accent2);
+                    fill_rect_in_strip(sy, 344, 188, 2, 12, p.accent2);
+                    for (int s = 0; s < 10; ++s) {
+                        fill_rect_in_strip(sy, 232 + s * 10, 184, 7, 4, (s < 8) ? p.accent : p.border);
+                    }
+                } else {
+                    fill_rect_in_strip(sy, 216, 78, 22, 1, p.border);
+                    fill_rect_in_strip(sy, 214, 77, 3, 3, p.accent);
+                    fill_rect_in_strip(sy, 322, 78, 22, 1, p.border);
+                    fill_rect_in_strip(sy, 343, 77, 3, 3, p.accent2);
+                }
+
+                constexpr int kScaledW = theme_art::kIconW * 2;
+                const int mx = 206 + (148 - kScaledW) / 2;
+                const int my = 48;
+                draw_sprite_4bpp_scaled_in_strip(sy, mx, my,
+                                                 theme_art::kIconW, theme_art::kIconH,
+                                                 t_art->icon32_4bpp, t_art->palette, 2);
+                fill_rect_in_strip(sy, ph_box_x, 132, ph_box_w, 22, p.track_d);
+                fill_rect_in_strip(sy, ph_box_x, 132, ph_box_w, 1, p.border);
+                fill_rect_in_strip(sy, ph_box_x, 153, ph_box_w, 1, p.border);
+                draw_text_in_strip(sy, ph_txt_x, 139, ph_txt, ph_col, ph_len);
+                const int cap_len = static_cast<int>(std::min<size_t>(std::strlen(t_art->card_caption), 16));
+                const int cap_x   = 206 + (148 - cap_len * 8) / 2;
+                draw_text_in_strip(sy, cap_x, 166, t_art->card_caption, p.accent, cap_len);
             } else {
-                fill_rect_in_strip(sy, ph_box_x, 108, ph_box_w, 24, theme::TRACK_D);
-                fill_rect_in_strip(sy, ph_box_x, 108, ph_box_w, 1, theme::BORDER);
-                fill_rect_in_strip(sy, ph_box_x, 131, ph_box_w, 1, theme::BORDER);
+                fill_rect_in_strip(sy, ph_box_x, 108, ph_box_w, 24, p.track_d);
+                fill_rect_in_strip(sy, ph_box_x, 108, ph_box_w, 1, p.border);
+                fill_rect_in_strip(sy, ph_box_x, 131, ph_box_w, 1, p.border);
                 draw_text_in_strip(sy, ph_txt_x, 116, ph_txt, ph_col, ph_len);
             }
         }
 
         // Bottom footer bar with item counter
-        fill_rect_in_strip(sy, 0, 218, WIDTH, 22, theme::BAR_DK);
-        fill_rect_in_strip(sy, 0, 218, WIDTH, 1, theme::BORDER);
-        draw_text_in_strip(sy, 8, 225, footer_status.c_str(), theme::DIM, 34);
+        fill_rect_in_strip(sy, 0, 218, WIDTH, 22, p.bar_dk);
+        fill_rect_in_strip(sy, 0, 218, WIDTH, 1, p.border);
+        draw_text_in_strip(sy, 8, 225, footer_status.c_str(), p.dim, 34);
         if (count_buf[0]) {
             int cx = WIDTH - static_cast<int>(std::strlen(count_buf)) * 8 - 8;
-            draw_text_in_strip(sy, cx, 225, count_buf, theme::ACCENT, 12);
+            draw_text_in_strip(sy, cx, 225, count_buf, p.accent, 12);
         }
 
         draw_overlays_in_strip(sy);
@@ -1942,10 +4141,21 @@ void MenuRenderer::render_menu(hal::FpgaBus& fpga,
 }
 
 void MenuRenderer::draw_settings_row_in_strip(int sy, int ry, SettingsItem item, bool sel, const SettingsViewState& st) {
+    const auto& p = pal();
     if (sel) {
-        fill_rect_in_strip(sy, 10, ry - 2, 340, 14, theme::SEL_DK);
-        fill_rect_in_strip(sy, 10, ry - 2, 3, 14, theme::ACCENT);
+        fill_rect_in_strip(sy, 10, ry - 2, 340, 14, p.sel_dk);
+        fill_rect_in_strip(sy, 10, ry - 2, 3, 14, p.sel_bar);
     }
+
+    const uint16_t c_text   = sel ? p.sel_text   : p.text;
+    const uint16_t c_dim    = sel ? p.sel_dim    : p.dim;
+    const uint16_t c_accent = sel ? p.sel_accent : p.accent;
+    const uint16_t c_good   = sel ? p.sel_good   : p.fill;
+    const uint16_t c_warn   = sel ? p.sel_warn   : p.warn;
+    const uint16_t c_amber  = sel ? p.sel_accent : p.amber;
+    const uint16_t c_gbc    = sel ? p.sel_accent : p.gbc;
+    const uint16_t c_green  = sel ? p.sel_good   : p.green;
+    const uint16_t c_track  = sel ? p.sel_track  : p.track;
 
     int vol_pct = (static_cast<int>(st.volume) * 100 + 127) / 255;
     int bri_pct = static_cast<int>(st.brightness * 100.0f + 0.5f);
@@ -1953,123 +4163,133 @@ void MenuRenderer::draw_settings_row_in_strip(int sy, int ry, SettingsItem item,
 
     switch (item) {
         case SettingsItem::Volume:
-            draw_text_in_strip(sy, 18, ry + 1, "Volume", theme::TEXT, 14);
-            fill_rect_in_strip(sy, 150, ry + 1, 130, 8, theme::TRACK);
-            fill_rect_in_strip(sy, 150, ry + 1, (vol_pct * 130) / 100, 8, theme::FILL);
+            draw_text_in_strip(sy, 18, ry + 1, "Volume", c_text, 14);
+            fill_rect_in_strip(sy, 150, ry + 1, 130, 8, c_track);
+            fill_rect_in_strip(sy, 150, ry + 1, (vol_pct * 130) / 100, 8, c_good);
             std::snprintf(buf, sizeof(buf), "%3d%%", vol_pct);
-            draw_text_in_strip(sy, 292, ry + 1, buf, theme::TEXT, 6);
+            draw_text_in_strip(sy, 292, ry + 1, buf, c_text, 6);
             break;
         case SettingsItem::Brightness:
-            draw_text_in_strip(sy, 18, ry + 1, "Brightness", theme::TEXT, 14);
-            fill_rect_in_strip(sy, 150, ry + 1, 130, 8, theme::TRACK);
-            fill_rect_in_strip(sy, 150, ry + 1, (bri_pct * 130) / 100, 8, theme::FILL);
+            draw_text_in_strip(sy, 18, ry + 1, "Brightness", c_text, 14);
+            fill_rect_in_strip(sy, 150, ry + 1, 130, 8, c_track);
+            fill_rect_in_strip(sy, 150, ry + 1, (bri_pct * 130) / 100, 8, c_good);
             std::snprintf(buf, sizeof(buf), "%3d%%", bri_pct);
-            draw_text_in_strip(sy, 292, ry + 1, buf, theme::TEXT, 6);
+            draw_text_in_strip(sy, 292, ry + 1, buf, c_text, 6);
             break;
         case SettingsItem::AutoDim:
-            draw_text_in_strip(sy, 18, ry + 1, "Auto-Dim LCD", theme::TEXT, 15);
+            draw_text_in_strip(sy, 18, ry + 1, "Auto-Dim LCD", c_text, 15);
             std::snprintf(buf, sizeof(buf), "< %s >", st.auto_dim_label.c_str());
-            draw_text_in_strip(sy, 166, ry + 1, buf, theme::TEXT, 22);
+            draw_text_in_strip(sy, 166, ry + 1, buf, c_text, 22);
             break;
         case SettingsItem::PerfHudConfig:
-            draw_text_in_strip(sy, 18, ry + 1, "In-Game HUD...", theme::ACCENT, 16);
+            draw_text_in_strip(sy, 18, ry + 1, "In-Game HUD...", c_accent, 16);
             draw_text_in_strip(sy, 166, ry + 1,
                                st.perf_osd_enabled ? st.perf_osd_summary.c_str() : "[ OFF ]",
-                               st.perf_osd_enabled ? theme::FILL : theme::DIM, 22);
+                               st.perf_osd_enabled ? c_good : c_dim, 22);
             break;
         case SettingsItem::HomeStyle:
-            draw_text_in_strip(sy, 18, ry + 1, "Home UI Style", theme::TEXT, 15);
+            draw_text_in_strip(sy, 18, ry + 1, "Home UI Style", c_text, 15);
             draw_text_in_strip(sy, 166, ry + 1,
                                st.ui_classic ? "< Classic >" : "< Modern >",
-                               st.ui_classic ? theme::AMBER : theme::ACCENT, 16);
+                               st.ui_classic ? c_amber : c_accent, 16);
+            break;
+        case SettingsItem::UiTheme:
+            draw_text_in_strip(sy, 18, ry + 1, "UI Theme...", c_accent, 15);
+            draw_text_in_strip(sy, 166, ry + 1, ui_theme_label(st.ui_theme), c_text, 20);
+            draw_text_in_strip(sy, 336, ry + 1, ">", c_dim, 1);
+            break;
+        case SettingsItem::PipBoyOptions:
+            draw_text_in_strip(sy, 18, ry + 1, "Pip-Boy CRT...", c_accent, 15);
+            draw_text_in_strip(sy, 166, ry + 1, st.pipboy_opts_summary.c_str(), c_text, 20);
+            draw_text_in_strip(sy, 336, ry + 1, ">", c_dim, 1);
             break;
         case SettingsItem::TimeZone:
-            draw_text_in_strip(sy, 18, ry + 1, "Time Zone", theme::TEXT, 14);
+            draw_text_in_strip(sy, 18, ry + 1, "Time Zone", c_text, 14);
             std::snprintf(buf, sizeof(buf), "< %s >", st.tz_label.c_str());
-            draw_text_in_strip(sy, 166, ry + 1, buf, theme::TEXT, 22);
+            draw_text_in_strip(sy, 166, ry + 1, buf, c_text, 22);
             break;
         case SettingsItem::DmgPalette:
-            draw_text_in_strip(sy, 18, ry + 1, "DMG Palette", theme::TEXT, 14);
+            draw_text_in_strip(sy, 18, ry + 1, "DMG Palette", c_text, 14);
             std::snprintf(buf, sizeof(buf), "< %s >", st.dmg_pal_label.c_str());
-            draw_text_in_strip(sy, 166, ry + 1, buf, theme::TEXT, 22);
+            draw_text_in_strip(sy, 166, ry + 1, buf, c_text, 22);
             break;
         case SettingsItem::ColorProfile:
-            draw_text_in_strip(sy, 18, ry + 1, "Color Profile", theme::TEXT, 14);
+            draw_text_in_strip(sy, 18, ry + 1, "Color Profile", c_text, 14);
             std::snprintf(buf, sizeof(buf), "< %s >", st.color_prof_label.c_str());
-            draw_text_in_strip(sy, 166, ry + 1, buf, theme::TEXT, 22);
+            draw_text_in_strip(sy, 166, ry + 1, buf, c_text, 22);
             break;
         case SettingsItem::GbaGbp:
-            draw_text_in_strip(sy, 18, ry + 1, "GBA GB Player", theme::TEXT, 15);
+            draw_text_in_strip(sy, 18, ry + 1, "GBA GB Player", c_text, 15);
             draw_text_in_strip(sy, 166, ry + 1, st.gba_gbp ? "[ ON  ]" : "[ OFF ]",
-                               st.gba_gbp ? theme::FILL : theme::DIM, 10);
+                               st.gba_gbp ? c_good : c_dim, 10);
             break;
         case SettingsItem::DockScreen:
-            draw_text_in_strip(sy, 18, ry + 1, "Dock Display", theme::TEXT, 15);
+            draw_text_in_strip(sy, 18, ry + 1, "Dock Display", c_text, 15);
             draw_text_in_strip(sy, 166, ry + 1,
                                st.dock_use_builtin ? "< Built-in >" : "< TV (HDMI) >",
-                               st.docked ? theme::ACCENT : theme::TEXT, 18);
+                               st.docked ? c_accent : c_text, 18);
             break;
         case SettingsItem::DockSwapAbxy:
-            draw_text_in_strip(sy, 18, ry + 1, "Dock Swap ABXY", theme::TEXT, 15);
+            draw_text_in_strip(sy, 18, ry + 1, "Dock Swap ABXY", c_text, 15);
             draw_text_in_strip(sy, 166, ry + 1, st.dock_swap_abxy ? "[ ON  ]" : "[ OFF ]",
-                               st.dock_swap_abxy ? theme::FILL : theme::DIM, 10);
+                               st.dock_swap_abxy ? c_good : c_dim, 10);
             break;
         case SettingsItem::PowerOnHold:
-            draw_text_in_strip(sy, 18, ry + 1, "1s Power Hold", theme::TEXT, 15);
+            draw_text_in_strip(sy, 18, ry + 1, "1s Power Hold", c_text, 15);
             draw_text_in_strip(sy, 166, ry + 1, st.power_on_hold ? "[ ON  ]" : "[ OFF ]",
-                               st.power_on_hold ? theme::FILL : theme::DIM, 10);
+                               st.power_on_hold ? c_good : c_dim, 10);
             break;
         case SettingsItem::WifiRadio: {
-            draw_text_in_strip(sy, 18, ry + 1, "Wi-Fi Radio", theme::TEXT, 14);
+            draw_text_in_strip(sy, 18, ry + 1, "Wi-Fi Radio", c_text, 14);
             const char* wlbl = (st.wifi_state == net::WifiState::Off)    ? "[ OFF ]"
                              : (st.wifi_state == net::WifiState::Active) ? "[ ON  ]"
                                                                          : "[IDLE ]";
-            const uint16_t wcol = (st.wifi_state == net::WifiState::Off)    ? theme::WIFI_OF
-                                : (st.wifi_state == net::WifiState::Active) ? theme::FILL
-                                                                            : theme::AMBER;
+            const uint16_t wcol = (st.wifi_state == net::WifiState::Off)    ? (sel ? p.sel_dim : p.wifi_of)
+                                : (st.wifi_state == net::WifiState::Active) ? c_good
+                                                                            : c_amber;
             draw_text_in_strip(sy, 166, ry + 1, wlbl, wcol, 10);
             break;
         }
         case SettingsItem::WifiScan:
-            draw_text_in_strip(sy, 18, ry + 1, "Scan Wi-Fi Networks...", theme::TEXT, 26);
+            draw_text_in_strip(sy, 18, ry + 1, "Scan Wi-Fi Networks...", c_text, 26);
             break;
         case SettingsItem::FileManager:
-            draw_text_in_strip(sy, 18, ry + 1, "Open File Manager...", theme::GBC, 26);
+            draw_text_in_strip(sy, 18, ry + 1, "Open File Manager...", c_gbc, 26);
             break;
         case SettingsItem::LaunchCore:
-            draw_text_in_strip(sy, 18, ry + 1, "Launch Core (Pick Files)...", theme::GREEN, 30);
+            draw_text_in_strip(sy, 18, ry + 1, "Launch Core (Pick Files)...", c_green, 30);
             break;
         case SettingsItem::BootCart:
-            draw_text_in_strip(sy, 18, ry + 1, "Boot Physical Cartridge", theme::TEXT, 26);
+            draw_text_in_strip(sy, 18, ry + 1, "Boot Physical Cartridge", c_text, 26);
             break;
         case SettingsItem::CartOptions:
-            draw_text_in_strip(sy, 18, ry + 1, "Cartridge Cheats & Info...", theme::ACCENT, 28);
+            draw_text_in_strip(sy, 18, ry + 1, "Cartridge Cheats & Info...", c_accent, 28);
             break;
         case SettingsItem::FlashGbx:
             draw_text_in_strip(sy, 18, ry + 1, "FlashGBX Cart Utility...",
-                               st.docked ? theme::DIM : theme::GBC, 28);
+                               st.docked ? c_dim : c_gbc, 28);
             break;
         case SettingsItem::BatchScrape:
-            draw_text_in_strip(sy, 18, ry + 1, "Scrape Active Folder", theme::TEXT, 26);
+            draw_text_in_strip(sy, 18, ry + 1, "Scrape Active Folder", c_text, 26);
             break;
         case SettingsItem::UsbMsc:
             draw_text_in_strip(sy, 18, ry + 1, "Mount SD Card over USB",
-                               st.docked ? theme::DIM : theme::TEXT, 26);
+                               st.docked ? c_dim : c_text, 26);
             break;
         case SettingsItem::Diagnostics:
-            draw_text_in_strip(sy, 18, ry + 1, "System Diagnostics...", theme::AMBER, 26);
+            draw_text_in_strip(sy, 18, ry + 1, "System Diagnostics...", c_amber, 26);
             break;
         case SettingsItem::Reboot:
-            draw_text_in_strip(sy, 18, ry + 1, "Reboot System", theme::TEXT, 26);
+            draw_text_in_strip(sy, 18, ry + 1, "Reboot System", c_text, 26);
             break;
         case SettingsItem::PowerOff:
-            draw_text_in_strip(sy, 18, ry + 1, "Power Off", theme::TEXT, 26);
+            draw_text_in_strip(sy, 18, ry + 1, "Power Off", c_text, 26);
             break;
         case SettingsItem::About:
-            draw_text_in_strip(sy, 18, ry + 1, "About & Credits...", theme::ACCENT, 26);
+            draw_text_in_strip(sy, 18, ry + 1, "About & Credits...", c_accent, 26);
             break;
         case SettingsItem::FactoryReset:
-            draw_text_in_strip(sy, 18, ry + 1, "Factory Reset...", theme::WARN, 26);
+            draw_text_in_strip(sy, 18, ry + 1, "Factory Reset...", c_warn, 26);
             break;
         default:
             break;
@@ -2078,10 +4298,11 @@ void MenuRenderer::draw_settings_row_in_strip(int sy, int ry, SettingsItem item,
 
 void MenuRenderer::render_home(hal::FpgaBus& fpga, int selected_tile, const HomeViewState& st) {
     if (!strip_) return;
+    const auto& p = pal();
 
     const char* wifi_txt = "NET-OFF";
-    uint16_t wifi_col = theme::WIFI_OF;
-    wifi_pill_spec(st.wifi_state, wifi_txt, wifi_col);
+    uint16_t wifi_col = p.wifi_of;
+    wifi_pill_spec(p, st.wifi_state, wifi_txt, wifi_col);
     const int wifi_len = static_cast<int>(std::strlen(wifi_txt));
     const int wifi_pw  = 13 + wifi_len * 8;
     const int wifi_px  = WIDTH - 3 - wifi_pw;
@@ -2115,148 +4336,128 @@ void MenuRenderer::render_home(hal::FpgaBus& fpga, int selected_tile, const Home
         bool        wide;
     };
     const TileSpec tiles[5] = {
-        { 12,  68, 164, 45, "PLAY GAMES",   "ROM Library & Art",   theme::ACCENT,  false },
-        {184,  68, 164, 45, "LAUNCH CORE",  "Pick Core & Disks",   theme::GREEN,   false },
-        { 12, 117, 164, 45, "FILE MANAGER", "Move, Rename, Del",   theme::GBC,     false },
-        {184, 117, 164, 45, "SETTINGS",     "Audio, Dock, Wi-Fi",  theme::AMBER,   false },
+        { 12,  68, 164, 45, "PLAY GAMES",   "ROM Library & Art",   p.accent,  false },
+        {184,  68, 164, 45, "LAUNCH CORE",  "Pick Core & Disks",   p.green,   false },
+        { 12, 117, 164, 45, "FILE MANAGER", "Move, Rename, Del",   p.gbc,     false },
+        {184, 117, 164, 45, "SETTINGS",     "Audio, Dock, Wi-Fi",  p.amber,   false },
         { 12, 166, 336, 44, "POWER & CARTRIDGE",
           st.is_gb_cart ? "GB/GBC Cart, FlashGBX, Sleep, Power"
-                        : "GBA Cart, FlashGBX, Sleep, Power",      theme::ACCENT2, true  },
+                        : "GBA Cart, FlashGBX, Sleep, Power",      p.accent2, true  },
     };
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
-        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG_DARK);
+        if (!crt_src_range_needed(sy, sy + STRIP_H - 1)) {
+            flush_strip(fpga, sy);
+            continue;
+        }
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg_dark);
 
-        // 1. Top status bar with dual-tone synthwave divider
-        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, theme::BAR_DK);
-        fill_rect_in_strip(sy, 0, 21, WIDTH / 2, 1, theme::ACCENT);
-        fill_rect_in_strip(sy, WIDTH / 2, 21, WIDTH - WIDTH / 2, 1, theme::ACCENT2);
-        draw_text_in_strip(sy, 8, 7, "GEM OS", theme::ACCENT, 6);
+        // 1. Top status bar
+        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, p.bar_dk);
+        draw_header_divider(sy, 21, p.accent, p.accent2);
+        draw_text_in_strip(sy, 8, 7, "GEM OS", p.accent, 6);
         if (!st.docked) {
-            draw_text_in_strip(sy, 60, 7, "v" GEM_OS_VERSION, theme::DIM, 14);
+            draw_text_in_strip(sy, 60, 7, "v" GEM_OS_VERSION, p.dim, 14);
         }
 
         if (st.docked) {
-            fill_rect_in_strip(sy, 134, 4, 40, 13, theme::TRACK_D);
-            draw_text_in_strip(sy, 138, 7, dock_pill, theme::ACCENT, 4);
+            fill_rect_in_strip(sy, 134, 4, 40, 13, p.track_d);
+            draw_text_in_strip(sy, 138, 7, dock_pill, p.accent, 4);
         }
         if (!st.clock_str.empty()) {
-            draw_text_in_strip(sy, 178, 7, st.clock_str.c_str(), theme::ACCENT, 5);
+            draw_text_in_strip(sy, 178, 7, st.clock_str.c_str(), p.accent, 5);
         }
         if (st.batt_pct >= 0) {
-            uint16_t bcol = st.batt_charging ? theme::ACCENT : (st.batt_pct <= 15 ? theme::ACCENT2 : theme::WIFI_ON);
+            uint16_t bcol = st.batt_charging ? p.accent : (st.batt_pct <= 15 ? p.accent2 : p.wifi_on);
             constexpr int bx = 223;
-            fill_rect_in_strip(sy, bx, 6, 16, 9, theme::BORDER);
-            fill_rect_in_strip(sy, bx + 1, 7, 14, 7, theme::BAR_DK);
-            fill_rect_in_strip(sy, bx + 16, 8, 2, 5, theme::BORDER);
+            fill_rect_in_strip(sy, bx, 6, 16, 9, p.border);
+            fill_rect_in_strip(sy, bx + 1, 7, 14, 7, p.bar_dk);
+            fill_rect_in_strip(sy, bx + 16, 8, 2, 5, p.border);
             int fill_w = (std::clamp(st.batt_pct, 0, 100) * 12) / 100;
             if (fill_w > 0) fill_rect_in_strip(sy, bx + 2, 8, fill_w, 5, bcol);
             char bbuf[16];
             std::snprintf(bbuf, sizeof(bbuf), "%d%%", std::clamp(st.batt_pct, 0, 100));
             draw_text_in_strip(sy, bx + 20, 7, bbuf, bcol, 4);
         }
-        fill_rect_in_strip(sy, wifi_px, 4, wifi_pw, 13, theme::TRACK_D);
+        fill_rect_in_strip(sy, wifi_px, 4, wifi_pw, 13, p.track_d);
         fill_rect_in_strip(sy, wifi_px + 3, 8, 4, 5, wifi_col);
         draw_text_in_strip(sy, wifi_px + 10, 7, wifi_txt, wifi_col, wifi_len);
 
-        // 2. Retro Synthwave Hero Banner (y = 25..63)
-        fill_rect_in_strip(sy, 12, 25, 336, 39, theme::PANEL);
-        fill_rect_in_strip(sy, 13, 26, 334, 9,  theme::BG_DARK);
-        fill_rect_in_strip(sy, 13, 35, 334, 8,  theme::BAR_DK);
-        fill_rect_in_strip(sy, 13, 43, 334, 7,  rgb888_to_argb1555(36, 20, 56));
-        // Sliced synthwave sunset sun on the right
-        fill_rect_in_strip(sy, 294, 28, 24, 4, theme::AMBER);
-        fill_rect_in_strip(sy, 288, 32, 36, 4, theme::AMBER);
-        fill_rect_in_strip(sy, 284, 37, 44, 4, rgb888_to_argb1555(255, 128, 72));
-        fill_rect_in_strip(sy, 282, 42, 48, 3, theme::ACCENT2);
-        fill_rect_in_strip(sy, 282, 46, 48, 3, theme::ACCENT2);
-        // Horizon neon bar + retro floor grid lines
-        fill_rect_in_strip(sy, 13, 50, 334, 1, theme::ACCENT2);
-        fill_rect_in_strip(sy, 13, 54, 334, 1, theme::TRACK_D);
-        fill_rect_in_strip(sy, 13, 59, 334, 1, theme::BORDER);
-        for (int gx = 38; gx <= 326; gx += 36) {
-            fill_rect_in_strip(sy, gx, 51, 1, 12, theme::TRACK_D);
-        }
-        // Outer neon banner frame
-        fill_rect_in_strip(sy, 12, 25, 336, 1, theme::BORDER);
-        fill_rect_in_strip(sy, 12, 63, 336, 1, theme::ACCENT);
-        fill_rect_in_strip(sy, 12, 25, 1, 39, theme::BORDER);
-        fill_rect_in_strip(sy, 347, 25, 1, 39, theme::BORDER);
-        // Hero banner branding text
-        draw_text_in_strip(sy, 22, 29, "GAME BUB // GEM OS", theme::TEXT, 24);
-        draw_text_in_strip(sy, 22, 40, "v" GEM_OS_VERSION, theme::AMBER, 20);
-        draw_text_in_strip(sy, 22, 52, hero_sub, theme::ACCENT, 34);
+        // 2. Theme-Specific Hero Banner (y = 25..63)
+        draw_home_hero_banner(sy, hero_sub);
 
-        // 3. 5 Interactive Synthwave Tiles (2x2 + full-width bottom bar)
+        // 3. 5 Interactive Tiles (2x2 + full-width bottom bar)
         for (int i = 0; i < 5; ++i) {
             const auto& t = tiles[i];
             const bool sel = (i == selected_tile);
-            const uint16_t bg     = sel ? theme::SEL_DK : theme::PANEL;
-            const uint16_t border = sel ? t.accent      : theme::BORDER;
+            const uint16_t bg     = sel ? p.sel_dk : p.panel;
+            const uint16_t border = sel ? t.accent : p.border;
+            const bool color_rail = p.dual_header_divider && (theme_ != UiTheme::DmgClassic);
+            const uint16_t rail   = sel ? (color_rail ? t.accent : p.sel_bar) : border;
 
             fill_rect_in_strip(sy, t.x, t.y, t.w, t.h, bg);
             fill_rect_in_strip(sy, t.x, t.y, t.w, sel ? 2 : 1, border);
             fill_rect_in_strip(sy, t.x, t.y + t.h - 1, t.w, 1, border);
-            fill_rect_in_strip(sy, t.x, t.y, sel ? 3 : 1, t.h, border);
+            fill_rect_in_strip(sy, t.x, t.y, sel ? 3 : 1, t.h, rail);
             fill_rect_in_strip(sy, t.x + t.w - 1, t.y, 1, t.h, border);
 
             // Pixel-art icon badge box (26x22)
             const int ix = t.x + 8;
             const int iy = t.wide ? (t.y + 11) : (t.y + 5);
-            fill_rect_in_strip(sy, ix, iy, 26, 22, theme::BG_DARK);
+            fill_rect_in_strip(sy, ix, iy, 26, 22, p.icon_bg);
             fill_rect_in_strip(sy, ix, iy, 26, 1, t.accent);
-            fill_rect_in_strip(sy, ix, iy + 21, 26, 1, theme::BORDER);
+            fill_rect_in_strip(sy, ix, iy + 21, 26, 1, p.border);
 
             if (i == 0) {
                 // Gamepad pixel icon
                 fill_rect_in_strip(sy, ix + 3, iy + 6, 20, 10, t.accent);
-                fill_rect_in_strip(sy, ix + 5, iy + 8, 6, 2, theme::BG_DARK);
-                fill_rect_in_strip(sy, ix + 7, iy + 6, 2, 6, theme::BG_DARK);
-                fill_rect_in_strip(sy, ix + 17, iy + 8, 2, 2, theme::ACCENT2);
-                fill_rect_in_strip(sy, ix + 20, iy + 10, 2, 2, theme::AMBER);
+                fill_rect_in_strip(sy, ix + 5, iy + 8, 6, 2, p.icon_cutout);
+                fill_rect_in_strip(sy, ix + 7, iy + 6, 2, 6, p.icon_cutout);
+                fill_rect_in_strip(sy, ix + 17, iy + 8, 2, 2, color_rail ? p.accent2 : p.icon_cutout);
+                fill_rect_in_strip(sy, ix + 20, iy + 10, 2, 2, color_rail ? p.amber : p.icon_cutout);
             } else if (i == 1) {
                 // FPGA Core microchip pixel icon
                 fill_rect_in_strip(sy, ix + 6, iy + 5, 14, 12, t.accent);
-                fill_rect_in_strip(sy, ix + 9, iy + 8, 8, 6, theme::BG_DARK);
-                fill_rect_in_strip(sy, ix + 11, iy + 10, 4, 2, theme::ACCENT);
-                fill_rect_in_strip(sy, ix + 3, iy + 7, 3, 2, theme::DIM);
-                fill_rect_in_strip(sy, ix + 3, iy + 13, 3, 2, theme::DIM);
-                fill_rect_in_strip(sy, ix + 20, iy + 7, 3, 2, theme::DIM);
-                fill_rect_in_strip(sy, ix + 20, iy + 13, 3, 2, theme::DIM);
+                fill_rect_in_strip(sy, ix + 9, iy + 8, 8, 6, p.icon_cutout);
+                fill_rect_in_strip(sy, ix + 11, iy + 10, 4, 2, p.accent);
+                fill_rect_in_strip(sy, ix + 3, iy + 7, 3, 2, p.dim);
+                fill_rect_in_strip(sy, ix + 3, iy + 13, 3, 2, p.dim);
+                fill_rect_in_strip(sy, ix + 20, iy + 7, 3, 2, p.dim);
+                fill_rect_in_strip(sy, ix + 20, iy + 13, 3, 2, p.dim);
             } else if (i == 2) {
                 // Folder pixel icon
                 fill_rect_in_strip(sy, ix + 3, iy + 4, 9, 3, t.accent);
                 fill_rect_in_strip(sy, ix + 3, iy + 7, 20, 11, t.accent);
-                fill_rect_in_strip(sy, ix + 5, iy + 10, 16, 6, theme::BG_DARK);
-                fill_rect_in_strip(sy, ix + 7, iy + 12, 12, 2, theme::TEXT);
+                fill_rect_in_strip(sy, ix + 5, iy + 10, 16, 6, p.icon_cutout);
+                fill_rect_in_strip(sy, ix + 7, iy + 12, 12, 2, p.icon_detail);
             } else if (i == 3) {
                 // Sliders / Settings pixel icon
-                fill_rect_in_strip(sy, ix + 4, iy + 5, 18, 2, theme::BORDER);
+                fill_rect_in_strip(sy, ix + 4, iy + 5, 18, 2, p.border);
                 fill_rect_in_strip(sy, ix + 13, iy + 3, 4, 6, t.accent);
-                fill_rect_in_strip(sy, ix + 4, iy + 11, 18, 2, theme::BORDER);
-                fill_rect_in_strip(sy, ix + 7, iy + 9, 4, 6, theme::ACCENT);
-                fill_rect_in_strip(sy, ix + 4, iy + 17, 18, 2, theme::BORDER);
-                fill_rect_in_strip(sy, ix + 16, iy + 15, 4, 6, theme::ACCENT2);
+                fill_rect_in_strip(sy, ix + 4, iy + 11, 18, 2, p.border);
+                fill_rect_in_strip(sy, ix + 7, iy + 9, 4, 6, p.accent);
+                fill_rect_in_strip(sy, ix + 4, iy + 17, 18, 2, p.border);
+                fill_rect_in_strip(sy, ix + 16, iy + 15, 4, 6, p.accent2);
             } else {
                 // Cartridge / Power pixel icon
                 fill_rect_in_strip(sy, ix + 6, iy + 3, 14, 16, t.accent);
-                fill_rect_in_strip(sy, ix + 8, iy + 5, 10, 6, theme::BG_DARK);
-                fill_rect_in_strip(sy, ix + 9, iy + 14, 8, 3, theme::AMBER);
+                fill_rect_in_strip(sy, ix + 8, iy + 5, 10, 6, p.icon_cutout);
+                fill_rect_in_strip(sy, ix + 9, iy + 14, 8, 3, color_rail ? p.amber : p.icon_cutout);
             }
 
             if (t.wide) {
-                draw_text_in_strip(sy, t.x + 42, t.y + 9,  t.title, sel ? theme::TEXT : t.accent, 28);
-                draw_text_in_strip(sy, t.x + 42, t.y + 24, t.subtitle, sel ? theme::TEXT : theme::DIM, 36);
+                draw_text_in_strip(sy, t.x + 42, t.y + 9,  t.title, sel ? p.sel_text : t.accent, 28);
+                draw_text_in_strip(sy, t.x + 42, t.y + 24, t.subtitle, sel ? p.sel_dim : p.dim, 36);
             } else {
-                draw_text_in_strip(sy, t.x + 40, t.y + 12, t.title, sel ? theme::TEXT : t.accent, 15);
-                draw_text_in_strip(sy, t.x + 10, t.y + 32, t.subtitle, sel ? theme::TEXT : theme::DIM, 18);
+                draw_text_in_strip(sy, t.x + 40, t.y + 12, t.title, sel ? p.sel_text : t.accent, 15);
+                draw_text_in_strip(sy, t.x + 10, t.y + 32, t.subtitle, sel ? p.sel_dim : p.dim, 18);
             }
         }
 
         // 4. Footer bar
-        fill_rect_in_strip(sy, 0, 218, WIDTH, 22, theme::BAR_DK);
-        fill_rect_in_strip(sy, 0, 218, WIDTH, 1, theme::BORDER);
-        draw_text_in_strip(sy, 8, 225, "D-Pad:Move  A:Open  X:Cores  START:Set", theme::DIM, 42);
+        fill_rect_in_strip(sy, 0, 218, WIDTH, 22, p.bar_dk);
+        fill_rect_in_strip(sy, 0, 218, WIDTH, 1, p.border);
+        draw_text_in_strip(sy, 8, 225, "D-Pad:Move  A:Open  X:Cores  START:Set", p.dim, 42);
 
         draw_overlays_in_strip(sy);
         flush_strip(fpga, sy);
@@ -2265,6 +4466,7 @@ void MenuRenderer::render_home(hal::FpgaBus& fpga, int selected_tile, const Home
 
 void MenuRenderer::render_power_menu(hal::FpgaBus& fpga, int selected_row, bool is_gb_cart) {
     if (!strip_) return;
+    const auto& p = pal();
 
     struct PowerOpt {
         const char* title;
@@ -2272,32 +4474,34 @@ void MenuRenderer::render_power_menu(hal::FpgaBus& fpga, int selected_row, bool 
         uint16_t    accent;
     };
     const PowerOpt opts[6] = {
-        { "Boot Physical Cartridge", is_gb_cart ? "Slot: GB/GBC Mode  (X: Cheats)" : "Slot: GBA Mode  (X: Cheats)", theme::ACCENT  },
-        { "Cartridge Cheats & Info", "Identify cart, download & toggle cheats",                                        theme::WIFI_ON },
-        { "FlashGBX Cart Utility",   "Dump/flash GB, GBC & GBA carts over USB",                                        theme::GBC     },
-        { "Sleep Mode",              "Low-power standby (Wake: POWER)",                                                 theme::AMBER   },
-        { "Reboot System",           "Clean restart of GemOS firmware",                                                 theme::AMBER   },
-        { "Power Off",               "Clean shutdown (Hold POWER to boot)",                                             theme::ACCENT2 },
+        { "Boot Physical Cartridge", is_gb_cart ? "Slot: GB/GBC Mode  (X: Cheats)" : "Slot: GBA Mode  (X: Cheats)", p.accent  },
+        { "Cartridge Cheats & Info", "Identify cart, download & toggle cheats",                                        p.wifi_on },
+        { "FlashGBX Cart Utility",   "Dump/flash GB, GBC & GBA carts over USB",                                        p.gbc     },
+        { "Sleep Mode",              "Low-power standby (Wake: POWER)",                                                 p.amber   },
+        { "Reboot System",           "Clean restart of GemOS firmware",                                                 p.amber   },
+        { "Power Off",               "Clean shutdown (Hold POWER to boot)",                                             p.accent2 },
     };
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
-        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG_DARK);
-        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, theme::BAR_DK);
-        fill_rect_in_strip(sy, 0, 21, WIDTH / 2, 1, theme::ACCENT);
-        fill_rect_in_strip(sy, WIDTH / 2, 21, WIDTH - WIDTH / 2, 1, theme::ACCENT2);
-        draw_text_in_strip(sy, 8, 7, "POWER & CARTRIDGE", theme::ACCENT2, 28);
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg_dark);
+        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, p.bar_dk);
+        draw_header_divider(sy, 21, p.accent, p.accent2);
+        draw_text_in_strip(sy, 8, 7, "POWER & CARTRIDGE", p.accent2, 28);
+        draw_header_theme_badge_right(sy);
 
         for (int i = 0; i < 6; ++i) {
             const int cy = 27 + i * 31;
             const bool sel = (i == selected_row);
-            fill_rect_in_strip(sy, 14, cy, 332, 27, sel ? theme::SEL_DK : theme::PANEL);
-            fill_rect_in_strip(sy, 14, cy, 332, sel ? 2 : 1, sel ? opts[i].accent : theme::BORDER);
-            fill_rect_in_strip(sy, 14, cy + 26, 332, 1, sel ? opts[i].accent : theme::BORDER);
-            fill_rect_in_strip(sy, 14, cy, sel ? 4 : 2, 27, opts[i].accent);
-            fill_rect_in_strip(sy, 345, cy, 1, 27, sel ? opts[i].accent : theme::BORDER);
+            const bool color_rail = p.dual_header_divider && (theme_ != UiTheme::DmgClassic);
+            const uint16_t rail = sel ? (color_rail ? opts[i].accent : p.sel_bar) : opts[i].accent;
+            fill_rect_in_strip(sy, 14, cy, 332, 27, sel ? p.sel_dk : p.panel);
+            fill_rect_in_strip(sy, 14, cy, 332, sel ? 2 : 1, sel ? opts[i].accent : p.border);
+            fill_rect_in_strip(sy, 14, cy + 26, 332, 1, sel ? opts[i].accent : p.border);
+            fill_rect_in_strip(sy, 14, cy, sel ? 4 : 2, 27, rail);
+            fill_rect_in_strip(sy, 345, cy, 1, 27, sel ? opts[i].accent : p.border);
 
-            draw_text_in_strip(sy, 26, cy + 4,  opts[i].title, sel ? theme::TEXT : opts[i].accent, 34);
-            draw_text_in_strip(sy, 26, cy + 15, opts[i].desc,  sel ? theme::TEXT : theme::DIM, 39);
+            draw_text_in_strip(sy, 26, cy + 4,  opts[i].title, sel ? p.sel_text : opts[i].accent, 34);
+            draw_text_in_strip(sy, 26, cy + 15, opts[i].desc,  sel ? p.sel_dim : p.dim, 39);
         }
 
         draw_footer_bar(sy, "A:Confirm   X:Cart Cheats   B:Home");
@@ -2313,6 +4517,7 @@ void MenuRenderer::render_power_dialog(hal::FpgaBus& fpga,
                                        bool batt_charging,
                                        bool over_ingame_menu) {
     if (!strip_) return;
+    const auto& p = pal();
     if (in_game) {
         last_hud_y0_ = -1;
         last_hud_y1_ = -1;
@@ -2327,10 +4532,10 @@ void MenuRenderer::render_power_dialog(hal::FpgaBus& fpga,
         uint16_t    accent;
     };
     const DialogOpt opts[4] = {
-        { "Sleep Mode",    "Low-power standby (Wake: POWER)",                         theme::ACCENT  },
-        { "Reboot System", in_game ? "Save game & cleanly restart" : "Clean restart", theme::AMBER   },
-        { "Power Off",     in_game ? "Save game & shut down" : "Clean shutdown",      theme::ACCENT2 },
-        { "Cancel",        cancel_desc,                                               theme::WIFI_ON },
+        { "Sleep Mode",    "Low-power standby (Wake: POWER)",                         p.accent  },
+        { "Reboot System", in_game ? "Save game & cleanly restart" : "Clean restart", p.amber   },
+        { "Power Off",     in_game ? "Save game & shut down" : "Clean shutdown",      p.accent2 },
+        { "Cancel",        cancel_desc,                                               p.wifi_on },
     };
 
     char batt_buf[16]{};
@@ -2392,60 +4597,68 @@ void MenuRenderer::render_power_dialog(hal::FpgaBus& fpga,
             draw_text_in_strip(sy, CX + 12, FTR_Y + 5, ig_ftr, osd_theme::GRAY, 35);
             draw_overlays_in_strip(sy, /*mono_2bit=*/true);
         } else {
-            // Full retro synthwave neon modal on OS menus (ARGB1555)
-            fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG_DARK);
-            // Subtle synthwave horizon grid accent lines framing the modal
-            fill_rect_in_strip(sy, 0, 10, WIDTH, 1, theme::TRACK_D);
-            fill_rect_in_strip(sy, 0, 229, WIDTH, 1, theme::TRACK_D);
+            // Full themed modal on OS menus (ARGB1555)
+            fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg_dark);
+            fill_rect_in_strip(sy, 0, 10, WIDTH, 1, p.track_d);
+            fill_rect_in_strip(sy, 0, 229, WIDTH, 1, p.track_d);
 
-            // Floating midnight card with dual cyan/magenta synthwave top beam
-            fill_rect_in_strip(sy, CX, CY, CW, CH, theme::PANEL);
-            fill_rect_in_strip(sy, CX, CY, CW, HDR_H, theme::BAR_DK);
-            fill_rect_in_strip(sy, CX, CY, CW / 2, 2, theme::ACCENT);
-            fill_rect_in_strip(sy, CX + CW / 2, CY, CW - CW / 2, 2, theme::ACCENT2);
-            fill_rect_in_strip(sy, CX, CY + HDR_H - 1, CW / 2, 1, theme::ACCENT);
-            fill_rect_in_strip(sy, CX + CW / 2, CY + HDR_H - 1, CW - CW / 2, 1, theme::ACCENT2);
-            fill_rect_in_strip(sy, CX, CY + 2, 1, CH - 2, theme::BORDER);
-            fill_rect_in_strip(sy, CX + CW - 1, CY + 2, 1, CH - 2, theme::BORDER);
-            fill_rect_in_strip(sy, CX, CY + CH - 1, CW, 1, theme::ACCENT2);
+            // Floating modal card
+            fill_rect_in_strip(sy, CX, CY, CW, CH, p.panel);
+            fill_rect_in_strip(sy, CX, CY, CW, HDR_H, p.bar_dk);
+            if (p.dual_header_divider) {
+                fill_rect_in_strip(sy, CX, CY, CW / 2, 2, p.accent);
+                fill_rect_in_strip(sy, CX + CW / 2, CY, CW - CW / 2, 2, p.accent2);
+                fill_rect_in_strip(sy, CX, CY + HDR_H - 1, CW / 2, 1, p.accent);
+                fill_rect_in_strip(sy, CX + CW / 2, CY + HDR_H - 1, CW - CW / 2, 1, p.accent2);
+                fill_rect_in_strip(sy, CX, CY + CH - 1, CW, 1, p.accent2);
+            } else {
+                fill_rect_in_strip(sy, CX, CY, CW, 2, p.accent);
+                fill_rect_in_strip(sy, CX, CY + HDR_H - 1, CW, 1, p.border);
+                fill_rect_in_strip(sy, CX, CY + CH - 1, CW, 1, p.border);
+            }
+            fill_rect_in_strip(sy, CX, CY + 2, 1, CH - 2, p.border);
+            fill_rect_in_strip(sy, CX + CW - 1, CY + 2, 1, CH - 2, p.border);
 
-            draw_text_in_strip(sy, CX + 12, CY + 8, "POWER MENU", theme::ACCENT, 20);
+            draw_text_in_strip(sy, CX + 12, CY + 8, "POWER MENU", p.accent, 20);
             const uint16_t bcol = (batt_pct >= 0 && batt_pct <= 20 && !batt_charging)
-                                      ? theme::WARN
-                                      : (batt_charging ? theme::WIFI_ON : theme::ACCENT2);
+                                      ? p.warn
+                                      : (batt_charging ? p.wifi_on : p.accent2);
             draw_text_in_strip(sy, CX + CW - 12 - batt_w, CY + 8, batt_buf, bcol, 12);
 
             for (int i = 0; i < 4; ++i) {
                 const int ry = ROWS_Y + i * ROW_STEP;
                 const bool sel = (i == selected_row);
-                fill_rect_in_strip(sy, ROW_X, ry, ROW_W, ROW_H, sel ? theme::SEL_DK : theme::BAR);
-                fill_rect_in_strip(sy, ROW_X, ry, ROW_W, sel ? 2 : 1, sel ? opts[i].accent : theme::BORDER);
-                fill_rect_in_strip(sy, ROW_X, ry + ROW_H - 1, ROW_W, 1, sel ? opts[i].accent : theme::BORDER);
-                fill_rect_in_strip(sy, ROW_X, ry, sel ? 4 : 2, ROW_H, opts[i].accent);
-                fill_rect_in_strip(sy, ROW_X + ROW_W - 1, ry, 1, ROW_H, sel ? opts[i].accent : theme::BORDER);
+                const bool color_rail = p.dual_header_divider && (theme_ != UiTheme::DmgClassic);
+                const uint16_t rail = sel ? (color_rail ? opts[i].accent : p.sel_bar) : opts[i].accent;
+                fill_rect_in_strip(sy, ROW_X, ry, ROW_W, ROW_H, sel ? p.sel_dk : p.bar);
+                fill_rect_in_strip(sy, ROW_X, ry, ROW_W, sel ? 2 : 1, sel ? opts[i].accent : p.border);
+                fill_rect_in_strip(sy, ROW_X, ry + ROW_H - 1, ROW_W, 1, sel ? opts[i].accent : p.border);
+                fill_rect_in_strip(sy, ROW_X, ry, sel ? 4 : 2, ROW_H, rail);
+                fill_rect_in_strip(sy, ROW_X + ROW_W - 1, ry, 1, ROW_H, sel ? opts[i].accent : p.border);
 
-                draw_text_in_strip(sy, ROW_X + 12, ry + 5,  opts[i].title, sel ? theme::TEXT : opts[i].accent, 32);
-                draw_text_in_strip(sy, ROW_X + 12, ry + 18, opts[i].desc,  sel ? theme::TEXT : theme::DIM, 32);
+                draw_text_in_strip(sy, ROW_X + 12, ry + 5,  opts[i].title, sel ? p.sel_text : opts[i].accent, 32);
+                draw_text_in_strip(sy, ROW_X + 12, ry + 18, opts[i].desc,  sel ? p.sel_dim : p.dim, 32);
             }
 
-            fill_rect_in_strip(sy, CX + 1, FTR_Y, CW - 2, FTR_H - 1, theme::BAR_DK);
-            fill_rect_in_strip(sy, CX + 1, FTR_Y, CW - 2, 1, theme::BORDER);
-            draw_text_in_strip(sy, CX + 12, FTR_Y + 5, "U/D:Pick  A:Confirm  B/PWR:Back", theme::DIM, 35);
+            fill_rect_in_strip(sy, CX + 1, FTR_Y, CW - 2, FTR_H - 1, p.bar_dk);
+            fill_rect_in_strip(sy, CX + 1, FTR_Y, CW - 2, 1, p.border);
+            draw_text_in_strip(sy, CX + 12, FTR_Y + 5, "U/D:Pick  A:Confirm  B/PWR:Back", p.dim, 35);
             draw_overlays_in_strip(sy);
         }
-        flush_strip(fpga, sy);
+        flush_strip(fpga, sy, !in_game);
     }
 }
 
 void MenuRenderer::render_settings_hub(hal::FpgaBus& fpga, int selected_cat, const SettingsViewState& st) {
     if (!strip_) return;
+    const auto& p = pal();
 
-    char disp_sub[40], dock_sub[40], net_sub[40];
-    std::snprintf(disp_sub, sizeof(disp_sub), "Vol %d%% | Bri %d%% | HUD %s | %s",
+    char disp_sub[44], dock_sub[40], net_sub[40];
+    std::snprintf(disp_sub, sizeof(disp_sub), "Vol %d%%  Bri %d%%  %s  %s",
                   (static_cast<int>(st.volume) * 100 + 127) / 255,
                   static_cast<int>(st.brightness * 100.0f + 0.5f),
-                  st.perf_osd_enabled ? "ON" : "OFF",
-                  st.ui_classic ? "Classic" : "Modern");
+                  st.ui_classic ? "Classic" : "Modern",
+                  ui_theme_short_label(st.ui_theme));
     if (st.docked) {
         std::snprintf(dock_sub, sizeof(dock_sub), "Docked (%s) | Pads: %lu",
                       st.dock_use_builtin ? "LCD" : "HDMI",
@@ -2476,33 +4689,35 @@ void MenuRenderer::render_settings_hub(hal::FpgaBus& fpga, int selected_cat, con
         uint16_t    accent;
     };
     const CatSpec cats[5] = {
-        { "Display & Audio",      disp_sub,                                 theme::ACCENT  },
+        { "Display & Audio",      disp_sub,                                 p.accent  },
         { "Emulation & Cores",    st.ui_classic ? "Palette, GBP, Cart, FlashGBX, Art"
-                                                : "DMG Palette, Color, GBP, Box Art", theme::GBC },
-        { "Dock & Controllers",   dock_sub,                                 theme::WIFI_ON },
-        { "Network & Storage",    net_sub,                                  theme::AMBER   },
-        { "System & Maintenance", "Power Hold, Diagnostics, About, Reset",  theme::ACCENT2 },
+                                                : "DMG Palette, Color, GBP, Box Art", p.gbc },
+        { "Dock & Controllers",   dock_sub,                                 p.wifi_on },
+        { "Network & Storage",    net_sub,                                  p.amber   },
+        { "System & Maintenance", "Power Hold, Diagnostics, About, Reset",  p.accent2 },
     };
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
-        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG_DARK);
-        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, theme::BAR_DK);
-        fill_rect_in_strip(sy, 0, 21, WIDTH / 2, 1, theme::ACCENT);
-        fill_rect_in_strip(sy, WIDTH / 2, 21, WIDTH - WIDTH / 2, 1, theme::ACCENT2);
-        draw_text_in_strip(sy, 8, 7, "SETTINGS  v" GEM_OS_VERSION, theme::TEXT, 32);
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg_dark);
+        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, p.bar_dk);
+        draw_header_divider(sy, 21, p.accent, p.accent2);
+        draw_text_in_strip(sy, 8, 7, "SETTINGS  v" GEM_OS_VERSION, p.text, 32);
+        draw_header_theme_badge_right(sy);
 
         for (int i = 0; i < 5; ++i) {
             const int cy = 29 + i * 36;
             const bool sel = (i == selected_cat);
-            fill_rect_in_strip(sy, 14, cy, 332, 30, sel ? theme::SEL_DK : theme::PANEL);
-            fill_rect_in_strip(sy, 14, cy, 332, sel ? 2 : 1, sel ? cats[i].accent : theme::BORDER);
-            fill_rect_in_strip(sy, 14, cy + 29, 332, 1, sel ? cats[i].accent : theme::BORDER);
-            fill_rect_in_strip(sy, 14, cy, sel ? 4 : 2, 30, cats[i].accent);
-            fill_rect_in_strip(sy, 345, cy, 1, 30, sel ? cats[i].accent : theme::BORDER);
+            const bool color_rail = p.dual_header_divider && (theme_ != UiTheme::DmgClassic);
+            const uint16_t rail = sel ? (color_rail ? cats[i].accent : p.sel_bar) : cats[i].accent;
+            fill_rect_in_strip(sy, 14, cy, 332, 30, sel ? p.sel_dk : p.panel);
+            fill_rect_in_strip(sy, 14, cy, 332, sel ? 2 : 1, sel ? cats[i].accent : p.border);
+            fill_rect_in_strip(sy, 14, cy + 29, 332, 1, sel ? cats[i].accent : p.border);
+            fill_rect_in_strip(sy, 14, cy, sel ? 4 : 2, 30, rail);
+            fill_rect_in_strip(sy, 345, cy, 1, 30, sel ? cats[i].accent : p.border);
 
-            draw_text_in_strip(sy, 26, cy + 5,  cats[i].name, sel ? theme::TEXT : cats[i].accent, 30);
-            draw_text_in_strip(sy, 26, cy + 17, cats[i].sub,  sel ? theme::TEXT : theme::DIM, 37);
-            draw_text_in_strip(sy, 330, cy + 11, ">", sel ? cats[i].accent : theme::DIM, 1);
+            draw_text_in_strip(sy, 26, cy + 5,  cats[i].name, sel ? p.sel_text : cats[i].accent, 30);
+            draw_text_in_strip(sy, 26, cy + 17, cats[i].sub,  sel ? p.sel_dim : p.dim, 37);
+            draw_text_in_strip(sy, 330, cy + 11, ">", sel ? p.sel_accent : p.dim, 1);
         }
 
         draw_footer_bar(sy, "A:Open Category  SEL:Shot  B:Back");
@@ -2517,15 +4732,16 @@ void MenuRenderer::render_settings_category(hal::FpgaBus& fpga,
                                             int selected_row,
                                             const SettingsViewState& st) {
     if (!strip_) return;
+    const auto& p = pal();
 
     const char* title = "SETTINGS";
-    uint16_t accent = theme::ACCENT;
+    uint16_t accent = p.accent;
     switch (cat) {
-        case SettingsCategory::DisplayAudio:   title = "SETTINGS > DISPLAY & AUDIO";   accent = theme::ACCENT;  break;
-        case SettingsCategory::Emulation:      title = "SETTINGS > EMULATION & CORES"; accent = theme::GBC;     break;
-        case SettingsCategory::DockInput:      title = "SETTINGS > DOCK & INPUT";      accent = theme::WIFI_ON; break;
-        case SettingsCategory::NetworkStorage: title = "SETTINGS > NETWORK & STORAGE"; accent = theme::AMBER;   break;
-        case SettingsCategory::System:         title = "SETTINGS > SYSTEM";            accent = theme::ACCENT2; break;
+        case SettingsCategory::DisplayAudio:   title = "SETTINGS > DISPLAY & AUDIO";   accent = p.accent;  break;
+        case SettingsCategory::Emulation:      title = "SETTINGS > EMULATION & CORES"; accent = p.gbc;     break;
+        case SettingsCategory::DockInput:      title = "SETTINGS > DOCK & INPUT";      accent = p.wifi_on; break;
+        case SettingsCategory::NetworkStorage: title = "SETTINGS > NETWORK & STORAGE"; accent = p.amber;   break;
+        case SettingsCategory::System:         title = "SETTINGS > SYSTEM";            accent = p.accent2; break;
         default: break;
     }
 
@@ -2552,7 +4768,17 @@ void MenuRenderer::render_settings_category(hal::FpgaBus& fpga,
             std::snprintf(info_line, sizeof(info_line), "Wi-Fi: Idle (Not configured)");
         }
     } else if (cat == SettingsCategory::DisplayAudio) {
-        std::snprintf(info_line, sizeof(info_line), "Home Style switches Modern / Classic UI");
+        const SettingsItem cur_item =
+            (selected_row >= 0 && selected_row < static_cast<int>(items.size()))
+                ? items[static_cast<size_t>(selected_row)]
+                : SettingsItem::Volume;
+        if (cur_item == SettingsItem::UiTheme) {
+            std::snprintf(info_line, sizeof(info_line), "Press A to browse 13 themes & preview");
+        } else if (cur_item == SettingsItem::PipBoyOptions) {
+            std::snprintf(info_line, sizeof(info_line), "Pip-Boy color, CRT sound & box-art filter");
+        } else {
+            std::snprintf(info_line, sizeof(info_line), "Home Style switches Modern / Classic UI");
+        }
     } else if (cat == SettingsCategory::System) {
         if (st.usb_jtag_mode) {
             std::snprintf(info_line, sizeof(info_line), "USB JTAG override ON (toggle in Diag)");
@@ -2562,10 +4788,11 @@ void MenuRenderer::render_settings_category(hal::FpgaBus& fpga,
     }
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
-        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG_DARK);
-        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, theme::BAR_DK);
-        fill_rect_in_strip(sy, 0, 21, WIDTH, 1, accent);
-        draw_text_in_strip(sy, 8, 7, title, accent, 42);
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg_dark);
+        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, p.bar_dk);
+        fill_rect_in_strip(sy, 0, 21, WIDTH, 1, p.dual_header_divider ? accent : p.border);
+        draw_text_in_strip(sy, 8, 7, title, accent, 38);
+        draw_header_theme_badge_right(sy);
 
         for (size_t i = 0; i < items.size() && i < 8; ++i) {
             const int ry = 32 + static_cast<int>(i) * 20;
@@ -2573,10 +4800,10 @@ void MenuRenderer::render_settings_category(hal::FpgaBus& fpga,
         }
 
         if (info_line[0]) {
-            fill_rect_in_strip(sy, 10, 194, 340, 20, theme::PANEL);
-            fill_rect_in_strip(sy, 10, 194, 340, 1, theme::BORDER);
+            fill_rect_in_strip(sy, 10, 194, 340, 20, p.panel);
+            fill_rect_in_strip(sy, 10, 194, 340, 1, p.border);
             draw_text_in_strip(sy, 18, 200, info_line,
-                               (cat == SettingsCategory::DockInput && st.docked) ? theme::ACCENT : theme::DIM, 40);
+                               (cat == SettingsCategory::DockInput && st.docked) ? p.accent : p.dim, 40);
         }
 
         draw_footer_bar(sy, "L/R:Adjust  A:Select  SEL:Shot  B:Back");
@@ -2587,6 +4814,7 @@ void MenuRenderer::render_settings_category(hal::FpgaBus& fpga,
 
 void MenuRenderer::render_hud_config(hal::FpgaBus& fpga, const PerfOsdConfig& cfg, int selected_row) {
     if (!strip_) return;
+    const auto& p = pal();
 
     struct HudRow {
         const char* label;
@@ -2608,25 +4836,336 @@ void MenuRenderer::render_hud_config(hal::FpgaBus& fpga, const PerfOsdConfig& cf
     };
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
-        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG_DARK);
-        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, theme::BAR_DK);
-        fill_rect_in_strip(sy, 0, 21, WIDTH / 2, 1, theme::ACCENT);
-        fill_rect_in_strip(sy, WIDTH / 2, 21, WIDTH - WIDTH / 2, 1, theme::ACCENT2);
-        draw_text_in_strip(sy, 8, 7, "IN-GAME PERFORMANCE HUD", theme::ACCENT, 34);
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg_dark);
+        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, p.bar_dk);
+        draw_header_divider(sy, 21, p.accent, p.accent2);
+        draw_text_in_strip(sy, 8, 7, "IN-GAME PERFORMANCE HUD", p.accent, 34);
+        draw_header_theme_badge_right(sy);
 
         for (int i = 0; i < 11; ++i) {
             const int ry = 26 + i * 17;
             const bool sel = (i == selected_row);
             if (sel) {
-                fill_rect_in_strip(sy, 12, ry - 2, 336, 14, theme::SEL_DK);
-                fill_rect_in_strip(sy, 12, ry - 2, 3, 14, theme::ACCENT);
+                fill_rect_in_strip(sy, 12, ry - 2, 336, 14, p.sel_dk);
+                fill_rect_in_strip(sy, 12, ry - 2, 3, 14, p.sel_bar);
             }
-            draw_text_in_strip(sy, 22, ry + 1, rows[i].label, theme::TEXT, 18);
-            const uint16_t vcol = (i >= 1 && i <= 3) ? theme::ACCENT : (rows[i].is_on ? theme::FILL : theme::DIM);
+            draw_text_in_strip(sy, 22, ry + 1, rows[i].label, sel ? p.sel_text : p.text, 18);
+            const uint16_t vcol = sel
+                ? ((i >= 1 && i <= 3) ? p.sel_accent : (rows[i].is_on ? p.sel_good : p.sel_dim))
+                : ((i >= 1 && i <= 3) ? p.accent : (rows[i].is_on ? p.fill : p.dim));
             draw_text_in_strip(sy, 184, ry + 1, rows[i].value.c_str(), vcol, 19);
         }
 
         draw_footer_bar(sy, "A/L/R:Toggle or Cycle   B:Back");
+        draw_overlays_in_strip(sy);
+        flush_strip(fpga, sy);
+    }
+}
+
+void MenuRenderer::render_theme_picker(hal::FpgaBus& fpga, int selected_row, UiTheme saved_theme) {
+    if (!strip_) return;
+    const auto& p = pal();
+
+    constexpr int kThemeCount = static_cast<int>(UiTheme::Count);
+    constexpr int kTotalRows  = kThemeCount + 1; // 12 themes + "Reset Theme to Default"
+    constexpr int kVis        = 9;
+    selected_row = std::clamp(selected_row, 0, kTotalRows - 1);
+
+    int scroll_top = 0;
+    if (selected_row > 4) {
+        scroll_top = std::min(selected_row - 4, kTotalRows - kVis);
+    }
+
+    char count_buf[16];
+    if (selected_row < kThemeCount) {
+        std::snprintf(count_buf, sizeof(count_buf), "%d/%d", selected_row + 1, kThemeCount);
+    } else {
+        std::snprintf(count_buf, sizeof(count_buf), "RESET");
+    }
+    const int clen = static_cast<int>(std::strlen(count_buf));
+
+    const char* info_txt = (selected_row < kThemeCount)
+                               ? kThemeCatalog[selected_row].tagline
+                               : "Revert UI theme to default Synthwave";
+
+    constexpr int kSbY = 26;
+    constexpr int kSbH = 159;
+    const int thumb_h  = std::max(18, (kSbH * kVis) / kTotalRows);
+    const int max_top  = std::max(1, kTotalRows - kVis);
+    const int thumb_y  = kSbY + ((kSbH - thumb_h) * scroll_top) / max_top;
+
+    const bool on_pipboy_row = (selected_row < kThemeCount &&
+                                kThemeCatalog[selected_row].id == UiTheme::PipBoy);
+    const char* footer_hint = on_pipboy_row
+                                  ? "A:Apply & Options  X:Reset  B:Cancel"
+                                  : "A:Apply  X:Reset Default  B:Cancel";
+
+    for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
+        if (!crt_src_range_needed(sy, sy + STRIP_H - 1)) {
+            flush_strip(fpga, sy);
+            continue;
+        }
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg_dark);
+
+        // Top header bar with live preview tag, index counter, and active theme badge
+        const bool has_hdr_badge = (theme_ == UiTheme::Mascot) || (get_theme_art(theme_, pipboy_color_) != nullptr);
+        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, p.bar_dk);
+        draw_header_divider(sy, 21, p.accent, p.accent2);
+        draw_text_in_strip(sy, 8, 7, "UI THEME", p.accent, 10);
+        draw_text_in_strip(sy, 80, 7, "- LIVE PREVIEW", p.dim, 16);
+        draw_text_in_strip(sy, WIDTH - (has_hdr_badge ? 24 : 8) - clen * 8, 7, count_buf, p.text, clen);
+        draw_header_theme_badge_right(sy);
+
+        // Scrollable theme list (9 visible rows)
+        for (int vis = 0; vis < kVis && (scroll_top + vis) < kTotalRows; ++vis) {
+            const int idx      = scroll_top + vis;
+            const int ry       = 28 + vis * 18;
+            const bool sel     = (idx == selected_row);
+            const bool is_rst  = (idx == kThemeCount);
+
+            if (is_rst && vis > 0) {
+                fill_rect_in_strip(sy, 12, ry - 4, 331, 1, p.border);
+            }
+
+            if (sel) {
+                fill_rect_in_strip(sy, 10, ry - 2, 335, 15, p.sel_dk);
+                fill_rect_in_strip(sy, 10, ry - 2, 3, 15, is_rst ? p.sel_warn : p.sel_bar);
+            }
+
+            if (!is_rst) {
+                const auto& meta     = kThemeCatalog[idx];
+                const auto& tp       = theme_palette(meta.id, pipboy_color_);
+                const bool  is_saved = (meta.id == saved_theme);
+
+                // 4-chip live color swatch (bg, panel, accent, accent2)
+                fill_rect_in_strip(sy, 17, ry - 1, 30, 11, sel ? p.sel_dim : p.border);
+                fill_rect_in_strip(sy, 18, ry,      7,  9, tp.bg_dark);
+                fill_rect_in_strip(sy, 25, ry,      7,  9, tp.panel);
+                fill_rect_in_strip(sy, 32, ry,      7,  9, tp.accent);
+                fill_rect_in_strip(sy, 39, ry,      7,  9, tp.accent2);
+
+                // Theme name
+                const uint16_t name_col = sel ? p.sel_text : (is_saved ? p.accent : p.text);
+                draw_text_in_strip(sy, 54, ry + 1, meta.name, name_col, 17);
+
+                // Saved active badge or signature default marker
+                if (is_saved) {
+                    draw_text_in_strip(sy, 214, ry + 1, "[ACTIVE]", sel ? p.sel_good : p.fill, 8);
+                } else if (meta.id == UiTheme::Synthwave) {
+                    draw_text_in_strip(sy, 222, ry + 1, "DEFAULT", sel ? p.sel_dim : p.dim, 7);
+                }
+
+                // Curated group badge pill (GEM / MIN / HW / MOOD)
+                const int glen = static_cast<int>(std::min<size_t>(std::strlen(meta.group), 4));
+                const int gx   = 296 + (42 - glen * 8) / 2;
+                fill_rect_in_strip(sy, 296, ry - 1, 42, 11, sel ? p.sel_pill_bg : p.track_d);
+                draw_text_in_strip(sy, gx, ry + 1, meta.group, sel ? p.accent : p.dim, glen);
+            } else {
+                // Dedicated "Reset Theme to Default" action row
+                const auto& sp = theme_palette(UiTheme::Synthwave);
+                fill_rect_in_strip(sy, 17, ry - 1, 30, 11, sel ? p.sel_dim : p.border);
+                fill_rect_in_strip(sy, 18, ry,      7,  9, sp.bg_dark);
+                fill_rect_in_strip(sy, 25, ry,      7,  9, sp.panel);
+                fill_rect_in_strip(sy, 32, ry,      7,  9, sp.accent);
+                fill_rect_in_strip(sy, 39, ry,      7,  9, sp.accent2);
+
+                draw_text_in_strip(sy, 54,  ry + 1, "Reset Theme to Default", sel ? p.sel_text : p.warn, 22);
+                draw_text_in_strip(sy, 266, ry + 1, "Synthwave", sel ? p.sel_accent : p.dim, 9);
+            }
+        }
+
+        // Slim vertical scrollbar
+        fill_rect_in_strip(sy, 350, kSbY,    3, kSbH,    p.track_d);
+        fill_rect_in_strip(sy, 350, thumb_y, 3, thumb_h, p.accent);
+
+        // Live preview description / tagline bar
+        fill_rect_in_strip(sy, 10, 191, 340, 23, p.panel);
+        fill_rect_in_strip(sy, 10, 191, 340, 1, p.border);
+        fill_rect_in_strip(sy, 10, 191, 3, 23, p.accent);
+        draw_text_in_strip(sy, 19, 199, info_txt, p.text, 40);
+
+        draw_footer_bar(sy, footer_hint);
+        draw_overlays_in_strip(sy);
+        flush_strip(fpga, sy);
+    }
+}
+
+void MenuRenderer::render_pipboy_options(hal::FpgaBus& fpga,
+                                         int selected_row,
+                                         PipBoyColor color,
+                                         PipBoyBanner banner,
+                                         const char* vault_num,
+                                         bool crt_sound_on,
+                                         bool art_filter_on) {
+    if (!strip_) return;
+    const auto& p = pal();
+    const bool is_vault_door = (banner == PipBoyBanner::VaultDoor);
+    const int num_rows = is_vault_door ? 5 : 4;
+    selected_row = std::clamp(selected_row, 0, num_rows - 1);
+
+    const char* vnum_str = (vault_num && vault_num[0]) ? vault_num : "33";
+
+    // Prepare tiny stack-local 16-color Bub preview palette (zero heap / zero SRAM):
+    // either full-color Bub or filtered through the exact same phosphor box-art filter.
+    uint16_t preview_pal[16];
+    preview_pal[0] = 0x0000u;
+    if (art_filter_on) {
+        const uint16_t* ramp = pipboy_art_ramp(color);
+        for (int i = 1; i < 16; ++i) {
+            preview_pal[i] = pipboy_filter_pixel(mascot::kPalette[i], ramp);
+        }
+    } else {
+        for (int i = 1; i < 16; ++i) {
+            preview_pal[i] = mascot::kPalette[i];
+        }
+    }
+
+    char col_val[24];
+    std::snprintf(col_val, sizeof(col_val), "< %s >", pipboy_color_label(color));
+
+    char ban_val[24];
+    std::snprintf(ban_val, sizeof(ban_val), "< %s >", pipboy_banner_label(banner));
+
+    char vnum_val[24];
+    std::snprintf(vnum_val, sizeof(vnum_val), "< #%s > A:Type", vnum_str);
+
+    enum class PbRowId : uint8_t { Color, Banner, VaultNum, Sound, ArtFilter };
+    struct OptRow { PbRowId id; const char* label; const char* value; bool accent_val; bool good_val; };
+    OptRow rows[5];
+    int rc = 0;
+    rows[rc++] = { PbRowId::Color,     "Phosphor Color", col_val, true, false };
+    rows[rc++] = { PbRowId::Banner,    "Hero Banner",    ban_val, true, false };
+    if (is_vault_door) {
+        rows[rc++] = { PbRowId::VaultNum, "Vault Number", vnum_val, true, false };
+    }
+    rows[rc++] = { PbRowId::Sound,     "CRT Sound SFX",  crt_sound_on  ? "[ ON  ]" : "[ OFF ]", false, crt_sound_on };
+    rows[rc++] = { PbRowId::ArtFilter, "Box-Art Filter", art_filter_on ? "< Phosphor >" : "< Full Color >", true, false };
+
+    const PbRowId sel_id = rows[selected_row].id;
+
+    const char* footer_hint = "L/R or A:Change   B:Done   SEL:Shot";
+    if (sel_id == PbRowId::VaultNum) {
+        footer_hint = "L/R:Presets  L1/R1:-/+1  A:OSK  B:Done";
+    }
+
+    char preview_hdr_r[16];
+    if (is_vault_door) {
+        std::snprintf(preview_hdr_r, sizeof(preview_hdr_r), "VAULT #%s", vnum_str);
+    } else {
+        std::snprintf(preview_hdr_r, sizeof(preview_hdr_r), "%d/%d",
+                      static_cast<int>(banner) + 1, static_cast<int>(PipBoyBanner::Count));
+    }
+
+    for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
+        if (!crt_src_range_needed(sy, sy + STRIP_H - 1)) {
+            flush_strip(fpga, sy);
+            continue;
+        }
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg_dark);
+
+        // Top header bar
+        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, p.bar_dk);
+        draw_header_divider(sy, 21, p.accent, p.accent2);
+        draw_text_in_strip(sy, 8, 7, "PIP-BOY CRT OPTIONS", p.accent, 24);
+        draw_header_theme_badge_right(sy);
+
+        // Option rows (4 or 5 compact rows: y = 25..111)
+        const int row_pitch = is_vault_door ? 18 : 21;
+        const int row_h     = is_vault_door ? 15 : 17;
+        const int row_y0    = is_vault_door ? 25 : 27;
+        for (int i = 0; i < num_rows; ++i) {
+            const int ry = row_y0 + i * row_pitch;
+            const bool sel = (i == selected_row);
+            if (sel) {
+                fill_rect_in_strip(sy, 12, ry, 336, row_h, p.sel_dk);
+                fill_rect_in_strip(sy, 12, ry, 3,   row_h, p.sel_bar);
+            } else {
+                fill_rect_in_strip(sy, 12, ry, 336, row_h, p.panel);
+                fill_rect_in_strip(sy, 12, ry + row_h - 1, 336, 1, p.border);
+            }
+            const uint16_t lcol = sel ? p.sel_text : p.text;
+            const uint16_t vcol = sel
+                ? (rows[i].accent_val ? p.sel_accent : (rows[i].good_val ? p.sel_good : p.sel_dim))
+                : (rows[i].accent_val ? p.accent     : (rows[i].good_val ? p.fill     : p.dim));
+            const int ty = ry + (row_h - 8) / 2;
+            draw_text_in_strip(sy, 22,  ty, rows[i].label, lcol, 16);
+            draw_text_in_strip(sy, 174, ty, rows[i].value, vcol, 21);
+        }
+
+        // Adaptive bottom live-preview deck (x = 10..349, y = 117..214)
+        fill_rect_in_strip(sy, 10, 117, 340, 98, p.panel);
+        fill_rect_in_strip(sy, 10, 117, 340,  1, p.accent);
+        fill_rect_in_strip(sy, 10, 214, 340,  1, p.border);
+        fill_rect_in_strip(sy, 10, 117,   1, 98, p.border);
+        fill_rect_in_strip(sy, 349, 117,  1, 98, p.border);
+
+        if (sel_id == PbRowId::Color) {
+            // 5-color Phosphor Swatches + Live 1:1 Hero Banner recoloring
+            constexpr int kNumCols = static_cast<int>(PipBoyColor::Count);
+            for (int ci = 0; ci < kNumCols; ++ci) {
+                const auto pc = static_cast<PipBoyColor>(ci);
+                const auto& cp = pipboy_theme_palette(pc);
+                const int sx = 14 + ci * 68;
+                const bool active = (pc == color);
+                fill_rect_in_strip(sy, sx, 121, 62, 23, active ? p.accent2 : p.border);
+                fill_rect_in_strip(sy, sx + (active ? 2 : 1), 121 + (active ? 2 : 1),
+                                   62 - (active ? 4 : 2), 23 - (active ? 4 : 2), cp.bg_dark);
+                fill_rect_in_strip(sy, sx + 4, 124, 54, 6, cp.accent);
+                draw_text_in_strip(sy, sx + 19, 133, pipboy_color_short_label(pc), cp.text, 3);
+            }
+            // Live 1:1 336x39 Hero Banner preview at y = 150..188 (y_off = 125)
+            draw_pipboy_hero_banner_at(sy, 125, "SD READY | 8 CORES READY", banner, vnum_str);
+            draw_text_in_strip(sy, 22, 197, "Tints UI, CRT glow, banner & boot", p.dim, 38);
+        } else if (sel_id == PbRowId::Banner || sel_id == PbRowId::VaultNum) {
+            // Live 1:1 Full-Scale Hero Banner Preview (336x39 px at y = 135..173, y_off = 110)
+            draw_text_in_strip(sy, 18, 122, "LIVE HERO BANNER PREVIEW", p.accent, 25);
+            const int rlen = static_cast<int>(std::strlen(preview_hdr_r));
+            draw_text_in_strip(sy, 344 - rlen * 8, 122, preview_hdr_r, p.accent2, 12);
+
+            draw_pipboy_hero_banner_at(sy, 110, "SD READY | 8 CORES READY", banner, vnum_str);
+
+            draw_text_in_strip(sy, 18, 181, pipboy_banner_desc(banner), p.text, 40);
+            if (sel_id == PbRowId::VaultNum) {
+                draw_text_in_strip(sy, 18, 196, "L/R:Presets  L1/R1:-/+1  A:Keyboard", p.accent2, 40);
+            } else if (is_vault_door) {
+                draw_text_in_strip(sy, 18, 196, "Move down to customize Vault # (0-999)", p.accent2, 40);
+            } else {
+                draw_text_in_strip(sy, 18, 196, "L/R or A:Switch banner  (7 styles)", p.dim, 40);
+            }
+        } else {
+            // CRT Sound SFX / Box-Art Filter: Description + Live Bub Box-Art Filter Preview
+            const bool is_snd = (sel_id == PbRowId::Sound);
+            draw_text_in_strip(sy, 20, 124, is_snd ? "CRT AUDIO ENGINE" : "BOX-ART PHOSPHOR", p.accent, 22);
+            fill_rect_in_strip(sy, 20, 137, 204, 1, p.border);
+            if (is_snd) {
+                draw_text_in_strip(sy, 20, 146, "Retro Pip-Boy UI clicks &", p.text, 26);
+                draw_text_in_strip(sy, 20, 160, "CRT tube power on/off SFX.", p.dim, 26);
+                draw_text_in_strip(sy, 20, 178, crt_sound_on ? "Status: Audio ACTIVE" : "Status: Audio MUTED",
+                                   crt_sound_on ? p.accent2 : p.dim, 24);
+            } else {
+                draw_text_in_strip(sy, 20, 146, art_filter_on ? "Maps ROM & Cart box art to"
+                                                              : "Shows ROM & Cart box art in", p.text, 27);
+                draw_text_in_strip(sy, 20, 160, art_filter_on ? "matching Pip-Boy phosphor."
+                                                              : "original full color on CRT.", p.dim, 27);
+                draw_text_in_strip(sy, 20, 178, "0 B extra RAM (32-lvl LUT)", p.dim, 26);
+            }
+            draw_text_in_strip(sy, 20, 196, "Changes apply immediately", p.accent2, 26);
+
+            // Right: Live Box-Art Filter Preview card (Bub artwork)
+            fill_rect_in_strip(sy, 236, 121, 106, 90, p.bg_dark);
+            fill_rect_in_strip(sy, 236, 121, 106,  2, p.accent);
+            fill_rect_in_strip(sy, 236, 210, 106,  1, p.border);
+            fill_rect_in_strip(sy, 236, 121,   1, 90, p.border);
+            fill_rect_in_strip(sy, 341, 121,   1, 90, p.border);
+
+            draw_sprite_4bpp_in_strip(sy, 236 + (106 - mascot::kCardW) / 2, 126,
+                                      mascot::kCardW, mascot::kCardH,
+                                      mascot::kCard4bpp, preview_pal);
+            const char* mode_lbl = art_filter_on ? "PHOSPHOR" : "ORIGINAL";
+            draw_text_in_strip(sy, 257, 194, mode_lbl, p.accent2, 8);
+        }
+
+        draw_footer_bar(sy, footer_hint);
         draw_overlays_in_strip(sy);
         flush_strip(fpga, sy);
     }
@@ -2658,6 +5197,7 @@ void MenuRenderer::render_file_manager(hal::FpgaBus& fpga,
                                        const std::string& clipboard_banner,
                                        const std::string& footer_hint) {
     if (!strip_) return;
+    const auto& p = pal();
 
     std::string shown_path = cur_path;
     if (shown_path.size() > 35) {
@@ -2678,29 +5218,29 @@ void MenuRenderer::render_file_manager(hal::FpgaBus& fpga,
         const int idx = scroll_top + vi;
         const auto& e = entries[idx];
         if (idx == cursor_idx) {
-            configure_marquee(e.name, 14, 33 * 8, list_top + vi * 15 + 1, theme::TEXT, theme::SEL_DK);
+            configure_marquee(e.name, 14, 33 * 8, list_top + vi * 15 + 1, p.sel_text, p.sel_dk);
         } else {
             vis_names[vi] = format_truncated_middle(e.name, 33);
         }
     }
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
-        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG_DARK);
-        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, theme::BAR_DK);
-        fill_rect_in_strip(sy, 0, 21, WIDTH / 2, 1, theme::GBC);
-        fill_rect_in_strip(sy, WIDTH / 2, 21, WIDTH - WIDTH / 2, 1, theme::ACCENT);
-        draw_text_in_strip(sy, 8, 7, "FILES:", theme::GBC, 6);
-        draw_text_in_strip(sy, 60, 7, shown_path.c_str(), theme::TEXT, 36);
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg_dark);
+        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, p.bar_dk);
+        draw_header_divider(sy, 21, p.gbc, p.accent);
+        draw_text_in_strip(sy, 8, 7, "FILES:", p.gbc, 6);
+        draw_text_in_strip(sy, 60, 7, shown_path.c_str(), p.text, 34);
+        draw_header_theme_badge_right(sy);
 
         if (has_clip) {
-            fill_rect_in_strip(sy, 6, 24, 348, 14, theme::TRACK_D);
-            fill_rect_in_strip(sy, 6, 24, 3, 14, theme::AMBER);
-            draw_text_in_strip(sy, 14, 27, clipboard_banner.c_str(), theme::AMBER, 41);
+            fill_rect_in_strip(sy, 6, 24, 348, 14, p.track_d);
+            fill_rect_in_strip(sy, 6, 24, 3, 14, p.amber);
+            draw_text_in_strip(sy, 14, 27, clipboard_banner.c_str(), p.amber, 41);
         }
 
         if (entries.empty()) {
-            draw_text_in_strip(sy, 20, 96, "Folder is empty", theme::DIM, 24);
-            draw_text_in_strip(sy, 20, 114, "Press Y for New Folder or Paste", theme::ACCENT, 36);
+            draw_text_in_strip(sy, 20, 96, "Folder is empty", p.dim, 24);
+            draw_text_in_strip(sy, 20, 114, "Press Y for New Folder or Paste", p.accent, 36);
         } else {
             for (int vi = 0; vi < max_vis && (scroll_top + vi) < static_cast<int>(entries.size()); ++vi) {
                 const int idx = scroll_top + vi;
@@ -2709,11 +5249,12 @@ void MenuRenderer::render_file_manager(hal::FpgaBus& fpga,
                 const bool sel = (idx == cursor_idx);
 
                 if (sel) {
-                    fill_rect_in_strip(sy, 6, ry - 2, 348, 14, theme::SEL_DK);
-                    fill_rect_in_strip(sy, 6, ry - 2, 3, 14, theme::GBC);
+                    const bool color_rail = p.dual_header_divider && (theme_ != UiTheme::DmgClassic);
+                    fill_rect_in_strip(sy, 6, ry - 2, 348, 14, p.sel_dk);
+                    fill_rect_in_strip(sy, 6, ry - 2, 3, 14, color_rail ? p.gbc : p.sel_bar);
                 }
 
-                uint16_t name_col = sel ? theme::TEXT : (e.is_dir ? theme::ACCENT : (e.is_rom ? theme::WIFI_ON : theme::DIM));
+                uint16_t name_col = sel ? p.sel_text : (e.is_dir ? p.accent : (e.is_rom ? p.wifi_on : p.dim));
                 if (sel) {
                     draw_text_clipped_in_strip(sy, 14, 33 * 8, 14 - active_marquee_offset(),
                                                ry + 1, e.name.c_str(), name_col);
@@ -2722,22 +5263,22 @@ void MenuRenderer::render_file_manager(hal::FpgaBus& fpga,
                 }
 
                 if (e.is_dir) {
-                    draw_text_in_strip(sy, 304, ry + 1, "[DIR]", theme::ACCENT, 5);
+                    draw_text_in_strip(sy, 304, ry + 1, "[DIR]", sel ? p.sel_accent : p.accent, 5);
                 } else {
                     char sbuf[24];
                     format_file_size(e.size_bytes, sbuf, sizeof(sbuf));
                     int sx = 348 - static_cast<int>(std::strlen(sbuf)) * 8;
-                    draw_text_in_strip(sy, sx, ry + 1, sbuf, sel ? theme::TEXT : theme::DIM, 8);
+                    draw_text_in_strip(sy, sx, ry + 1, sbuf, sel ? p.sel_dim : p.dim, 8);
                 }
             }
         }
 
-        fill_rect_in_strip(sy, 0, 218, WIDTH, 22, theme::BAR_DK);
-        fill_rect_in_strip(sy, 0, 218, WIDTH, 1, theme::BORDER);
-        draw_text_in_strip(sy, 8, 225, footer_hint.c_str(), theme::DIM, 35);
+        fill_rect_in_strip(sy, 0, 218, WIDTH, 22, p.bar_dk);
+        fill_rect_in_strip(sy, 0, 218, WIDTH, 1, p.border);
+        draw_text_in_strip(sy, 8, 225, footer_hint.c_str(), p.dim, 35);
         if (count_buf[0]) {
             int cx = WIDTH - static_cast<int>(std::strlen(count_buf)) * 8 - 8;
-            draw_text_in_strip(sy, cx, 225, count_buf, theme::GBC, 10);
+            draw_text_in_strip(sy, cx, 225, count_buf, p.gbc, 10);
         }
 
         draw_overlays_in_strip(sy);
@@ -2751,6 +5292,7 @@ void MenuRenderer::render_file_action(hal::FpgaBus& fpga,
                                       const std::vector<std::string>& actions,
                                       int selected_idx) {
     if (!strip_) return;
+    const auto& p = pal();
 
     const int n = static_cast<int>(actions.size());
     const int card_w = 276;
@@ -2759,30 +5301,30 @@ void MenuRenderer::render_file_action(hal::FpgaBus& fpga,
     const int card_y = (HEIGHT - card_h) / 2;
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
-        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG_DARK);
-        fill_rect_in_strip(sy, card_x, card_y, card_w, card_h, theme::PANEL);
-        fill_rect_in_strip(sy, card_x, card_y, card_w, 2, theme::GBC);
-        fill_rect_in_strip(sy, card_x, card_y + card_h - 1, card_w, 1, theme::BORDER);
-        fill_rect_in_strip(sy, card_x, card_y, 1, card_h, theme::BORDER);
-        fill_rect_in_strip(sy, card_x + card_w - 1, card_y, 1, card_h, theme::BORDER);
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg_dark);
+        fill_rect_in_strip(sy, card_x, card_y, card_w, card_h, p.panel);
+        fill_rect_in_strip(sy, card_x, card_y, card_w, 2, p.gbc);
+        fill_rect_in_strip(sy, card_x, card_y + card_h - 1, card_w, 1, p.border);
+        fill_rect_in_strip(sy, card_x, card_y, 1, card_h, p.border);
+        fill_rect_in_strip(sy, card_x + card_w - 1, card_y, 1, card_h, p.border);
 
-        draw_text_in_strip(sy, card_x + 12, card_y + 8,  is_dir ? "FOLDER ACTIONS" : "FILE ACTIONS", theme::GBC, 24);
-        draw_text_in_strip(sy, card_x + 12, card_y + 22, item_name.c_str(), theme::DIM, 31);
-        fill_rect_in_strip(sy, card_x + 8, card_y + 34, card_w - 16, 1, theme::BORDER);
+        draw_text_in_strip(sy, card_x + 12, card_y + 8,  is_dir ? "FOLDER ACTIONS" : "FILE ACTIONS", p.gbc, 24);
+        draw_text_in_strip(sy, card_x + 12, card_y + 22, item_name.c_str(), p.dim, 31);
+        fill_rect_in_strip(sy, card_x + 8, card_y + 34, card_w - 16, 1, p.border);
 
         for (int i = 0; i < n; ++i) {
             const int ry = card_y + 42 + i * 18;
             const bool sel = (i == selected_idx);
             const bool is_del = (actions[i].find("Delete") != std::string::npos);
             if (sel) {
-                fill_rect_in_strip(sy, card_x + 8, ry - 2, card_w - 16, 14, theme::SEL_DK);
-                fill_rect_in_strip(sy, card_x + 8, ry - 2, 3, 14, is_del ? theme::WARN : theme::ACCENT);
+                fill_rect_in_strip(sy, card_x + 8, ry - 2, card_w - 16, 14, p.sel_dk);
+                fill_rect_in_strip(sy, card_x + 8, ry - 2, 3, 14, is_del ? p.sel_warn : p.sel_bar);
             }
-            uint16_t col = is_del ? theme::WARN : (sel ? theme::TEXT : theme::DIM);
+            uint16_t col = sel ? (is_del ? p.sel_warn : p.sel_text) : (is_del ? p.warn : p.dim);
             draw_text_in_strip(sy, card_x + 18, ry + 1, actions[i].c_str(), col, 30);
         }
 
-        draw_text_in_strip(sy, card_x + 12, card_y + card_h - 14, "A:Select   B:Cancel", theme::DIM, 28);
+        draw_text_in_strip(sy, card_x + 12, card_y + card_h - 14, "A:Select   B:Cancel", p.dim, 28);
         draw_overlays_in_strip(sy);
         flush_strip(fpga, sy);
     }
@@ -2798,8 +5340,9 @@ void MenuRenderer::render_confirm_dialog(hal::FpgaBus& fpga,
                                          const std::string& line3,
                                          const std::string& cancel_label) {
     if (!strip_) return;
+    const auto& p = pal();
 
-    const uint16_t accent = is_danger ? theme::WARN : theme::ACCENT;
+    const uint16_t accent = is_danger ? p.warn : p.accent;
     constexpr int CX = 12, CY = 40, CW = 336, CH = 152;
     constexpr int BW = 144, BH = 28;
     constexpr int BX_L = CX + 16;
@@ -2811,38 +5354,40 @@ void MenuRenderer::render_confirm_dialog(hal::FpgaBus& fpga,
     const int rlen = std::min<int>(static_cast<int>(confirm_label.size()), 17);
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
-        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG_DARK);
-        fill_rect_in_strip(sy, CX, CY, CW, CH, theme::PANEL);
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg_dark);
+        fill_rect_in_strip(sy, CX, CY, CW, CH, p.panel);
         fill_rect_in_strip(sy, CX, CY, CW, 2, accent);
         fill_rect_in_strip(sy, CX, CY + CH - 1, CW, 1, accent);
         fill_rect_in_strip(sy, CX, CY, 1, CH, accent);
         fill_rect_in_strip(sy, CX + CW - 1, CY, 1, CH, accent);
 
         draw_text_in_strip(sy, CX + 12, CY + 12, title.c_str(), accent, 39);
-        fill_rect_in_strip(sy, CX + 10, CY + 26, CW - 20, 1, theme::BORDER);
+        fill_rect_in_strip(sy, CX + 10, CY + 26, CW - 20, 1, p.border);
 
-        draw_text_in_strip(sy, CX + 12, CY + 36, line1.c_str(), theme::TEXT, 39);
-        draw_text_in_strip(sy, CX + 12, CY + 52, line2.c_str(), theme::DIM,  39);
+        draw_text_in_strip(sy, CX + 12, CY + 36, line1.c_str(), p.text, 39);
+        draw_text_in_strip(sy, CX + 12, CY + 52, line2.c_str(), p.dim,  39);
         if (!line3.empty()) {
             draw_text_in_strip(sy, CX + 12, CY + 68, line3.c_str(),
-                               is_danger ? theme::TEXT : theme::ACCENT, 39);
+                               is_danger ? p.text : p.accent, 39);
         }
 
         // Two wide symmetric buttons: Cancel/Left and Confirm/Right
-        const uint16_t lbg = !confirm_selected ? theme::SEL : theme::KEY;
-        const uint16_t rbg =  confirm_selected ? (is_danger ? theme::WARN : theme::SEL) : theme::KEY;
+        const uint16_t lbg = !confirm_selected ? p.sel : p.key;
+        const uint16_t rbg =  confirm_selected ? (is_danger ? p.warn : p.sel) : p.key;
+        const uint16_t lfg = !confirm_selected ? p.sel_text : p.text;
+        const uint16_t rfg =  confirm_selected ? (is_danger ? p.btn_danger_fg : p.sel_text) : p.text;
         fill_rect_in_strip(sy, BX_L, BY, BW, BH, lbg);
         fill_rect_in_strip(sy, BX_R, BY, BW, BH, rbg);
         if (!confirm_selected) {
-            fill_rect_in_strip(sy, BX_L, BY, BW, 2, theme::ACCENT);
+            fill_rect_in_strip(sy, BX_L, BY, BW, 2, p.sel_accent);
         } else {
-            fill_rect_in_strip(sy, BX_R, BY, BW, 2, is_danger ? theme::TEXT : theme::ACCENT);
+            fill_rect_in_strip(sy, BX_R, BY, BW, 2, is_danger ? p.btn_danger_fg : p.sel_accent);
         }
 
         draw_text_in_strip(sy, BX_L + std::max(4, (BW - llen * 8) / 2), BY + 10,
-                           left_lbl.c_str(), theme::TEXT, llen);
+                           left_lbl.c_str(), lfg, llen);
         draw_text_in_strip(sy, BX_R + std::max(4, (BW - rlen * 8) / 2), BY + 10,
-                           confirm_label.c_str(), theme::TEXT, rlen);
+                           confirm_label.c_str(), rfg, rlen);
 
         draw_footer_bar(sy, "L/R:Choose   A:Confirm   B:Cancel");
         draw_overlays_in_strip(sy);
@@ -2859,6 +5404,7 @@ void MenuRenderer::render_rom_options(hal::FpgaBus& fpga,
                                       int selected_idx,
                                       const char* header_title) {
     if (!strip_) return;
+    const auto& p = pal();
 
     constexpr int kVis = 7;
     const int total = static_cast<int>(rows.size());
@@ -2867,20 +5413,19 @@ void MenuRenderer::render_rom_options(hal::FpgaBus& fpga,
     if (scroll_top > std::max(0, total - kVis)) scroll_top = std::max(0, total - kVis);
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
-        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG_DARK);
-        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, theme::BAR_DK);
-        fill_rect_in_strip(sy, 0, 21, WIDTH / 2, 1, theme::ACCENT);
-        fill_rect_in_strip(sy, WIDTH / 2, 21, WIDTH - WIDTH / 2, 1, theme::ACCENT2);
-        draw_text_in_strip(sy, 8, 7, (header_title && header_title[0]) ? header_title : "ROM OPTIONS", theme::ACCENT, 24);
-        draw_text_in_strip(sy, WIDTH - 44, 7, sys_tag.c_str(), theme::ACCENT2, 4);
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg_dark);
+        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, p.bar_dk);
+        draw_header_divider(sy, 21, p.accent, p.accent2);
+        draw_text_in_strip(sy, 8, 7, (header_title && header_title[0]) ? header_title : "ROM OPTIONS", p.accent, 24);
+        draw_text_in_strip(sy, WIDTH - 44, 7, sys_tag.c_str(), p.accent2, 4);
 
         // ROM Title & Cheat status header card
-        fill_rect_in_strip(sy, 12, 28, 336, 36, theme::PANEL);
-        fill_rect_in_strip(sy, 12, 28, 336, 1, theme::BORDER);
-        fill_rect_in_strip(sy, 12, 63, 336, 1, theme::BORDER);
-        fill_rect_in_strip(sy, 12, 28, 3, 36, theme::ACCENT);
-        draw_text_in_strip(sy, 22, 34, rom_title.c_str(), theme::TEXT, 38);
-        draw_text_in_strip(sy, 22, 49, cheat_status.c_str(), cheat_ready ? theme::WIFI_ON : theme::DIM, 38);
+        fill_rect_in_strip(sy, 12, 28, 336, 36, p.panel);
+        fill_rect_in_strip(sy, 12, 28, 336, 1, p.border);
+        fill_rect_in_strip(sy, 12, 63, 336, 1, p.border);
+        fill_rect_in_strip(sy, 12, 28, 3, 36, p.accent);
+        draw_text_in_strip(sy, 22, 34, rom_title.c_str(), p.text, 38);
+        draw_text_in_strip(sy, 22, 49, cheat_status.c_str(), cheat_ready ? p.wifi_on : p.dim, 38);
 
         for (int vis = 0; vis < kVis && (scroll_top + vis) < total; ++vis) {
             const int idx = scroll_top + vis;
@@ -2889,17 +5434,19 @@ void MenuRenderer::render_rom_options(hal::FpgaBus& fpga,
             const auto& r = rows[static_cast<size_t>(idx)];
 
             if (sel) {
-                fill_rect_in_strip(sy, 12, ry - 2, 336, 15, theme::SEL_DK);
-                fill_rect_in_strip(sy, 12, ry - 2, 3, 15, r.is_danger ? theme::WARN : theme::ACCENT);
+                fill_rect_in_strip(sy, 12, ry - 2, 336, 15, p.sel_dk);
+                fill_rect_in_strip(sy, 12, ry - 2, 3, 15, r.is_danger ? p.sel_warn : p.sel_bar);
             }
-            const uint16_t lcol = r.is_danger ? theme::WARN : (r.is_accent ? theme::ACCENT : (sel ? theme::TEXT : theme::DIM));
+            const uint16_t lcol = sel
+                ? (r.is_danger ? p.sel_warn : p.sel_text)
+                : (r.is_danger ? p.warn : (r.is_accent ? p.accent : p.dim));
             if (r.value.empty()) {
                 draw_text_in_strip(sy, 22, ry + 1, r.label.c_str(), lcol, 38);
             } else {
                 draw_text_in_strip(sy, 22, ry + 1, r.label.c_str(), lcol, 22);
                 int vlen = std::min<int>(static_cast<int>(r.value.size()), 16);
                 int vx = 340 - vlen * 8;
-                draw_text_in_strip(sy, vx, ry + 1, r.value.c_str(), sel ? theme::TEXT : theme::ACCENT, vlen);
+                draw_text_in_strip(sy, vx, ry + 1, r.value.c_str(), sel ? p.sel_accent : p.accent, vlen);
             }
         }
 
@@ -2914,6 +5461,7 @@ void MenuRenderer::render_cart_options(hal::FpgaBus& fpga,
                                        const std::vector<InGameMenuRow>& rows,
                                        int selected_idx) {
     if (!strip_) return;
+    const auto& p = pal();
 
     // Open cached .raw GBAR box art (if available) for zero-copy strip streaming
     core::ScopedFile art_file;
@@ -2921,7 +5469,7 @@ void MenuRenderer::render_cart_options(hal::FpgaBus& fpga,
     int art_ox = 0, art_oy = 0;
     int art_next_row = 0;
     uint16_t art_line[148]{};
-    if (!info.art_path.empty()) {
+    if (!info.art_path.empty() && crt_src_range_needed(30, 176)) {
         art_file = core::ScopedFile(std::fopen(info.art_path.c_str(), "rb"));
         if (art_file) {
             if (std::fread(&art_hdr, sizeof(art_hdr), 1, art_file.get()) == 1 &&
@@ -2953,9 +5501,9 @@ void MenuRenderer::render_cart_options(hal::FpgaBus& fpga,
         tline2 = info.display_title.substr(s2);
     }
 
-    uint16_t sys_col = theme::ACCENT;
-    if (info.sys_badge == "GB")       sys_col = theme::GB;
-    else if (info.sys_badge == "GBC") sys_col = theme::GBC;
+    uint16_t sys_col = p.accent;
+    if (info.sys_badge == "GB")       sys_col = p.gb;
+    else if (info.sys_badge == "GBC") sys_col = p.gbc;
 
     constexpr int kVis = 7;
     const int total = static_cast<int>(rows.size());
@@ -2967,37 +5515,40 @@ void MenuRenderer::render_cart_options(hal::FpgaBus& fpga,
     const int clen = std::min<int>(static_cast<int>(info.crc_text.size()), 16);
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
-        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG_DARK);
+        if (!crt_src_range_needed(sy, sy + STRIP_H - 1)) {
+            flush_strip(fpga, sy);
+            continue;
+        }
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg_dark);
 
         // Top header bar
-        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, theme::BAR_DK);
-        fill_rect_in_strip(sy, 0, 21, WIDTH / 2, 1, sys_col);
-        fill_rect_in_strip(sy, WIDTH / 2, 21, WIDTH - WIDTH / 2, 1, theme::ACCENT2);
-        draw_text_in_strip(sy, 8, 7, "CARTRIDGE INFO & CHEATS", theme::ACCENT, 24);
+        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, p.bar_dk);
+        draw_header_divider(sy, 21, sys_col, p.accent2);
+        draw_text_in_strip(sy, 8, 7, "CARTRIDGE INFO & CHEATS", p.accent, 24);
 
         if (info.cheat_mode) {
-            fill_rect_in_strip(sy, 260, 4, 52, 13, theme::TRACK_D);
-            draw_text_in_strip(sy, 266, 7, "CHEAT", theme::WIFI_ON, 5);
+            fill_rect_in_strip(sy, 260, 4, 52, 13, p.track_d);
+            draw_text_in_strip(sy, 266, 7, "CHEAT", p.wifi_on, 5);
         }
         const int blen = std::min<int>(static_cast<int>(info.sys_badge.size()), 4);
         const int bpw  = std::max(28, blen * 8 + 10);
         const int bpx  = WIDTH - 6 - bpw;
-        fill_rect_in_strip(sy, bpx, 4, bpw, 13, theme::TRACK_D);
+        fill_rect_in_strip(sy, bpx, 4, bpw, 13, p.track_d);
         draw_text_in_strip(sy, bpx + (bpw - blen * 8) / 2, 7, info.sys_badge.c_str(), sys_col, blen);
 
         // Left Info Card (x=4..205, y=26..83)
-        fill_rect_in_strip(sy, 4, 26, 202, 58, theme::PANEL);
-        fill_rect_in_strip(sy, 4, 26, 202, 1, theme::BORDER);
-        fill_rect_in_strip(sy, 4, 83, 202, 1, theme::BORDER);
-        fill_rect_in_strip(sy, 205, 26, 1, 58, theme::BORDER);
+        fill_rect_in_strip(sy, 4, 26, 202, 58, p.panel);
+        fill_rect_in_strip(sy, 4, 26, 202, 1, p.border);
+        fill_rect_in_strip(sy, 4, 83, 202, 1, p.border);
+        fill_rect_in_strip(sy, 205, 26, 1, 58, p.border);
         fill_rect_in_strip(sy, 4, 26, 3, 58, sys_col);
 
-        draw_text_in_strip(sy, 11, 30, tline1.c_str(), theme::TEXT, 24);
+        draw_text_in_strip(sy, 11, 30, tline1.c_str(), p.text, 24);
         if (!tline2.empty()) {
-            draw_text_in_strip(sy, 11, 41, tline2.c_str(), tline2_is_sub ? theme::DIM : theme::TEXT, 24);
+            draw_text_in_strip(sy, 11, 41, tline2.c_str(), tline2_is_sub ? p.dim : p.text, 24);
         }
-        draw_text_in_strip(sy, 11, 55, info.hw_spec.c_str(), theme::ACCENT, 24);
-        const uint16_t scol = info.cheat_ready ? theme::WIFI_ON : (info.cheat_mode ? theme::AMBER : theme::DIM);
+        draw_text_in_strip(sy, 11, 55, info.hw_spec.c_str(), p.accent, 24);
+        const uint16_t scol = info.cheat_ready ? p.wifi_on : (info.cheat_mode ? p.amber : p.dim);
         draw_text_in_strip(sy, 11, 69, info.cheat_status.c_str(), scol, 24);
 
         // Left Action List (x=4..205, y=89..214, up to 7 visible rows)
@@ -3008,12 +5559,12 @@ void MenuRenderer::render_cart_options(hal::FpgaBus& fpga,
             const auto& r  = rows[static_cast<size_t>(idx)];
 
             if (sel) {
-                fill_rect_in_strip(sy, 4, ry - 2, 201, 14, theme::SEL_DK);
-                fill_rect_in_strip(sy, 4, ry - 2, 3, 14, r.is_danger ? theme::WARN : theme::ACCENT);
+                fill_rect_in_strip(sy, 4, ry - 2, 201, 14, p.sel_dk);
+                fill_rect_in_strip(sy, 4, ry - 2, 3, 14, r.is_danger ? p.sel_warn : p.sel_bar);
             }
-            const uint16_t lcol = r.is_danger ? theme::WARN
-                                : (r.is_accent ? (sel ? theme::TEXT : theme::ACCENT)
-                                               : (sel ? theme::TEXT : theme::DIM));
+            const uint16_t lcol = sel
+                ? (r.is_danger ? p.sel_warn : p.sel_text)
+                : (r.is_danger ? p.warn : (r.is_accent ? p.accent : p.dim));
             if (r.value.empty()) {
                 draw_text_in_strip(sy, 11, ry + 1, r.label.c_str(), lcol, 24);
             } else {
@@ -3021,28 +5572,30 @@ void MenuRenderer::render_cart_options(hal::FpgaBus& fpga,
                 const int vx   = 202 - vlen * 8;
                 const int max_l = std::max(6, (vx - 15) / 8);
                 draw_text_in_strip(sy, 11, ry + 1, r.label.c_str(), lcol, max_l);
-                draw_text_in_strip(sy, vx, ry + 1, r.value.c_str(), sel ? theme::TEXT : theme::ACCENT, vlen);
+                draw_text_in_strip(sy, vx, ry + 1, r.value.c_str(), sel ? p.sel_accent : p.accent, vlen);
             }
         }
 
         if (total > kVis) {
             constexpr int track_y = 89;
             constexpr int track_h = 124;
-            fill_rect_in_strip(sy, 207, track_y, 3, track_h, theme::PANEL);
+            fill_rect_in_strip(sy, 207, track_y, 3, track_h, p.panel);
             const int thumb_h = std::max(16, (track_h * kVis) / total);
             const int max_top = std::max(1, total - kVis);
             const int thumb_y = track_y + ((track_h - thumb_h) * scroll_top) / max_top;
-            fill_rect_in_strip(sy, 207, thumb_y, 3, thumb_h, theme::ACCENT);
+            fill_rect_in_strip(sy, 207, thumb_y, 3, thumb_h, p.accent);
         }
 
         // Right Box-Art + Raw Header/CRC Card (x=212..355, y=26..213)
-        fill_rect_in_strip(sy, 212, 26, 144, 188, theme::PANEL);
-        fill_rect_in_strip(sy, 212, 26, 144, 2, info.cheat_mode ? theme::WIFI_ON : theme::ACCENT);
-        fill_rect_in_strip(sy, 212, 213, 144, 1, theme::BORDER);
-        fill_rect_in_strip(sy, 212, 26, 1, 188, theme::BORDER);
-        fill_rect_in_strip(sy, 355, 26, 1, 188, theme::BORDER);
+        fill_rect_in_strip(sy, 212, 26, 144, 188, p.panel);
+        fill_rect_in_strip(sy, 212, 26, 144, 2, info.cheat_mode ? p.wifi_on : p.accent);
+        fill_rect_in_strip(sy, 212, 213, 144, 1, p.border);
+        fill_rect_in_strip(sy, 212, 26, 1, 188, p.border);
+        fill_rect_in_strip(sy, 355, 26, 1, 188, p.border);
 
         if (art_file) {
+            const uint16_t* const art_pb_ramp =
+                (theme_ == UiTheme::PipBoy && pipboy_art_filter_) ? pipboy_art_ramp(pipboy_color_) : nullptr;
             for (int row = 0; row < STRIP_H; ++row) {
                 const int y  = sy + row;
                 const int ay = y - art_oy;
@@ -3054,33 +5607,62 @@ void MenuRenderer::render_cart_options(hal::FpgaBus& fpga,
                         art_next_row = ay;
                     }
                     if (std::fread(art_line, 2, art_hdr.width, art_file.get()) == art_hdr.width) {
-                        std::memcpy(&strip_[row * WIDTH + art_ox], art_line, art_hdr.width * 2);
+                        uint16_t* dst = &strip_[row * WIDTH + art_ox];
+                        if (art_pb_ramp) {
+                            for (uint16_t ax = 0; ax < art_hdr.width; ++ax) {
+                                dst[ax] = pipboy_filter_pixel(art_line[ax], art_pb_ramp);
+                            }
+                        } else {
+                            std::memcpy(dst, art_line, art_hdr.width * 2);
+                        }
                     }
                     ++art_next_row;
                 }
             }
         } else if (info.art_loading) {
-            fill_rect_in_strip(sy, 222, 92, 124, 22, theme::TRACK_D);
-            fill_rect_in_strip(sy, 222, 92, 124, 1, theme::ACCENT);
-            fill_rect_in_strip(sy, 222, 113, 124, 1, theme::ACCENT);
-            draw_text_in_strip(sy, 228, 99, "FETCHING ART...", theme::ACCENT, 15);
-        } else {
-            fill_rect_in_strip(sy, 234, 88, 100, 22, theme::TRACK_D);
-            fill_rect_in_strip(sy, 234, 88, 100, 1, theme::BORDER);
-            fill_rect_in_strip(sy, 234, 109, 100, 1, theme::BORDER);
-            draw_text_in_strip(sy, 244, 95, "NO BOX ART", theme::DIM, 10);
+            fill_rect_in_strip(sy, 222, 92, 124, 22, p.track_d);
+            fill_rect_in_strip(sy, 222, 92, 124, 1, p.accent);
+            fill_rect_in_strip(sy, 222, 113, 124, 1, p.accent);
+            draw_text_in_strip(sy, 228, 99, "FETCHING ART...", p.accent, 15);
+        } else if (theme_ == UiTheme::Mascot) {
+            draw_sprite_4bpp_in_strip(sy, 212 + (144 - mascot::kCardW) / 2, 42,
+                                      mascot::kCardW, mascot::kCardH,
+                                      mascot::kCard4bpp, mascot::kPalette);
+            fill_rect_in_strip(sy, 234, 114, 100, 22, p.track_d);
+            fill_rect_in_strip(sy, 234, 114, 100, 1, p.border);
+            fill_rect_in_strip(sy, 234, 135, 100, 1, p.border);
+            draw_text_in_strip(sy, 244, 121, "NO BOX ART", p.dim, 10);
             if (info.wifi_off) {
-                draw_text_in_strip(sy, 248, 118, "Wi-Fi OFF", theme::WIFI_OF, 9);
+                draw_text_in_strip(sy, 248, 144, "Wi-Fi OFF", p.wifi_of, 9);
+            }
+        } else if (const auto* t_art = get_theme_art(theme_, pipboy_color_)) {
+            draw_sprite_4bpp_scaled_in_strip(sy, 212 + (144 - theme_art::kIconW * 2) / 2, 38,
+                                             theme_art::kIconW, theme_art::kIconH,
+                                             t_art->icon32_4bpp, t_art->palette, 2);
+            fill_rect_in_strip(sy, 234, 114, 100, 22, p.track_d);
+            fill_rect_in_strip(sy, 234, 114, 100, 1, p.border);
+            fill_rect_in_strip(sy, 234, 135, 100, 1, p.border);
+            draw_text_in_strip(sy, 244, 121, "NO BOX ART", p.dim, 10);
+            if (info.wifi_off) {
+                draw_text_in_strip(sy, 248, 144, "Wi-Fi OFF", p.wifi_of, 9);
+            }
+        } else {
+            fill_rect_in_strip(sy, 234, 88, 100, 22, p.track_d);
+            fill_rect_in_strip(sy, 234, 88, 100, 1, p.border);
+            fill_rect_in_strip(sy, 234, 109, 100, 1, p.border);
+            draw_text_in_strip(sy, 244, 95, "NO BOX ART", p.dim, 10);
+            if (info.wifi_off) {
+                draw_text_in_strip(sy, 248, 118, "Wi-Fi OFF", p.wifi_of, 9);
             }
         }
 
         // Bottom caption inside Box Art card: raw ROM header title + CRC32
-        fill_rect_in_strip(sy, 215, 179, 138, 1, theme::BORDER);
+        fill_rect_in_strip(sy, 215, 179, 138, 1, p.border);
         if (hlen > 0) {
-            draw_text_in_strip(sy, 212 + (144 - hlen * 8) / 2, 184, info.header_title.c_str(), theme::TEXT, hlen);
+            draw_text_in_strip(sy, 212 + (144 - hlen * 8) / 2, 184, info.header_title.c_str(), p.text, hlen);
         }
         if (clen > 0) {
-            draw_text_in_strip(sy, 212 + (144 - clen * 8) / 2, 198, info.crc_text.c_str(), theme::ACCENT, clen);
+            draw_text_in_strip(sy, 212 + (144 - clen * 8) / 2, 198, info.crc_text.c_str(), p.accent, clen);
         }
 
         draw_footer_bar(sy, "A:Select  L/R:Set  SEL:Shot  B:Back");
@@ -3096,6 +5678,7 @@ void MenuRenderer::render_rom_cheats(hal::FpgaBus& fpga,
                                      const std::vector<InGameMenuRow>& rows,
                                      int selected_idx) {
     if (!strip_) return;
+    const auto& p = pal();
 
     char badge_buf[32];
     std::snprintf(badge_buf, sizeof(badge_buf), "%u/%u ON",
@@ -3119,28 +5702,27 @@ void MenuRenderer::render_rom_cheats(hal::FpgaBus& fpga,
         const int max_lchars = std::max(8, (vx - 24) / 8);
         vis_max_lchars[vis] = max_lchars;
         if (idx == selected_idx) {
-            configure_marquee(r.label, 18, max_lchars * 8, 48 + vis * 16 + 2, theme::TEXT, theme::SEL_DK);
+            configure_marquee(r.label, 18, max_lchars * 8, 48 + vis * 16 + 2, p.sel_text, p.sel_dk);
         } else {
             vis_labels[vis] = format_truncated_end(r.label, max_lchars);
         }
     }
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
-        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG_DARK);
-        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, theme::BAR_DK);
-        fill_rect_in_strip(sy, 0, 21, WIDTH / 2, 1, theme::ACCENT);
-        fill_rect_in_strip(sy, WIDTH / 2, 21, WIDTH - WIDTH / 2, 1, theme::ACCENT2);
-        draw_text_in_strip(sy, 8, 7, "CHEATS", theme::ACCENT, 10);
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg_dark);
+        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, p.bar_dk);
+        draw_header_divider(sy, 21, p.accent, p.accent2);
+        draw_text_in_strip(sy, 8, 7, "CHEATS", p.accent, 10);
         draw_text_in_strip(sy, WIDTH - 10 - blen * 8, 7, badge_buf,
-                           enabled_cnt > 0 ? theme::WIFI_ON : theme::DIM, blen);
+                           enabled_cnt > 0 ? p.wifi_on : p.dim, blen);
 
         // ROM Title bar
-        fill_rect_in_strip(sy, 10, 25, 340, 17, theme::PANEL);
-        fill_rect_in_strip(sy, 10, 25, 3, 17, theme::ACCENT2);
-        draw_text_in_strip(sy, 18, 29, rom_title.c_str(), theme::TEXT, 40);
+        fill_rect_in_strip(sy, 10, 25, 340, 17, p.panel);
+        fill_rect_in_strip(sy, 10, 25, 3, 17, p.accent2);
+        draw_text_in_strip(sy, 18, 29, rom_title.c_str(), p.text, 40);
 
         if (rows.empty()) {
-            draw_text_in_strip(sy, 24, 96, "No cheats found in file.", theme::DIM, 36);
+            draw_text_in_strip(sy, 24, 96, "No cheats found in file.", p.dim, 36);
         } else {
             for (int vis = 0; vis < kVis && (scroll_top + vis) < total; ++vis) {
                 const int idx = scroll_top + vis;
@@ -3149,16 +5731,17 @@ void MenuRenderer::render_rom_cheats(hal::FpgaBus& fpga,
                 const auto& r  = rows[static_cast<size_t>(idx)];
 
                 if (sel) {
-                    fill_rect_in_strip(sy, 10, ry - 1, 336, 14, theme::SEL_DK);
-                    fill_rect_in_strip(sy, 10, ry - 1, 3, 14, r.is_accent ? theme::WIFI_ON : theme::ACCENT);
+                    fill_rect_in_strip(sy, 10, ry - 1, 336, 14, p.sel_dk);
+                    fill_rect_in_strip(sy, 10, ry - 1, 3, 14, r.is_accent ? p.sel_good : p.sel_bar);
                 }
 
                 const int vlen = std::min<int>(static_cast<int>(r.value.size()), 12);
                 const int vx   = 342 - vlen * 8;
                 const int max_lchars = vis_max_lchars[vis];
 
-                const uint16_t lcol = sel ? theme::TEXT : (r.is_accent ? theme::WIFI_ON : theme::DIM);
-                const uint16_t vcol = r.is_accent ? theme::WIFI_ON : (sel ? theme::ACCENT : theme::DIM);
+                const uint16_t lcol = sel ? p.sel_text : (r.is_accent ? p.wifi_on : p.dim);
+                const uint16_t vcol = sel ? (r.is_accent ? p.sel_good : p.sel_accent)
+                                          : (r.is_accent ? p.wifi_on : p.dim);
 
                 if (sel) {
                     draw_text_clipped_in_strip(sy, 18, max_lchars * 8, 18 - active_marquee_offset(),
@@ -3175,11 +5758,11 @@ void MenuRenderer::render_rom_cheats(hal::FpgaBus& fpga,
             if (total > kVis) {
                 const int track_y = 48;
                 const int track_h = kVis * 16 - 2;
-                fill_rect_in_strip(sy, 350, track_y, 3, track_h, theme::PANEL);
+                fill_rect_in_strip(sy, 350, track_y, 3, track_h, p.panel);
                 const int thumb_h = std::max(14, (track_h * kVis) / total);
                 const int max_top = std::max(1, total - kVis);
                 const int thumb_y = track_y + ((track_h - thumb_h) * scroll_top) / max_top;
-                fill_rect_in_strip(sy, 350, thumb_y, 3, thumb_h, theme::ACCENT);
+                fill_rect_in_strip(sy, 350, thumb_y, 3, thumb_h, p.accent);
             }
         }
 
@@ -3195,6 +5778,7 @@ void MenuRenderer::render_cheat_sources(hal::FpgaBus& fpga,
                                         int selected_idx,
                                         const std::string& selected_full_name) {
     if (!strip_) return;
+    const auto& p = pal();
 
     const int total = static_cast<int>(rows.size());
     char count_buf[24];
@@ -3220,7 +5804,7 @@ void MenuRenderer::render_cheat_sources(hal::FpgaBus& fpga,
         const int max_lchars = std::max(8, (vx - 24) / 8);
         vis_max_lchars[vis] = max_lchars;
         if (idx == selected_idx) {
-            configure_marquee(r.label, 18, max_lchars * 8, 46 + vis * 16 + 2, theme::TEXT, theme::SEL_DK);
+            configure_marquee(r.label, 18, max_lchars * 8, 46 + vis * 16 + 2, p.sel_text, p.sel_dk);
         } else {
             vis_labels[vis] = format_truncated_end(r.label, max_lchars);
         }
@@ -3239,17 +5823,16 @@ void MenuRenderer::render_cheat_sources(hal::FpgaBus& fpga,
     }
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
-        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG_DARK);
-        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, theme::BAR_DK);
-        fill_rect_in_strip(sy, 0, 21, WIDTH / 2, 1, theme::ACCENT);
-        fill_rect_in_strip(sy, WIDTH / 2, 21, WIDTH - WIDTH / 2, 1, theme::ACCENT2);
-        draw_text_in_strip(sy, 8, 7, "SELECT CHEAT SOURCE", theme::ACCENT, 24);
-        draw_text_in_strip(sy, WIDTH - 10 - clen * 8, 7, count_buf, theme::DIM, clen);
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg_dark);
+        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, p.bar_dk);
+        draw_header_divider(sy, 21, p.accent, p.accent2);
+        draw_text_in_strip(sy, 8, 7, "SELECT CHEAT SOURCE", p.accent, 24);
+        draw_text_in_strip(sy, WIDTH - 10 - clen * 8, 7, count_buf, p.dim, clen);
 
         // Context / CRC bar
-        fill_rect_in_strip(sy, 10, 25, 340, 17, theme::PANEL);
-        fill_rect_in_strip(sy, 10, 25, 3, 17, theme::ACCENT2);
-        draw_text_in_strip(sy, 18, 29, subtitle.c_str(), theme::TEXT, 40);
+        fill_rect_in_strip(sy, 10, 25, 340, 17, p.panel);
+        fill_rect_in_strip(sy, 10, 25, 3, 17, p.accent2);
+        draw_text_in_strip(sy, 18, 29, subtitle.c_str(), p.text, 40);
 
         for (int vis = 0; vis < kVis && (scroll_top + vis) < total; ++vis) {
             const int idx = scroll_top + vis;
@@ -3258,16 +5841,17 @@ void MenuRenderer::render_cheat_sources(hal::FpgaBus& fpga,
             const auto& r  = rows[static_cast<size_t>(idx)];
 
             if (sel) {
-                fill_rect_in_strip(sy, 10, ry - 1, 336, 14, theme::SEL_DK);
-                fill_rect_in_strip(sy, 10, ry - 1, 3, 14, r.is_accent ? theme::WIFI_ON : theme::ACCENT);
+                fill_rect_in_strip(sy, 10, ry - 1, 336, 14, p.sel_dk);
+                fill_rect_in_strip(sy, 10, ry - 1, 3, 14, r.is_accent ? p.sel_good : p.sel_bar);
             }
 
             const int vlen = std::min<int>(static_cast<int>(r.value.size()), 16);
             const int vx   = 342 - vlen * 8;
             const int max_lchars = vis_max_lchars[vis];
 
-            const uint16_t lcol = sel ? theme::TEXT : (r.is_accent ? theme::WIFI_ON : theme::DIM);
-            const uint16_t vcol = r.is_accent ? theme::WIFI_ON : (sel ? theme::ACCENT : theme::DIM);
+            const uint16_t lcol = sel ? p.sel_text : (r.is_accent ? p.wifi_on : p.dim);
+            const uint16_t vcol = sel ? (r.is_accent ? p.sel_good : p.sel_accent)
+                                      : (r.is_accent ? p.wifi_on : p.dim);
 
             if (sel) {
                 draw_text_clipped_in_strip(sy, 18, max_lchars * 8, 18 - active_marquee_offset(),
@@ -3283,21 +5867,21 @@ void MenuRenderer::render_cheat_sources(hal::FpgaBus& fpga,
         if (total > kVis) {
             const int track_y = 46;
             const int track_h = kVis * 16 - 2;
-            fill_rect_in_strip(sy, 350, track_y, 3, track_h, theme::PANEL);
+            fill_rect_in_strip(sy, 350, track_y, 3, track_h, p.panel);
             const int thumb_h = std::max(14, (track_h * kVis) / total);
             const int max_top = std::max(1, total - kVis);
             const int thumb_y = track_y + ((track_h - thumb_h) * scroll_top) / max_top;
-            fill_rect_in_strip(sy, 350, thumb_y, 3, thumb_h, theme::ACCENT);
+            fill_rect_in_strip(sy, 350, thumb_y, 3, thumb_h, p.accent);
         }
 
         // Full selected filename preview box (2 lines so long titles & all tags stay readable)
-        fill_rect_in_strip(sy, 10, 179, 340, 34, theme::PANEL);
-        fill_rect_in_strip(sy, 10, 179, 3, 34, theme::ACCENT);
+        fill_rect_in_strip(sy, 10, 179, 340, 34, p.panel);
+        fill_rect_in_strip(sy, 10, 179, 3, 34, p.accent);
         if (!line1.empty()) {
-            draw_text_in_strip(sy, 18, 184, line1.c_str(), theme::TEXT, 41);
+            draw_text_in_strip(sy, 18, 184, line1.c_str(), p.text, 41);
         }
         if (!line2.empty()) {
-            draw_text_in_strip(sy, 18, 198, line2.c_str(), theme::ACCENT, 41);
+            draw_text_in_strip(sy, 18, 198, line2.c_str(), p.accent, 41);
         }
 
         draw_footer_bar(sy, "A:Download  X:Search  L/R:Page  B:Back");
@@ -3310,6 +5894,7 @@ void MenuRenderer::render_settings(hal::FpgaBus& fpga,
                                    int selected_row,
                                    const SettingsViewState& st) {
     if (!strip_) return;
+    const auto& p = pal();
 
     char status_line_buf[64];
     const auto sel_item = static_cast<SettingsItem>(selected_row);
@@ -3344,8 +5929,8 @@ void MenuRenderer::render_settings(hal::FpgaBus& fpga,
     if (scroll_top > kTotalRows - kVisibleRows) scroll_top = kTotalRows - kVisibleRows;
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
-        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG);
-        draw_header_bar(sy, "GEM OS v" GEM_OS_VERSION " - SETTINGS", theme::TEXT, 32);
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg);
+        draw_header_bar(sy, "GEM OS v" GEM_OS_VERSION " - SETTINGS", p.text, 32);
 
         for (int vis = 0; vis < kVisibleRows && (scroll_top + vis) < kTotalRows; ++vis) {
             int row = scroll_top + vis;
@@ -3353,9 +5938,9 @@ void MenuRenderer::render_settings(hal::FpgaBus& fpga,
             draw_settings_row_in_strip(sy, ry, static_cast<SettingsItem>(row), row == selected_row, st);
         }
 
-        fill_rect_in_strip(sy, 10, 196, 340, 20, theme::BAR);
-        fill_rect_in_strip(sy, 10, 196, 340, 1, theme::BORDER);
-        draw_text_in_strip(sy, 18, 202, status_line_buf, show_dock_bar && st.docked ? theme::ACCENT : theme::DIM, 40);
+        fill_rect_in_strip(sy, 10, 196, 340, 20, p.bar);
+        fill_rect_in_strip(sy, 10, 196, 340, 1, p.border);
+        draw_text_in_strip(sy, 18, 202, status_line_buf, show_dock_bar && st.docked ? p.accent : p.dim, 40);
 
         draw_footer_bar(sy, "L/R:Adjust  A:Select  SEL:Shot  B:Back");
         draw_overlays_in_strip(sy);
@@ -3368,6 +5953,7 @@ void MenuRenderer::render_wifi_scan(hal::FpgaBus& fpga,
                                     int selected_idx,
                                     const std::string& status_line) {
     if (!strip_) return;
+    const auto& p = pal();
     constexpr int MAX_ROWS = 11;
     const int total = static_cast<int>(networks.size());
     int start = 0;
@@ -3377,33 +5963,33 @@ void MenuRenderer::render_wifi_scan(hal::FpgaBus& fpga,
     for (int i = 0; i < MAX_ROWS && (start + i) < total; ++i) {
         const int idx = start + i;
         if (idx == selected_idx) {
-            configure_marquee(networks[idx].ssid, 14, 30 * 8, 30 + i * 16, theme::TEXT, theme::SEL);
+            configure_marquee(networks[idx].ssid, 14, 30 * 8, 30 + i * 16, p.sel_text, p.sel);
         } else {
             vis_ssids[i] = format_truncated_end(networks[idx].ssid, 30);
         }
     }
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
-        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, theme::BG);
-        draw_header_bar(sy, "SELECT WI-FI NETWORK", theme::TEXT, 30);
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg);
+        draw_header_bar(sy, "SELECT WI-FI NETWORK", p.text, 30);
 
         if (networks.empty()) {
-            draw_text_in_strip(sy, 16, 60, status_line.c_str(), theme::DIM, 40);
+            draw_text_in_strip(sy, 16, 60, status_line.c_str(), p.dim, 40);
         } else {
             for (int i = 0; i < MAX_ROWS && (start + i) < total; ++i) {
                 const int idx = start + i;
                 const int y = 30 + i * 16;
                 const bool sel = (idx == selected_idx);
                 if (sel) {
-                    fill_rect_in_strip(sy, 8, y - 2, 344, 14, theme::SEL);
+                    fill_rect_in_strip(sy, 8, y - 2, 344, 14, p.sel);
                     draw_text_clipped_in_strip(sy, 14, 30 * 8, 14 - active_marquee_offset(),
-                                               y, networks[idx].ssid.c_str(), theme::TEXT);
+                                               y, networks[idx].ssid.c_str(), p.sel_text);
                 } else {
-                    draw_text_in_strip(sy, 14, y, vis_ssids[i].c_str(), theme::TEXT, 30);
+                    draw_text_in_strip(sy, 14, y, vis_ssids[i].c_str(), p.text, 30);
                 }
                 char meta[16];
                 std::snprintf(meta, sizeof(meta), "%s %ddBm", networks[idx].secured ? "*" : " ", networks[idx].rssi);
-                draw_text_in_strip(sy, 272, y, meta, theme::DIM, 10);
+                draw_text_in_strip(sy, 272, y, meta, sel ? p.sel_dim : p.dim, 10);
             }
         }
 
@@ -3422,6 +6008,7 @@ void MenuRenderer::render_osk(hal::FpgaBus& fpga,
                               const std::string& submit_label,
                               bool mono_2bit) {
     if (!strip_) return;
+    const auto& p = pal();
 
     static const char* ROWS_LOWER[4] = {
         "1234567890-=",
@@ -3441,14 +6028,14 @@ void MenuRenderer::render_osk(hal::FpgaBus& fpga,
     if (shown.size() > 38) shown = shown.substr(shown.size() - 38);
     const std::string footer = "A:Type B:Bksp Y:Cancel START:" + (submit_label.empty() ? std::string("Done") : submit_label);
 
-    const uint16_t c_bg     = mono_2bit ? osd_theme::BLACK : theme::BG;
-    const uint16_t c_bar    = mono_2bit ? osd_theme::BLACK : theme::BAR;
-    const uint16_t c_border = mono_2bit ? osd_theme::GRAY  : theme::BORDER;
-    const uint16_t c_key    = mono_2bit ? osd_theme::GRAY  : theme::KEY;
-    const uint16_t c_sel    = mono_2bit ? osd_theme::WHITE : theme::SEL;
-    const uint16_t c_txt    = mono_2bit ? osd_theme::WHITE : theme::TEXT;
-    const uint16_t c_seltxt = mono_2bit ? osd_theme::BLACK : theme::TEXT;
-    const uint16_t c_dim    = mono_2bit ? osd_theme::GRAY  : theme::DIM;
+    const uint16_t c_bg     = mono_2bit ? osd_theme::BLACK : p.bg;
+    const uint16_t c_bar    = mono_2bit ? osd_theme::BLACK : p.bar;
+    const uint16_t c_border = mono_2bit ? osd_theme::GRAY  : p.border;
+    const uint16_t c_key    = mono_2bit ? osd_theme::GRAY  : p.key;
+    const uint16_t c_sel    = mono_2bit ? osd_theme::WHITE : p.sel;
+    const uint16_t c_txt    = mono_2bit ? osd_theme::WHITE : p.text;
+    const uint16_t c_seltxt = mono_2bit ? osd_theme::BLACK : p.sel_text;
+    const uint16_t c_dim    = mono_2bit ? osd_theme::GRAY  : p.dim;
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
         fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, c_bg);
@@ -3457,7 +6044,7 @@ void MenuRenderer::render_osk(hal::FpgaBus& fpga,
             fill_rect_in_strip(sy, 0, 21, WIDTH, 1, osd_theme::WHITE);
             draw_text_in_strip(sy, 8, 7, title.c_str(), osd_theme::WHITE, 42);
         } else {
-            draw_header_bar(sy, title.c_str(), theme::TEXT, 42);
+            draw_header_bar(sy, title.c_str(), p.text, 42);
         }
 
         fill_rect_in_strip(sy, 10, 30, 340, 22, c_bar);
@@ -3498,7 +6085,7 @@ void MenuRenderer::render_osk(hal::FpgaBus& fpga,
             draw_footer_bar(sy, footer.c_str());
             draw_overlays_in_strip(sy);
         }
-        flush_strip(fpga, sy);
+        flush_strip(fpga, sy, !mono_2bit);
     }
 }
 
