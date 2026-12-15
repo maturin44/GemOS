@@ -249,7 +249,10 @@ module xpm_fifo_async #(
         end
     end
 
-    wire rd_rst_active = rd_rst_sync[STAGES-1] || (rd_rst_cnt != 3'd0);
+    // rd_rst_ack is already registered in rd_clk, stays high for 5+ rd_clk cycles
+    // after rd_rst_sync asserts, and is acknowledged back to wr_clk before wr_rst_busy
+    // deasserts. Using it directly avoids adding combinational LUT levels to empty/rd_pop.
+    wire rd_rst_active = rd_rst_ack;
 
     always @(posedge wr_clk) begin
         wr_rd_rst_ack_sync <= {wr_rd_rst_ack_sync[STAGES-2:0], rd_rst_ack};
@@ -340,10 +343,12 @@ module xpm_fifo_async #(
 
     // Free capacity in (out_reg + skid_reg + in-flight mem_dout) guarantees
     // the arriving word next cycle always has a slot (either out_reg or skid_reg):
-    //   occupied_after_this_cycle = out_valid + skid_valid + mem_dout_valid - rd_pop <= 1
+    //   occ_now = out_valid + skid_valid + mem_dout_valid <= 1
+    // Decoupling mem_rd_en from combinational rd_pop cuts ~5 LUT levels from
+    // SpiReceiverFifo's clockOutSpi -> BRAM ENARDEN critical path while still
+    // sustaining 2-slot FWFT buffering and preventing overflow (4'b0111 remains impossible).
     wire [1:0] occ_now   = {1'b0, out_valid} + {1'b0, skid_valid} + {1'b0, mem_dout_valid};
-    wire [1:0] occ_after = occ_now - {1'b0, rd_pop};
-    wire       mem_rd_en = !mem_empty && !rd_rst_active && (occ_after <= 2'd1);
+    wire       mem_rd_en = !mem_empty && !rd_rst_active && (occ_now <= 2'd1);
 
     wire [AW:0] rd_bin_next  = rd_bin + {{AW{1'b0}}, 1'b1};
     wire [AW:0] rd_gray_next = bin2gray(rd_bin_next);
