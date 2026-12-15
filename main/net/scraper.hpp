@@ -44,6 +44,7 @@ public:
     bool is_cached(core::SystemType sys, const char* rom_stem) const;
     bool needs_scrape(core::SystemType sys, const char* rom_stem) const;
     bool is_pending_or_active(core::SystemType sys, const char* rom_stem) const;
+    bool is_busy() const { return busy_.load(std::memory_order_acquire); }
     bool scrape_sync(core::SystemType sys, const char* rom_stem);
 
     static bool is_supported(core::SystemType sys) { return libretro_system_dir(sys) != nullptr; }
@@ -52,11 +53,13 @@ public:
 
 private:
     enum class DownloadStatus { Ok, NotFound, TransportError };
+    enum class DecodeStatus   { Ok, LowMemory, InvalidImage };
+    enum class IndexStatus    { Ready, TransientError, Unavailable };
     enum class ScrapeOutcome  { Found, NotFound, NetworkError };
 
     static constexpr size_t  MAX_ATTEMPTED_CACHE      = 512;
     static constexpr size_t  MAX_PREFETCH_QUEUE       = 4;
-    static constexpr int64_t INDEX_RETRY_COOLDOWN_US  = 5LL * 60LL * 1000000LL; // 5 minutes
+    static constexpr int64_t INDEX_RETRY_COOLDOWN_US  = 30LL * 1000000LL; // 30s backoff on network/rate-limit error
 
     SemaphoreHandle_t        work_sem_{nullptr};
     SemaphoreHandle_t        state_mtx_{nullptr};
@@ -69,6 +72,7 @@ private:
     std::deque<ScrapeJob>    prefetch_queue_;
     bool                     disconnect_req_{false};
     std::atomic<bool>        abort_active_{false};
+    std::atomic<bool>        busy_{false};
     std::string              active_path_;
 
     std::unordered_set<std::string>          attempted_;
@@ -87,18 +91,19 @@ private:
     static void worker_task(void* arg);
     static esp_err_t http_event_handler(esp_http_client_event_t* evt);
 
+    bool wait_for_sram(size_t min_free, size_t min_largest, uint32_t max_wait_ms = 240) const;
     bool ensure_http_client(const std::string& url);
     void reset_http_client();
     ScrapeOutcome process_job(const ScrapeJob& job);
     DownloadStatus download_to_file(const std::string& url, const char* tmp_path);
-    bool ensure_system_index(core::SystemType sys, const std::string& gh_repo, std::string& out_index_path);
-    bool ensure_launchbox_index(core::SystemType sys, std::string& out_index_path);
+    IndexStatus ensure_system_index(core::SystemType sys, const std::string& gh_repo, std::string& out_index_path);
+    IndexStatus ensure_launchbox_index(core::SystemType sys, std::string& out_index_path);
     bool find_best_index_match(const std::string& index_path, const char* rom_stem,
                                std::string& out_name) const;
     bool find_best_launchbox_match(const std::string& index_path, const char* rom_stem,
                                    std::string& out_primary, std::string& out_fallback,
                                    std::string& out_matched_title) const;
-    bool stream_decode_resize_save(const char* tmp_img_path, const std::string& out_path);
+    DecodeStatus stream_decode_resize_save(const char* tmp_img_path, const std::string& out_path);
 
     static const char* libretro_system_dir(core::SystemType sys);
     static const char* short_system_dir(core::SystemType sys);

@@ -289,7 +289,8 @@ void png_decode_cleanup(PngDecodeCtx* ctx) {
 
 bool decode_png_to_raw_c(const char* src_png, const char* dst_tmp_raw,
                          uint16_t target_w, uint16_t target_h,
-                         uint16_t& out_w, uint16_t& out_h) {
+                         uint16_t& out_w, uint16_t& out_h, bool& out_oom) {
+    out_oom = false;
     PngDecodeCtx state{};
     PngDecodeCtx* volatile ctx = &state;
 
@@ -297,15 +298,20 @@ bool decode_png_to_raw_c(const char* src_png, const char* dst_tmp_raw,
     if (!ctx->fp) return false;
 
     ctx->png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
-    if (!ctx->png) { png_decode_cleanup(ctx); return false; }
+    if (!ctx->png) { out_oom = true; png_decode_cleanup(ctx); return false; }
 
     ctx->info = png_create_info_struct(ctx->png);
-    if (!ctx->info) { png_decode_cleanup(ctx); return false; }
+    if (!ctx->info) { out_oom = true; png_decode_cleanup(ctx); return false; }
 
     if (setjmp(png_jmpbuf(ctx->png))) {
+        const size_t free_now    = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+        const size_t largest_now = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+        if (free_now < 48 * 1024 || largest_now < 36 * 1024) {
+            out_oom = true;
+        }
         ESP_LOGW(TAG, "libpng decode error (free=%u, largest=%u)",
-                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
-                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+                 static_cast<unsigned>(free_now),
+                 static_cast<unsigned>(largest_now));
         png_decode_cleanup(ctx);
         std::remove(dst_tmp_raw);
         return false;
@@ -347,6 +353,7 @@ bool decode_png_to_raw_c(const char* src_png, const char* dst_tmp_raw,
     ctx->row_buf = static_cast<uint8_t*>(std::malloc(rowbytes));
     ctx->out_row = static_cast<uint16_t*>(std::malloc(static_cast<size_t>(dst_w) * sizeof(uint16_t)));
     if (!ctx->row_buf || !ctx->out_row) {
+        out_oom = true;
         ESP_LOGW(TAG, "PNG row alloc failed (free=%u)",
                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
         png_decode_cleanup(ctx);
@@ -435,13 +442,14 @@ UINT tjpgd_output_cb(JDEC* jd, void* bitmap, JRECT* rect) {
 
 bool decode_jpeg_to_raw_c(const char* src_jpg, const char* dst_tmp_raw,
                           uint16_t target_w, uint16_t target_h,
-                          uint16_t& out_w, uint16_t& out_h) {
+                          uint16_t& out_w, uint16_t& out_h, bool& out_oom) {
+    out_oom = false;
     core::ScopedFile in_fp(std::fopen(src_jpg, "rb"));
     if (!in_fp) return false;
 
     constexpr size_t kWorkSize = 4096;
     std::unique_ptr<uint8_t[]> work(new (std::nothrow) uint8_t[kWorkSize]);
-    if (!work) return false;
+    if (!work) { out_oom = true; return false; }
 
     JpegDecodeCtx ctx{};
     ctx.fp = in_fp.get();
@@ -473,6 +481,7 @@ bool decode_jpeg_to_raw_c(const char* src_jpg, const char* dst_tmp_raw,
 
     std::unique_ptr<uint16_t[]> pixels(new (std::nothrow) uint16_t[static_cast<size_t>(dst_w) * dst_h]());
     if (!pixels) {
+        out_oom = true;
         ESP_LOGW(TAG, "JPEG pixel buffer alloc failed (%u B, free=%u)",
                  static_cast<unsigned>(static_cast<size_t>(dst_w) * dst_h * 2u),
                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
@@ -524,7 +533,8 @@ bool decode_jpeg_to_raw_c(const char* src_jpg, const char* dst_tmp_raw,
 
 bool decode_image_to_raw_c(const char* src_img, const char* dst_tmp_raw,
                            uint16_t target_w, uint16_t target_h,
-                           uint16_t& out_w, uint16_t& out_h) {
+                           uint16_t& out_w, uint16_t& out_h, bool& out_oom) {
+    out_oom = false;
     static constexpr uint8_t kPngMagic[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
     uint8_t head[8]{};
     size_t n = 0;
@@ -533,10 +543,10 @@ bool decode_image_to_raw_c(const char* src_img, const char* dst_tmp_raw,
         std::fclose(f);
     }
     if (n >= 8 && std::memcmp(head, kPngMagic, 8) == 0) {
-        return decode_png_to_raw_c(src_img, dst_tmp_raw, target_w, target_h, out_w, out_h);
+        return decode_png_to_raw_c(src_img, dst_tmp_raw, target_w, target_h, out_w, out_h, out_oom);
     }
     if (n >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF) {
-        return decode_jpeg_to_raw_c(src_img, dst_tmp_raw, target_w, target_h, out_w, out_h);
+        return decode_jpeg_to_raw_c(src_img, dst_tmp_raw, target_w, target_h, out_w, out_h, out_oom);
     }
     return false;
 }
@@ -861,7 +871,9 @@ bool BoxArtScraper::scrape_sync(core::SystemType sys, const char* rom_stem) {
     ScrapeOutcome outcome = ScrapeOutcome::NotFound;
     {
         ScopedLock lock(scrape_mtx_);
+        busy_.store(true, std::memory_order_release);
         outcome = process_job(job);
+        busy_.store(false, std::memory_order_release);
     }
     if (outcome == ScrapeOutcome::NotFound) {
         ScopedLock lock(state_mtx_);
@@ -940,6 +952,7 @@ void BoxArtScraper::worker_task(void* arg) {
 
         if (do_disconnect) {
             ScopedLock lock(self->scrape_mtx_);
+            self->busy_.store(false, std::memory_order_release);
             if (self->http_client_) {
                 ESP_LOGD(TAG, "Closing TLS keep-alive on sleep/launch");
                 self->reset_http_client();
@@ -949,6 +962,7 @@ void BoxArtScraper::worker_task(void* arg) {
         }
 
         if (has_job) {
+            self->busy_.store(true, std::memory_order_release);
             set_boost(true);
             ScrapeOutcome outcome = ScrapeOutcome::NotFound;
             {
@@ -956,6 +970,7 @@ void BoxArtScraper::worker_task(void* arg) {
                 outcome = self->process_job(job);
             }
             std::string path = art_path_for(job.system, job.rom_stem);
+            bool still_queued = false;
             {
                 ScopedLock lock(self->state_mtx_);
                 self->active_path_.clear();
@@ -963,11 +978,17 @@ void BoxArtScraper::worker_task(void* arg) {
                     if (self->attempted_.size() >= MAX_ATTEMPTED_CACHE) self->attempted_.clear();
                     self->attempted_.insert(path);
                 }
+                still_queued = self->has_priority_job_ || !self->prefetch_queue_.empty();
+            }
+            if (!still_queued) {
+                self->busy_.store(false, std::memory_order_release);
             }
             last_work_us = esp_timer_get_time();
             if (self->on_done_) self->on_done_(path, outcome == ScrapeOutcome::Found);
             continue;
         }
+
+        self->busy_.store(false, std::memory_order_release);
 
         // Queue is currently empty: restore Wi-Fi power save after 3s idle, close TLS after 15s idle
         TickType_t wait_ticks = portMAX_DELAY;
@@ -1013,6 +1034,20 @@ esp_err_t BoxArtScraper::http_event_handler(esp_http_client_event_t* evt) {
     return ESP_OK;
 }
 
+bool BoxArtScraper::wait_for_sram(size_t min_free, size_t min_largest, uint32_t max_wait_ms) const {
+    const int64_t deadline = esp_timer_get_time() + static_cast<int64_t>(max_wait_ms) * 1000LL;
+    while (true) {
+        if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) >= min_free &&
+            heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) >= min_largest) {
+            return true;
+        }
+        if (abort_active_.load(std::memory_order_relaxed) || esp_timer_get_time() >= deadline) {
+            return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
 bool BoxArtScraper::ensure_http_client(const std::string& url) {
     const std::string host = extract_url_host(url);
     if (http_client_) {
@@ -1021,8 +1056,7 @@ bool BoxArtScraper::ensure_http_client(const std::string& url) {
         }
         reset_http_client();
     }
-    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 64 * 1024 ||
-        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < 32 * 1024) {
+    if (!wait_for_sram(56 * 1024, 30 * 1024)) {
         ESP_LOGW(TAG, "Skipping TLS connect due to low SRAM (free=%u, largest=%u)",
                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
                  static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
@@ -1169,14 +1203,14 @@ BoxArtScraper::DownloadStatus BoxArtScraper::download_to_file(const std::string&
     return DownloadStatus::TransportError;
 }
 
-bool BoxArtScraper::ensure_system_index(core::SystemType sys, const std::string& gh_repo, std::string& out_index_path) {
-    if (abort_active_.load(std::memory_order_relaxed)) return false;
+BoxArtScraper::IndexStatus BoxArtScraper::ensure_system_index(core::SystemType sys, const std::string& gh_repo, std::string& out_index_path) {
+    if (abort_active_.load(std::memory_order_relaxed)) return IndexStatus::TransientError;
     const std::string sys_dir = std::string("/sdcard/art/") + short_system_dir(sys);
     out_index_path = index_path_for(sys);
 
     struct stat st{};
     if (stat(out_index_path.c_str(), &st) == 0 && st.st_size > 64) {
-        return true;
+        return IndexStatus::Ready;
     }
 
     const int64_t now_us = esp_timer_get_time();
@@ -1184,19 +1218,18 @@ bool BoxArtScraper::ensure_system_index(core::SystemType sys, const std::string&
         ScopedLock lock(state_mtx_);
         auto it = index_retry_after_us_.find(static_cast<uint8_t>(sys));
         if (it != index_retry_after_us_.end() && now_us < it->second) {
-            return false;
+            return IndexStatus::TransientError;
         }
     }
 
     // Free persistent raw.githubusercontent.com TLS session first so we never hold
     // two concurrent mbedTLS sessions in internal SRAM.
     reset_http_client();
-    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 64 * 1024 ||
-        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < 32 * 1024) {
+    if (!wait_for_sram(56 * 1024, 30 * 1024)) {
         ESP_LOGW(TAG, "Deferring boxart index fetch due to low SRAM (free=%u, largest=%u)",
                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
                  static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
-        return false;
+        return IndexStatus::TransientError;
     }
 
     mkdir("/sdcard/art", 0755);
@@ -1212,7 +1245,7 @@ bool BoxArtScraper::ensure_system_index(core::SystemType sys, const std::string&
     RawFileDownloadCtx dl{};
     dl.abort_flag = &abort_active_;
     dl.fp = std::fopen(tmp_gz.c_str(), "wb");
-    if (!dl.fp) return false;
+    if (!dl.fp) return IndexStatus::TransientError;
 
     esp_http_client_config_t cfg{};
     cfg.url                   = api_url.c_str();
@@ -1226,24 +1259,25 @@ bool BoxArtScraper::ensure_system_index(core::SystemType sys, const std::string&
     cfg.max_redirection_count = 3;
     cfg.user_agent            = "GemOS/" GEM_OS_VERSION;
 
-    ESP_LOGD(TAG, "Fetching gzipped Named_Boxarts index for %s (free=%u, largest=%u)...",
+    ESP_LOGI(TAG, "Fetching gzipped Named_Boxarts index for %s (free=%u, largest=%u)...",
              gh_repo.c_str(),
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
              static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
 
     bool dl_ok = false;
+    int  http_status = 0;
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (client) {
         esp_http_client_set_header(client, "Accept-Encoding", "gzip");
         esp_http_client_set_header(client, "Accept", "application/vnd.github+json");
         esp_err_t err = esp_http_client_perform(client);
-        int status = esp_http_client_get_status_code(client);
+        http_status = esp_http_client_get_status_code(client);
         esp_http_client_cleanup(client);
-        dl_ok = (err == ESP_OK && status == 200 && dl.write_ok && dl.rx_bytes > 32 &&
+        dl_ok = (err == ESP_OK && http_status == 200 && dl.write_ok && dl.rx_bytes > 32 &&
                  !abort_active_.load(std::memory_order_relaxed));
         if (!dl_ok) {
             ESP_LOGW(TAG, "Index fetch failed for %s (err=%s, status=%d, rx=%u)",
-                     gh_repo.c_str(), esp_err_to_name(err), status,
+                     gh_repo.c_str(), esp_err_to_name(err), http_status,
                      static_cast<unsigned>(dl.rx_bytes));
         }
     }
@@ -1252,6 +1286,7 @@ bool BoxArtScraper::ensure_system_index(core::SystemType sys, const std::string&
 
     // Phase 2: Now that mbedTLS + HTTP buffers are 100% freed, inflate & parse offline
     bool ok = false;
+    bool parse_oom = false;
     size_t parsed_count = 0;
     bool was_gzip = false;
     if (dl_ok) {
@@ -1276,12 +1311,16 @@ bool BoxArtScraper::ensure_system_index(core::SystemType sys, const std::string&
             ok = (ctx->write_ok && !ctx->z_err && ctx->count > 0 &&
                   !abort_active_.load(std::memory_order_relaxed));
             if (!ok) {
+                if (ctx->z_err && heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 48 * 1024) {
+                    parse_oom = true;
+                }
                 ESP_LOGW(TAG, "Index parse failed for %s (rx=%u, count=%u, zerr=%d, wok=%d)",
                          gh_repo.c_str(), static_cast<unsigned>(dl.rx_bytes),
                          static_cast<unsigned>(ctx->count), ctx->z_err ? 1 : 0,
                          ctx->write_ok ? 1 : 0);
             }
         } else {
+            parse_oom = true;
             ESP_LOGW(TAG, "Index offline parse alloc/open failed (free=%u)",
                      static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
         }
@@ -1291,20 +1330,21 @@ bool BoxArtScraper::ensure_system_index(core::SystemType sys, const std::string&
     if (ok) {
         std::remove(out_index_path.c_str());
         if (std::rename(tmp_idx.c_str(), out_index_path.c_str()) == 0) {
-            ESP_LOGD(TAG, "Cached %u boxart entries for %s (%u B %s)",
+            ESP_LOGI(TAG, "Cached %u boxart entries for %s (%u B %s)",
                      static_cast<unsigned>(parsed_count), gh_repo.c_str(),
                      static_cast<unsigned>(dl.rx_bytes), was_gzip ? "gzip" : "raw");
             ScopedLock lock(state_mtx_);
             index_retry_after_us_.erase(static_cast<uint8_t>(sys));
-            return true;
+            return IndexStatus::Ready;
         }
     }
     std::remove(tmp_idx.c_str());
-    if (!abort_active_.load(std::memory_order_relaxed)) {
+    if (!abort_active_.load(std::memory_order_relaxed) && !parse_oom) {
         ScopedLock lock(state_mtx_);
         index_retry_after_us_[static_cast<uint8_t>(sys)] = now_us + INDEX_RETRY_COOLDOWN_US;
     }
-    return false;
+    return (http_status == 404 || http_status == 410) ? IndexStatus::Unavailable
+                                                      : IndexStatus::TransientError;
 }
 
 bool BoxArtScraper::find_best_index_match(const std::string& index_path, const char* rom_stem,
@@ -1486,14 +1526,14 @@ bool BoxArtScraper::find_best_index_match(const std::string& index_path, const c
     return true;
 }
 
-bool BoxArtScraper::ensure_launchbox_index(core::SystemType sys, std::string& out_index_path) {
-    if (abort_active_.load(std::memory_order_relaxed)) return false;
+BoxArtScraper::IndexStatus BoxArtScraper::ensure_launchbox_index(core::SystemType sys, std::string& out_index_path) {
+    if (abort_active_.load(std::memory_order_relaxed)) return IndexStatus::TransientError;
     const std::string sys_dir = std::string("/sdcard/art/") + short_system_dir(sys);
     out_index_path = launchbox_index_path_for(sys);
 
     struct stat st{};
     if (stat(out_index_path.c_str(), &st) == 0 && st.st_size > 64) {
-        return true;
+        return IndexStatus::Ready;
     }
 
     const int64_t now_us = esp_timer_get_time();
@@ -1501,18 +1541,17 @@ bool BoxArtScraper::ensure_launchbox_index(core::SystemType sys, std::string& ou
         ScopedLock lock(state_mtx_);
         auto it = lb_retry_after_us_.find(static_cast<uint8_t>(sys));
         if (it != lb_retry_after_us_.end() && now_us < it->second) {
-            return false;
+            return IndexStatus::TransientError;
         }
     }
 
     // Free any active keep-alive TLS session first to keep internal DRAM headroom high
     reset_http_client();
-    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 64 * 1024 ||
-        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < 32 * 1024) {
+    if (!wait_for_sram(56 * 1024, 30 * 1024)) {
         ESP_LOGW(TAG, "Deferring LaunchBox index fetch due to low SRAM (free=%u, largest=%u)",
                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
                  static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
-        return false;
+        return IndexStatus::TransientError;
     }
 
     mkdir("/sdcard/art", 0755);
@@ -1521,67 +1560,65 @@ bool BoxArtScraper::ensure_launchbox_index(core::SystemType sys, std::string& ou
     const std::string tmp_gz  = out_index_path + ".gz.tmp";
     const std::string tmp_idx = out_index_path + ".tmp";
 
-    // Pre-indexed LaunchBox Games DB bulk Metadata.zip table (zero HTML scraping, no API key)
-    const bool is_beta = (std::string(GEM_OS_VERSION).find("beta") != std::string::npos);
-    const char* branches[2] = { is_beta ? "beta" : "main", is_beta ? "main" : "beta" };
+    // Pre-indexed LaunchBox Games DB bulk Metadata.zip table on public maturin44/GemOS:main
+    const std::string url = std::string("https://raw.githubusercontent.com/maturin44/GemOS/main/data/launchbox_index/") +
+                            short_system_dir(sys) + ".tsv.gz";
 
     bool dl_ok = false;
     size_t rx_bytes = 0;
-    for (int bi = 0; bi < 2 && !dl_ok; ++bi) {
-        if (abort_active_.load(std::memory_order_relaxed)) break;
-        const std::string url = std::string("https://raw.githubusercontent.com/maturin44/GemOS/") +
-                                branches[bi] + "/data/launchbox_index/" + short_system_dir(sys) + ".tsv.gz";
-
+    int last_status = 0;
+    if (!abort_active_.load(std::memory_order_relaxed)) {
         RawFileDownloadCtx dl{};
         dl.abort_flag = &abort_active_;
         dl.fp = std::fopen(tmp_gz.c_str(), "wb");
-        if (!dl.fp) break;
+        if (dl.fp) {
+            esp_http_client_config_t cfg{};
+            cfg.url                   = url.c_str();
+            cfg.event_handler         = &raw_file_http_event_handler;
+            cfg.user_data             = &dl;
+            cfg.crt_bundle_attach     = esp_crt_bundle_attach;
+            cfg.timeout_ms            = 15000;
+            cfg.buffer_size           = 4096;
+            cfg.buffer_size_tx        = 1024;
+            cfg.disable_auto_redirect = false;
+            cfg.max_redirection_count = 3;
+            cfg.user_agent            = "GemOS/" GEM_OS_VERSION;
 
-        esp_http_client_config_t cfg{};
-        cfg.url                   = url.c_str();
-        cfg.event_handler         = &raw_file_http_event_handler;
-        cfg.user_data             = &dl;
-        cfg.crt_bundle_attach     = esp_crt_bundle_attach;
-        cfg.timeout_ms            = 15000;
-        cfg.buffer_size           = 4096;
-        cfg.buffer_size_tx        = 1024;
-        cfg.disable_auto_redirect = false;
-        cfg.max_redirection_count = 3;
-        cfg.user_agent            = "GemOS/" GEM_OS_VERSION;
+            ESP_LOGI(TAG, "Fetching LaunchBox index (%s)...", short_system_dir(sys));
 
-        ESP_LOGD(TAG, "Fetching LaunchBox index (%s/%s)...", branches[bi], short_system_dir(sys));
+            esp_err_t err = ESP_FAIL;
+            esp_http_client_handle_t client = esp_http_client_init(&cfg);
+            if (client) {
+                err = esp_http_client_perform(client);
+                last_status = esp_http_client_get_status_code(client);
+                esp_http_client_cleanup(client);
+            }
+            std::fclose(dl.fp);
+            dl.fp = nullptr;
 
-        int status = 0;
-        esp_err_t err = ESP_FAIL;
-        esp_http_client_handle_t client = esp_http_client_init(&cfg);
-        if (client) {
-            err = esp_http_client_perform(client);
-            status = esp_http_client_get_status_code(client);
-            esp_http_client_cleanup(client);
+            if (err == ESP_OK && last_status == 200 && dl.write_ok && dl.rx_bytes > 32 &&
+                !abort_active_.load(std::memory_order_relaxed)) {
+                dl_ok = true;
+                rx_bytes = dl.rx_bytes;
+            } else {
+                std::remove(tmp_gz.c_str());
+                ESP_LOGW(TAG, "LaunchBox index fetch (%s) failed (err=%s, status=%d, rx=%u)",
+                         short_system_dir(sys), esp_err_to_name(err), last_status,
+                         static_cast<unsigned>(dl.rx_bytes));
+            }
         }
-        std::fclose(dl.fp);
-        dl.fp = nullptr;
-
-        if (err == ESP_OK && status == 200 && dl.write_ok && dl.rx_bytes > 32 &&
-            !abort_active_.load(std::memory_order_relaxed)) {
-            dl_ok = true;
-            rx_bytes = dl.rx_bytes;
-            break;
-        }
-        std::remove(tmp_gz.c_str());
-        ESP_LOGW(TAG, "LaunchBox index fetch (%s/%s) failed (err=%s, status=%d, rx=%u)",
-                 branches[bi], short_system_dir(sys), esp_err_to_name(err), status,
-                 static_cast<unsigned>(dl.rx_bytes));
-        if (status != 404) break;
     }
 
     // Phase 2: Inflate offline after TLS memory is completely released
     bool ok = false;
+    bool inflate_oom = false;
     if (dl_ok) {
         ok = inflate_gzip_file_to_file(tmp_gz.c_str(), tmp_idx.c_str(), &abort_active_);
         if (ok) {
             struct stat out_st{};
             ok = (stat(tmp_idx.c_str(), &out_st) == 0 && out_st.st_size > 64);
+        } else if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 48 * 1024) {
+            inflate_oom = true;
         }
     }
     std::remove(tmp_gz.c_str());
@@ -1589,19 +1626,20 @@ bool BoxArtScraper::ensure_launchbox_index(core::SystemType sys, std::string& ou
     if (ok) {
         std::remove(out_index_path.c_str());
         if (std::rename(tmp_idx.c_str(), out_index_path.c_str()) == 0) {
-            ESP_LOGD(TAG, "Cached LaunchBox boxart index for %s (%u B gz)",
+            ESP_LOGI(TAG, "Cached LaunchBox boxart index for %s (%u B gz)",
                      short_system_dir(sys), static_cast<unsigned>(rx_bytes));
             ScopedLock lock(state_mtx_);
             lb_retry_after_us_.erase(static_cast<uint8_t>(sys));
-            return true;
+            return IndexStatus::Ready;
         }
     }
     std::remove(tmp_idx.c_str());
-    if (!abort_active_.load(std::memory_order_relaxed)) {
+    if (!abort_active_.load(std::memory_order_relaxed) && !inflate_oom) {
         ScopedLock lock(state_mtx_);
         lb_retry_after_us_[static_cast<uint8_t>(sys)] = now_us + INDEX_RETRY_COOLDOWN_US;
     }
-    return false;
+    return (last_status == 404 || last_status == 410) ? IndexStatus::Unavailable
+                                                      : IndexStatus::TransientError;
 }
 
 bool BoxArtScraper::find_best_launchbox_match(const std::string& index_path, const char* rom_stem,
@@ -1766,19 +1804,18 @@ bool BoxArtScraper::find_best_launchbox_match(const std::string& index_path, con
     return true;
 }
 
-bool BoxArtScraper::stream_decode_resize_save(const char* tmp_img_path, const std::string& out_path) {
+BoxArtScraper::DecodeStatus BoxArtScraper::stream_decode_resize_save(const char* tmp_img_path, const std::string& out_path) {
     // Ensure ample contiguous internal DRAM (~56 KiB) and Core 1 headroom (~72 KiB free)
     // before libpng's 32 KiB zlib window or TJpgDec's 39 KiB pixel buffer allocates.
     if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < 56 * 1024 ||
         heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 72 * 1024) {
         reset_http_client();
     }
-    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 48 * 1024 ||
-        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < 36 * 1024) {
+    if (!wait_for_sram(44 * 1024, 34 * 1024)) {
         ESP_LOGW(TAG, "Deferring image decode due to low SRAM (free=%u, largest=%u)",
                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
                  static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
-        return false;
+        return DecodeStatus::LowMemory;
     }
 
     size_t slash = out_path.find_last_of('/');
@@ -1786,17 +1823,18 @@ bool BoxArtScraper::stream_decode_resize_save(const char* tmp_img_path, const st
 
     const std::string tmp_out = out_path + ".tmp";
     uint16_t dst_w = 0, dst_h = 0;
-    if (!decode_image_to_raw_c(tmp_img_path, tmp_out.c_str(), TARGET_W, TARGET_H, dst_w, dst_h)) {
-        return false;
+    bool oom = false;
+    if (!decode_image_to_raw_c(tmp_img_path, tmp_out.c_str(), TARGET_W, TARGET_H, dst_w, dst_h, oom)) {
+        return oom ? DecodeStatus::LowMemory : DecodeStatus::InvalidImage;
     }
 
     std::remove(out_path.c_str());
     if (std::rename(tmp_out.c_str(), out_path.c_str()) != 0) {
         std::remove(tmp_out.c_str());
-        return false;
+        return DecodeStatus::InvalidImage;
     }
-    ESP_LOGD(TAG, "Cached box art: %s (%ux%u)", out_path.c_str(), dst_w, dst_h);
-    return true;
+    ESP_LOGI(TAG, "Cached box art: %s (%ux%u)", out_path.c_str(), dst_w, dst_h);
+    return DecodeStatus::Ok;
 }
 
 BoxArtScraper::ScrapeOutcome BoxArtScraper::process_job(const ScrapeJob& job) {
@@ -1824,6 +1862,7 @@ BoxArtScraper::ScrapeOutcome BoxArtScraper::process_job(const ScrapeJob& job) {
 
     bool got = false;
     bool saw_transport_err = false;
+    bool saw_index_transient_err = false;
 
     // Fast path: if local index is already cached on SD, resolve exact/fuzzy match offline
     // in ~30 ms and perform a SINGLE HTTPS GET (zero wasted 404 round-trips).
@@ -1856,7 +1895,8 @@ BoxArtScraper::ScrapeOutcome BoxArtScraper::process_job(const ScrapeJob& job) {
         // If direct hits missed cleanly (404), download compact gzipped Named_Boxarts index once
         if (!got && !saw_transport_err) {
             std::string index_path;
-            if (ensure_system_index(job.system, gh_repo, index_path)) {
+            const IndexStatus idx_st_res = ensure_system_index(job.system, gh_repo, index_path);
+            if (idx_st_res == IndexStatus::Ready) {
                 std::string match_name;
                 if (find_best_index_match(index_path, job.rom_stem, match_name)) {
                     DownloadStatus ds = try_download("Named_Boxarts", match_name);
@@ -1864,6 +1904,9 @@ BoxArtScraper::ScrapeOutcome BoxArtScraper::process_job(const ScrapeJob& job) {
                     else if (ds == DownloadStatus::TransportError) saw_transport_err = true;
                 }
             } else {
+                if (idx_st_res == IndexStatus::TransientError) {
+                    saw_index_transient_err = true;
+                }
                 // Index API temporarily unavailable/rate-limited: try compact fallback list
                 std::vector<std::string> fallback;
                 auto add_unique = [&](const std::string& s) {
@@ -1897,10 +1940,13 @@ BoxArtScraper::ScrapeOutcome BoxArtScraper::process_job(const ScrapeJob& job) {
     }
 
     if (got) {
-        bool saved = stream_decode_resize_save(TMP_IMG_PATH, out_path);
+        const DecodeStatus dec = stream_decode_resize_save(TMP_IMG_PATH, out_path);
         std::remove(TMP_IMG_PATH);
-        if (saved) return ScrapeOutcome::Found;
-        // Fall through to LaunchBox fallback if primary PNG failed to decode
+        if (dec == DecodeStatus::Ok) return ScrapeOutcome::Found;
+        if (dec == DecodeStatus::LowMemory) {
+            saw_transport_err = true;
+        }
+        // Fall through to LaunchBox fallback only if primary PNG was genuinely invalid
         got = false;
     }
 
@@ -1921,9 +1967,13 @@ BoxArtScraper::ScrapeOutcome BoxArtScraper::process_job(const ScrapeJob& job) {
             std::string url = "https://images.launchbox-app.com/" + rel_file;
             DownloadStatus ds = download_to_file(url, TMP_IMG_PATH);
             if (ds == DownloadStatus::Ok) {
-                bool saved = stream_decode_resize_save(TMP_IMG_PATH, out_path);
+                const DecodeStatus dec = stream_decode_resize_save(TMP_IMG_PATH, out_path);
                 std::remove(TMP_IMG_PATH);
-                if (saved) return true;
+                if (dec == DecodeStatus::Ok) return true;
+                if (dec == DecodeStatus::LowMemory) {
+                    saw_transport_err = true;
+                    return false;
+                }
                 ESP_LOGW(TAG, "LaunchBox image decode failed (e.g. progressive JPEG): %s", rel_file.c_str());
             } else if (ds == DownloadStatus::TransportError) {
                 saw_transport_err = true;
@@ -1933,7 +1983,13 @@ BoxArtScraper::ScrapeOutcome BoxArtScraper::process_job(const ScrapeJob& job) {
 
         for (int si = 0; si < lb_sys_count && !saw_transport_err; ++si) {
             std::string lb_idx;
-            if (!ensure_launchbox_index(lb_systems[si], lb_idx)) continue;
+            const IndexStatus lb_st = ensure_launchbox_index(lb_systems[si], lb_idx);
+            if (lb_st != IndexStatus::Ready) {
+                if (lb_st == IndexStatus::TransientError) {
+                    saw_index_transient_err = true;
+                }
+                continue;
+            }
 
             std::string primary_file, fallback_png, matched_title;
             if (!find_best_launchbox_match(lb_idx, job.rom_stem, primary_file, fallback_png, matched_title)) {
@@ -1952,8 +2008,8 @@ BoxArtScraper::ScrapeOutcome BoxArtScraper::process_job(const ScrapeJob& job) {
         }
     }
 
-    if (saw_transport_err) {
-        ESP_LOGW(TAG, "Network error scraping '%s' (will retry later)", job.rom_stem);
+    if (saw_transport_err || saw_index_transient_err || abort_active_.load(std::memory_order_relaxed)) {
+        ESP_LOGW(TAG, "Transient scrape error for '%s' (will retry later)", job.rom_stem);
         return ScrapeOutcome::NetworkError;
     }
     ESP_LOGD(TAG, "No box art match found for '%s'", job.rom_stem);

@@ -295,6 +295,13 @@ int ExternalCoreInfo::find_file_0_index() const {
     return -1;
 }
 
+int ExternalCoreInfo::find_disc_index() const {
+    for (size_t i = 0; i < files.size(); ++i) {
+        if (files[i].disc && files[i].user_selected) return static_cast<int>(i);
+    }
+    return -1;
+}
+
 size_t ExternalCoreInfo::user_selected_count() const {
     size_t cnt = 0;
     for (const auto& slot : files) {
@@ -656,6 +663,14 @@ bool CoreRegistry::parse_core_dir(const std::string& dir_path, ExternalCoreInfo&
         }
     }
 
+    if (const auto* ff = cj.get("firmware_features"); ff && (ff->is_string() || ff->is_number())) {
+        const uint32_t addr = parse_u32_val(ff, 0xFFFF'FFFFu);
+        if (addr < 0xF000'0000u && (addr % 4u) == 0) {
+            out.has_firmware_features  = true;
+            out.firmware_features_addr = addr;
+        }
+    }
+
     const auto* bitstreams = cj.get("bitstreams");
     if (bitstreams && bitstreams->is_array()) {
         for (const auto& bs : bitstreams->arr) {
@@ -707,6 +722,8 @@ bool CoreRegistry::parse_core_dir(const std::string& dir_path, ExternalCoreInfo&
                 if (const auto* in = item.get("initialize"); in && in->is_bool()) slot.initialize = in->bval;
                 if (const auto* od = item.get("on_demand"); od && od->is_bool()) slot.on_demand = od->bval;
                 if (const auto* sp = item.get("save_on_pause"); sp && sp->is_bool()) slot.save_on_pause = sp->bval;
+                if (const auto* dc = item.get("disc"); dc && dc->is_bool()) slot.disc = dc->bval;
+                if (const auto* pd = item.get("per_disc"); pd && pd->is_bool()) slot.per_disc = pd->bval;
 
                 if (!slot.filename.empty() && !is_safe_subpath(slot.filename)) {
                     ESP_LOGW(TAG, "%s: invalid filename '%s' for file id=%u",

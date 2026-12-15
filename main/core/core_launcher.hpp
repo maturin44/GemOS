@@ -139,6 +139,14 @@ public:
     bool               has_save_on_pause_slots() const;
     bool               persist_pause_saves(std::string* out_summary = nullptr);
 
+    // Multi-disc external cores (files.json "disc"): swap the disc while the game is paused.
+    bool                     supports_disc_change() const {
+        return running_ && active_disc_idx_ >= 0 && !active_disc_path_.empty();
+    }
+    const std::string&       active_disc_path() const { return active_disc_path_; }
+    std::vector<std::string> list_disc_candidates() const;   // sibling discs of the same game
+    esp_err_t                change_disc(const std::string& new_path, std::string& out_msg);
+
     void set_imu(hal::ImuLsm6ds3trc* imu) { imu_ = imu; }
     void set_dmg_palette(int idx)      { dmg_palette_ = idx; }
     void set_gb_cart_dmg_mode(bool en) { gb_cart_dmg_mode_ = en; }
@@ -305,6 +313,8 @@ private:
         hal::WordSize word_size{hal::WordSize::Bits32};
         uint32_t      max_hz{10'000'000};
         bool          save_on_pause{false};
+        bool          per_disc{false};   // named after the disc (e.g. save states) -> swapped on Change Disc
+        size_t        slot_idx{0};       // index into active_ext_files_
     };
     std::string                                   last_launch_error_;
     std::string                                   active_ext_core_id_;
@@ -312,6 +322,10 @@ private:
     std::vector<std::pair<uint16_t, uint32_t>>    active_ext_setting_vals_;
     std::vector<std::pair<uint16_t, std::string>> active_ext_file_paths_;
     std::vector<WritableSlot>                     active_ext_writable_slots_;
+    std::vector<CoreFileSlot>                     active_ext_files_;
+    std::string                                   active_ext_dir_;
+    int                                           active_disc_idx_{-1};
+    std::string                                   active_disc_path_;
     struct OnDemandHandle;
     static constexpr size_t                       MAX_OPEN_OD = 4;
     std::vector<OnDemandEntry>                    on_demand_files_;
@@ -346,7 +360,8 @@ private:
     bool      persist_external_writable_slots(
                   bool only_save_on_pause,
                   const std::function<void(const char* title, const char* subtitle)>& status_cb,
-                  std::vector<std::string>* out_saved_labels = nullptr);
+                  std::vector<std::string>* out_saved_labels = nullptr,
+                  bool only_per_disc = false);
 
     esp_err_t run_cmd(std::span<const uint32_t> req, std::span<uint32_t> resp = {}, uint32_t timeout_ms = 100);
     esp_err_t poll_status(uint32_t expected, uint32_t timeout_ms = 200, bool service_core_requests = false);

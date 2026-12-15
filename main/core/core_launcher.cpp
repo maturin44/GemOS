@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -13,6 +14,7 @@
 #include <ctime>
 #include <new>
 #include <vector>
+#include <dirent.h>
 #include <fcntl.h>
 #include <ff.h>
 #include <sys/stat.h>
@@ -301,6 +303,45 @@ static std::string make_sav_path(const std::string& rom_path) {
     return make_ext_path(rom_path, ".sav");
 }
 
+// Returns the disc image's file stem with any " (Disc <digit>...)" tag removed (case-insensitive),
+// e.g. "Game (USA) (Disc 2)" -> "Game (USA)". Stems without a disc tag are returned unchanged.
+static std::string strip_disc_tag(const std::string& stem) {
+    static constexpr char kTag[] = " (disc ";
+    constexpr size_t kTagLen = sizeof(kTag) - 1;
+    for (size_t at = 0; at + kTagLen < stem.size(); ++at) {
+        bool match = true;
+        for (size_t k = 0; k < kTagLen; ++k) {
+            const char c = static_cast<char>(std::tolower(static_cast<unsigned char>(stem[at + k])));
+            if (c != kTag[k]) { match = false; break; }
+        }
+        if (!match || !std::isdigit(static_cast<unsigned char>(stem[at + kTagLen]))) continue;
+        const size_t close = stem.find(')', at + kTagLen);
+        if (close == std::string::npos) break;
+        return stem.substr(0, at) + stem.substr(close + 1);
+    }
+    return stem;
+}
+
+static void split_dir_stem(const std::string& path, std::string& out_dir, std::string& out_stem) {
+    const size_t slash = path.find_last_of('/');
+    out_dir = (slash == std::string::npos) ? std::string() : path.substr(0, slash + 1);
+    std::string base = (slash == std::string::npos) ? path : path.substr(slash + 1);
+    const size_t dot = base.find_last_of('.');
+    out_stem = (dot == std::string::npos) ? base : base.substr(0, dot);
+}
+
+// Game-level dependent file path for a disc image: "<dir>/<stem without disc tag><ext>"
+static std::string make_disc_game_path(const std::string& disc_path, const char* new_ext) {
+    std::string dir, stem;
+    split_dir_stem(disc_path, dir, stem);
+    return dir + strip_disc_tag(stem) + new_ext;
+}
+
+static std::string lower_ascii_copy(std::string s) {
+    for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
 static std::string make_rom_title(const std::string& rom_path) {
     size_t slash = rom_path.find_last_of('/');
     const char* base = (slash != std::string::npos) ? (rom_path.c_str() + slash + 1) : rom_path.c_str();
@@ -500,6 +541,10 @@ esp_err_t CoreLauncher::load_boot_menu() {
     free_od_dma_buf();
     on_demand_files_.clear();
     active_ext_core_id_.clear();
+    active_ext_files_.clear();
+    active_ext_dir_.clear();
+    active_disc_idx_ = -1;
+    active_disc_path_.clear();
     active_ext_settings_.clear();
     active_ext_setting_vals_.clear();
     active_ext_file_paths_.clear();
@@ -2039,6 +2084,10 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core,
         close_on_demand_file();
         on_demand_files_.clear();
         active_ext_core_id_.clear();
+        active_ext_files_.clear();
+        active_ext_dir_.clear();
+        active_disc_idx_ = -1;
+        active_disc_path_.clear();
         active_ext_settings_.clear();
         active_ext_setting_vals_.clear();
         active_ext_file_paths_.clear();
@@ -2149,6 +2198,22 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core,
         }
     }
 
+    // Feature bits for cores that ask (core.json "firmware_features"), written before any file loads.
+    // Bit 0: a FILE_READ_START answer of 0 bytes leaves the existing file untouched (see
+    // persist_external_writable_slots), so the core may answer 0 for unchanged saves.
+    if (core.has_firmware_features) {
+        constexpr uint32_t kFirmwareFeatures = 1u << 0;
+        fpga_.write_u32(core.firmware_features_addr, kFirmwareFeatures);
+        ESP_LOGI(TAG, "Wrote firmware feature bits 0x%08lX to core reg 0x%08lX",
+                 static_cast<unsigned long>(kFirmwareFeatures),
+                 static_cast<unsigned long>(core.firmware_features_addr));
+    }
+    const bool file_0_is_disc = (file_0_idx >= 0) && core.files[static_cast<size_t>(file_0_idx)].disc;
+    active_ext_files_      = core.files;
+    active_ext_dir_        = core.dir_path;
+    active_disc_idx_       = core.find_disc_index();
+    active_disc_path_.clear();
+
     // Load files in exact files.json order (matches stock Game Bub v1.1.0 core/files.rs)
     for (size_t i = 0; i < core.files.size(); ++i) {
         const auto& slot = core.files[i];
@@ -2161,7 +2226,10 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core,
             resolved_path = core.dir_path + "/" + slot.filename;
         } else if (slot.dependent_on_0) {
             if (!file_0_path.empty() && !slot.extensions.empty()) {
-                resolved_path = make_ext_path(file_0_path, slot.extensions[0].c_str());
+                // Disc images share game-level saves across discs unless the file is per_disc
+                resolved_path = (file_0_is_disc && !slot.per_disc)
+                                    ? make_disc_game_path(file_0_path, slot.extensions[0].c_str())
+                                    : make_ext_path(file_0_path, slot.extensions[0].c_str());
             }
         } else if (slot.user_selected) {
             if (i < selected_files.size()) {
@@ -2170,6 +2238,9 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core,
             if (!resolved_path.empty()) {
                 active_ext_file_paths_.emplace_back(slot.id, resolved_path);
             }
+        }
+        if (static_cast<int>(i) == active_disc_idx_) {
+            active_disc_path_ = resolved_path;
         }
 
         // v1.1.0 on-demand files are served dynamically via CORE_REQUEST commands, not preloaded
@@ -2268,6 +2339,8 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core,
                         std::min<uint32_t>(max_hz, 10'000'000u),
                         slot.save_on_pause,
                     });
+                    active_ext_writable_slots_.back().per_disc = slot.per_disc;
+                    active_ext_writable_slots_.back().slot_idx = i;
                 }
                 continue;
             }
@@ -2307,6 +2380,8 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core,
                 std::min<uint32_t>(max_hz, 10'000'000u),
                 slot.save_on_pause,
             });
+            active_ext_writable_slots_.back().per_disc = slot.per_disc;
+            active_ext_writable_slots_.back().slot_idx = i;
         }
 
         // Stream-patch pre-enabled ROM cheats in volatile RAM for single-ROM console cores (NES/SNES/MD)
@@ -2391,6 +2466,10 @@ esp_err_t CoreLauncher::launch_rom(SystemType sys, const std::string& rom_path) 
     ESP_LOGI(TAG, "Launching ROM: %s", rom_path.c_str());
     active_phys_cart_     = {};
     active_ext_core_id_.clear();
+    active_ext_files_.clear();
+    active_ext_dir_.clear();
+    active_disc_idx_ = -1;
+    active_disc_path_.clear();
     active_sav_file_id_   = 1;
     active_sav_addr_      = 0x4000'0000;
     active_sav_word_size_ = hal::WordSize::Bits16;
@@ -2940,12 +3019,18 @@ bool CoreLauncher::is_gb_in_bios_window() const {
 bool CoreLauncher::persist_external_writable_slots(
     bool only_save_on_pause,
     const std::function<void(const char* title, const char* subtitle)>& status_cb,
-    std::vector<std::string>* out_saved_labels) {
+    std::vector<std::string>* out_saved_labels,
+    bool only_per_disc) {
     if (active_ext_writable_slots_.empty()) return true;
 
+    auto selected = [&](const WritableSlot& ws) {
+        return !ws.path.empty() &&
+               (!only_save_on_pause || ws.save_on_pause) &&
+               (!only_per_disc || ws.per_disc);
+    };
     bool any_to_check = false;
     for (const auto& ws : active_ext_writable_slots_) {
-        if (!ws.path.empty() && (!only_save_on_pause || ws.save_on_pause)) {
+        if (selected(ws)) {
             any_to_check = true;
             break;
         }
@@ -2961,8 +3046,7 @@ bool CoreLauncher::persist_external_writable_slots(
 
     bool all_ok = true;
     for (const auto& ws : active_ext_writable_slots_) {
-        if (ws.path.empty()) continue;
-        if (only_save_on_pause && !ws.save_on_pause) continue;
+        if (!selected(ws)) continue;
 
         // 5000 ms timeout matches neutralinsomniac FILE_READ_TIMEOUT (PSX holds
         // FILE_READ_START busy while finishing an in-progress save state).
@@ -3195,6 +3279,10 @@ esp_err_t CoreLauncher::exit_game(bool sync_gb_cart,
     }
     on_demand_files_.clear();
     active_ext_core_id_.clear();
+    active_ext_files_.clear();
+    active_ext_dir_.clear();
+    active_disc_idx_ = -1;
+    active_disc_path_.clear();
     active_ext_settings_.clear();
     active_ext_setting_vals_.clear();
     active_ext_file_paths_.clear();
@@ -4309,6 +4397,190 @@ bool CoreLauncher::persist_pause_saves(std::string* out_summary) {
         }
     }
     return ok;
+}
+
+std::vector<std::string> CoreLauncher::list_disc_candidates() const {
+    std::vector<std::string> same_game;
+    std::vector<std::string> same_ext;
+    if (active_disc_path_.empty()) return same_game;
+
+    std::string dir, stem;
+    split_dir_stem(active_disc_path_, dir, stem);
+    const std::string ext = CoreRegistry::extract_ext_lower(active_disc_path_);
+    const std::string key = lower_ascii_copy(strip_disc_tag(stem));
+    std::string open_dir = dir;
+    if (open_dir.size() > 1 && open_dir.back() == '/') open_dir.pop_back();
+    if (open_dir.empty()) open_dir = ".";
+
+    constexpr size_t kMaxSameExt = 64;
+    ScopedDir d(opendir(open_dir.c_str()));
+    if (d) {
+        struct dirent* ent = nullptr;
+        while ((ent = readdir(d.get())) != nullptr) {
+            if (ent->d_name[0] == '.') continue;   // ".", "..", macOS "._" resource forks
+            const std::string full = dir + ent->d_name;
+            if (CoreRegistry::extract_ext_lower(full) != ext) continue;
+            if (!file_exists(full)) continue;
+            std::string e_dir, e_stem;
+            split_dir_stem(full, e_dir, e_stem);
+            if (lower_ascii_copy(strip_disc_tag(e_stem)) == key) {
+                same_game.push_back(full);
+            } else if (same_ext.size() < kMaxSameExt) {
+                same_ext.push_back(full);
+            }
+        }
+    }
+    if (std::find(same_game.begin(), same_game.end(), active_disc_path_) == same_game.end()) {
+        same_game.push_back(active_disc_path_);
+    }
+    // Discs named differently (no Redump/TOSEC "(Disc N)" tag): offer every same-type image in the folder.
+    if (same_game.size() < 2) {
+        same_game.insert(same_game.end(), same_ext.begin(), same_ext.end());
+    }
+    std::sort(same_game.begin(), same_game.end());
+    return same_game;
+}
+
+esp_err_t CoreLauncher::change_disc(const std::string& new_path, std::string& out_msg) {
+    out_msg.clear();
+    if (!supports_disc_change() ||
+        static_cast<size_t>(active_disc_idx_) >= active_ext_files_.size()) {
+        out_msg = "Disc change unsupported";
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    const CoreFileSlot disc = active_ext_files_[static_cast<size_t>(active_disc_idx_)];
+    if (new_path == active_disc_path_) {
+        out_msg = "Disc already inserted";
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!file_exists(new_path)) {
+        out_msg = "Cannot open " + disc.label;
+        return ESP_ERR_NOT_FOUND;
+    }
+    ESP_LOGI(TAG, "Changing disc (slot %u): %s -> %s", static_cast<unsigned>(disc.id),
+             active_disc_path_.c_str(), new_path.c_str());
+
+    // Only file 0 has dependents: per_disc files follow it (states, its cue/bin), game-level
+    // files (memory card) stay loaded as they are.
+    const bool has_dependents = (disc.id == 0);
+    if (has_dependents) {
+        if (!persist_external_writable_slots(/*only_save_on_pause=*/false, nullptr, nullptr,
+                                             /*only_per_disc=*/true)) {
+            ESP_LOGW(TAG, "Saving per-disc files for the old disc failed; continuing with disc change");
+        }
+    }
+
+    // The old disc (or a file named after it) may still be open for the core.
+    close_on_demand_file();
+
+    auto set_on_demand = [&](const CoreFileSlot& slot, const std::string& path) {
+        on_demand_files_.erase(std::remove_if(on_demand_files_.begin(), on_demand_files_.end(),
+                                              [&](const OnDemandEntry& e) { return e.id == slot.id; }),
+                               on_demand_files_.end());
+        if (path.empty()) return;
+        if (slot.read_only && !file_exists(path)) return;   // missing optional -> core sees invalid file
+        on_demand_files_.push_back({slot.id, path, slot.read_only, slot.exact_size, slot.max_size,
+                                    slot.max_transfer_khz});
+    };
+
+    if (disc.on_demand) set_on_demand(disc, new_path);
+    bool remembered = false;
+    for (auto& fp : active_ext_file_paths_) {
+        if (fp.first == disc.id) {
+            fp.second  = new_path;
+            remembered = true;
+        }
+    }
+    if (!remembered) active_ext_file_paths_.emplace_back(disc.id, new_path);
+
+    std::vector<std::string> failed;
+    if (has_dependents) {
+        for (size_t i = 0; i < active_ext_files_.size(); ++i) {
+            const auto& slot = active_ext_files_[i];
+            if (!slot.dependent_on_0 || !slot.per_disc || slot.extensions.empty() || !slot.filename.empty()) {
+                continue;
+            }
+            const std::string path = make_ext_path(new_path, slot.extensions[0].c_str());
+            if (slot.on_demand) {
+                set_on_demand(slot, path);
+                continue;
+            }
+
+            const uint64_t hz64   = static_cast<uint64_t>(slot.max_transfer_khz) * 2000ULL;
+            const uint32_t max_hz = static_cast<uint32_t>(std::clamp<uint64_t>(hz64, 1'000'000ULL, 20'000'000ULL));
+            const uint32_t clear_len = std::max(slot.max_size, slot.exact_size);
+
+            std::string load_path = path;
+            struct stat fst{};
+            bool have_file = (stat(load_path.c_str(), &fst) == 0 && S_ISREG(fst.st_mode));
+            if (have_file && !slot.blank_filename.empty() && fst.st_size <= 0) have_file = false;
+            if (!have_file && !slot.blank_filename.empty()) {
+                const std::string blank_path = active_ext_dir_ + "/" + slot.blank_filename;
+                if (file_exists(blank_path)) {
+                    load_path = blank_path;
+                    have_file = true;
+                }
+            }
+
+            esp_err_t err = ESP_OK;
+            if (have_file) {
+                const uint64_t fsz = (stat(load_path.c_str(), &fst) == 0 && fst.st_size > 0)
+                                         ? static_cast<uint64_t>(fst.st_size) : 0ULL;
+                if ((slot.exact_size != 0 && fsz != slot.exact_size) ||
+                    (slot.max_size != 0 && fsz > slot.max_size) ||
+                    static_cast<uint64_t>(slot.address) + fsz > 0xF000'0000ULL) {
+                    err = ESP_ERR_INVALID_SIZE;
+                } else {
+                    uint32_t loaded = 0;
+                    err = load_file_to_fpga(slot.id, load_path, slot.address, max_hz, slot.word_size,
+                                            &loaded, nullptr, nullptr, 0, false, nullptr);
+                }
+            } else if (slot.initialize && clear_len > 0 &&
+                       static_cast<uint64_t>(slot.address) + clear_len <= 0xF000'0000ULL) {
+                err = clear_file_slot(slot.id, slot.address, clear_len, max_hz, slot.word_size);
+            } else {
+                // Nothing saved for the new disc yet: an empty write tells the core to drop the old data
+                // (e.g. so State 1 of disc 1 cannot be loaded while disc 2 is in the drive).
+                uint32_t ws_req[2] = {cmd::FILE_WRITE_START, slot.id};
+                uint32_t we_req[4] = {cmd::FILE_WRITE_END, slot.id, 0, 0};
+                err = run_cmd(ws_req, {}, 1000);
+                if (err == ESP_OK) err = run_cmd(we_req, {}, 1000);
+            }
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "Loading %s for the new disc failed (%s)", slot.label.c_str(), esp_err_to_name(err));
+                failed.push_back(slot.label);
+            }
+
+            // Saves made from now on belong to the new disc
+            for (auto& ws : active_ext_writable_slots_) {
+                if (ws.slot_idx == i) ws.path = path;
+            }
+        }
+    }
+
+    // Tell the core: a size-1 write to the disc's file means "the disc changed, re-read it".
+    uint32_t nstart[2] = {cmd::FILE_WRITE_START, disc.id};
+    uint32_t nend[4]   = {cmd::FILE_WRITE_END, disc.id, 1, 0};
+    esp_err_t err = run_cmd(nstart, {}, 3000);
+    if (err == ESP_OK) err = run_cmd(nend, {}, 1000);
+
+    active_disc_path_ = new_path;
+    if (disc.id == 0) {
+        active_rom_path_  = new_path;
+        active_rom_title_ = make_rom_title(new_path);
+    }
+    save_external_core_state(active_ext_core_id_, active_ext_file_paths_, active_ext_setting_vals_);
+
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Core did not accept disc change notification (%s)", esp_err_to_name(err));
+        out_msg = "Core did not accept the disc";
+        return err;
+    }
+    out_msg = "Inserted " + make_rom_title(new_path);
+    if (!failed.empty()) {
+        out_msg += " (" + std::to_string(failed.size()) + " failed)";
+    }
+    return ESP_OK;
 }
 
 std::string CoreLauncher::external_setting_value_label(size_t idx) const {

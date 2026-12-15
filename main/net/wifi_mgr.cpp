@@ -369,6 +369,7 @@ esp_err_t WifiManager::set_enabled(bool enabled) {
         if (sta_started_.load() || start_issued_.load()) {
             esp_wifi_disconnect();
             esp_err_t err = esp_wifi_stop();
+            sta_started_.store(false);
             start_issued_.store(false);
             return err;
         }
@@ -412,6 +413,7 @@ void WifiManager::park_now() {
         ESP_LOGI(TAG, "Parking Wi-Fi radio into NET-IDLE (0 mA power save)");
         esp_wifi_disconnect();
         esp_wifi_stop();
+        sta_started_.store(false);
         start_issued_.store(false);
     }
     if (!was_parked || was_started) {
@@ -458,7 +460,7 @@ bool WifiManager::wake_async() {
         touch_activity();
         return true;
     }
-    if (!parked_.load()) {
+    if (!parked_.load() && (sta_started_.load() || start_issued_.load())) {
         return true; // Already waking/connecting; keep existing unreachable timeout intact
     }
     if (esp_timer_get_time() < auto_wake_blocked_until_us_.load()) {
@@ -471,7 +473,7 @@ bool WifiManager::wake_async() {
         touch_activity();
         return true;
     }
-    if (!parked_.load()) return true;
+    if (!parked_.load() && (sta_started_.load() || start_issued_.load())) return true;
 
     std::string saved_ssid, saved_pass;
     {
@@ -503,7 +505,16 @@ bool WifiManager::wake_async() {
         esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
     } else if (sta_started_.load() && !connected_.load()) {
         esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
-        esp_wifi_connect();
+        if (esp_wifi_connect() == ESP_ERR_WIFI_NOT_STARTED) {
+            sta_started_.store(false);
+            if (esp_wifi_start() != ESP_OK) {
+                parked_.store(true);
+                start_issued_.store(false);
+                return false;
+            }
+            start_issued_.store(true);
+            esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+        }
     }
     return true;
 }
@@ -548,7 +559,16 @@ bool WifiManager::wake_and_wait(uint32_t timeout_ms, const std::function<bool()>
             esp_wifi_set_ps(WIFI_PS_NONE);
         } else if (sta_started_.load() && !connected_.load()) {
             esp_wifi_set_ps(WIFI_PS_NONE);
-            esp_wifi_connect();
+            if (esp_wifi_connect() == ESP_ERR_WIFI_NOT_STARTED) {
+                sta_started_.store(false);
+                if (esp_wifi_start() != ESP_OK) {
+                    parked_.store(true);
+                    start_issued_.store(false);
+                    return false;
+                }
+                start_issued_.store(true);
+                esp_wifi_set_ps(WIFI_PS_NONE);
+            }
         }
     }
 

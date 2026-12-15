@@ -2129,6 +2129,8 @@ static void ui_task(void*) {
     uint32_t batch_idx            = 0;
     uint32_t batch_total          = 0;
     uint32_t batch_found          = 0;
+    uint32_t batch_rom_total      = 0;
+    uint32_t batch_rom_done       = 0;
     bool     batch_wifi_lease     = false;
 
     // Unified On-Screen Keyboard state
@@ -2142,7 +2144,7 @@ static void ui_task(void*) {
     bool osk_shift                = false;
 
     // In-game Home Menu & Perf HUD runtime state
-    enum class InGamePage { Main, HudConfig, Cheats, CheatSelect, CheatOsk, ExitCartPrompt, GbModePrompt };
+    enum class InGamePage { Main, HudConfig, Cheats, CheatSelect, CheatOsk, ExitCartPrompt, GbModePrompt, DiscSelect };
     InGamePage ingame_page        = InGamePage::Main;
     int  ingame_sel               = 0;
     int  ingame_hud_sel           = 0;
@@ -2150,6 +2152,8 @@ static void ui_task(void*) {
     int  ingame_src_sel           = 0;
     int  ingame_exit_sel          = 0;
     int  ingame_gbmode_sel        = 1;
+    int  ingame_disc_sel          = 0;
+    std::vector<std::string> ingame_disc_list;   // Change Disc candidates (multi-disc cores)
     bool pending_gb_cart_dmg      = false;
     std::vector<gamebub::core::CheatCandidate> ingame_src_candidates;
     gamebub::core::SystemType ingame_src_catalog_sys{gamebub::core::SystemType::Unknown};
@@ -2176,6 +2180,8 @@ static void ui_task(void*) {
     bool     prev_rendered_valid    = false;
     uint32_t browser_sel_art_hash   = 0;
     bool     browser_sel_art_enqueued    = false;
+    int64_t  browser_sel_art_retry_at_us = 0;   // 0 = no auto-retry armed
+    uint8_t  browser_sel_art_retries     = 0;
     bool     browser_art_showing_loading = false;
     bool     browser_art_showing_waking  = false;
     uint32_t browser_art_seen_seq        = g_art_done_seq.load();
@@ -2205,6 +2211,7 @@ static void ui_task(void*) {
     enum class InGameAction {
         Resume,
         Restart,
+        ChangeDisc,
         CheatsMenu,
         HudMenu,
         GbCartMode,
@@ -3620,8 +3627,11 @@ static void ui_task(void*) {
         if (allow_scrape_enqueue) {
             if (screen == UiScreen::Browser &&
                 (!prev_rendered_valid || prev_rendered_screen != UiScreen::Browser)) {
-                browser_sel_art_hash     = 0;
-                browser_sel_art_enqueued = false;
+                browser_sel_art_hash        = 0;
+                browser_sel_art_enqueued    = false;
+                browser_sel_art_retry_at_us = 0;
+                browser_sel_art_retries     = 0;
+                g_wifi.clear_auto_wake_cooldown();
             }
             prev_rendered_screen = screen;
             prev_rendered_valid  = true;
@@ -3673,13 +3683,31 @@ static void ui_task(void*) {
                         art = gamebub::net::BoxArtScraper::art_path_for(sys, stem.c_str());
                         const uint32_t art_hash = fnv1a_32(art);
                         if (allow_scrape_enqueue && art_hash != browser_sel_art_hash) {
-                            browser_sel_art_hash     = art_hash;
-                            browser_sel_art_enqueued = false;
+                            browser_sel_art_hash        = art_hash;
+                            browser_sel_art_enqueued    = false;
+                            browser_sel_art_retry_at_us = 0;
+                            browser_sel_art_retries     = 0;
                         }
                         const bool art_cached = file_exists(art.c_str());
                         if (!art_cached) {
                             if (allow_scrape_enqueue) {
                                 if (wifi_active) {
+                                    if (browser_sel_art_enqueued &&
+                                        !g_scraper.is_pending_or_active(sys, stem.c_str()) &&
+                                        g_scraper.needs_scrape(sys, stem.c_str())) {
+                                        // Job ended without art and without a permanent NotFound verdict
+                                        const int64_t t_now = esp_timer_get_time();
+                                        if (browser_sel_art_retry_at_us == 0 && browser_sel_art_retries < 2) {
+                                            browser_sel_art_retry_at_us = t_now + 4'000'000LL;
+                                        } else if (browser_sel_art_retry_at_us != 0 &&
+                                                   t_now >= browser_sel_art_retry_at_us) {
+                                            browser_sel_art_retry_at_us = 0;
+                                            ++browser_sel_art_retries;
+                                            browser_sel_art_enqueued = false;
+                                            ESP_LOGI(TAG, "Retrying box art for %s (attempt %u)",
+                                                     stem.c_str(), static_cast<unsigned>(browser_sel_art_retries + 1));
+                                        }
+                                    }
                                     if (!browser_sel_art_enqueued && g_scraper.needs_scrape(sys, stem.c_str())) {
                                         g_scraper.enqueue(sys, stem.c_str(), true);
                                         browser_sel_art_enqueued = true;
@@ -3694,6 +3722,9 @@ static void ui_task(void*) {
                             }
                             if (g_scraper.is_pending_or_active(sys, stem.c_str())) {
                                 art_placeholder = "LOADING...";
+                                showing_loading = true;
+                            } else if (wifi_active && browser_sel_art_retry_at_us != 0) {
+                                art_placeholder = "RETRYING...";
                                 showing_loading = true;
                             } else if (wifi_st == gamebub::net::WifiState::Idle &&
                                        g_wifi.is_connecting() &&
@@ -3968,6 +3999,8 @@ static void ui_task(void*) {
             if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 72 * 1024 ||
                 heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < 40 * 1024) {
                 g_scraper.disconnect_and_wait(1200);
+                browser_sel_art_enqueued    = false;
+                browser_sel_art_retry_at_us = 0;
             }
             std::string shot_path = make_screenshot_path();
             bool ok = false;
@@ -4066,6 +4099,7 @@ static void ui_task(void*) {
         if (usb_act.dock_changed) {
             last_input_us = esp_timer_get_time();
             restore_if_dimmed();
+            g_wifi.clear_auto_wake_cooldown();
             const bool was_external = (g_launcher && g_launcher->is_external_display());
             if (g_launcher) {
                 g_launcher->set_dock_state(usb_act.now_docked, g_dock_use_builtin);
@@ -4815,6 +4849,11 @@ static void ui_task(void*) {
                     actions.push_back({InGameAction::Restart, 0});
                     rows.push_back({"Restart Core", "", false, false});
 
+                    if (g_launcher->supports_disc_change()) {
+                        actions.push_back({InGameAction::ChangeDisc, 0});
+                        rows.push_back({"Change Disc...", "Select >", false, false});
+                    }
+
                     if (g_launcher->supports_cheats()) {
                         char cbuf[24];
                         if (g_launcher->has_cheats()) {
@@ -4902,6 +4941,17 @@ static void ui_task(void*) {
                 } else if (ingame_page == InGamePage::GbModePrompt) {
                     rows.push_back({"Switch & Reboot Game", pending_gb_cart_dmg ? "DMG" : "GBC", false, true});
                     rows.push_back({"Cancel",               "Keep Playing",                      false, false});
+                } else if (ingame_page == InGamePage::DiscSelect) {
+                    rows.reserve(ingame_disc_list.size());
+                    const std::string& cur_disc = g_launcher->active_disc_path();
+                    for (const auto& path : ingame_disc_list) {
+                        const size_t slash = path.find_last_of('/');
+                        const char* base = (slash != std::string::npos) ? path.c_str() + slash + 1 : path.c_str();
+                        char clean[88]{};
+                        gamebub::core::RomIndex::make_display_name(base, clean, sizeof(clean));
+                        const bool inserted = (path == cur_disc);
+                        rows.push_back({clean, inserted ? "[IN]" : "", false, inserted});
+                    }
                 }
             };
             if (ig_rows_dirty || (rows.empty() && ingame_page != InGamePage::CheatOsk)) {
@@ -4913,6 +4963,7 @@ static void ui_task(void*) {
                          : (ingame_page == InGamePage::CheatSelect)    ? ingame_src_sel
                          : (ingame_page == InGamePage::ExitCartPrompt) ? ingame_exit_sel
                          : (ingame_page == InGamePage::GbModePrompt)   ? ingame_gbmode_sel
+                         : (ingame_page == InGamePage::DiscSelect)     ? ingame_disc_sel
                                                                        : ingame_cheat_sel;
             if (cur_sel < 0 || cur_sel >= static_cast<int>(rows.size())) cur_sel = 0;
 
@@ -5432,6 +5483,32 @@ static void ui_task(void*) {
                         ingame_needs_redraw = true;
                     }
                 }
+            } else if (ingame_page == InGamePage::DiscSelect) {
+                if (edge(cur.a, prev.a) && ingame_disc_sel >= 0 &&
+                    ingame_disc_sel < static_cast<int>(ingame_disc_list.size())) {
+                    const std::string chosen = ingame_disc_list[static_cast<size_t>(ingame_disc_sel)];
+                    if (chosen == g_launcher->active_disc_path()) {
+                        ingame_notice = "Disc already inserted";
+                        ingame_needs_redraw = true;
+                    } else {
+                        std::vector<gamebub::ui::MenuRenderer::InGameMenuRow> drows;
+                        drows.push_back({"Saving states & loading new disc...", "", false, true});
+                        g_ui.render_ingame_menu(g_fpga, "CHANGING DISC...", drows, 0, "", "Do not power off");
+                        std::string msg;
+                        const esp_err_t derr = g_launcher->change_disc(chosen, msg);
+                        if (derr == ESP_OK) {
+                            ingame_disc_list.clear();
+                            resume_from_menu();
+                            show_toast(msg, needs_redraw, 2'400'000);
+                            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(16));
+                            continue;
+                        }
+                        ingame_notice = msg.empty() ? std::string("Disc change failed") : msg;
+                        rebuild_ingame_rows();
+                        ingame_needs_redraw = true;
+                        resync_ingame_input();
+                    }
+                }
             } else if (ingame_page == InGamePage::HudConfig) {
                 if (edge(cur.a, prev.a) || edge(cur.right, prev.right) || edge(cur.left, prev.left)) {
                     int dir = edge(cur.left, prev.left) ? -1 : +1;
@@ -5552,6 +5629,24 @@ static void ui_task(void*) {
                     home_combo_used     = false;
                     ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(16));
                     continue;
+                } else if (entry.action == InGameAction::ChangeDisc && edge(cur.a, prev.a)) {
+                    ingame_disc_list = g_launcher->list_disc_candidates();
+                    if (ingame_disc_list.size() < 2) {
+                        ingame_disc_list.clear();
+                        ingame_notice = "No other discs in this folder";
+                    } else {
+                        ingame_disc_sel = 0;
+                        for (size_t i = 0; i < ingame_disc_list.size(); ++i) {
+                            if (ingame_disc_list[i] == g_launcher->active_disc_path()) {
+                                ingame_disc_sel = static_cast<int>(i);
+                                break;
+                            }
+                        }
+                        ingame_page = InGamePage::DiscSelect;
+                        ingame_notice.clear();
+                    }
+                    rebuild_ingame_rows();
+                    ingame_needs_redraw = true;
                 } else if (entry.action == InGameAction::CheatsMenu && edge(cur.a, prev.a)) {
                     ingame_page = InGamePage::Cheats;
                     ingame_cheat_sel = 0;
@@ -5704,11 +5799,13 @@ static void ui_task(void*) {
                     const std::string title = g_launcher->active_rom_title().empty()
                                                   ? std::string("GAME MENU")
                                                   : g_launcher->active_rom_title();
-                    const char* main_note = rtc_dirty
-                                                ? "RTC changed - Restart Core to apply"
-                                                : ((g_launcher->is_gb_cart_shadow() && g_launcher->has_save_file())
-                                                       ? "Cheat Mode: Sync option on exit"
-                                                       : "");
+                    const std::string main_note = rtc_dirty
+                                                ? std::string("RTC changed - Restart Core to apply")
+                                                : !ingame_notice.empty()
+                                                      ? ingame_notice
+                                                      : ((g_launcher->is_gb_cart_shadow() && g_launcher->has_save_file())
+                                                             ? std::string("Cheat Mode: Sync option on exit")
+                                                             : std::string());
                     g_ui.render_ingame_menu(g_fpga, title, rows, ingame_sel, main_note);
                 } else if (ingame_page == InGamePage::ExitCartPrompt) {
                     g_ui.render_ingame_menu(g_fpga, "EXIT CARTRIDGE CHEAT MODE", rows, ingame_exit_sel,
@@ -5720,6 +5817,11 @@ static void ui_task(void*) {
                     g_ui.render_ingame_menu(g_fpga, gb_title, rows, ingame_gbmode_sel,
                                             "Reboots game! Save in-game first.",
                                             "A:Confirm  B:Cancel  HOME:Resume");
+                } else if (ingame_page == InGamePage::DiscSelect) {
+                    g_ui.render_ingame_menu(g_fpga, "CHANGE DISC", rows, ingame_disc_sel,
+                                            ingame_notice.empty() ? std::string("Memory cards stay with the game")
+                                                                  : ingame_notice,
+                                            "A:Insert  B:Back  HOME:Resume");
                 } else if (ingame_page == InGamePage::HudConfig) {
                     g_ui.render_ingame_menu(g_fpga, "OVERLAY HUD CONFIG", rows, ingame_hud_sel,
                                             "", "A/L/R:Toggle  B:Back  HOME:Resume");
@@ -5848,10 +5950,9 @@ static void ui_task(void*) {
         }
         auto cur = g_input.poll(g_fpga, &dock_snap);
         auto edge = [](bool now, bool was) { return now && !was; };
-        bool had_activity = (cur.merged_mask != prev.merged_mask) ||
-                            (dock_snap.input_seq != last_dock_seq);
+        bool had_activity = (cur.merged_mask != prev.merged_mask);
+        last_dock_seq = dock_snap.input_seq;
         if (had_activity) {
-            last_dock_seq = dock_snap.input_seq;
             restore_if_dimmed();
         }
 
@@ -6824,16 +6925,40 @@ static void ui_task(void*) {
                         break;
                     case SI::BatchScrape:
                         if (edge(cur.a, prev.a)) {
+                            uint32_t rom_total = 0;
+                            {
+                                std::vector<gamebub::core::RomEntry> chunk;
+                                const uint32_t n_all = g_index.count();
+                                for (uint32_t off = 0; off < n_all; off += 32) {
+                                    if (g_index.read_window(off, 32, chunk) != ESP_OK) break;
+                                    for (const auto& e : chunk) {
+                                        if (!(e.flags & 0x01) &&
+                                            gamebub::net::BoxArtScraper::is_supported(
+                                                static_cast<gamebub::core::SystemType>(e.system))) {
+                                            ++rom_total;
+                                        }
+                                    }
+                                }
+                            }
                             if (g_index.count() == 0) {
                                 g_ui.render_message(g_fpga, "FOLDER IS EMPTY", "Open a ROM folder first");
                                 vTaskDelay(pdMS_TO_TICKS(1500));
                                 needs_redraw = true;
+                            } else if (rom_total == 0) {
+                                g_ui.render_message(g_fpga, "NO ROMS IN THIS FOLDER",
+                                                    "Open a system folder (GB, GBA, NES...) first");
+                                vTaskDelay(pdMS_TO_TICKS(1800));
+                                needs_redraw = true;
                             } else if (!ensure_wifi_ready_for_action("Scrape box art for this folder?", false, cur)) {
                                 needs_redraw = true;
                             } else {
-                                batch_idx   = 0;
-                                batch_total = g_index.count();
-                                batch_found = 0;
+                                g_scraper.disconnect_and_wait(1500);
+                                g_scraper.clear_attempted_cache();
+                                batch_idx       = 0;
+                                batch_total     = g_index.count();
+                                batch_found     = 0;
+                                batch_rom_total = rom_total;
+                                batch_rom_done  = 0;
                                 g_batch_scraping.store(true);
                                 if (!batch_wifi_lease) {
                                     g_wifi.acquire_network();
@@ -7660,9 +7785,9 @@ static void ui_task(void*) {
                 }
                 g_wifi.set_power_save(true);
                 char done_msg[48];
-                std::snprintf(done_msg, sizeof(done_msg), "Cached %lu / %lu items",
+                std::snprintf(done_msg, sizeof(done_msg), "Cached %lu / %lu ROMs",
                               static_cast<unsigned long>(batch_found),
-                              static_cast<unsigned long>(batch_total));
+                              static_cast<unsigned long>(batch_rom_total));
                 g_ui.render_message(g_fpga, "SCRAPE COMPLETE", done_msg);
                 vTaskDelay(pdMS_TO_TICKS(1500));
                 screen = UiScreen::SettingsCategory;
@@ -7673,13 +7798,18 @@ static void ui_task(void*) {
                     auto sys = static_cast<gamebub::core::SystemType>(one[0].system);
                     if (gamebub::net::BoxArtScraper::is_supported(sys)) {
                         std::string stem = gamebub::net::BoxArtScraper::strip_extension(one[0].filename);
-                        char hdr[48];
-                        std::snprintf(hdr, sizeof(hdr), "SCRAPING %lu/%lu (Hold B:Cancel)",
-                                      static_cast<unsigned long>(batch_idx + 1),
-                                      static_cast<unsigned long>(batch_total));
-                        g_ui.render_message(g_fpga, hdr, one[0].display_name);
-                        if (g_scraper.scrape_sync(sys, stem.c_str())) {
+                        ++batch_rom_done;
+                        if (g_scraper.is_cached(sys, stem.c_str())) {
                             ++batch_found;
+                        } else {
+                            char hdr[48];
+                            std::snprintf(hdr, sizeof(hdr), "SCRAPING %lu/%lu (Hold B:Cancel)",
+                                          static_cast<unsigned long>(batch_rom_done),
+                                          static_cast<unsigned long>(batch_rom_total));
+                            g_ui.render_message(g_fpga, hdr, one[0].display_name);
+                            if (g_scraper.scrape_sync(sys, stem.c_str())) {
+                                ++batch_found;
+                            }
                         }
                     }
                 }
@@ -7999,6 +8129,9 @@ static void ui_task(void*) {
             } else if (art_dirty) {
                 needs_redraw = true;
             }
+            if (browser_sel_art_retry_at_us != 0 && now_us >= browser_sel_art_retry_at_us) {
+                needs_redraw = true;
+            }
         }
         if (screen == UiScreen::RomOptions && rom_opt_is_cart) {
             const uint32_t cur_seq = g_art_done_seq.load();
@@ -8028,7 +8161,8 @@ static void ui_task(void*) {
                                     screen != UiScreen::FlashGbx &&
                                     screen != UiScreen::UsbMsc &&
                                     screen != UiScreen::WifiScan &&
-                                    screen != UiScreen::Diagnostics);
+                                    screen != UiScreen::Diagnostics) &&
+                                   !g_scraper.is_busy();
 
         if (needs_redraw && !(g_launcher && g_launcher->is_running())) {
             needs_redraw = false;
