@@ -38,7 +38,7 @@ class HandheldBootCrt extends Module with Core {
     val clocks = new ClocksV0(
       clockSystemHz = sysClkHz,
       clockDisplayHz = (mmcmVcoHz / displayDivider).toInt,
-      clockSpiHz = (mmcmVcoHz / 8).toInt,
+      clockSpiHz = (mmcmVcoHz / 6).toInt,
     )
     val video = new VideoV0(
       videoWidth = 45,
@@ -56,7 +56,7 @@ class HandheldBootCrt extends Module with Core {
   })
   HandheldTop.overlayFullDepth = true
 
-  // Main MMCM (exact sys & display clocks as stock boot.bit.hs; SPI /8 = 117.45 MHz for 0 timing violations)
+  // Main MMCM (exact sys & display clocks as stock boot.bit.hs; SPI /6 = 156.60 MHz for generous read margin)
   val mmcm = Module(new Mmcm(
     clockInHz = 50_000_000,
     divide = 3,
@@ -64,7 +64,7 @@ class HandheldBootCrt extends Module with Core {
     outputs = Seq(
       (56, 0.0),             // System (~16.778 MHz)
       (displayDivider, 0.0), // Display (~26.10 MHz)
-      (8, 0.0),              // Host SPI (~117.45 MHz, ~7.3x 16 MHz QSPI)
+      (6, 0.0),              // Host SPI (~156.60 MHz, ~9.8x 16 MHz QSPI / ~15.7x 10 MHz reads)
     )
   ))
   mmcm.io.clockIn := io.clocks.clockIn50M

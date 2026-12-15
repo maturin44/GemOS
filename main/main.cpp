@@ -1282,12 +1282,19 @@ static void play_crt_sleep_with_audio(bool show_standby_hint) {
     }
 }
 
+static bool want_crt_boot_bitstream() {
+    return g_ui_theme == gamebub::ui::UiTheme::PipBoy && g_crt_sound_mode != 2;
+}
+
 static void sync_theme_boot_bitstream(bool play_wake_anim) {
     if (!g_launcher || g_launcher->is_running()) return;
-    const bool want_crt = (g_ui_theme == gamebub::ui::UiTheme::PipBoy);
+    const bool want_crt = want_crt_boot_bitstream();
     g_launcher->set_use_crt_boot(want_crt);
     if (want_crt == g_launcher->is_crt_boot_active()) {
         sync_crt_menu_audio();
+        if (play_wake_anim && g_ui_theme == gamebub::ui::UiTheme::PipBoy) {
+            play_crt_wake_with_audio();
+        }
         return;
     }
     if (g_launcher->is_crt_boot_active()) {
@@ -1300,13 +1307,11 @@ static void sync_theme_boot_bitstream(bool play_wake_anim) {
             g_crt_dac_menu_powered = false;
         }
     }
+    // Pause background Wi-Fi/TLS scraping before allocating the 64 KB FPGA DMA buffer
+    g_scraper.disconnect_and_wait(1200);
     g_launcher->load_boot_menu();
-    if (want_crt && g_launcher->is_crt_boot_active()) {
-        if (play_wake_anim) {
-            play_crt_wake_with_audio();
-        } else {
-            sync_crt_menu_audio();
-        }
+    if (g_ui_theme == gamebub::ui::UiTheme::PipBoy && play_wake_anim) {
+        play_crt_wake_with_audio();
     } else {
         sync_crt_menu_audio();
     }
@@ -7135,7 +7140,7 @@ static void ui_task(void*) {
                     } else if (pipboy_opts_row == sound_row) {
                         g_crt_sound_mode = (g_crt_sound_mode == 2) ? 0 : 2;
                         save_sys_settings(g_dac.get_volume(), g_user_brightness);
-                        sync_crt_menu_audio();
+                        sync_theme_boot_bitstream(/*play_wake_anim=*/false);
                         if (g_crt_sound_mode != 2) {
                             trigger_crt_sfx(gamebub::rev4::reg::crt_audio::SFX_CONFIRM);
                         }
@@ -8196,7 +8201,7 @@ extern "C" void app_main(void) {
     g_launcher->set_gb_cart_dmg_mode(g_gb_cart_dmg);
     g_launcher->set_color_profile(g_color_profile);
     g_launcher->set_gba_gbp(g_gba_gbp);
-    g_launcher->set_use_crt_boot(g_ui_theme == gamebub::ui::UiTheme::PipBoy);
+    g_launcher->set_use_crt_boot(want_crt_boot_bitstream());
     g_launcher->load_boot_menu();
 
     // 6. Init direct GPIO buttons & internal-SRAM strip renderer

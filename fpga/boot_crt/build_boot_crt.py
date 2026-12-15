@@ -127,6 +127,25 @@ def generate_openxc7_xdc(framework_root: Path, dst_xdc: Path) -> None:
                 )
             continue
         out_lines.append(line.rstrip(";"))
+
+    # Match stock Vivado bottom-right clock tree so both MMCMs sit in column X0
+    # and all primary/HDMI BUFGs share CLK_BUFG_BOT_R_X78Y100. Placing clk_dpi
+    # at BUFGCTRL_X0Y0 and clk_hdmi at BUFGCTRL_X0Y2 feeds bufgmux_av (X0Y1) via
+    # dedicated silicon FBG cascade paths with minimal clock skew.
+    out_lines.extend([
+        "",
+        "# Dedicated bottom-right MMCM + BUFGCTRL clock placement",
+        "set_property LOC MMCME2_ADV_X0Y0 [get_cells handheld_top.core.mmcm.mmcm]",
+        "set_property LOC MMCME2_ADV_X0Y1 [get_cells clk_wiz_hdmi.mmcm_adv_inst]",
+        "set_property LOC BUFGCTRL_X0Y0 [get_cells handheld_top.core.mmcm.buf_1]",
+        "set_property LOC BUFGCTRL_X0Y1 [get_cells bufgmux_av]",
+        "set_property LOC BUFGCTRL_X0Y2 [get_cells clk_wiz_hdmi.clkout1_buf]",
+        "set_property LOC BUFGCTRL_X0Y3 [get_cells clk_wiz_hdmi.clkout2_buf]",
+        "set_property LOC BUFGCTRL_X0Y4 [get_cells clk_wiz_hdmi.clkf_buf]",
+        "set_property LOC BUFGCTRL_X0Y5 [get_cells handheld_top.core.mmcm.buf_0]",
+        "set_property LOC BUFGCTRL_X0Y6 [get_cells handheld_top.core.mmcm.buf_2]",
+        "set_property LOC BUFGCTRL_X0Y7 [get_cells handheld_top.core.mmcm.fbBuf]",
+    ])
     dst_xdc.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
 
 
@@ -363,7 +382,41 @@ def main() -> int:
                 "    );"
             )
             assert old_bufh in txt
-            dst.write_text(txt.replace(old_bufh, "    assign clk_hdmi_bufh = clk_hdmi;", 1), encoding="utf-8")
+            txt = txt.replace(old_bufh, "    assign clk_hdmi_bufh = clk_hdmi;", 1)
+
+            # Capture HDMI pixel coordinates on negedge clk_hdmi before crossing to
+            # clk_av (which lags clk_hdmi through bufgmux_av). This preserves exact
+            # 0-pixel alignment while providing ~half-period (~18.5 ns minus skew)
+            # hold and setup margin on overlayReadAddress / framebufferReadAddress.
+            old_cx_decl = (
+                "    logic [9:0] hdmi_cx;\n"
+                "    logic [9:0] hdmi_cy;"
+            )
+            new_cx_decl = (
+                "    logic [9:0] hdmi_cx_raw;\n"
+                "    logic [9:0] hdmi_cy_raw;\n"
+                "    logic [9:0] hdmi_cx = 10'd0;\n"
+                "    logic [9:0] hdmi_cy = 10'd0;\n"
+                "    always_ff @(negedge clk_hdmi) begin\n"
+                "        hdmi_cx <= hdmi_cx_raw;\n"
+                "        hdmi_cy <= hdmi_cy_raw;\n"
+                "    end"
+            )
+            assert old_cx_decl in txt
+            txt = txt.replace(old_cx_decl, new_cx_decl, 1)
+
+            old_hdmi_conn = (
+                "        .cx(hdmi_cx),\n"
+                "        .cy(hdmi_cy)"
+            )
+            new_hdmi_conn = (
+                "        .cx(hdmi_cx_raw),\n"
+                "        .cy(hdmi_cy_raw)"
+            )
+            assert old_hdmi_conn in txt
+            txt = txt.replace(old_hdmi_conn, new_hdmi_conn, 1)
+
+            dst.write_text(txt, encoding="utf-8")
             framework_files.append(dst.resolve())
         elif rel.endswith("hdmi/src/hdmi.sv"):
             dst = patched_hdmi_dir / "hdmi.sv"
@@ -468,6 +521,24 @@ write_json {json_path}
     delay_cache = build_dir / "delay_matrix.cache"
 
     if not args.skip_pnr:
+        # Constrain exact MMCM clock domains for HandheldBootCrt during both placement and routing.
+        # clk_av is constrained at the faster HDMI pixel clock (36.994 ns = 27.031 MHz,
+        # which is also tighter than clk_dpi 38.314 ns) so clk_hdmi <-> clk_av paths
+        # are analyzed synchronously with hold-fix active.
+        route_sdc = build_dir / "route_clocks.sdc"
+        route_sdc.write_text(
+            "\n".join([
+                "create_clock -period 20.000 [get_nets clk_in_50mhz]",
+                "create_clock -period 59.601 [get_nets clk_sys]",
+                "create_clock -period  6.386 [get_nets handheld_top._core_io_clocks_clockOutSpi]",
+                "create_clock -period 38.314 [get_nets clk_dpi]",
+                "create_clock -period 36.994 [get_nets clk_av]",
+                "create_clock -period 36.994 [get_nets clk_hdmi]",
+                "create_clock -period  7.399 [get_nets clk_hdmi_x5]",
+                "",
+            ]),
+            encoding="utf-8",
+        )
         if not args.route_only:
             run(
                 [
@@ -477,6 +548,7 @@ write_json {json_path}
                     "--top", TOP_MODULE,
                     "--seed", str(args.seed),
                     "--threads", str(args.threads),
+                    "--sdc", str(route_sdc),
                     "--placer-heap-alpha", "0.70",
                     "--placer-heap-beta", "0.75",
                     "--parallel-refine",
@@ -493,21 +565,6 @@ write_json {json_path}
             print(f"Placement complete: {placed_json}")
             return 0
 
-        # Constrain exact MMCM clock domains for HandheldBootCrt
-        route_sdc = build_dir / "route_clocks.sdc"
-        route_sdc.write_text(
-            "\n".join([
-                "create_clock -period 20.000 [get_nets clk_in_50mhz]",
-                "create_clock -period 59.601 [get_nets clk_sys]",
-                "create_clock -period  8.514 [get_nets handheld_top._core_io_clocks_clockOutSpi]",
-                "create_clock -period 38.314 [get_nets clk_dpi]",
-                "create_clock -period 38.314 [get_nets clk_av]",
-                "create_clock -period 36.994 [get_nets clk_hdmi]",
-                "create_clock -period  7.399 [get_nets clk_hdmi_x5]",
-                "",
-            ]),
-            encoding="utf-8",
-        )
         run(
             [
                 "nextpnr-xilinx",
@@ -520,7 +577,6 @@ write_json {json_path}
                 "--no-place",
                 "--sdc", str(route_sdc),
                 "--router2-cong-mult", "1.4",
-                "--timing-allow-fail",
                 "--vopt", f"xdc={xdc_path}",
                 "--vopt", f"fasm={fasm_path}",
                 "--vopt", f"delay-matrix={delay_cache}",
@@ -531,6 +587,24 @@ write_json {json_path}
             cwd=build_dir,
             log_path=build_dir / "nextpnr_route.log",
         )
+
+        # Strictly verify setup & hold timing closure across all clock domains
+        import json as _json
+        pnr_rep = _json.loads(report_path.read_text(encoding="utf-8"))
+        failed_clks = []
+        for clk_name, info in sorted(pnr_rep.get("fmax", {}).items()):
+            ach = float(info.get("achieved", 0.0))
+            con = float(info.get("constraint", 0.0))
+            status = "PASS" if ach >= con else "FAIL"
+            print(f"Timing [{status}] {clk_name}: {ach:.2f} MHz (constraint {con:.2f} MHz)")
+            if ach < con:
+                failed_clks.append((clk_name, ach, con))
+        route_log_txt = (build_dir / "nextpnr_route.log").read_text(encoding="utf-8")
+        if "hold violations remaining" in route_log_txt.lower():
+            raise RuntimeError("Hold timing violations remain after nextpnr-xilinx routing")
+        if failed_clks:
+            detail = ", ".join(f"{c} ({a:.2f} < {t:.2f} MHz)" for c, a, t in failed_clks)
+            raise RuntimeError(f"Setup timing failed for clock(s): {detail}")
 
     # FASM -> frames -> Xilinx .bit (with silicon-verified RIOI3_TBYTESRC OSERDES overlay)
     overlay_db = build_dir / "prjxray-artix7"

@@ -1,4 +1,4 @@
-# GEM OS v1.2.3
+# GEM OS v1.2.4
 
 Custom C++20 / ESP-IDF firmware for the **Game Bub (Rev 4)** open-source FPGA handheld (ESP32-S3 + Xilinx XC7A35T).
 
@@ -18,13 +18,12 @@ Custom C++20 / ESP-IDF firmware for the **Game Bub (Rev 4)** open-source FPGA ha
 
 ---
 
-## Highlights (New in v1.2.3)
+## Highlights (New in v1.2.4)
 
+- **Docked Pip-Boy CRT HDMI Fix & Stability Hardening:** Fixed garbled/unreadable text while docked on HDMI in the **Pip-Boy CRT** theme by eliminating a cross-clock hold violation in the custom CRT menu bitstream (`boot_crt.bit.hs`), raising the FPGA SPI read clock margin, pausing background Wi-Fi box-art scraping before live bitstream swaps, and falling back cleanly to the stock menu bitstream whenever Pip-Boy CRT Sound SFX is muted.
 - **13 Built-In UI Themes & Live-Preview Theme Picker:** Customize GEM OS across both Modern and Classic views with **13 handcrafted themes**—**Synthwave** (default), **Gem Mascot** (starring *Bub*), **Minimal Light**, **Minimal Dark**, **DMG Classic**, **Super Famicom**, **Atomic Purple**, **GBA Indigo**, **Pip-Boy CRT**, **Amber CRT**, **8-Bit Quest**, **Sakura Twilight**, and **Arcade Cabinet**—each with custom pixel-art Home banners, instant live preview as you scroll, and one-press `X: Reset Default`.
-- **Curved 3D Pip-Boy CRT Theme:** Experience a retro phosphor terminal right on your handheld with real-time 2D barrel-curved glass, brushed gunmetal bezel & corner screws, dome specular glare, scanlines, silky-smooth 60 FPS organic phosphor scanline sweeps, vintage tube collapse/warm-up sleep & wake animations, and a dedicated cold-boot teletype terminal + **"GemBoy, by Vault-Tec"** splash.
-- **Deep Pip-Boy Customization (5 Phosphor Colors, 7 Hero Banners & Box-Art Filter):** Open **Pip-Boy CRT Options** to pick **Green, Amber, Blue, Red, or Purple** phosphor; preview and switch between **7 Hero Banners** (**Vault-Tec STAT**, **GemBoy STAT**, **Vault Boy**, **Vault Door** with customizable `0–999` vault numbers via presets, `L1`/`R1`, or on-screen keyboard, **Radio Scope**, **V.A.T.S. Armor**, and **Radar Compass**); and toggle a zero-RAM phosphor box-art palette filter.
-- **Hardware-Synthesized Pip-Boy CRT Sound Effects:** Optional retro CRT power-on/off, fast boot teletype keypresses, and Pip-Boy dial SFX generated directly on the FPGA in 48 kHz stereo via an embedded menu bitstream (`boot_crt.bit.hs`) that respects your system volume and loads only when Pip-Boy CRT audio is enabled—leaving all other themes and game cores untouched.
-- **Zero-Double-Tap Input Debouncing & 60 FPS Menu Responsiveness:** New tactile switch debouncing eliminates accidental double-inputs when scrolling menus across all themes, while 20 MHz overlay QSPI transfers, partial-band CRT sweep rendering, and zero-idle-SRAM buffer management keep UI navigation crisp alongside Wi-Fi box-art scraping and PNG screenshots.
+- **Curved 3D Pip-Boy CRT Theme & Deep Customization:** Real-time 2D barrel-curved glass, brushed gunmetal bezel & corner screws, 60 FPS organic phosphor scanline sweeps, tube sleep/wake animations, cold-boot teletype splash, **5 phosphor colors** (Green, Amber, Blue, Red, Purple), **7 selectable Hero Banners** (including customizable `0–999` Vault Door numbers), zero-RAM phosphor box-art filter, and optional hardware-synthesized 48 kHz stereo CRT sound effects.
+- **Zero-Double-Tap Input Debouncing & 60 FPS Menu Responsiveness:** Tactile switch debouncing eliminates accidental double-inputs when scrolling menus across all themes, paired with 20 MHz overlay QSPI transfers and partial-band CRT sweep rendering.
 
 ---
 
@@ -44,37 +43,16 @@ Custom C++20 / ESP-IDF firmware for the **Game Bub (Rev 4)** open-source FPGA ha
 
 ---
 
-## What's New in v1.2.3 (Technical Recap vs. v1.2.2)
+## What's New in v1.2.4 (Technical Recap vs. v1.2.3)
 
-### 13-Theme Palette Engine, Custom Pixel Art & Safe NVS Persistence
-- **Unified Theme Architecture (`ui_theme.hpp`, `theme_art.hpp`, `mascot_art.hpp`):** Refactors the entire 16-bit OS renderer onto semantic `ThemePalette` tokens across 13 curated themes (`Synthwave`, `Gem Mascot`, `Minimal Light`, `Minimal Dark`, `DMG Classic`, `Super Famicom`, `Atomic Purple`, `GBA Indigo`, `Pip-Boy CRT`, `Amber CRT`, `8-Bit Quest`, `Sakura Twilight`, and `Arcade Cabinet`), keeping 2-bit monochrome in-game overlays completely untouched.
-- **Live-Preview Theme Picker:** Scrollable modal organized into **GEM**, **MIN**, **HW**, and **MOOD** groups with 4-swatch palette previews, live full-screen theme switching while browsing, and one-press `X: Reset Default` back to Synthwave.
-- **Non-Breaking NVS Storage:** Persists theme preferences (`ui_thm`, `pb_col`, `pb_ban`, `pb_vnum`, `pb_art`, `crt_snd`) in the isolated `"gemos"` NVS namespace with explicit range validation—fully safe across firmware downgrades or reflashing stock Game Bub firmware.
+### Docked Pip-Boy CRT HDMI Timing & Clock-Tree Fix (`boot_crt.bit.hs`)
+- **Fixed Docked HDMI Text Corruption (`fpga/boot_crt/build_boot_crt.py`):** Registered `hdmi_cx`/`hdmi_cy` on `negedge clk_hdmi` (`20× FDRE_1`, zero pixel shift) before crossing into the `clk_av` overlay/framebuffer address path, providing `~8.5 ns` setup slack and `~17 ns` hold margin and eliminating the paired-pixel `overlayReadAddress[0]` hold violation while docked.
+- **Stock-Matched Bottom-Right Clock Placement:** Locked both MMCMs to the right CMT column (`MMCME2_ADV_X0Y0` / `MMCME2_ADV_X0Y1`) and all primary/HDMI `BUFGCTRL`s into `CLK_BUFG_BOT_R_X78Y100` (with `bufgmux_av` at `BUFGCTRL_X0Y1` fed via dedicated `CK_MUXED` lines, matching stock `boot.bit.hs`).
+- **Higher SPI Read Margin & Strict Timing Closure (`HandheldBootCrt.scala`, `xpm_shims.sv`):** Raised the FPGA SPI clock from `/8` (`117.45 MHz`) to `/6` (`156.60 MHz`, `~15.7×` the 10 MHz host SPI read clock), decoupled `xpm_fifo_async` BRAM read enable from combinational `rd_en`, registered `rd_rst_active` (`clockOutSpi` achieves `188.04 MHz`), aligned `clk_av`/`clk_hdmi` to `36.994 ns` in `route_clocks.sdc`, and added a hard post-route setup/hold timing check (`+1.07 ns` minimum slack across all 6 clock domains, 0 hold violations).
 
-### Zero-Idle-SRAM Streaming 2D CRT Filter, 60 FPS Sweeps & Tube Animations
-- **Fixed-Point Barrel Warp & Glass Shading (`crt_warp_lut.hpp`):** Streams a 2D curved CRT projection, rounded brushed-metal bezel with corner screws, top-left dome glare, scanlines, and phosphor vignette directly through transient per-frame 8-row strip buffers (`0 B` held idle between renders so TLS box-art scraping and streaming PNG screenshots retain full internal SRAM headroom).
-- **Organic 60 FPS Phosphor Sweeps & Partial-Band QSPI:** Animates rolling phosphor refresh bands at 60 FPS over randomized calm intervals (`2.5–7.5 s` with occasional brief double-rolls) using dirty-band `20 MHz` Quad-SPI overlay writes so only the moving sweep region transfers over SPI.
-- **Tube Sleep/Wake & Cold-Boot Sequence:** Adds CRT horizontal/vertical beam collapse and warm-up bloom animations for sleep/wake, plus an abbreviated Pip-Boy cold-boot terminal sequence with rapid teletype output and a phosphor **"GemBoy, by Vault-Tec"** mascot splash.
-- **Zero-RAM Box-Art Phosphor Filter:** Maps decoded box-art pixels on the fly through a 32-entry phosphor ramp matching the active `PipBoyColor` with zero extra framebuffer or SRAM allocation.
-
-### Pip-Boy Options Sub-Menu & 7 Selectable Hero Banners
-- **Dedicated Options Flow:** Selecting **Pip-Boy CRT** opens a testing notice on first activation and provides a dedicated **Pip-Boy CRT Options** sub-menu (Phosphor Color, Hero Banner with live CRT preview, Vault Number, CRT Sound SFX, and Box-Art Filter).
-- **5 Phosphor Color Ramps & 7 Hero Banners:** Supports **Green**, **Amber**, **Blue**, **Red**, and **Purple** phosphor tints across UI surfaces, CRT glare/sweep tinting, and box-art filtering, alongside **7 4bpp/integer-LUT Hero Banners**:
-  1. **Vault-Tec STAT:** Wide `84×28` Vault-Tec corporate wordmark emblem + `32×32` Pip-Boy 3000 mini-CRT EKG terminal monitor.
-  2. **GemBoy STAT:** Phosphor *Bub* mascot (`0 B` extra flash) with Fallout limb condition bars and HP/AP gauges.
-  3. **Vault Boy:** Close-up `30×36` two-tone winking Vault Boy portrait + clean `S.P.E.C.I.A.L.` gauge deck.
-  4. **Vault Door:** Precomputed `35×35` 8-tooth Fallout blast door cog stamping any custom `0–999` vault number (presets `4`, `8`, `13`, `21`, `33`, `76`, `101`, `111`, `L1`/`R1` stepping, or on-screen keyboard).
-  5. **Radio Scope:** Pip-Boy phosphor horizon with `GNR 107.7` oscilloscope waveform, sliced atomic sun, and broadcast tower.
-  6. **V.A.T.S. Armor:** Custom `32×32` T-51b Power Armor helmet locked in V.A.T.S. corner reticle brackets with `95% HEAD` callout.
-  7. **Radar Compass:** Precomputed `33×33` circular CRT radar sweep with target blips, compass bar (`W·N·E`), and `S.P.E.C.I.A.L.` equalizer.
-
-### FPGA-Synthesized CRT Menu Audio (`boot_crt.bit.hs`)
-- **Open-Source Chisel + SystemVerilog Synth (`fpga/boot_crt/`):** Built with Yosys + openXC7 (`xc7a35tcsg324-1`, `+2.48 ns` min slack, 0 hold violations) and embedded as a compressed `420 KiB` bitstream (`main/assets/boot_crt.bit.hs`) loaded **only** when Pip-Boy CRT Sound SFX is enabled (`system_data/boot.bit.hs` remains stock and unmodified for all other themes).
-- **48 kHz Stereo Fixed-Point SFX Engine (`CrtAudioSynth.sv`):** Exposes memory-mapped control registers (`0x0700_0000`, magic `CRT1`) synthesizing CRT power-on relay/degauss/flyback bloom, power-off collapse discharge, fast boot teletype clacks, and Pip-Boy dial navigation/confirm/back clicks calibrated cleanly alongside in-game audio levels and respecting system volume.
-
-### Tactile Switch Debouncing & Menu Polish
-- **Zero-Latency Eager-Press / Sustained-Release Debouncer (`hal/input.cpp`):** Filters mechanical contact bounce on raw FPGA `STATUS_BUTTON` snapshots across all OS menus and themes—eliminating accidental double-step taps when scrolling lists while keeping initial button response instantaneous.
-- **20 MHz Overlay QSPI & IRQ Wake:** Raises FPGA overlay QSPI transfers to `20 MHz` when running at `>= 16 MHz` system clock and improves IRQ-driven input responsiveness across all menu screens.
+### Firmware Bitstream Switching Hardening (`main/main.cpp`)
+- **Stock Bitstream When CRT SFX Is Muted (`want_crt_boot_bitstream()`):** Loads `boot_crt.bit.hs` only when **Pip-Boy CRT** and **CRT Sound SFX** are both enabled; muting SFX in **Pip-Boy CRT Options** or cold-booting muted now uses the stock `boot.bit.hs` bitstream while retaining all Pip-Boy visual effects.
+- **Scraper Sync Before Live FPGA Reprogramming (`sync_theme_boot_bitstream()`):** Calls `g_scraper.disconnect_and_wait(1200)` before reprogramming the FPGA so background Wi-Fi/TLS scraping pauses cleanly before allocating the 64 KiB DMA buffer.
 
 ---
 
