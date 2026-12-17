@@ -47,16 +47,17 @@ public:
     bool is_busy() const { return busy_.load(std::memory_order_acquire); }
     bool scrape_sync(core::SystemType sys, const char* rom_stem);
     std::string last_error() const;
+    bool last_was_low_memory() const { return last_low_mem_.load(std::memory_order_acquire); }
 
     static bool is_supported(core::SystemType sys) { return libretro_system_dir(sys) != nullptr; }
     static std::string art_path_for(core::SystemType sys, const char* rom_stem);
     static std::string strip_extension(const char* filename);
 
 private:
-    enum class DownloadStatus { Ok, NotFound, TransportError };
+    enum class DownloadStatus { Ok, NotFound, TransportError, LowMemory };
     enum class DecodeStatus   { Ok, LowMemory, InvalidImage };
-    enum class IndexStatus    { Ready, TransientError, Unavailable };
-    enum class ScrapeOutcome  { Found, NotFound, NetworkError };
+    enum class IndexStatus    { Ready, TransientError, LowMemory, Unavailable };
+    enum class ScrapeOutcome  { Found, NotFound, NetworkError, LowMemory };
 
     static constexpr size_t  MAX_ATTEMPTED_CACHE      = 512;
     static constexpr size_t  MAX_PREFETCH_QUEUE       = 4;
@@ -74,6 +75,7 @@ private:
     bool                     disconnect_req_{false};
     std::atomic<bool>        abort_active_{false};
     std::atomic<bool>        busy_{false};
+    std::atomic<bool>        last_low_mem_{false};
     std::string              active_path_;
     std::string              last_error_;
 

@@ -494,10 +494,23 @@ void RaFrameReader::configure(const RaCoreMemoryProfile& profile,
     profile_         = profile;
     bus_read_        = std::move(bus_read);
     yield_fn_        = std::move(yield_fn);
-    configured_      = profile_.valid() && static_cast<bool>(bus_read_);
     frame_bus_reads_ = 0;
     gen_             = 1;
-    for (auto& l : lines_) l = {};
+    const bool want  = profile_.valid() && static_cast<bool>(bus_read_);
+    if (want) {
+        if (!lines_) {
+            lines_.reset(new (std::nothrow) CacheLine[NUM_LINES]);
+        }
+        if (lines_) {
+            for (size_t i = 0; i < NUM_LINES; ++i) lines_[i] = {};
+            configured_ = true;
+        } else {
+            configured_ = false;
+        }
+    } else {
+        lines_.reset();
+        configured_ = false;
+    }
 }
 
 void RaFrameReader::reset() {
@@ -505,9 +518,9 @@ void RaFrameReader::reset() {
     bus_read_        = {};
     yield_fn_        = {};
     profile_         = {};
+    lines_.reset();
     frame_bus_reads_ = 0;
     gen_             = 1;
-    for (auto& l : lines_) l = {};
 }
 
 void RaFrameReader::begin_frame() {
@@ -515,9 +528,11 @@ void RaFrameReader::begin_frame() {
     ++gen_;
     if (gen_ == 0) {
         gen_ = 1;
-        for (auto& l : lines_) l.valid = 0;
+        if (lines_) {
+            for (size_t i = 0; i < NUM_LINES; ++i) lines_[i].valid = 0;
+        }
     }
-    if (!configured_ || !profile_.prefetch_full_small_ram) return;
+    if (!configured_ || !lines_ || !profile_.prefetch_full_small_ram) return;
 
     // One-burst prefetch for tiny main RAM regions (e.g. NES 2 KiB CPU RAM -> 64 lines in ~0.5 ms)
     for (const auto& r : profile_.regions) {
@@ -532,7 +547,7 @@ void RaFrameReader::begin_frame() {
 }
 
 void RaFrameReader::prefetch_region(const RaMemRegion& r) {
-    if (!bus_read_ || r.ra_size > NUM_LINES * LINE_SIZE) return;
+    if (!bus_read_ || !lines_ || r.ra_size > NUM_LINES * LINE_SIZE) return;
     // Read directly in 256-byte chunks into cache lines (zero heap allocation)
     uint8_t chunk[256];
     for (uint32_t off = 0; off < r.ra_size; off += sizeof(chunk)) {
@@ -562,6 +577,7 @@ const RaMemRegion* RaFrameReader::find_region(uint32_t ra_addr) const {
 }
 
 const uint8_t* RaFrameReader::fetch_line(uint32_t fpga_line_addr) {
+    if (!lines_) return nullptr;
     const size_t idx = (fpga_line_addr >> LINE_SHIFT) & (NUM_LINES - 1u);
     auto& line = lines_[idx];
     if (line.valid && line.gen == gen_ && line.fpga_tag == fpga_line_addr) {

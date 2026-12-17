@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -115,13 +116,13 @@ private:
         uint8_t  data[LINE_SIZE]{};
     };
 
-    RaCoreMemoryProfile profile_{};
-    RaBusReadFn         bus_read_{};
-    RaYieldFn           yield_fn_{};
-    CacheLine           lines_[NUM_LINES]{};
-    uint16_t            gen_{1};
-    uint32_t            frame_bus_reads_{0};
-    bool                configured_{false};
+    RaCoreMemoryProfile          profile_{};
+    RaBusReadFn                  bus_read_{};
+    RaYieldFn                    yield_fn_{};
+    std::unique_ptr<CacheLine[]> lines_{};
+    uint16_t                     gen_{1};
+    uint32_t                     frame_bus_reads_{0};
+    bool                         configured_{false};
 
     const RaMemRegion* find_region(uint32_t ra_addr) const;
     bool               read_byte_mapped(uint32_t ra_addr, uint8_t& out_byte, int depth = 0);

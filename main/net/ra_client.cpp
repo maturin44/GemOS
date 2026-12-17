@@ -832,6 +832,9 @@ void RetroAchievementsClient::end_game_session() {
     session_status_.clear();
     progress_state_  = {};
     challenge_state_ = {};
+    if (in_flight_http_ == 0 && auth_state_ != RaAuthState::SigningIn) {
+        stop_http_worker();
+    }
 }
 
 void RetroAchievementsClient::do_frame() {
@@ -853,6 +856,13 @@ void RetroAchievementsClient::idle() {
         last_queue_flush_ms_ = now;
         flush_offline_queue();
     }
+#ifndef GEMOS_RA_HOST_TEST
+    if (!session_active_ && !game_loading_ &&
+        auth_state_ != RaAuthState::SigningIn &&
+        in_flight_http_ == 0 && http_task_ != nullptr) {
+        stop_http_worker();
+    }
+#endif
 }
 
 void RetroAchievementsClient::poll_responses() {

@@ -4244,7 +4244,8 @@ void MenuRenderer::render_menu(hal::FpgaBus& fpga,
     const int   ph_box_x = 206 + (148 - ph_box_w) / 2;
     const int   ph_txt_x = ph_box_x + (ph_box_w - ph_px) / 2;
     uint16_t    ph_col   = p.dim;
-    if (std::strcmp(ph_txt, "WAKING...") == 0 || std::strcmp(ph_txt, TRW("WAKING...", 15)) == 0) {
+    if (std::strcmp(ph_txt, "WAKING...") == 0 || std::strcmp(ph_txt, TRW("WAKING...", 15)) == 0 ||
+        std::strcmp(ph_txt, "LOW MEMORY") == 0 || std::strcmp(ph_txt, TRW("LOW MEMORY", 15)) == 0) {
         ph_col = p.amber;
     } else if (std::strcmp(ph_txt, "LOADING...") == 0 || std::strcmp(ph_txt, TRW("LOADING...", 15)) == 0) {
         ph_col = p.accent;

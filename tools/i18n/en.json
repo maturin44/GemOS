@@ -2,14 +2,14 @@
   {
     "en": "%lu/%lu >",
     "refs": [
-      "main/main.cpp:5056"
+      "main/main.cpp:5059"
     ],
     "context": "aval = TRF(\"%lu/%lu >\","
   },
   {
     "en": "%s (save failed)",
     "refs": [
-      "main/main.cpp:6021"
+      "main/main.cpp:6024"
     ],
     "context": "msg = TRF(\"%s (save failed)\", msg.c_str());"
   },
@@ -30,8 +30,8 @@
   {
     "en": "%s | %u CORES READY",
     "refs": [
-      "main/ui/menu_renderer.cpp:4781",
-      "main/ui/menu_renderer.cpp:5935"
+      "main/ui/menu_renderer.cpp:4782",
+      "main/ui/menu_renderer.cpp:5936"
     ],
     "context": "hero_sub = TRF(\"%s | %u CORES READY\","
   },
@@ -80,7 +80,7 @@
   {
     "en": "%u/%u ON",
     "refs": [
-      "main/ui/menu_renderer.cpp:6616"
+      "main/ui/menu_renderer.cpp:6617"
     ],
     "context": "const std::string badge = TRF(\"%u/%u ON\","
   },
@@ -95,14 +95,14 @@
   {
     "en": "%u/%u On >",
     "refs": [
-      "main/main.cpp:5071"
+      "main/main.cpp:5074"
     ],
     "context": "cval = TRF(\"%u/%u On >\","
   },
   {
     "en": "- LIVE PREVIEW",
     "refs": [
-      "main/ui/menu_renderer.cpp:5678"
+      "main/ui/menu_renderer.cpp:5679"
     ],
     "context": "const char* hdr_r      = TRW(\"- LIVE PREVIEW\", 18);",
     "max_chars": 18
@@ -110,7 +110,7 @@
   {
     "en": "/sdcard/ra_login.txt not found",
     "refs": [
-      "main/main.cpp:7417"
+      "main/main.cpp:7425"
     ],
     "context": "show_toast(TRW(\"/sdcard/ra_login.txt not found\", 38), needs_redraw);",
     "max_chars": 38
@@ -118,7 +118,7 @@
   {
     "en": "0 B extra RAM (32-lvl LUT)",
     "refs": [
-      "main/ui/menu_renderer.cpp:5955"
+      "main/ui/menu_renderer.cpp:5956"
     ],
     "context": "const char* art_l3       = TRW(\"0 B extra RAM (32-lvl LUT)\", 27);",
     "max_chars": 27
@@ -142,7 +142,7 @@
   {
     "en": "0 compatible cheats - try another",
     "refs": [
-      "main/main.cpp:5509"
+      "main/main.cpp:5512"
     ],
     "context": "ingame_notice = TRW(\"0 compatible cheats - try another\", 35);",
     "max_chars": 35
@@ -206,7 +206,7 @@
   {
     "en": "1s Power Hold",
     "refs": [
-      "main/ui/menu_renderer.cpp:4678"
+      "main/ui/menu_renderer.cpp:4679"
     ],
     "context": "draw_text_in_strip(sy, 18, ry + 1, TRW(\"1s Power Hold\", 18), c_text, 18);",
     "max_chars": 18
@@ -214,7 +214,7 @@
   {
     "en": "1s Power Hold: Require 1s hold to boot",
     "refs": [
-      "main/ui/menu_renderer.cpp:5261"
+      "main/ui/menu_renderer.cpp:5262"
     ],
     "context": "info_line = TRW(\"1s Power Hold: Require 1s hold to boot\", 41);",
     "max_chars": 41
@@ -286,14 +286,14 @@
   {
     "en": "< #%s > A:Type",
     "refs": [
-      "main/ui/menu_renderer.cpp:5901"
+      "main/ui/menu_renderer.cpp:5902"
     ],
     "context": "const std::string vnum_val = TRF(\"< #%s > A:Type\", vnum_str);"
   },
   {
     "en": "< Bottom >",
     "refs": [
-      "main/ui/menu_renderer.cpp:5406"
+      "main/ui/menu_renderer.cpp:5407"
     ],
     "context": "(view.toast_pos == net::RaToastPosition::Top) ? TRW(\"< Top >\", 16) : TRW(\"< Bottom >\", 16),",
     "max_chars": 16
@@ -301,7 +301,7 @@
   {
     "en": "< Built-in >",
     "refs": [
-      "main/ui/menu_renderer.cpp:4669"
+      "main/ui/menu_renderer.cpp:4670"
     ],
     "context": "st.dock_use_builtin ? TRW(\"< Built-in >\", 22) : TRW(\"< TV (HDMI) >\", 22),",
     "max_chars": 22
@@ -309,7 +309,7 @@
   {
     "en": "< Classic >",
     "refs": [
-      "main/ui/menu_renderer.cpp:4633"
+      "main/ui/menu_renderer.cpp:4634"
     ],
     "context": "st.ui_classic ? TRW(\"< Classic >\", 22) : TRW(\"< Modern >\", 22),",
     "max_chars": 22
@@ -317,7 +317,7 @@
   {
     "en": "< Full Color >",
     "refs": [
-      "main/ui/menu_renderer.cpp:5915"
+      "main/ui/menu_renderer.cpp:5916"
     ],
     "context": "art_filter_on ? TRW(\"< Phosphor >\", 21) : TRW(\"< Full Color >\", 21), true, false };",
     "max_chars": 21
@@ -325,7 +325,7 @@
   {
     "en": "< Modern >",
     "refs": [
-      "main/ui/menu_renderer.cpp:4633"
+      "main/ui/menu_renderer.cpp:4634"
     ],
     "context": "st.ui_classic ? TRW(\"< Classic >\", 22) : TRW(\"< Modern >\", 22),",
     "max_chars": 22
@@ -333,7 +333,7 @@
   {
     "en": "< Phosphor >",
     "refs": [
-      "main/ui/menu_renderer.cpp:5915"
+      "main/ui/menu_renderer.cpp:5916"
     ],
     "context": "art_filter_on ? TRW(\"< Phosphor >\", 21) : TRW(\"< Full Color >\", 21), true, false };",
     "max_chars": 21
@@ -341,7 +341,7 @@
   {
     "en": "< TV (HDMI) >",
     "refs": [
-      "main/ui/menu_renderer.cpp:4669"
+      "main/ui/menu_renderer.cpp:4670"
     ],
     "context": "st.dock_use_builtin ? TRW(\"< Built-in >\", 22) : TRW(\"< TV (HDMI) >\", 22),",
     "max_chars": 22
@@ -349,7 +349,7 @@
   {
     "en": "< Top >",
     "refs": [
-      "main/ui/menu_renderer.cpp:5406"
+      "main/ui/menu_renderer.cpp:5407"
     ],
     "context": "(view.toast_pos == net::RaToastPosition::Top) ? TRW(\"< Top >\", 16) : TRW(\"< Bottom >\", 16),",
     "max_chars": 16
@@ -357,7 +357,7 @@
   {
     "en": "<None>",
     "refs": [
-      "main/main.cpp:4087",
+      "main/main.cpp:4090",
       "main/ui/menu_renderer.cpp:3654"
     ],
     "context": "val = slot.optional ? TRW(\"<None>\", 21) : TRW(\"<Required>\", 21);",
@@ -366,7 +366,7 @@
   {
     "en": "<Required>",
     "refs": [
-      "main/main.cpp:4087",
+      "main/main.cpp:4090",
       "main/ui/menu_renderer.cpp:3655"
     ],
     "context": "val = slot.optional ? TRW(\"<None>\", 21) : TRW(\"<Required>\", 21);",
@@ -375,7 +375,7 @@
   {
     "en": "> Launch Core",
     "refs": [
-      "main/main.cpp:4075"
+      "main/main.cpp:4078"
     ],
     "context": "rows.push_back({TRW(\"> Launch Core\", 18),",
     "max_chars": 18
@@ -383,7 +383,7 @@
   {
     "en": "A/L/R:Toggle  B:Back  HOME:Resume",
     "refs": [
-      "main/main.cpp:6099"
+      "main/main.cpp:6102"
     ],
     "context": "\"\", TRW(\"A/L/R:Toggle  B:Back  HOME:Resume\", 35));",
     "max_chars": 35
@@ -391,7 +391,7 @@
   {
     "en": "A/L/R:Toggle or Cycle   B:Back",
     "refs": [
-      "main/ui/menu_renderer.cpp:5317"
+      "main/ui/menu_renderer.cpp:5318"
     ],
     "context": "const char* ftr_txt = TRW(\"A/L/R:Toggle or Cycle   B:Back\", 43);",
     "max_chars": 43
@@ -399,7 +399,7 @@
   {
     "en": "A/L/R:Toggle or Select   B:Back",
     "refs": [
-      "main/ui/menu_renderer.cpp:5354"
+      "main/ui/menu_renderer.cpp:5355"
     ],
     "context": "const char* ftr_txt = TRW(\"A/L/R:Toggle or Select   B:Back\", 43);",
     "max_chars": 43
@@ -407,7 +407,7 @@
   {
     "en": "A:Apply  B:Cancel",
     "refs": [
-      "main/ui/menu_renderer.cpp:5819"
+      "main/ui/menu_renderer.cpp:5820"
     ],
     "context": "const char* footer_hint = TRW(\"A:Apply  B:Cancel\", 42);",
     "max_chars": 42
@@ -415,7 +415,7 @@
   {
     "en": "A:Apply  X:Reset Default  B:Cancel",
     "refs": [
-      "main/ui/menu_renderer.cpp:5699"
+      "main/ui/menu_renderer.cpp:5700"
     ],
     "context": ": TRW(\"A:Apply  X:Reset Default  B:Cancel\", 43);",
     "max_chars": 43
@@ -423,7 +423,7 @@
   {
     "en": "A:Apply & Options  X:Reset  B:Cancel",
     "refs": [
-      "main/ui/menu_renderer.cpp:5698"
+      "main/ui/menu_renderer.cpp:5699"
     ],
     "context": "? TRW(\"A:Apply & Options  X:Reset  B:Cancel\", 43)",
     "max_chars": 43
@@ -439,7 +439,7 @@
   {
     "en": "A:Confirm   X:Cart Cheats   B:Home",
     "refs": [
-      "main/ui/menu_renderer.cpp:4942"
+      "main/ui/menu_renderer.cpp:4943"
     ],
     "context": "const char* ftr_txt = TRW(\"A:Confirm   X:Cart Cheats   B:Home\", 43);",
     "max_chars": 43
@@ -447,7 +447,7 @@
   {
     "en": "A:Confirm  B:Back  HOME:Resume",
     "refs": [
-      "main/main.cpp:6085"
+      "main/main.cpp:6088"
     ],
     "context": "TRW(\"A:Confirm  B:Back  HOME:Resume\", 35));",
     "max_chars": 35
@@ -455,7 +455,7 @@
   {
     "en": "A:Confirm  B:Cancel",
     "refs": [
-      "main/main.cpp:4545"
+      "main/main.cpp:4548"
     ],
     "context": "TRW(\"A:Confirm  B:Cancel\", 35));",
     "max_chars": 35
@@ -463,7 +463,7 @@
   {
     "en": "A:Confirm  B:Cancel  HOME:Resume",
     "refs": [
-      "main/main.cpp:6091"
+      "main/main.cpp:6094"
     ],
     "context": "TRW(\"A:Confirm  B:Cancel  HOME:Resume\", 35));",
     "max_chars": 35
@@ -471,7 +471,7 @@
   {
     "en": "A:Connect  START:Rescan  B:Back",
     "refs": [
-      "main/ui/menu_renderer.cpp:6911"
+      "main/ui/menu_renderer.cpp:6912"
     ],
     "context": "const char* ftr_txt = TRW(\"A:Connect  START:Rescan  B:Back\", 43);",
     "max_chars": 43
@@ -487,7 +487,7 @@
   {
     "en": "A:Download  X:Search  L/R:Page  B:Back",
     "refs": [
-      "main/ui/menu_renderer.cpp:6731"
+      "main/ui/menu_renderer.cpp:6732"
     ],
     "context": "const char* ftr_txt = TRW(\"A:Download  X:Search  L/R:Page  B:Back\", 43);",
     "max_chars": 43
@@ -495,7 +495,7 @@
   {
     "en": "A:Get  X:Search  L/R:Page  B:Back",
     "refs": [
-      "main/main.cpp:6118"
+      "main/main.cpp:6121"
     ],
     "context": "sel_note, TRW(\"A:Get  X:Search  L/R:Page  B:Back\", 35));",
     "max_chars": 35
@@ -503,7 +503,7 @@
   {
     "en": "A:Insert  B:Back  HOME:Resume",
     "refs": [
-      "main/main.cpp:6096"
+      "main/main.cpp:6099"
     ],
     "context": "TRW(\"A:Insert  B:Back  HOME:Resume\", 35));",
     "max_chars": 35
@@ -519,7 +519,7 @@
   {
     "en": "A:Open Category  SEL:Shot  B:Back",
     "refs": [
-      "main/ui/menu_renderer.cpp:5161"
+      "main/ui/menu_renderer.cpp:5162"
     ],
     "context": "const char* ftr_txt = TRW(\"A:Open Category  SEL:Shot  B:Back\", 43);",
     "max_chars": 43
@@ -535,7 +535,7 @@
   {
     "en": "A:Open X:Act Y:NewDir B:Up",
     "refs": [
-      "main/main.cpp:3927"
+      "main/main.cpp:3930"
     ],
     "context": ": TRW(\"A:Open X:Act Y:NewDir B:Up\", 35);",
     "max_chars": 35
@@ -543,7 +543,7 @@
   {
     "en": "A:Open X:Act Y:Paste B:Up",
     "refs": [
-      "main/main.cpp:3926"
+      "main/main.cpp:3929"
     ],
     "context": "? TRW(\"A:Open X:Act Y:Paste B:Up\", 35)",
     "max_chars": 35
@@ -567,7 +567,7 @@
   {
     "en": "A:Play X:Opts B:Back START:Set",
     "refs": [
-      "main/main.cpp:3880"
+      "main/main.cpp:3883"
     ],
     "context": ": TRW(\"A:Play X:Opts B:Back START:Set\", 34);",
     "max_chars": 34
@@ -575,7 +575,7 @@
   {
     "en": "A:Play X:Opts B:Home START:Set",
     "refs": [
-      "main/main.cpp:3879"
+      "main/main.cpp:3882"
     ],
     "context": "? TRW(\"A:Play X:Opts B:Home START:Set\", 34)",
     "max_chars": 34
@@ -583,7 +583,7 @@
   {
     "en": "A:Select   B:Cancel",
     "refs": [
-      "main/ui/menu_renderer.cpp:6209"
+      "main/ui/menu_renderer.cpp:6210"
     ],
     "context": "const char* ftr_txt   = TRW(\"A:Select   B:Cancel\", 31);",
     "max_chars": 31
@@ -591,7 +591,7 @@
   {
     "en": "A:Select   L/R:Change   B:Back",
     "refs": [
-      "main/ui/menu_renderer.cpp:6334"
+      "main/ui/menu_renderer.cpp:6335"
     ],
     "context": "const char* ftr_txt = TRW(\"A:Select   L/R:Change   B:Back\", 43);",
     "max_chars": 43
@@ -599,7 +599,7 @@
   {
     "en": "A:Select  B:Back  HOME:Resume",
     "refs": [
-      "main/main.cpp:6127"
+      "main/main.cpp:6130"
     ],
     "context": "ingame_notice, TRW(\"A:Select  B:Back  HOME:Resume\", 35));",
     "max_chars": 35
@@ -615,7 +615,7 @@
   {
     "en": "A:Select  L/R:Set  SEL:Shot  B:Back",
     "refs": [
-      "main/ui/menu_renderer.cpp:6442"
+      "main/ui/menu_renderer.cpp:6443"
     ],
     "context": "const char* ftr_txt      = TRW(\"A:Select  L/R:Set  SEL:Shot  B:Back\", 43);",
     "max_chars": 43
@@ -631,7 +631,7 @@
   {
     "en": "A:Toggle  X:AllOff  START:Play  B:Back",
     "refs": [
-      "main/ui/menu_renderer.cpp:6623"
+      "main/ui/menu_renderer.cpp:6624"
     ],
     "context": "const char* ftr_txt   = TRW(\"A:Toggle  X:AllOff  START:Play  B:Back\", 43);",
     "max_chars": 43
@@ -639,7 +639,7 @@
   {
     "en": "A:Toggle X:Off Y:Src B:Back",
     "refs": [
-      "main/main.cpp:6124"
+      "main/main.cpp:6127"
     ],
     "context": "ingame_notice, TRW(\"A:Toggle X:Off Y:Src B:Back\", 35));",
     "max_chars": 35
@@ -647,7 +647,7 @@
   {
     "en": "A:Type B:Bksp Y:Cancel START:%s",
     "refs": [
-      "main/ui/menu_renderer.cpp:6977"
+      "main/ui/menu_renderer.cpp:6978"
     ],
     "context": "const std::string footer = TRF(\"A:Type B:Bksp Y:Cancel START:%s\", sub_txt);"
   },
@@ -678,7 +678,7 @@
   {
     "en": "About & Credits...",
     "refs": [
-      "main/ui/menu_renderer.cpp:4739"
+      "main/ui/menu_renderer.cpp:4740"
     ],
     "context": "draw_text_in_strip(sy, 18, ry + 1, TRW(\"About & Credits...\", 41), c_accent, 41);",
     "max_chars": 41
@@ -686,14 +686,14 @@
   {
     "en": "Account: %s (%lu pts)",
     "refs": [
-      "main/ui/menu_renderer.cpp:5362"
+      "main/ui/menu_renderer.cpp:5363"
     ],
     "context": "acct_line = TRF(\"Account: %s (%lu pts)\","
   },
   {
     "en": "Account: Not signed in",
     "refs": [
-      "main/ui/menu_renderer.cpp:5367"
+      "main/ui/menu_renderer.cpp:5368"
     ],
     "context": "acct_line = TRW(\"Account: Not signed in\", 39);",
     "max_chars": 39
@@ -701,7 +701,7 @@
   {
     "en": "Achievements...",
     "refs": [
-      "main/main.cpp:5065"
+      "main/main.cpp:5068"
     ],
     "context": "rows.push_back({TRW(\"Achievements...\", 20), std::move(aval), false, sum.identified});",
     "max_chars": 20
@@ -709,7 +709,7 @@
   {
     "en": "All cheats disabled",
     "refs": [
-      "main/main.cpp:6758"
+      "main/main.cpp:6766"
     ],
     "context": "show_toast(TRW(\"All cheats disabled\", 38), needs_redraw);",
     "max_chars": 38
@@ -717,7 +717,7 @@
   {
     "en": "All contents will be erased!",
     "refs": [
-      "main/main.cpp:3939"
+      "main/main.cpp:3942"
     ],
     "context": "fm_del_is_dir ? TRW(\"All contents will be erased!\", 39) : TRW(\"This cannot be undone.\", 39),",
     "max_chars": 39
@@ -725,7 +725,7 @@
   {
     "en": "All session cheats disabled",
     "refs": [
-      "main/main.cpp:5824"
+      "main/main.cpp:5827"
     ],
     "context": "ingame_notice = TRW(\"All session cheats disabled\", 35);",
     "max_chars": 35
@@ -733,7 +733,7 @@
   {
     "en": "Already in this folder",
     "refs": [
-      "main/main.cpp:4171"
+      "main/main.cpp:4174"
     ],
     "context": "show_toast(TRW(\"Already in this folder\", 38), needs_redraw);",
     "max_chars": 38
@@ -749,7 +749,7 @@
   {
     "en": "Apply",
     "refs": [
-      "main/main.cpp:7642"
+      "main/main.cpp:7650"
     ],
     "context": "osk_submit_lbl = TRW(\"Apply\", 8);",
     "max_chars": 8
@@ -757,7 +757,7 @@
   {
     "en": "Audio, Dock, Wi-Fi",
     "refs": [
-      "main/ui/menu_renderer.cpp:4797"
+      "main/ui/menu_renderer.cpp:4798"
     ],
     "context": "{184, 117, 164, 45, TRW(\"SETTINGS\", 15),     TRW(\"Audio, Dock, Wi-Fi\", 19),  p.amber,   false },",
     "max_chars": 19
@@ -796,7 +796,7 @@
   {
     "en": "Auto-Dim LCD",
     "refs": [
-      "main/ui/menu_renderer.cpp:4620"
+      "main/ui/menu_renderer.cpp:4621"
     ],
     "context": "draw_text_in_strip(sy, 18, ry + 1, TRW(\"Auto-Dim LCD\", 18), c_text, 18);",
     "max_chars": 18
@@ -812,7 +812,7 @@
   {
     "en": "BAT %d%%",
     "refs": [
-      "main/ui/menu_renderer.cpp:5003"
+      "main/ui/menu_renderer.cpp:5004"
     ],
     "context": "batt_str = batt_charging ? TRF(\"CHG %d%%\", clamped_pct) : TRF(\"BAT %d%%\", clamped_pct);"
   },
@@ -843,7 +843,7 @@
   {
     "en": "BIOS active - cart untouched",
     "refs": [
-      "main/main.cpp:5270"
+      "main/main.cpp:5273"
     ],
     "context": "const char* sub_txt = from_bios ? TRW(\"BIOS active - cart untouched\", 34)",
     "max_chars": 34
@@ -851,7 +851,7 @@
   {
     "en": "BKSP",
     "refs": [
-      "main/ui/menu_renderer.cpp:6981"
+      "main/ui/menu_renderer.cpp:6982"
     ],
     "context": "TRW(\"BKSP\", 9),",
     "max_chars": 9
@@ -875,7 +875,7 @@
   {
     "en": "BOX-ART PHOSPHOR",
     "refs": [
-      "main/ui/menu_renderer.cpp:5947"
+      "main/ui/menu_renderer.cpp:5948"
     ],
     "context": "const char* art_hdr      = TRW(\"BOX-ART PHOSPHOR\", 27);",
     "max_chars": 27
@@ -908,8 +908,8 @@
   {
     "en": "Back",
     "refs": [
-      "main/main.cpp:4530",
-      "main/main.cpp:5163"
+      "main/main.cpp:4533",
+      "main/main.cpp:5166"
     ],
     "context": "crows.push_back({TRW(\"Cancel\", 21), TRW(\"Back\", 12), false, false});",
     "max_chars": 12
@@ -917,8 +917,8 @@
   {
     "en": "Backup kept in .gemos/cart_saves",
     "refs": [
-      "main/main.cpp:4642",
-      "main/main.cpp:5350"
+      "main/main.cpp:4645",
+      "main/main.cpp:5353"
     ],
     "context": "show_toast(TRW(\"Backup kept in .gemos/cart_saves\", 38), needs_redraw);",
     "max_chars": 38
@@ -926,7 +926,7 @@
   {
     "en": "Battery",
     "refs": [
-      "main/main.cpp:5139"
+      "main/main.cpp:5142"
     ],
     "context": "rows.push_back({TRW(\"Battery\", 23),       g_perf_osd.has_metric(perf_metric::BATTERY) ? TRW(\"[ ON ]\", 10) : TRW(\"[OFF ]\", 10), false, false});",
     "max_chars": 23
@@ -972,8 +972,8 @@
   {
     "en": "Boot Physical Cartridge",
     "refs": [
-      "main/ui/menu_renderer.cpp:4713",
-      "main/ui/menu_renderer.cpp:4933"
+      "main/ui/menu_renderer.cpp:4714",
+      "main/ui/menu_renderer.cpp:4934"
     ],
     "context": "draw_text_in_strip(sy, 18, ry + 1, TRW(\"Boot Physical Cartridge\", 41), c_text, 41);",
     "max_chars": 39
@@ -997,15 +997,15 @@
   {
     "en": "Box art updated!",
     "refs": [
-      "main/main.cpp:6669"
+      "main/main.cpp:6673"
     ],
-    "context": "show_toast(ok ? TRW(\"Box art updated!\", 38) : TRW(\"No box art found\", 38), needs_redraw);",
+    "context": "? TRW(\"Box art updated!\", 38)",
     "max_chars": 38
   },
   {
     "en": "Box-Art Filter",
     "refs": [
-      "main/ui/menu_renderer.cpp:5914"
+      "main/ui/menu_renderer.cpp:5915"
     ],
     "context": "rows[rc++] = { PbRowId::ArtFilter, TRW(\"Box-Art Filter\", 18),",
     "max_chars": 18
@@ -1013,7 +1013,7 @@
   {
     "en": "Brightness",
     "refs": [
-      "main/ui/menu_renderer.cpp:4613"
+      "main/ui/menu_renderer.cpp:4614"
     ],
     "context": "draw_text_in_strip(sy, 18, ry + 1, TRW(\"Brightness\", 16), c_text, 16);",
     "max_chars": 16
@@ -1037,7 +1037,7 @@
   {
     "en": "CARTRIDGE INFO & CHEATS",
     "refs": [
-      "main/ui/menu_renderer.cpp:6437"
+      "main/ui/menu_renderer.cpp:6438"
     ],
     "context": "const char* hdr_txt      = TRW(\"CARTRIDGE INFO & CHEATS\", 30);",
     "max_chars": 30
@@ -1061,8 +1061,8 @@
   {
     "en": "CARTRIDGE SAVE SYNC FAILED",
     "refs": [
-      "main/main.cpp:4605",
-      "main/main.cpp:5324"
+      "main/main.cpp:4608",
+      "main/main.cpp:5327"
     ],
     "context": "TRW(\"CARTRIDGE SAVE SYNC FAILED\", 39),",
     "max_chars": 39
@@ -1070,7 +1070,7 @@
   {
     "en": "CHANGE DISC",
     "refs": [
-      "main/main.cpp:6093"
+      "main/main.cpp:6096"
     ],
     "context": "g_ui.render_ingame_menu(g_fpga, TRW(\"CHANGE DISC\", 29), rows, ingame_disc_sel,",
     "max_chars": 29
@@ -1078,7 +1078,7 @@
   {
     "en": "CHANGING DISC...",
     "refs": [
-      "main/main.cpp:5755"
+      "main/main.cpp:5758"
     ],
     "context": "g_ui.render_ingame_menu(g_fpga, TRW(\"CHANGING DISC...\", 29), drows, 0, \"\", TRW(\"Do not power off\", 35));",
     "max_chars": 29
@@ -1086,7 +1086,7 @@
   {
     "en": "CHEAT",
     "refs": [
-      "main/ui/menu_renderer.cpp:6438"
+      "main/ui/menu_renderer.cpp:6439"
     ],
     "context": "const char* cheat_lbl    = TRW(\"CHEAT\", 8);",
     "max_chars": 8
@@ -1110,7 +1110,7 @@
   {
     "en": "CHEAT SEARCH FAILED",
     "refs": [
-      "main/main.cpp:6598"
+      "main/main.cpp:6601"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"CHEAT SEARCH FAILED\", 40),",
     "max_chars": 40
@@ -1118,7 +1118,7 @@
   {
     "en": "CHEATS",
     "refs": [
-      "main/ui/menu_renderer.cpp:6621"
+      "main/ui/menu_renderer.cpp:6622"
     ],
     "context": "const char* hdr_txt   = TRW(\"CHEATS\", 24);",
     "max_chars": 24
@@ -1142,7 +1142,7 @@
   {
     "en": "CHG %d%%",
     "refs": [
-      "main/ui/menu_renderer.cpp:5003"
+      "main/ui/menu_renderer.cpp:5004"
     ],
     "context": "batt_str = batt_charging ? TRF(\"CHG %d%%\", clamped_pct) : TRF(\"BAT %d%%\", clamped_pct);"
   },
@@ -1164,7 +1164,7 @@
   {
     "en": "CONNECTING USB SD...",
     "refs": [
-      "main/main.cpp:3979"
+      "main/main.cpp:3982"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"CONNECTING USB SD...\", 40), TRW(\"PC detected, mounting... (B:Cancel)\", 40));",
     "max_chars": 40
@@ -1188,14 +1188,14 @@
   {
     "en": "COPY: %s",
     "refs": [
-      "main/main.cpp:3923"
+      "main/main.cpp:3926"
     ],
     "context": ": TRF(\"COPY: %s\", fm_clip_name.c_str());"
   },
   {
     "en": "COPYING FILE...",
     "refs": [
-      "main/main.cpp:4190"
+      "main/main.cpp:4193"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"COPYING FILE...\", 40), fm_clip_name);",
     "max_chars": 40
@@ -1226,7 +1226,7 @@
   {
     "en": "CPU Usage %",
     "refs": [
-      "main/main.cpp:5137"
+      "main/main.cpp:5140"
     ],
     "context": "rows.push_back({TRW(\"CPU Usage %\", 23),   g_perf_osd.has_metric(perf_metric::CPU)     ? TRW(\"[ ON ]\", 10) : TRW(\"[OFF ]\", 10), false, false});",
     "max_chars": 23
@@ -1266,7 +1266,7 @@
   {
     "en": "CRT AUDIO ENGINE",
     "refs": [
-      "main/ui/menu_renderer.cpp:5946"
+      "main/ui/menu_renderer.cpp:5947"
     ],
     "context": "const char* snd_hdr      = TRW(\"CRT AUDIO ENGINE\", 27);",
     "max_chars": 27
@@ -1274,7 +1274,7 @@
   {
     "en": "CRT Sound SFX",
     "refs": [
-      "main/ui/menu_renderer.cpp:5912"
+      "main/ui/menu_renderer.cpp:5913"
     ],
     "context": "rows[rc++] = { PbRowId::Sound,     TRW(\"CRT Sound SFX\", 18),",
     "max_chars": 18
@@ -1290,7 +1290,7 @@
   {
     "en": "CRT tube power on/off SFX.",
     "refs": [
-      "main/ui/menu_renderer.cpp:5949"
+      "main/ui/menu_renderer.cpp:5950"
     ],
     "context": "const char* snd_l2       = TRW(\"CRT tube power on/off SFX.\", 27);",
     "max_chars": 27
@@ -1298,7 +1298,7 @@
   {
     "en": "Cached %lu / %lu ROMs",
     "refs": [
-      "main/main.cpp:8227"
+      "main/main.cpp:8235"
     ],
     "context": "TRF(\"Cached %lu / %lu ROMs\","
   },
@@ -1308,15 +1308,15 @@
       "main/main.cpp:2827",
       "main/main.cpp:3179",
       "main/main.cpp:3185",
-      "main/main.cpp:3941",
-      "main/main.cpp:3965",
-      "main/main.cpp:4530",
-      "main/main.cpp:5163",
+      "main/main.cpp:3944",
+      "main/main.cpp:3968",
+      "main/main.cpp:4533",
       "main/main.cpp:5166",
-      "main/main.cpp:7843",
+      "main/main.cpp:5169",
+      "main/main.cpp:7851",
       "main/ui/menu_renderer.cpp:3905",
-      "main/ui/menu_renderer.cpp:4997",
-      "main/ui/menu_renderer.cpp:6264"
+      "main/ui/menu_renderer.cpp:4998",
+      "main/ui/menu_renderer.cpp:6265"
     ],
     "context": "TRW(\"Cancel\", 17));",
     "max_chars": 17
@@ -1340,7 +1340,7 @@
   {
     "en": "Cannot move folder into self",
     "refs": [
-      "main/main.cpp:4175"
+      "main/main.cpp:4178"
     ],
     "context": "show_toast(TRW(\"Cannot move folder into self\", 38), needs_redraw);",
     "max_chars": 38
@@ -1394,14 +1394,14 @@
   {
     "en": "Cart: %s (v%u) %s",
     "refs": [
-      "main/main.cpp:5936"
+      "main/main.cpp:5939"
     ],
     "context": "ingame_notice = TRF(\"Cart: %s (v%u) %s\","
   },
   {
     "en": "Cartridge Cheats & Info",
     "refs": [
-      "main/ui/menu_renderer.cpp:4935"
+      "main/ui/menu_renderer.cpp:4936"
     ],
     "context": "{ TRW(\"Cartridge Cheats & Info\", 39), TRW(\"Identify cart, download & toggle cheats\", 39),         p.wifi_on },",
     "max_chars": 39
@@ -1409,7 +1409,7 @@
   {
     "en": "Cartridge Cheats & Info...",
     "refs": [
-      "main/ui/menu_renderer.cpp:4716"
+      "main/ui/menu_renderer.cpp:4717"
     ],
     "context": "draw_text_in_strip(sy, 18, ry + 1, TRW(\"Cartridge Cheats & Info...\", 41), c_accent, 41);",
     "max_chars": 41
@@ -1515,7 +1515,7 @@
   {
     "en": "Catalog fetch failed",
     "refs": [
-      "main/main.cpp:6599",
+      "main/main.cpp:6602",
       "main/core/cheats.cpp:3998",
       "main/core/cheats.cpp:4136",
       "main/core/cheats.cpp:4202"
@@ -1542,7 +1542,7 @@
   {
     "en": "Change Disc...",
     "refs": [
-      "main/main.cpp:5049"
+      "main/main.cpp:5052"
     ],
     "context": "rows.push_back({TRW(\"Change Disc...\", 21), TRW(\"Select >\", 12), false, false});",
     "max_chars": 21
@@ -1550,7 +1550,7 @@
   {
     "en": "Changes apply immediately",
     "refs": [
-      "main/ui/menu_renderer.cpp:5956"
+      "main/ui/menu_renderer.cpp:5957"
     ],
     "context": "const char* apply_now    = TRW(\"Changes apply immediately\", 27);",
     "max_chars": 27
@@ -1595,7 +1595,7 @@
   {
     "en": "Cheat Mode: Sync option on exit",
     "refs": [
-      "main/main.cpp:6079"
+      "main/main.cpp:6082"
     ],
     "context": "? std::string(TRW(\"Cheat Mode: Sync option on exit\", 35))",
     "max_chars": 35
@@ -1603,7 +1603,7 @@
   {
     "en": "Cheat disabled",
     "refs": [
-      "main/main.cpp:5848"
+      "main/main.cpp:5851"
     ],
     "context": "ingame_notice = ci.enabled ? TRW(\"Cheat enabled\", 35) : TRW(\"Cheat disabled\", 35);",
     "max_chars": 35
@@ -1611,7 +1611,7 @@
   {
     "en": "Cheat download failed",
     "refs": [
-      "main/main.cpp:5515"
+      "main/main.cpp:5518"
     ],
     "context": "ingame_notice = res.error_msg.empty() ? std::string(TRW(\"Cheat download failed\", 35)) : TR(res.error_msg);",
     "max_chars": 35
@@ -1619,7 +1619,7 @@
   {
     "en": "Cheat enabled",
     "refs": [
-      "main/main.cpp:5848"
+      "main/main.cpp:5851"
     ],
     "context": "ingame_notice = ci.enabled ? TRW(\"Cheat enabled\", 35) : TRW(\"Cheat disabled\", 35);",
     "max_chars": 35
@@ -1627,7 +1627,7 @@
   {
     "en": "Cheat file deleted",
     "refs": [
-      "main/main.cpp:6649"
+      "main/main.cpp:6652"
     ],
     "context": "show_toast(TRW(\"Cheat file deleted\", 38), needs_redraw);",
     "max_chars": 38
@@ -1643,7 +1643,7 @@
   {
     "en": "Cheat search failed",
     "refs": [
-      "main/main.cpp:5552"
+      "main/main.cpp:5555"
     ],
     "context": "ingame_notice = sr.error_msg.empty() ? std::string(TRW(\"Cheat search failed\", 35)) : TR(sr.error_msg);",
     "max_chars": 35
@@ -1651,8 +1651,8 @@
   {
     "en": "Cheat unavailable",
     "refs": [
-      "main/main.cpp:5852",
-      "main/main.cpp:6768"
+      "main/main.cpp:5855",
+      "main/main.cpp:6776"
     ],
     "context": "ingame_notice = err.empty() ? std::string(TRW(\"Cheat unavailable\", 35)) : TR(err);",
     "max_chars": 35
@@ -1670,7 +1670,7 @@
   {
     "en": "Cheats...",
     "refs": [
-      "main/main.cpp:5078"
+      "main/main.cpp:5081"
     ],
     "context": "rows.push_back({TRW(\"Cheats...\", 19), std::move(cval), false, true});",
     "max_chars": 19
@@ -1740,8 +1740,8 @@
   {
     "en": "Check SD card and retry",
     "refs": [
-      "main/main.cpp:7317",
-      "main/main.cpp:8285"
+      "main/main.cpp:7325",
+      "main/main.cpp:8293"
     ],
     "context": ": TRW(\"Check SD card and retry\", 40);",
     "max_chars": 40
@@ -1790,7 +1790,7 @@
   {
     "en": "Checking ROM index...",
     "refs": [
-      "main/main.cpp:8282"
+      "main/main.cpp:8290"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"REMOUNTING SD...\", 40), TRW(\"Checking ROM index...\", 40));",
     "max_chars": 40
@@ -1806,7 +1806,7 @@
   {
     "en": "Classic",
     "refs": [
-      "main/ui/menu_renderer.cpp:5122"
+      "main/ui/menu_renderer.cpp:5123"
     ],
     "context": "st.ui_classic ? TRW(\"Classic\", 12) : TRW(\"Modern\", 12),",
     "max_chars": 12
@@ -1814,7 +1814,7 @@
   {
     "en": "Classic ROM Browser enabled",
     "refs": [
-      "main/main.cpp:7070"
+      "main/main.cpp:7078"
     ],
     "context": "show_toast(g_ui_classic ? TRW(\"Classic ROM Browser enabled\", 38)",
     "max_chars": 38
@@ -1830,7 +1830,7 @@
   {
     "en": "Clean restart",
     "refs": [
-      "main/ui/menu_renderer.cpp:4995"
+      "main/ui/menu_renderer.cpp:4996"
     ],
     "context": "{ TRW(\"Reboot System\", 33), in_game ? TRW(\"Save game & cleanly restart\", 33) : TRW(\"Clean restart\", 33),  p.amber   },",
     "max_chars": 33
@@ -1838,7 +1838,7 @@
   {
     "en": "Clean restart of GemOS firmware",
     "refs": [
-      "main/ui/menu_renderer.cpp:4938"
+      "main/ui/menu_renderer.cpp:4939"
     ],
     "context": "{ TRW(\"Reboot System\", 39),           TRW(\"Clean restart of GemOS firmware\", 39),                 p.amber   },",
     "max_chars": 39
@@ -1846,7 +1846,7 @@
   {
     "en": "Clean shutdown",
     "refs": [
-      "main/ui/menu_renderer.cpp:4996"
+      "main/ui/menu_renderer.cpp:4997"
     ],
     "context": "{ TRW(\"Power Off\", 33),     in_game ? TRW(\"Save game & shut down\", 33) : TRW(\"Clean shutdown\", 33),       p.accent2 },",
     "max_chars": 33
@@ -1854,7 +1854,7 @@
   {
     "en": "Clean shutdown (Hold POWER to boot)",
     "refs": [
-      "main/ui/menu_renderer.cpp:4939"
+      "main/ui/menu_renderer.cpp:4940"
     ],
     "context": "{ TRW(\"Power Off\", 39),               TRW(\"Clean shutdown (Hold POWER to boot)\", 39),             p.accent2 },",
     "max_chars": 39
@@ -1862,7 +1862,7 @@
   {
     "en": "Clear Clipboard",
     "refs": [
-      "main/main.cpp:4160"
+      "main/main.cpp:4163"
     ],
     "context": "fm_action_labels.push_back(TRW(\"Clear Clipboard\", 30));",
     "max_chars": 30
@@ -1870,7 +1870,7 @@
   {
     "en": "Clear Token",
     "refs": [
-      "main/ui/menu_renderer.cpp:5403"
+      "main/ui/menu_renderer.cpp:5404"
     ],
     "context": "view.signed_in ? std::string(TRW(\"Clear Token\", 16)) : std::string(\"[ -- ]\"),",
     "max_chars": 16
@@ -1886,7 +1886,7 @@
   {
     "en": "Clock HH:MM",
     "refs": [
-      "main/main.cpp:5141"
+      "main/main.cpp:5144"
     ],
     "context": "rows.push_back({TRW(\"Clock HH:MM\", 23),   g_perf_osd.has_metric(perf_metric::CLOCK)   ? TRW(\"[ ON ]\", 10) : TRW(\"[OFF ]\", 10), false, false});",
     "max_chars": 23
@@ -1910,8 +1910,8 @@
   {
     "en": "Color Profile",
     "refs": [
-      "main/main.cpp:5100",
-      "main/ui/menu_renderer.cpp:4657"
+      "main/main.cpp:5103",
+      "main/ui/menu_renderer.cpp:4658"
     ],
     "context": "rows.push_back({TRW(\"Color Profile\", 15), std::string(\"< \") + color_profile_label(g_launcher->active_color_profile()) + \" >\", false, false});",
     "max_chars": 15
@@ -1944,8 +1944,8 @@
     "en": "Connect",
     "refs": [
       "main/main.cpp:3027",
-      "main/main.cpp:8327",
-      "main/ui/menu_renderer.cpp:6976"
+      "main/main.cpp:8335",
+      "main/ui/menu_renderer.cpp:6977"
     ],
     "context": "g_ui.render_osk(g_fpga, TRF(\"PASS: %s\", chosen_ssid.c_str()), pass, r, c, sh, TRW(\"Connect\", 8),",
     "max_chars": 8
@@ -1953,7 +1953,7 @@
   {
     "en": "Connect USB-C data cable  (B:Cancel)",
     "refs": [
-      "main/main.cpp:3981"
+      "main/main.cpp:3984"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"WAITING FOR PC (USB SD)\", 40), TRW(\"Connect USB-C data cable  (B:Cancel)\", 40));",
     "max_chars": 40
@@ -1970,7 +1970,7 @@
     "en": "Connecting...",
     "refs": [
       "main/main.cpp:2936",
-      "main/main.cpp:4033"
+      "main/main.cpp:4036"
     ],
     "context": "std::string sub = ssid.empty() ? std::string(TRW(\"Connecting...\", 34))",
     "max_chars": 28
@@ -1987,7 +1987,7 @@
     "en": "Continuing...",
     "refs": [
       "main/main.cpp:3110",
-      "main/main.cpp:4654"
+      "main/main.cpp:4657"
     ],
     "context": "show_status(TRW(\"WI-FI CONNECTED!\", 29), chosen_ssid + \" (\" + g_wifi.ip_address() + \")\", TRW(\"Continuing...\", 35));",
     "max_chars": 35
@@ -1995,7 +1995,7 @@
   {
     "en": "Copied - go to dest & press Y",
     "refs": [
-      "main/main.cpp:6929"
+      "main/main.cpp:6937"
     ],
     "context": "show_toast(TRW(\"Copied - go to dest & press Y\", 38), needs_redraw);",
     "max_chars": 38
@@ -2003,7 +2003,7 @@
   {
     "en": "Copied!",
     "refs": [
-      "main/main.cpp:4205"
+      "main/main.cpp:4208"
     ],
     "context": "show_toast(was_move ? TRW(\"Moved!\", 38) : TRW(\"Copied!\", 38), needs_redraw);",
     "max_chars": 38
@@ -2019,7 +2019,7 @@
   {
     "en": "Copy",
     "refs": [
-      "main/main.cpp:4149"
+      "main/main.cpp:4152"
     ],
     "context": "fm_action_labels.push_back(TRW(\"Copy\", 30));",
     "max_chars": 30
@@ -2066,8 +2066,8 @@
   {
     "en": "Create",
     "refs": [
-      "main/main.cpp:6827",
-      "main/main.cpp:6940"
+      "main/main.cpp:6835",
+      "main/main.cpp:6948"
     ],
     "context": "osk_submit_lbl = TRW(\"Create\", 8);",
     "max_chars": 8
@@ -2075,7 +2075,7 @@
   {
     "en": "Create /sdcard/ra_login.txt (user/pass)",
     "refs": [
-      "main/main.cpp:7416"
+      "main/main.cpp:7424"
     ],
     "context": "ra_status_override = TRW(\"Create /sdcard/ra_login.txt (user/pass)\", 39);",
     "max_chars": 39
@@ -2083,7 +2083,7 @@
   {
     "en": "Create folder failed",
     "refs": [
-      "main/main.cpp:8462"
+      "main/main.cpp:8470"
     ],
     "context": "show_toast(ok ? TRW(\"Folder created!\", 38) : TRW(\"Create folder failed\", 38), needs_redraw);",
     "max_chars": 38
@@ -2115,7 +2115,7 @@
   {
     "en": "Cut to clipboard - go to dest & Y",
     "refs": [
-      "main/main.cpp:6922"
+      "main/main.cpp:6930"
     ],
     "context": "show_toast(TRW(\"Cut to clipboard - go to dest & Y\", 38), needs_redraw);",
     "max_chars": 38
@@ -2123,7 +2123,7 @@
   {
     "en": "D-Pad:Move  A:Open  X:Cores  START:Set",
     "refs": [
-      "main/ui/menu_renderer.cpp:4802"
+      "main/ui/menu_renderer.cpp:4803"
     ],
     "context": "const char* ftr_txt = TRW(\"D-Pad:Move  A:Open  X:Cores  START:Set\", 43);",
     "max_chars": 43
@@ -2131,7 +2131,7 @@
   {
     "en": "DEFAULT",
     "refs": [
-      "main/ui/menu_renderer.cpp:5680"
+      "main/ui/menu_renderer.cpp:5681"
     ],
     "context": "const char* def_lbl    = TRW(\"DEFAULT\", 14);",
     "max_chars": 14
@@ -2139,7 +2139,7 @@
   {
     "en": "DELETE FILE?",
     "refs": [
-      "main/main.cpp:3937"
+      "main/main.cpp:3940"
     ],
     "context": "fm_del_is_dir ? TRW(\"DELETE FOLDER?\", 39) : TRW(\"DELETE FILE?\", 39),",
     "max_chars": 39
@@ -2147,7 +2147,7 @@
   {
     "en": "DELETE FOLDER?",
     "refs": [
-      "main/main.cpp:3937"
+      "main/main.cpp:3940"
     ],
     "context": "fm_del_is_dir ? TRW(\"DELETE FOLDER?\", 39) : TRW(\"DELETE FILE?\", 39),",
     "max_chars": 39
@@ -2155,7 +2155,7 @@
   {
     "en": "DELETING...",
     "refs": [
-      "main/main.cpp:6970"
+      "main/main.cpp:6978"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"DELETING...\", 40), fm_del_name);",
     "max_chars": 40
@@ -2188,8 +2188,8 @@
   {
     "en": "DMG Palette",
     "refs": [
-      "main/main.cpp:5096",
-      "main/ui/menu_renderer.cpp:4652"
+      "main/main.cpp:5099",
+      "main/ui/menu_renderer.cpp:4653"
     ],
     "context": "rows.push_back({TRW(\"DMG Palette\", 17), std::string(\"< \") + dmg_palette_label(g_launcher->dmg_palette()) + \" >\", false, false});",
     "max_chars": 17
@@ -2197,7 +2197,7 @@
   {
     "en": "DMG Palette, Color, GBP, Box Art",
     "refs": [
-      "main/ui/menu_renderer.cpp:5155"
+      "main/ui/menu_renderer.cpp:5156"
     ],
     "context": ": TRW(\"DMG Palette, Color, GBP, Box Art\", 37),                                    p.gbc     },",
     "max_chars": 37
@@ -2213,14 +2213,14 @@
   {
     "en": "DOCKED %s | %u CORES",
     "refs": [
-      "main/ui/menu_renderer.cpp:4777"
+      "main/ui/menu_renderer.cpp:4778"
     ],
     "context": "hero_sub = TRF(\"DOCKED %s | %u CORES\","
   },
   {
     "en": "DONE",
     "refs": [
-      "main/ui/menu_renderer.cpp:6983"
+      "main/ui/menu_renderer.cpp:6984"
     ],
     "context": "TRW(\"DONE\", 9)",
     "max_chars": 9
@@ -2230,7 +2230,7 @@
     "refs": [
       "main/main.cpp:3296",
       "main/main.cpp:3306",
-      "main/main.cpp:5473"
+      "main/main.cpp:5476"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"DOWNLOADING CHEATS...\", 40), status ? TR(status) : \"\");",
     "max_chars": 29
@@ -2254,7 +2254,7 @@
   {
     "en": "Delete",
     "refs": [
-      "main/main.cpp:3940"
+      "main/main.cpp:3943"
     ],
     "context": "TRW(\"Delete\", 17), fm_del_confirm_sel,",
     "max_chars": 17
@@ -2278,7 +2278,7 @@
   {
     "en": "Delete failed",
     "refs": [
-      "main/main.cpp:6991"
+      "main/main.cpp:6999"
     ],
     "context": "show_toast(ok ? TRW(\"Deleted!\", 38) : TRW(\"Delete failed\", 38), needs_redraw);",
     "max_chars": 38
@@ -2286,8 +2286,8 @@
   {
     "en": "Delete...",
     "refs": [
-      "main/main.cpp:4152",
-      "main/ui/menu_renderer.cpp:6210"
+      "main/main.cpp:4155",
+      "main/ui/menu_renderer.cpp:6211"
     ],
     "context": "fm_action_labels.push_back(TRW(\"Delete...\", 30));",
     "max_chars": 30
@@ -2295,7 +2295,7 @@
   {
     "en": "Deleted!",
     "refs": [
-      "main/main.cpp:6991"
+      "main/main.cpp:6999"
     ],
     "context": "show_toast(ok ? TRW(\"Deleted!\", 38) : TRW(\"Delete failed\", 38), needs_redraw);",
     "max_chars": 38
@@ -2303,7 +2303,7 @@
   {
     "en": "Deleting files, please wait",
     "refs": [
-      "main/main.cpp:7790"
+      "main/main.cpp:7798"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"WIPING SD CARD...\", 40), TRW(\"Deleting files, please wait\", 40));",
     "max_chars": 40
@@ -2360,7 +2360,7 @@
   {
     "en": "Disc already inserted",
     "refs": [
-      "main/main.cpp:5750",
+      "main/main.cpp:5753",
       "main/core/core_launcher.cpp:4454"
     ],
     "context": "ingame_notice = TRW(\"Disc already inserted\", 35);",
@@ -2369,7 +2369,7 @@
   {
     "en": "Disc change failed",
     "refs": [
-      "main/main.cpp:5766"
+      "main/main.cpp:5769"
     ],
     "context": "ingame_notice = msg.empty() ? std::string(TRW(\"Disc change failed\", 35)) : TR(msg);",
     "max_chars": 35
@@ -2393,7 +2393,7 @@
   {
     "en": "Dismiss power menu",
     "refs": [
-      "main/ui/menu_renderer.cpp:4985"
+      "main/ui/menu_renderer.cpp:4986"
     ],
     "context": "const char* cancel_desc = !in_game          ? TRW(\"Dismiss power menu\", 33)",
     "max_chars": 33
@@ -2401,7 +2401,7 @@
   {
     "en": "Display & Audio",
     "refs": [
-      "main/ui/menu_renderer.cpp:5152"
+      "main/ui/menu_renderer.cpp:5153"
     ],
     "context": "{ TRW(\"Display & Audio\", 37),      disp_sub.c_str(),                                              p.accent  },",
     "max_chars": 37
@@ -2417,10 +2417,10 @@
   {
     "en": "Do not power off",
     "refs": [
-      "main/main.cpp:4578",
-      "main/main.cpp:4712",
-      "main/main.cpp:5275",
-      "main/main.cpp:5755"
+      "main/main.cpp:4581",
+      "main/main.cpp:4715",
+      "main/main.cpp:5278",
+      "main/main.cpp:5758"
     ],
     "context": "erows, 0, \"\", TRW(\"Do not power off\", 35));",
     "max_chars": 35
@@ -2429,8 +2429,8 @@
     "en": "Do not remove cartridge",
     "refs": [
       "main/main.cpp:2857",
-      "main/main.cpp:4651",
-      "main/main.cpp:5353",
+      "main/main.cpp:4654",
+      "main/main.cpp:5356",
       "main/core/core_launcher.cpp:3345"
     ],
     "context": "g_ui.render_loading_progress(g_fpga, TRW(\"DUMPING CARTRIDGE...\", 40), TRW(\"Do not remove cartridge\", 40), pct, bar_only);",
@@ -2439,7 +2439,7 @@
   {
     "en": "Do not unplug",
     "refs": [
-      "main/main.cpp:4728"
+      "main/main.cpp:4731"
     ],
     "context": "g_ui.render_ingame_menu(g_fpga, TRW(\"POWERING OFF...\", 29), prows, 0, \"\", TRW(\"Do not unplug\", 35));",
     "max_chars": 35
@@ -2454,7 +2454,7 @@
   {
     "en": "Dock & Controllers",
     "refs": [
-      "main/ui/menu_renderer.cpp:5156"
+      "main/ui/menu_renderer.cpp:5157"
     ],
     "context": "{ TRW(\"Dock & Controllers\", 37),   dock_sub.c_str(),                                              p.wifi_on },",
     "max_chars": 37
@@ -2462,7 +2462,7 @@
   {
     "en": "Dock Display",
     "refs": [
-      "main/ui/menu_renderer.cpp:4667"
+      "main/ui/menu_renderer.cpp:4668"
     ],
     "context": "draw_text_in_strip(sy, 18, ry + 1, TRW(\"Dock Display\", 18), c_text, 18);",
     "max_chars": 18
@@ -2470,7 +2470,7 @@
   {
     "en": "Dock Swap ABXY",
     "refs": [
-      "main/ui/menu_renderer.cpp:4673"
+      "main/ui/menu_renderer.cpp:4674"
     ],
     "context": "draw_text_in_strip(sy, 18, ry + 1, TRW(\"Dock Swap ABXY\", 18), c_text, 18);",
     "max_chars": 18
@@ -2486,8 +2486,8 @@
   {
     "en": "Dock: Not connected (plug into Dock)",
     "refs": [
-      "main/ui/menu_renderer.cpp:5219",
-      "main/ui/menu_renderer.cpp:6844"
+      "main/ui/menu_renderer.cpp:5220",
+      "main/ui/menu_renderer.cpp:6845"
     ],
     "context": "info_line = TRW(\"Dock: Not connected (plug into Dock)\", 41);",
     "max_chars": 41
@@ -2495,22 +2495,22 @@
   {
     "en": "Dock: v%s (%08lX) Pads:%lu",
     "refs": [
-      "main/ui/menu_renderer.cpp:5214",
-      "main/ui/menu_renderer.cpp:6839"
+      "main/ui/menu_renderer.cpp:5215",
+      "main/ui/menu_renderer.cpp:6840"
     ],
     "context": "info_line = TRF(\"Dock: v%s (%08lX) Pads:%lu\","
   },
   {
     "en": "Docked (%s) | Pads: %lu",
     "refs": [
-      "main/ui/menu_renderer.cpp:5126"
+      "main/ui/menu_renderer.cpp:5127"
     ],
     "context": "dock_sub = TRF(\"Docked (%s) | Pads: %lu\","
   },
   {
     "en": "Docked (Built-in LCD)",
     "refs": [
-      "main/main.cpp:4281"
+      "main/main.cpp:4284"
     ],
     "context": "? (g_dock_use_builtin ? TRW(\"Docked (Built-in LCD)\", 38) : TRW(\"Docked (HDMI TV)\", 38))",
     "max_chars": 38
@@ -2518,7 +2518,7 @@
   {
     "en": "Docked (HDMI TV)",
     "refs": [
-      "main/main.cpp:4281"
+      "main/main.cpp:4284"
     ],
     "context": "? (g_dock_use_builtin ? TRW(\"Docked (Built-in LCD)\", 38) : TRW(\"Docked (HDMI TV)\", 38))",
     "max_chars": 38
@@ -2526,7 +2526,7 @@
   {
     "en": "Done",
     "refs": [
-      "main/ui/menu_renderer.cpp:6975"
+      "main/ui/menu_renderer.cpp:6976"
     ],
     "context": "? TRW(\"Done\", 12)",
     "max_chars": 12
@@ -2534,7 +2534,7 @@
   {
     "en": "Download >",
     "refs": [
-      "main/main.cpp:5075"
+      "main/main.cpp:5078"
     ],
     "context": "cval = TRW(\"Download >\", 14);",
     "max_chars": 14
@@ -2552,7 +2552,7 @@
     "refs": [
       "main/main.cpp:2547",
       "main/main.cpp:2627",
-      "main/main.cpp:5152"
+      "main/main.cpp:5155"
     ],
     "context": "rom_opt_rows.push_back({rom_opt_cheat_ready ? TRW(\"Change Cheat Source\", 24) : TRW(\"Download Cheats (Wi-Fi)\", 24),",
     "max_chars": 24
@@ -2560,7 +2560,7 @@
   {
     "en": "Download box art for this game?",
     "refs": [
-      "main/main.cpp:6651"
+      "main/main.cpp:6654"
     ],
     "context": "if (!ensure_wifi_ready_for_action(TRW(\"Download box art for this game?\", 39), false, cur)) {",
     "max_chars": 39
@@ -2569,9 +2569,9 @@
     "en": "Download cheats for this game?",
     "refs": [
       "main/main.cpp:3280",
-      "main/main.cpp:5457",
-      "main/main.cpp:5523",
-      "main/main.cpp:6578"
+      "main/main.cpp:5460",
+      "main/main.cpp:5526",
+      "main/main.cpp:6581"
     ],
     "context": "if (!ensure_wifi_ready_for_action(TRW(\"Download cheats for this game?\", 39), false, cur_in)) {",
     "max_chars": 39
@@ -2611,7 +2611,7 @@
   {
     "en": "Dump/flash GB, GBC & GBA carts over USB",
     "refs": [
-      "main/ui/menu_renderer.cpp:4936"
+      "main/ui/menu_renderer.cpp:4937"
     ],
     "context": "{ TRW(\"FlashGBX Cart Utility\", 39),   TRW(\"Dump/flash GB, GBC & GBA carts over USB\", 39),         p.gbc     },",
     "max_chars": 39
@@ -2627,7 +2627,7 @@
   {
     "en": "ENABLE USB SERIAL/JTAG?",
     "refs": [
-      "main/main.cpp:7836"
+      "main/main.cpp:7844"
     ],
     "context": "TRW(\"ENABLE USB SERIAL/JTAG?\", 39),",
     "max_chars": 39
@@ -2635,7 +2635,7 @@
   {
     "en": "ENABLING USB SERIAL/JTAG",
     "refs": [
-      "main/main.cpp:7870"
+      "main/main.cpp:7878"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"ENABLING USB SERIAL/JTAG\", 40), TRW(\"Re-enumerating USB...\", 40));",
     "max_chars": 40
@@ -2651,7 +2651,7 @@
   {
     "en": "EXIT CARTRIDGE CHEAT MODE",
     "refs": [
-      "main/main.cpp:6083"
+      "main/main.cpp:6086"
     ],
     "context": "g_ui.render_ingame_menu(g_fpga, TRW(\"EXIT CARTRIDGE CHEAT MODE\", 29), rows, ingame_exit_sel,",
     "max_chars": 29
@@ -2659,7 +2659,7 @@
   {
     "en": "EXITING FLASHGBX...",
     "refs": [
-      "main/main.cpp:6165"
+      "main/main.cpp:6168"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"EXITING FLASHGBX...\", 40), TRW(\"Restoring USB & cartridge power\", 40));",
     "max_chars": 40
@@ -2667,7 +2667,7 @@
   {
     "en": "EXITING TO MENU...",
     "refs": [
-      "main/main.cpp:5265"
+      "main/main.cpp:5268"
     ],
     "context": "const char* hdr_txt = from_bios ? TRW(\"EXITING TO MENU...\", 29)",
     "max_chars": 29
@@ -2675,7 +2675,7 @@
   {
     "en": "Edit title or press Y to cancel",
     "refs": [
-      "main/main.cpp:5563"
+      "main/main.cpp:5566"
     ],
     "context": "\"\", TRW(\"Edit title or press Y to cancel\", 35));",
     "max_chars": 35
@@ -2683,7 +2683,7 @@
   {
     "en": "Eject drive on PC, then press B",
     "refs": [
-      "main/main.cpp:3977"
+      "main/main.cpp:3980"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"USB SD CARD MOUNTED\", 40), TRW(\"Eject drive on PC, then press B\", 40));",
     "max_chars": 40
@@ -2691,7 +2691,7 @@
   {
     "en": "Emulation & Cores",
     "refs": [
-      "main/ui/menu_renderer.cpp:5153"
+      "main/ui/menu_renderer.cpp:5154"
     ],
     "context": "{ TRW(\"Emulation & Cores\", 37),",
     "max_chars": 37
@@ -2699,7 +2699,7 @@
   {
     "en": "Enable",
     "refs": [
-      "main/main.cpp:3961"
+      "main/main.cpp:3964"
     ],
     "context": "TRW(\"Enable\", 17),",
     "max_chars": 17
@@ -2707,7 +2707,7 @@
   {
     "en": "Enable Achievements",
     "refs": [
-      "main/ui/menu_renderer.cpp:5395"
+      "main/ui/menu_renderer.cpp:5396"
     ],
     "context": "{ TRW(\"Enable Achievements\", 22),",
     "max_chars": 22
@@ -2723,7 +2723,7 @@
   {
     "en": "Enable JTAG",
     "refs": [
-      "main/main.cpp:7839"
+      "main/main.cpp:7847"
     ],
     "context": "TRW(\"Enable JTAG\", 17),",
     "max_chars": 17
@@ -2739,7 +2739,7 @@
   {
     "en": "Enter 1-3 digits (0-999)",
     "refs": [
-      "main/main.cpp:8397"
+      "main/main.cpp:8405"
     ],
     "context": "show_toast(TRW(\"Enter 1-3 digits (0-999)\", 38), needs_redraw);",
     "max_chars": 38
@@ -2763,7 +2763,7 @@
   {
     "en": "Enter your RA password",
     "refs": [
-      "main/main.cpp:8371"
+      "main/main.cpp:8379"
     ],
     "context": "show_toast(TRW(\"Enter your RA password\", 38), needs_redraw);",
     "max_chars": 38
@@ -2771,7 +2771,7 @@
   {
     "en": "Enter your RA username",
     "refs": [
-      "main/main.cpp:8358"
+      "main/main.cpp:8366"
     ],
     "context": "show_toast(TRW(\"Enter your RA username\", 38), needs_redraw);",
     "max_chars": 38
@@ -2779,7 +2779,7 @@
   {
     "en": "Erasing NVS settings...",
     "refs": [
-      "main/main.cpp:7787"
+      "main/main.cpp:7795"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"FACTORY RESETTING...\", 40), TRW(\"Erasing NVS settings...\", 40));",
     "max_chars": 40
@@ -2787,7 +2787,7 @@
   {
     "en": "Exit Game...",
     "refs": [
-      "main/main.cpp:5123"
+      "main/main.cpp:5126"
     ],
     "context": "? TRW(\"Exit Game...\", 34)",
     "max_chars": 34
@@ -2795,7 +2795,7 @@
   {
     "en": "Exit Without Syncing",
     "refs": [
-      "main/main.cpp:5162"
+      "main/main.cpp:5165"
     ],
     "context": "rows.push_back({TRW(\"Exit Without Syncing\", 21), TRW(\"Skip Write\", 12), false, false});",
     "max_chars": 21
@@ -2803,7 +2803,7 @@
   {
     "en": "Exit to Menu",
     "refs": [
-      "main/main.cpp:5124"
+      "main/main.cpp:5127"
     ],
     "context": ": (g_launcher->has_save_file() ? TRW(\"Save & Exit\", 34) : TRW(\"Exit to Menu\", 34));",
     "max_chars": 34
@@ -2811,7 +2811,7 @@
   {
     "en": "Exited from BIOS (cart untouched)",
     "refs": [
-      "main/main.cpp:5303"
+      "main/main.cpp:5306"
     ],
     "context": "show_toast(from_bios ? TRW(\"Exited from BIOS (cart untouched)\", 38)",
     "max_chars": 38
@@ -2819,7 +2819,7 @@
   {
     "en": "Exited without syncing to cart",
     "refs": [
-      "main/main.cpp:5304"
+      "main/main.cpp:5307"
     ],
     "context": ": TRW(\"Exited without syncing to cart\", 38),",
     "max_chars": 38
@@ -2835,7 +2835,7 @@
   {
     "en": "FACTORY RESET DONE",
     "refs": [
-      "main/main.cpp:7793"
+      "main/main.cpp:7801"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"FACTORY RESET DONE\", 40), TRW(\"Rebooting...\", 40));",
     "max_chars": 40
@@ -2843,7 +2843,7 @@
   {
     "en": "FACTORY RESETTING...",
     "refs": [
-      "main/main.cpp:7787"
+      "main/main.cpp:7795"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"FACTORY RESETTING...\", 40), TRW(\"Erasing NVS settings...\", 40));",
     "max_chars": 40
@@ -2851,7 +2851,7 @@
   {
     "en": "FETCHING ART...",
     "refs": [
-      "main/ui/menu_renderer.cpp:6439"
+      "main/ui/menu_renderer.cpp:6440"
     ],
     "context": "const char* fetch_lbl    = TRW(\"FETCHING ART...\", 15);",
     "max_chars": 15
@@ -2859,7 +2859,7 @@
   {
     "en": "FILE ACTIONS",
     "refs": [
-      "main/ui/menu_renderer.cpp:6208"
+      "main/ui/menu_renderer.cpp:6209"
     ],
     "context": "const char* title_txt = is_dir ? TRW(\"FOLDER ACTIONS\", 31) : TRW(\"FILE ACTIONS\", 31);",
     "max_chars": 31
@@ -2867,7 +2867,7 @@
   {
     "en": "FILE MANAGER",
     "refs": [
-      "main/ui/menu_renderer.cpp:4796"
+      "main/ui/menu_renderer.cpp:4797"
     ],
     "context": "{ 12, 117, 164, 45, TRW(\"FILE MANAGER\", 15), TRW(\"Move, Rename, Del\", 19),   p.gbc,     false },",
     "max_chars": 15
@@ -2875,7 +2875,7 @@
   {
     "en": "FILES:",
     "refs": [
-      "main/ui/menu_renderer.cpp:6095"
+      "main/ui/menu_renderer.cpp:6096"
     ],
     "context": "const char* files_hdr  = TRW(\"FILES:\", 12);",
     "max_chars": 12
@@ -2883,8 +2883,8 @@
   {
     "en": "FINDING CHEATS...",
     "refs": [
-      "main/main.cpp:5537",
-      "main/main.cpp:6586"
+      "main/main.cpp:5540",
+      "main/main.cpp:6589"
     ],
     "context": "g_ui.render_ingame_menu(g_fpga, TRW(\"FINDING CHEATS...\", 29), prows, 0,",
     "max_chars": 29
@@ -2908,7 +2908,7 @@
   {
     "en": "FOLDER ACTIONS",
     "refs": [
-      "main/ui/menu_renderer.cpp:6208"
+      "main/ui/menu_renderer.cpp:6209"
     ],
     "context": "const char* title_txt = is_dir ? TRW(\"FOLDER ACTIONS\", 31) : TRW(\"FILE ACTIONS\", 31);",
     "max_chars": 31
@@ -2916,7 +2916,7 @@
   {
     "en": "FOLDER IS EMPTY",
     "refs": [
-      "main/main.cpp:7272"
+      "main/main.cpp:7280"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"FOLDER IS EMPTY\", 40), TRW(\"Open a ROM folder first\", 40));",
     "max_chars": 40
@@ -2956,8 +2956,8 @@
   {
     "en": "FPGA Stall %",
     "refs": [
-      "main/main.cpp:5142",
-      "main/ui/menu_renderer.cpp:5314"
+      "main/main.cpp:5145",
+      "main/ui/menu_renderer.cpp:5315"
     ],
     "context": "rows.push_back({TRW(\"FPGA Stall %\", 23),  g_perf_osd.has_metric(perf_metric::STALL)   ? TRW(\"[ ON ]\", 10) : TRW(\"[OFF ]\", 10), false, false});",
     "max_chars": 19
@@ -2981,7 +2981,7 @@
   {
     "en": "FPS Counter",
     "refs": [
-      "main/main.cpp:5136"
+      "main/main.cpp:5139"
     ],
     "context": "rows.push_back({TRW(\"FPS Counter\", 23),   g_perf_osd.has_metric(perf_metric::FPS)     ? TRW(\"[ ON ]\", 10) : TRW(\"[OFF ]\", 10), false, false});",
     "max_chars": 23
@@ -2997,7 +2997,7 @@
   {
     "en": "Factory Reset...",
     "refs": [
-      "main/ui/menu_renderer.cpp:4742"
+      "main/ui/menu_renderer.cpp:4743"
     ],
     "context": "draw_text_in_strip(sy, 18, ry + 1, TRW(\"Factory Reset...\", 41), c_warn, 41);",
     "max_chars": 41
@@ -3060,7 +3060,7 @@
   {
     "en": "FlashGBX Cart Utility",
     "refs": [
-      "main/ui/menu_renderer.cpp:4936"
+      "main/ui/menu_renderer.cpp:4937"
     ],
     "context": "{ TRW(\"FlashGBX Cart Utility\", 39),   TRW(\"Dump/flash GB, GBC & GBA carts over USB\", 39),         p.gbc     },",
     "max_chars": 39
@@ -3068,7 +3068,7 @@
   {
     "en": "FlashGBX Cart Utility...",
     "refs": [
-      "main/ui/menu_renderer.cpp:4719"
+      "main/ui/menu_renderer.cpp:4720"
     ],
     "context": "draw_text_in_strip(sy, 18, ry + 1, TRW(\"FlashGBX Cart Utility...\", 41),",
     "max_chars": 41
@@ -3076,7 +3076,7 @@
   {
     "en": "Flushing saves & restarting...",
     "refs": [
-      "main/main.cpp:4711"
+      "main/main.cpp:4714"
     ],
     "context": "rrows.push_back({TRW(\"Flushing saves & restarting...\", 34), \"\", false, false});",
     "max_chars": 34
@@ -3084,7 +3084,7 @@
   {
     "en": "Flushing saves & shutting down...",
     "refs": [
-      "main/main.cpp:4727"
+      "main/main.cpp:4730"
     ],
     "context": "prows.push_back({TRW(\"Flushing saves & shutting down...\", 34), \"\", false, false});",
     "max_chars": 34
@@ -3092,7 +3092,7 @@
   {
     "en": "Folder created!",
     "refs": [
-      "main/main.cpp:8462"
+      "main/main.cpp:8470"
     ],
     "context": "show_toast(ok ? TRW(\"Folder created!\", 38) : TRW(\"Create folder failed\", 38), needs_redraw);",
     "max_chars": 38
@@ -3100,7 +3100,7 @@
   {
     "en": "Folder is empty",
     "refs": [
-      "main/ui/menu_renderer.cpp:6101"
+      "main/ui/menu_renderer.cpp:6102"
     ],
     "context": "const char* empty_l1 = TRW(\"Folder is empty\", 41);",
     "max_chars": 41
@@ -3126,7 +3126,7 @@
   {
     "en": "Free SRAM",
     "refs": [
-      "main/main.cpp:5138"
+      "main/main.cpp:5141"
     ],
     "context": "rows.push_back({TRW(\"Free SRAM\", 23),     g_perf_osd.has_metric(perf_metric::RAM)     ? TRW(\"[ ON ]\", 10) : TRW(\"[OFF ]\", 10), false, false});",
     "max_chars": 23
@@ -3150,7 +3150,7 @@
   {
     "en": "GAME MENU",
     "refs": [
-      "main/main.cpp:6072"
+      "main/main.cpp:6075"
     ],
     "context": "? std::string(TRW(\"GAME MENU\", 29))",
     "max_chars": 29
@@ -3179,7 +3179,7 @@
   {
     "en": "GB Cart Mode",
     "refs": [
-      "main/main.cpp:5088"
+      "main/main.cpp:5091"
     ],
     "context": "rows.push_back({TRW(\"GB Cart Mode\", 17),",
     "max_chars": 17
@@ -3196,7 +3196,7 @@
   {
     "en": "GB Player",
     "refs": [
-      "main/main.cpp:5104"
+      "main/main.cpp:5107"
     ],
     "context": "rows.push_back({TRW(\"GB Player\", 21),",
     "max_chars": 21
@@ -3212,7 +3212,7 @@
   {
     "en": "GB/GBC Cart, FlashGBX, Sleep, Power",
     "refs": [
-      "main/ui/menu_renderer.cpp:4799"
+      "main/ui/menu_renderer.cpp:4800"
     ],
     "context": "st.is_gb_cart ? TRW(\"GB/GBC Cart, FlashGBX, Sleep, Power\", 36)",
     "max_chars": 36
@@ -3228,7 +3228,7 @@
   {
     "en": "GBA Cart, FlashGBX, Sleep, Power",
     "refs": [
-      "main/ui/menu_renderer.cpp:4800"
+      "main/ui/menu_renderer.cpp:4801"
     ],
     "context": ": TRW(\"GBA Cart, FlashGBX, Sleep, Power\", 36),               p.accent2, true  },",
     "max_chars": 36
@@ -3248,7 +3248,7 @@
   {
     "en": "GBA GB Player",
     "refs": [
-      "main/ui/menu_renderer.cpp:4662"
+      "main/ui/menu_renderer.cpp:4663"
     ],
     "context": "draw_text_in_strip(sy, 18, ry + 1, TRW(\"GBA GB Player\", 18), c_text, 18);",
     "max_chars": 18
@@ -3256,7 +3256,7 @@
   {
     "en": "GBC / Auto",
     "refs": [
-      "main/main.cpp:5091"
+      "main/main.cpp:5094"
     ],
     "context": ": (std::string(\"< \") + TRW(\"GBC / Auto\", 12) + \" >\"),",
     "max_chars": 12
@@ -3295,7 +3295,7 @@
   {
     "en": "GEM OS v%s - SETTINGS",
     "refs": [
-      "main/ui/menu_renderer.cpp:6860"
+      "main/ui/menu_renderer.cpp:6861"
     ],
     "context": "const std::string hdr_txt = TRF(\"GEM OS v%s - SETTINGS\", GEM_OS_VERSION);"
   },
@@ -3342,9 +3342,9 @@
   {
     "en": "Goodbye",
     "refs": [
-      "main/main.cpp:4730",
-      "main/main.cpp:6377",
-      "main/main.cpp:7339"
+      "main/main.cpp:4733",
+      "main/main.cpp:6380",
+      "main/main.cpp:7347"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"POWERING OFF...\", 40), TRW(\"Goodbye\", 40));",
     "max_chars": 40
@@ -3419,7 +3419,7 @@
   {
     "en": "Hero Banner",
     "refs": [
-      "main/ui/menu_renderer.cpp:5908"
+      "main/ui/menu_renderer.cpp:5909"
     ],
     "context": "rows[rc++] = { PbRowId::Banner,    TRW(\"Hero Banner\", 18),    ban_val.c_str(), true, false };",
     "max_chars": 18
@@ -3443,7 +3443,7 @@
   {
     "en": "Home Style switches Modern / Classic UI",
     "refs": [
-      "main/ui/menu_renderer.cpp:5249"
+      "main/ui/menu_renderer.cpp:5250"
     ],
     "context": "info_line = TRW(\"Home Style switches Modern / Classic UI\", 41);",
     "max_chars": 41
@@ -3451,7 +3451,7 @@
   {
     "en": "Home UI Style",
     "refs": [
-      "main/ui/menu_renderer.cpp:4631"
+      "main/ui/menu_renderer.cpp:4632"
     ],
     "context": "draw_text_in_strip(sy, 18, ry + 1, TRW(\"Home UI Style\", 18), c_text, 18);",
     "max_chars": 18
@@ -3476,7 +3476,7 @@
   {
     "en": "IN-GAME PERFORMANCE HUD",
     "refs": [
-      "main/ui/menu_renderer.cpp:5316"
+      "main/ui/menu_renderer.cpp:5317"
     ],
     "context": "const char* hdr_txt = TRW(\"IN-GAME PERFORMANCE HUD\", 40);",
     "max_chars": 40
@@ -3500,7 +3500,7 @@
   {
     "en": "Identify cart, download & toggle cheats",
     "refs": [
-      "main/ui/menu_renderer.cpp:4935"
+      "main/ui/menu_renderer.cpp:4936"
     ],
     "context": "{ TRW(\"Cartridge Cheats & Info\", 39), TRW(\"Identify cart, download & toggle cheats\", 39),         p.wifi_on },",
     "max_chars": 39
@@ -3508,7 +3508,7 @@
   {
     "en": "Idle / Parked (0 mA)",
     "refs": [
-      "main/main.cpp:4031"
+      "main/main.cpp:4034"
     ],
     "context": "wifi_diag = TRW(\"Idle / Parked (0 mA)\", 28);",
     "max_chars": 28
@@ -3516,7 +3516,7 @@
   {
     "en": "Import /sdcard/ra_login.txt",
     "refs": [
-      "main/ui/menu_renderer.cpp:5400"
+      "main/ui/menu_renderer.cpp:5401"
     ],
     "context": "{ TRW(\"Import /sdcard/ra_login.txt\", 36),",
     "max_chars": 36
@@ -3524,7 +3524,7 @@
   {
     "en": "Imported & deleted file; signing in...",
     "refs": [
-      "main/main.cpp:7426"
+      "main/main.cpp:7434"
     ],
     "context": "ra_status_override = TRW(\"Imported & deleted file; signing in...\", 39);",
     "max_chars": 39
@@ -3532,7 +3532,7 @@
   {
     "en": "In-Game HUD",
     "refs": [
-      "main/ui/menu_renderer.cpp:5304"
+      "main/ui/menu_renderer.cpp:5305"
     ],
     "context": "{ TRW(\"In-Game HUD\", 19),   cfg.enabled ? on_lbl : off_lbl,                                          cfg.enabled },",
     "max_chars": 19
@@ -3540,7 +3540,7 @@
   {
     "en": "In-Game HUD...",
     "refs": [
-      "main/ui/menu_renderer.cpp:4625"
+      "main/ui/menu_renderer.cpp:4626"
     ],
     "context": "draw_text_in_strip(sy, 18, ry + 1, TRW(\"In-Game HUD...\", 18), c_accent, 18);",
     "max_chars": 18
@@ -3618,7 +3618,7 @@
   {
     "en": "Invalid file name",
     "refs": [
-      "main/main.cpp:8466"
+      "main/main.cpp:8474"
     ],
     "context": "show_toast(TRW(\"Invalid file name\", 38), needs_redraw);",
     "max_chars": 38
@@ -3626,7 +3626,7 @@
   {
     "en": "Invalid folder name",
     "refs": [
-      "main/main.cpp:8451"
+      "main/main.cpp:8459"
     ],
     "context": "show_toast(TRW(\"Invalid folder name\", 38), needs_redraw);",
     "max_chars": 38
@@ -3642,7 +3642,7 @@
   {
     "en": "Invalid ra_login.txt format",
     "refs": [
-      "main/main.cpp:7429"
+      "main/main.cpp:7437"
     ],
     "context": "ra_status_override = err.empty() ? std::string(TRW(\"Invalid ra_login.txt format\", 39)) : err;",
     "max_chars": 39
@@ -3658,7 +3658,7 @@
   {
     "en": "Keep Playing",
     "refs": [
-      "main/main.cpp:5166"
+      "main/main.cpp:5169"
     ],
     "context": "rows.push_back({TRW(\"Cancel\", 19),               TRW(\"Keep Playing\", 14),             false, false});",
     "max_chars": 14
@@ -3666,7 +3666,7 @@
   {
     "en": "Keep SD (Menu)",
     "refs": [
-      "main/main.cpp:4612"
+      "main/main.cpp:4615"
     ],
     "context": "TRW(\"Keep SD (Menu)\", 17));",
     "max_chars": 17
@@ -3674,7 +3674,7 @@
   {
     "en": "Keep SD Only",
     "refs": [
-      "main/main.cpp:5331"
+      "main/main.cpp:5334"
     ],
     "context": "TRW(\"Keep SD Only\", 17));",
     "max_chars": 17
@@ -3682,7 +3682,7 @@
   {
     "en": "L/R or A:Change   B:Done   SEL:Shot",
     "refs": [
-      "main/ui/menu_renderer.cpp:5921"
+      "main/ui/menu_renderer.cpp:5922"
     ],
     "context": ": TRW(\"L/R or A:Change   B:Done   SEL:Shot\", 43);",
     "max_chars": 43
@@ -3690,7 +3690,7 @@
   {
     "en": "L/R or A:Switch banner  (7 styles)",
     "refs": [
-      "main/ui/menu_renderer.cpp:5945"
+      "main/ui/menu_renderer.cpp:5946"
     ],
     "context": ": TRW(\"L/R or A:Switch banner  (7 styles)\", 41);",
     "max_chars": 41
@@ -3698,8 +3698,8 @@
   {
     "en": "L/R:Adjust  A:Select  SEL:Shot  B:Back",
     "refs": [
-      "main/ui/menu_renderer.cpp:5264",
-      "main/ui/menu_renderer.cpp:6861"
+      "main/ui/menu_renderer.cpp:5265",
+      "main/ui/menu_renderer.cpp:6862"
     ],
     "context": "const char* ftr_txt = TRW(\"L/R:Adjust  A:Select  SEL:Shot  B:Back\", 43);",
     "max_chars": 43
@@ -3707,7 +3707,7 @@
   {
     "en": "L/R:Choose   A:Confirm   B:Cancel",
     "refs": [
-      "main/ui/menu_renderer.cpp:6268"
+      "main/ui/menu_renderer.cpp:6269"
     ],
     "context": "const char* ftr_txt = TRW(\"L/R:Choose   A:Confirm   B:Cancel\", 43);",
     "max_chars": 43
@@ -3715,7 +3715,7 @@
   {
     "en": "L/R:Presets  L1/R1:-/+1  A:Keyboard",
     "refs": [
-      "main/ui/menu_renderer.cpp:5942"
+      "main/ui/menu_renderer.cpp:5943"
     ],
     "context": "? TRW(\"L/R:Presets  L1/R1:-/+1  A:Keyboard\", 41)",
     "max_chars": 41
@@ -3723,7 +3723,7 @@
   {
     "en": "L/R:Presets  L1/R1:-/+1  A:OSK  B:Done",
     "refs": [
-      "main/ui/menu_renderer.cpp:5920"
+      "main/ui/menu_renderer.cpp:5921"
     ],
     "context": "? TRW(\"L/R:Presets  L1/R1:-/+1  A:OSK  B:Done\", 43)",
     "max_chars": 43
@@ -3731,7 +3731,7 @@
   {
     "en": "LANGUAGE",
     "refs": [
-      "main/ui/menu_renderer.cpp:5816"
+      "main/ui/menu_renderer.cpp:5817"
     ],
     "context": "const char* hdr_title   = TRW(\"LANGUAGE\", 28);",
     "max_chars": 28
@@ -3740,7 +3740,7 @@
     "en": "LAUNCH CORE",
     "refs": [
       "main/ui/menu_renderer.cpp:3557",
-      "main/ui/menu_renderer.cpp:4795"
+      "main/ui/menu_renderer.cpp:4796"
     ],
     "context": "const char* hdr_txt   = TRW(\"LAUNCH CORE\", 30);",
     "max_chars": 15
@@ -3756,7 +3756,7 @@
   {
     "en": "LIVE HERO BANNER PREVIEW",
     "refs": [
-      "main/ui/menu_renderer.cpp:5939"
+      "main/ui/menu_renderer.cpp:5940"
     ],
     "context": "const char* prev_hdr_l   = TRW(\"LIVE HERO BANNER PREVIEW\", 28);",
     "max_chars": 28
@@ -3800,15 +3800,24 @@
     "en": "LOADING...",
     "refs": [
       "main/main.cpp:3832",
-      "main/ui/menu_renderer.cpp:4249"
+      "main/ui/menu_renderer.cpp:4250"
     ],
     "context": "art_placeholder = TRW(\"LOADING...\", 14);",
     "max_chars": 14
   },
   {
+    "en": "LOW MEMORY",
+    "refs": [
+      "main/main.cpp:3839",
+      "main/ui/menu_renderer.cpp:4248"
+    ],
+    "context": "art_placeholder = TRW(\"LOW MEMORY\", 14);",
+    "max_chars": 14
+  },
+  {
     "en": "Language, Diagnostics, About, Reset",
     "refs": [
-      "main/ui/menu_renderer.cpp:5158"
+      "main/ui/menu_renderer.cpp:5159"
     ],
     "context": "{ TRW(\"System & Maintenance\", 37), TRW(\"Language, Diagnostics, About, Reset\", 37),                p.accent2 },",
     "max_chars": 37
@@ -3816,7 +3825,7 @@
   {
     "en": "Language...",
     "refs": [
-      "main/ui/menu_renderer.cpp:4745"
+      "main/ui/menu_renderer.cpp:4746"
     ],
     "context": "draw_text_in_strip(sy, 18, ry + 1, TRW(\"Language...\", 18), c_accent, 18);",
     "max_chars": 18
@@ -3824,7 +3833,7 @@
   {
     "en": "Language: %s",
     "refs": [
-      "main/main.cpp:7568"
+      "main/main.cpp:7576"
     ],
     "context": "show_toast(TRF(\"Language: %s\", gamebub::i18n::language_native_name(g_ui_lang)), needs_redraw);"
   },
@@ -3846,7 +3855,7 @@
   {
     "en": "Launch Core (Pick Files)...",
     "refs": [
-      "main/ui/menu_renderer.cpp:4710"
+      "main/ui/menu_renderer.cpp:4711"
     ],
     "context": "draw_text_in_strip(sy, 18, ry + 1, TRW(\"Launch Core (Pick Files)...\", 41), c_green, 41);",
     "max_chars": 41
@@ -3902,14 +3911,14 @@
   {
     "en": "Loaded %u working cheats",
     "refs": [
-      "main/main.cpp:5511"
+      "main/main.cpp:5514"
     ],
     "context": "ingame_notice = TRF(\"Loaded %u working cheats\","
   },
   {
     "en": "Loading achievements...",
     "refs": [
-      "main/ui/menu_renderer.cpp:5602"
+      "main/ui/menu_renderer.cpp:5603"
     ],
     "context": "? TRW(\"Loading achievements...\", 36)",
     "max_chars": 36
@@ -3926,7 +3935,7 @@
   {
     "en": "Loading...",
     "refs": [
-      "main/main.cpp:5060"
+      "main/main.cpp:5063"
     ],
     "context": "aval = TRW(\"Loading...\", 14);",
     "max_chars": 14
@@ -3939,10 +3948,18 @@
     "context": "show_toast(TRF(\"Low battery (%d%%)\", std::clamp(np, 0, 100)), needs_redraw, 3'200'000);"
   },
   {
+    "en": "Low memory, retry later",
+    "refs": [
+      "main/main.cpp:6675"
+    ],
+    "context": "? TRW(\"Low memory, retry later\", 38)",
+    "max_chars": 38
+  },
+  {
     "en": "Low-power standby (Wake: POWER)",
     "refs": [
-      "main/ui/menu_renderer.cpp:4937",
-      "main/ui/menu_renderer.cpp:4994"
+      "main/ui/menu_renderer.cpp:4938",
+      "main/ui/menu_renderer.cpp:4995"
     ],
     "context": "{ TRW(\"Sleep Mode\", 39),              TRW(\"Low-power standby (Wake: POWER)\", 39),                 p.amber   },",
     "max_chars": 33
@@ -3950,9 +3967,9 @@
   {
     "en": "MANUAL CHEAT SEARCH",
     "refs": [
-      "main/main.cpp:6108",
-      "main/main.cpp:6509",
-      "main/main.cpp:6781"
+      "main/main.cpp:6111",
+      "main/main.cpp:6512",
+      "main/main.cpp:6789"
     ],
     "context": "g_ui.render_osk(g_fpga, TRW(\"MANUAL CHEAT SEARCH\", 42), osk_text, osk_row, osk_col, osk_shift, TRW(\"Search\", 8),",
     "max_chars": 42
@@ -4005,7 +4022,7 @@
   {
     "en": "MOUNTING USB SD...",
     "refs": [
-      "main/main.cpp:7308"
+      "main/main.cpp:7316"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"MOUNTING USB SD...\", 40), TRW(\"Please wait\", 40));",
     "max_chars": 40
@@ -4013,7 +4030,7 @@
   {
     "en": "MOVE: %s",
     "refs": [
-      "main/main.cpp:3922"
+      "main/main.cpp:3925"
     ],
     "context": "clip = fm_clip_is_move ? TRF(\"MOVE: %s\", fm_clip_name.c_str())"
   },
@@ -4045,7 +4062,7 @@
     "en": "Manual Cheat Search (Wi-Fi)",
     "refs": [
       "main/main.cpp:2630",
-      "main/main.cpp:5153"
+      "main/main.cpp:5156"
     ],
     "context": "rom_opt_rows.push_back({TRW(\"Manual Cheat Search (Wi-Fi)\", 38), \"\", false, false});",
     "max_chars": 34
@@ -4053,7 +4070,7 @@
   {
     "en": "Maps ROM & Cart box art to",
     "refs": [
-      "main/ui/menu_renderer.cpp:5951"
+      "main/ui/menu_renderer.cpp:5952"
     ],
     "context": "const char* art_l1       = art_filter_on ? TRW(\"Maps ROM & Cart box art to\", 27)",
     "max_chars": 27
@@ -4069,7 +4086,7 @@
   {
     "en": "Memory cards stay with the game",
     "refs": [
-      "main/main.cpp:6094"
+      "main/main.cpp:6097"
     ],
     "context": "ingame_notice.empty() ? std::string(TRW(\"Memory cards stay with the game\", 35))",
     "max_chars": 35
@@ -4118,7 +4135,7 @@
   {
     "en": "Mode: Softcore (Casual) only",
     "refs": [
-      "main/ui/menu_renderer.cpp:5381"
+      "main/ui/menu_renderer.cpp:5382"
     ],
     "context": "sub_line = TRW(\"Mode: Softcore (Casual) only\", 39);",
     "max_chars": 39
@@ -4126,7 +4143,7 @@
   {
     "en": "Modern",
     "refs": [
-      "main/ui/menu_renderer.cpp:5122"
+      "main/ui/menu_renderer.cpp:5123"
     ],
     "context": "st.ui_classic ? TRW(\"Classic\", 12) : TRW(\"Modern\", 12),",
     "max_chars": 12
@@ -4134,7 +4151,7 @@
   {
     "en": "Modern Home Screen enabled",
     "refs": [
-      "main/main.cpp:7071"
+      "main/main.cpp:7079"
     ],
     "context": ": TRW(\"Modern Home Screen enabled\", 38), needs_redraw);",
     "max_chars": 38
@@ -4142,7 +4159,7 @@
   {
     "en": "Mount SD Card over USB",
     "refs": [
-      "main/ui/menu_renderer.cpp:4726"
+      "main/ui/menu_renderer.cpp:4727"
     ],
     "context": "draw_text_in_strip(sy, 18, ry + 1, TRW(\"Mount SD Card over USB\", 41),",
     "max_chars": 41
@@ -4150,7 +4167,7 @@
   {
     "en": "Move (Cut)",
     "refs": [
-      "main/main.cpp:4146"
+      "main/main.cpp:4149"
     ],
     "context": "fm_action_labels.push_back(TRW(\"Move (Cut)\", 30));",
     "max_chars": 30
@@ -4158,7 +4175,7 @@
   {
     "en": "Move down to customize Vault # (0-999)",
     "refs": [
-      "main/ui/menu_renderer.cpp:5944"
+      "main/ui/menu_renderer.cpp:5945"
     ],
     "context": "? TRW(\"Move down to customize Vault # (0-999)\", 41)",
     "max_chars": 41
@@ -4166,7 +4183,7 @@
   {
     "en": "Move, Rename, Del",
     "refs": [
-      "main/ui/menu_renderer.cpp:4796"
+      "main/ui/menu_renderer.cpp:4797"
     ],
     "context": "{ 12, 117, 164, 45, TRW(\"FILE MANAGER\", 15), TRW(\"Move, Rename, Del\", 19),   p.gbc,     false },",
     "max_chars": 19
@@ -4174,7 +4191,7 @@
   {
     "en": "Moved!",
     "refs": [
-      "main/main.cpp:4205"
+      "main/main.cpp:4208"
     ],
     "context": "show_toast(was_move ? TRW(\"Moved!\", 38) : TRW(\"Copied!\", 38), needs_redraw);",
     "max_chars": 38
@@ -4182,7 +4199,7 @@
   {
     "en": "Multiple versions - pick match:",
     "refs": [
-      "main/main.cpp:6628"
+      "main/main.cpp:6631"
     ],
     "context": "cheat_src_subtitle = TRW(\"Multiple versions - pick match:\", 40);",
     "max_chars": 40
@@ -4223,8 +4240,8 @@
   {
     "en": "NEW FOLDER NAME",
     "refs": [
-      "main/main.cpp:6826",
-      "main/main.cpp:6939"
+      "main/main.cpp:6834",
+      "main/main.cpp:6947"
     ],
     "context": "osk_title      = TRW(\"NEW FOLDER NAME\", 42);",
     "max_chars": 42
@@ -4240,8 +4257,8 @@
   {
     "en": "NO AUTO MATCH FOUND",
     "refs": [
-      "main/main.cpp:5562",
-      "main/main.cpp:6605"
+      "main/main.cpp:5565",
+      "main/main.cpp:6608"
     ],
     "context": "g_ui.render_ingame_menu(g_fpga, TRW(\"NO AUTO MATCH FOUND\", 29), mrows, 0,",
     "max_chars": 29
@@ -4249,7 +4266,7 @@
   {
     "en": "NO BOX ART",
     "refs": [
-      "main/ui/menu_renderer.cpp:6440"
+      "main/ui/menu_renderer.cpp:6441"
     ],
     "context": "const char* no_art_lbl   = TRW(\"NO BOX ART\", 15);",
     "max_chars": 15
@@ -4281,8 +4298,8 @@
   {
     "en": "NO MATCHES FOUND",
     "refs": [
-      "main/main.cpp:5436",
-      "main/main.cpp:8427"
+      "main/main.cpp:5439",
+      "main/main.cpp:8435"
     ],
     "context": "g_ui.render_ingame_menu(g_fpga, sr.ok ? TRW(\"NO MATCHES FOUND\", 29) : TRW(\"SEARCH FAILED\", 29),",
     "max_chars": 29
@@ -4290,7 +4307,7 @@
   {
     "en": "NO ROMS IN THIS FOLDER",
     "refs": [
-      "main/main.cpp:7276"
+      "main/main.cpp:7284"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"NO ROMS IN THIS FOLDER\", 40),",
     "max_chars": 40
@@ -4298,7 +4315,7 @@
   {
     "en": "NO SD CARD",
     "refs": [
-      "main/ui/menu_renderer.cpp:4782"
+      "main/ui/menu_renderer.cpp:4783"
     ],
     "context": "st.sd_mounted ? TRW(\"SD READY\", 14) : TRW(\"NO SD CARD\", 14),",
     "max_chars": 14
@@ -4314,7 +4331,7 @@
   {
     "en": "Name already exists",
     "refs": [
-      "main/main.cpp:8474"
+      "main/main.cpp:8482"
     ],
     "context": "show_toast(TRW(\"Name already exists\", 38), needs_redraw);",
     "max_chars": 38
@@ -4322,7 +4339,7 @@
   {
     "en": "Network & Storage",
     "refs": [
-      "main/ui/menu_renderer.cpp:5157"
+      "main/ui/menu_renderer.cpp:5158"
     ],
     "context": "{ TRW(\"Network & Storage\", 37),    net_sub.c_str(),                                               p.amber   },",
     "max_chars": 37
@@ -4346,7 +4363,7 @@
   {
     "en": "New Folder...",
     "refs": [
-      "main/main.cpp:4155"
+      "main/main.cpp:4158"
     ],
     "context": "fm_action_labels.push_back(TRW(\"New Folder...\", 30));",
     "max_chars": 30
@@ -4354,7 +4371,7 @@
   {
     "en": "Next",
     "refs": [
-      "main/main.cpp:7407"
+      "main/main.cpp:7415"
     ],
     "context": "osk_submit_lbl = TRW(\"Next\", 8);",
     "max_chars": 8
@@ -4370,7 +4387,7 @@
   {
     "en": "No achievements for this game",
     "refs": [
-      "main/ui/menu_renderer.cpp:5603"
+      "main/ui/menu_renderer.cpp:5604"
     ],
     "context": ": TRW(\"No achievements for this game\", 36);",
     "max_chars": 36
@@ -4378,7 +4395,7 @@
   {
     "en": "No achievements loaded",
     "refs": [
-      "main/ui/menu_renderer.cpp:5565"
+      "main/ui/menu_renderer.cpp:5566"
     ],
     "context": "summary.status_text.empty() ? std::string(TRW(\"No achievements loaded\", 38)) : summary.status_text,",
     "max_chars": 38
@@ -4386,15 +4403,15 @@
   {
     "en": "No box art found",
     "refs": [
-      "main/main.cpp:6669"
+      "main/main.cpp:6676"
     ],
-    "context": "show_toast(ok ? TRW(\"Box art updated!\", 38) : TRW(\"No box art found\", 38), needs_redraw);",
+    "context": ": TRW(\"No box art found\", 38));",
     "max_chars": 38
   },
   {
     "en": "No cheats found in file.",
     "refs": [
-      "main/ui/menu_renderer.cpp:6622"
+      "main/ui/menu_renderer.cpp:6623"
     ],
     "context": "const char* empty_txt = TRW(\"No cheats found in file.\", 40);",
     "max_chars": 40
@@ -4410,7 +4427,7 @@
   {
     "en": "No matches - try shorter title",
     "refs": [
-      "main/main.cpp:5435"
+      "main/main.cpp:5438"
     ],
     "context": "mrows.push_back({sr.ok ? TRW(\"No matches - try shorter title\", 34) : TR(sr.error_msg), \"\", false, false});",
     "max_chars": 34
@@ -4444,8 +4461,8 @@
   {
     "en": "No networks found. Press START to rescan.",
     "refs": [
-      "main/main.cpp:7201",
-      "main/main.cpp:8306"
+      "main/main.cpp:7209",
+      "main/main.cpp:8314"
     ],
     "context": "wifi_status = TRNW(\"No networks found. Press START to rescan.\", 42);",
     "max_chars": 42
@@ -4461,7 +4478,7 @@
   {
     "en": "No other discs in this folder",
     "refs": [
-      "main/main.cpp:5908"
+      "main/main.cpp:5911"
     ],
     "context": "ingame_notice = TRW(\"No other discs in this folder\", 35);",
     "max_chars": 35
@@ -4477,7 +4494,7 @@
   {
     "en": "No save changes - cart untouched",
     "refs": [
-      "main/main.cpp:5301"
+      "main/main.cpp:5304"
     ],
     "context": "show_toast(TRW(\"No save changes - cart untouched\", 38), needs_redraw);",
     "max_chars": 38
@@ -4503,7 +4520,7 @@
   {
     "en": "Normal serial monitor works in default",
     "refs": [
-      "main/main.cpp:7837"
+      "main/main.cpp:7845"
     ],
     "context": "TRW(\"Normal serial monitor works in default\", 39),",
     "max_chars": 39
@@ -4511,7 +4528,7 @@
   {
     "en": "Not docked",
     "refs": [
-      "main/main.cpp:4012",
+      "main/main.cpp:4015",
       "main/ui/menu_renderer.cpp:3364"
     ],
     "context": "std::string dock_status = TRW(\"Not docked\", 28);",
@@ -4536,7 +4553,7 @@
   {
     "en": "OFF",
     "refs": [
-      "main/ui/menu_renderer.cpp:5132"
+      "main/ui/menu_renderer.cpp:5133"
     ],
     "context": "st.dock_swap_abxy ? TRW(\"ON\", 6) : TRW(\"OFF\", 6));",
     "max_chars": 6
@@ -4552,7 +4569,7 @@
   {
     "en": "ON",
     "refs": [
-      "main/ui/menu_renderer.cpp:5132"
+      "main/ui/menu_renderer.cpp:5133"
     ],
     "context": "st.dock_swap_abxy ? TRW(\"ON\", 6) : TRW(\"OFF\", 6));",
     "max_chars": 6
@@ -4568,7 +4585,7 @@
   {
     "en": "ORIGINAL",
     "refs": [
-      "main/ui/menu_renderer.cpp:5957"
+      "main/ui/menu_renderer.cpp:5958"
     ],
     "context": "const char* mode_lbl     = art_filter_on ? TRW(\"PHOSPHOR\", 12) : TRW(\"ORIGINAL\", 12);",
     "max_chars": 12
@@ -4576,7 +4593,7 @@
   {
     "en": "OVERLAY HUD CONFIG",
     "refs": [
-      "main/main.cpp:6098"
+      "main/main.cpp:6101"
     ],
     "context": "g_ui.render_ingame_menu(g_fpga, TRW(\"OVERLAY HUD CONFIG\", 29), rows, ingame_hud_sel,",
     "max_chars": 29
@@ -4584,9 +4601,9 @@
   {
     "en": "Off",
     "refs": [
-      "main/main.cpp:5083",
-      "main/main.cpp:5105",
-      "main/main.cpp:5129",
+      "main/main.cpp:5086",
+      "main/main.cpp:5108",
+      "main/main.cpp:5132",
       "main/core/core_launcher.cpp:4596"
     ],
     "context": "std::string(\"< \") + (g_perf_osd.enabled ? TRW(\"On\", 8) : TRW(\"Off\", 8)) + \" >\",",
@@ -4603,9 +4620,9 @@
   {
     "en": "On",
     "refs": [
-      "main/main.cpp:5083",
-      "main/main.cpp:5105",
-      "main/main.cpp:5129",
+      "main/main.cpp:5086",
+      "main/main.cpp:5108",
+      "main/main.cpp:5132",
       "main/core/core_launcher.cpp:4596"
     ],
     "context": "std::string(\"< \") + (g_perf_osd.enabled ? TRW(\"On\", 8) : TRW(\"Off\", 8)) + \" >\",",
@@ -4614,7 +4631,7 @@
   {
     "en": "Open File Manager...",
     "refs": [
-      "main/ui/menu_renderer.cpp:4707"
+      "main/ui/menu_renderer.cpp:4708"
     ],
     "context": "draw_text_in_strip(sy, 18, ry + 1, TRW(\"Open File Manager...\", 41), c_gbc, 41);",
     "max_chars": 41
@@ -4622,7 +4639,7 @@
   {
     "en": "Open Folder",
     "refs": [
-      "main/main.cpp:4138"
+      "main/main.cpp:4141"
     ],
     "context": "fm_action_labels.push_back(TRW(\"Open Folder\", 30));",
     "max_chars": 30
@@ -4630,7 +4647,7 @@
   {
     "en": "Open a ROM folder first",
     "refs": [
-      "main/main.cpp:7272"
+      "main/main.cpp:7280"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"FOLDER IS EMPTY\", 40), TRW(\"Open a ROM folder first\", 40));",
     "max_chars": 40
@@ -4638,7 +4655,7 @@
   {
     "en": "Open a system folder (GB, GBA...) first",
     "refs": [
-      "main/main.cpp:7277"
+      "main/main.cpp:7285"
     ],
     "context": "TRW(\"Open a system folder (GB, GBA...) first\", 40));",
     "max_chars": 40
@@ -4646,8 +4663,8 @@
   {
     "en": "Opening manual search...",
     "refs": [
-      "main/main.cpp:5561",
-      "main/main.cpp:6605"
+      "main/main.cpp:5564",
+      "main/main.cpp:6608"
     ],
     "context": "mrows.push_back({TRW(\"Opening manual search...\", 34), \"\", false, true});",
     "max_chars": 34
@@ -4681,7 +4698,7 @@
   {
     "en": "Overlay HUD",
     "refs": [
-      "main/main.cpp:5128"
+      "main/main.cpp:5131"
     ],
     "context": "rows.push_back({TRW(\"Overlay HUD\", 21),",
     "max_chars": 21
@@ -4689,7 +4706,7 @@
   {
     "en": "Overlay HUD...",
     "refs": [
-      "main/main.cpp:5082"
+      "main/main.cpp:5085"
     ],
     "context": "rows.push_back({TRW(\"Overlay HUD...\", 21),",
     "max_chars": 21
@@ -4698,7 +4715,7 @@
     "en": "PASS: %s",
     "refs": [
       "main/main.cpp:3027",
-      "main/main.cpp:8326"
+      "main/main.cpp:8334"
     ],
     "context": "g_ui.render_osk(g_fpga, TRF(\"PASS: %s\", chosen_ssid.c_str()), pass, r, c, sh, TRW(\"Connect\", 8),"
   },
@@ -4712,7 +4729,7 @@
   {
     "en": "PC detected, mounting... (B:Cancel)",
     "refs": [
-      "main/main.cpp:3979"
+      "main/main.cpp:3982"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"CONNECTING USB SD...\", 40), TRW(\"PC detected, mounting... (B:Cancel)\", 40));",
     "max_chars": 40
@@ -4720,7 +4737,7 @@
   {
     "en": "PHOSPHOR",
     "refs": [
-      "main/ui/menu_renderer.cpp:5957"
+      "main/ui/menu_renderer.cpp:5958"
     ],
     "context": "const char* mode_lbl     = art_filter_on ? TRW(\"PHOSPHOR\", 12) : TRW(\"ORIGINAL\", 12);",
     "max_chars": 12
@@ -4728,7 +4745,7 @@
   {
     "en": "PIP-BOY CRT (IN TESTING)",
     "refs": [
-      "main/main.cpp:3958"
+      "main/main.cpp:3961"
     ],
     "context": "TRW(\"PIP-BOY CRT (IN TESTING)\", 39),",
     "max_chars": 39
@@ -4736,7 +4753,7 @@
   {
     "en": "PIP-BOY CRT OPTIONS",
     "refs": [
-      "main/ui/menu_renderer.cpp:5937"
+      "main/ui/menu_renderer.cpp:5938"
     ],
     "context": "const char* hdr_txt      = TRW(\"PIP-BOY CRT OPTIONS\", 40);",
     "max_chars": 40
@@ -4752,7 +4769,7 @@
   {
     "en": "PLAY GAMES",
     "refs": [
-      "main/ui/menu_renderer.cpp:4794"
+      "main/ui/menu_renderer.cpp:4795"
     ],
     "context": "{ 12,  68, 164, 45, TRW(\"PLAY GAMES\", 15),   TRW(\"ROM Library & Art\", 19),   p.accent,  false },",
     "max_chars": 15
@@ -4760,8 +4777,8 @@
   {
     "en": "POWER & CARTRIDGE",
     "refs": [
-      "main/ui/menu_renderer.cpp:4798",
-      "main/ui/menu_renderer.cpp:4941"
+      "main/ui/menu_renderer.cpp:4799",
+      "main/ui/menu_renderer.cpp:4942"
     ],
     "context": "{ 12, 166, 336, 44, TRW(\"POWER & CARTRIDGE\", 36),",
     "max_chars": 36
@@ -4769,7 +4786,7 @@
   {
     "en": "POWER MENU",
     "refs": [
-      "main/ui/menu_renderer.cpp:5009"
+      "main/ui/menu_renderer.cpp:5010"
     ],
     "context": "const char* hdr_txt   = TRW(\"POWER MENU\", 26);",
     "max_chars": 26
@@ -4777,7 +4794,7 @@
   {
     "en": "POWER OFF: CART SAVE SYNC",
     "refs": [
-      "main/main.cpp:4542"
+      "main/main.cpp:4545"
     ],
     "context": "is_reboot ? TRW(\"REBOOT: CART SAVE SYNC\", 29) : TRW(\"POWER OFF: CART SAVE SYNC\", 29),",
     "max_chars": 29
@@ -4785,10 +4802,10 @@
   {
     "en": "POWERING OFF...",
     "refs": [
-      "main/main.cpp:4728",
-      "main/main.cpp:4730",
-      "main/main.cpp:6377",
-      "main/main.cpp:7339"
+      "main/main.cpp:4731",
+      "main/main.cpp:4733",
+      "main/main.cpp:6380",
+      "main/main.cpp:7347"
     ],
     "context": "g_ui.render_ingame_menu(g_fpga, TRW(\"POWERING OFF...\", 29), prows, 0, \"\", TRW(\"Do not unplug\", 35));",
     "max_chars": 29
@@ -4804,7 +4821,7 @@
   {
     "en": "PWR",
     "refs": [
-      "main/ui/menu_renderer.cpp:5005"
+      "main/ui/menu_renderer.cpp:5006"
     ],
     "context": "batt_str = TRW(\"PWR\", 6);",
     "max_chars": 6
@@ -4812,7 +4829,7 @@
   {
     "en": "Palette, GBP, Cart, FlashGBX, Art",
     "refs": [
-      "main/ui/menu_renderer.cpp:5154"
+      "main/ui/menu_renderer.cpp:5155"
     ],
     "context": "st.ui_classic ? TRW(\"Palette, GBP, Cart, FlashGBX, Art\", 37)",
     "max_chars": 37
@@ -4820,7 +4837,7 @@
   {
     "en": "Paste Here (Copy)",
     "refs": [
-      "main/main.cpp:4158"
+      "main/main.cpp:4161"
     ],
     "context": "fm_action_labels.push_back(fm_clip_is_move ? TRW(\"Paste Here (Move)\", 30) : TRW(\"Paste Here (Copy)\", 30));",
     "max_chars": 30
@@ -4828,7 +4845,7 @@
   {
     "en": "Paste Here (Move)",
     "refs": [
-      "main/main.cpp:4158"
+      "main/main.cpp:4161"
     ],
     "context": "fm_action_labels.push_back(fm_clip_is_move ? TRW(\"Paste Here (Move)\", 30) : TRW(\"Paste Here (Copy)\", 30));",
     "max_chars": 30
@@ -4836,7 +4853,7 @@
   {
     "en": "Paste failed",
     "refs": [
-      "main/main.cpp:4207"
+      "main/main.cpp:4210"
     ],
     "context": "show_toast(TRW(\"Paste failed\", 38), needs_redraw);",
     "max_chars": 38
@@ -4844,14 +4861,14 @@
   {
     "en": "Pending offline sync: %lu",
     "refs": [
-      "main/ui/menu_renderer.cpp:5378"
+      "main/ui/menu_renderer.cpp:5379"
     ],
     "context": "sub_line = TRF(\"Pending offline sync: %lu\", static_cast<unsigned long>(view.pending_sync_count));"
   },
   {
     "en": "Phosphor Color",
     "refs": [
-      "main/ui/menu_renderer.cpp:5907"
+      "main/ui/menu_renderer.cpp:5908"
     ],
     "context": "rows[rc++] = { PbRowId::Color,     TRW(\"Phosphor Color\", 18), col_val.c_str(), true, false };",
     "max_chars": 18
@@ -4859,7 +4876,7 @@
   {
     "en": "Pick Core & Disks",
     "refs": [
-      "main/ui/menu_renderer.cpp:4795"
+      "main/ui/menu_renderer.cpp:4796"
     ],
     "context": "{184,  68, 164, 45, TRW(\"LAUNCH CORE\", 15),  TRW(\"Pick Core & Disks\", 19),   p.green,   false },",
     "max_chars": 19
@@ -4867,7 +4884,7 @@
   {
     "en": "Pip-Boy CRT enabled",
     "refs": [
-      "main/main.cpp:7597"
+      "main/main.cpp:7605"
     ],
     "context": "show_toast(TRW(\"Pip-Boy CRT enabled\", 38), needs_redraw);",
     "max_chars": 38
@@ -4875,7 +4892,7 @@
   {
     "en": "Pip-Boy CRT is currently in testing;",
     "refs": [
-      "main/main.cpp:3959"
+      "main/main.cpp:3962"
     ],
     "context": "TRW(\"Pip-Boy CRT is currently in testing;\", 39),",
     "max_chars": 39
@@ -4883,7 +4900,7 @@
   {
     "en": "Pip-Boy CRT...",
     "refs": [
-      "main/ui/menu_renderer.cpp:4642"
+      "main/ui/menu_renderer.cpp:4643"
     ],
     "context": "draw_text_in_strip(sy, 18, ry + 1, TRW(\"Pip-Boy CRT...\", 18), c_accent, 18);",
     "max_chars": 18
@@ -4891,7 +4908,7 @@
   {
     "en": "Pip-Boy color, CRT sound & box-art filter",
     "refs": [
-      "main/ui/menu_renderer.cpp:5247"
+      "main/ui/menu_renderer.cpp:5248"
     ],
     "context": "info_line = TRW(\"Pip-Boy color, CRT sound & box-art filter\", 41);",
     "max_chars": 41
@@ -4899,7 +4916,7 @@
   {
     "en": "Play ROM",
     "refs": [
-      "main/main.cpp:4141"
+      "main/main.cpp:4144"
     ],
     "context": "fm_action_labels.push_back(TRW(\"Play ROM\", 30));",
     "max_chars": 30
@@ -4907,12 +4924,12 @@
   {
     "en": "Please wait",
     "refs": [
-      "main/main.cpp:4714",
-      "main/main.cpp:6374",
-      "main/main.cpp:7198",
-      "main/main.cpp:7308",
-      "main/main.cpp:7333",
-      "main/main.cpp:8303"
+      "main/main.cpp:4717",
+      "main/main.cpp:6377",
+      "main/main.cpp:7206",
+      "main/main.cpp:7316",
+      "main/main.cpp:7341",
+      "main/main.cpp:8311"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"REBOOTING...\", 40), TRW(\"Please wait\", 40));",
     "max_chars": 40
@@ -4921,10 +4938,10 @@
     "en": "Please wait...",
     "refs": [
       "main/main.cpp:2924",
-      "main/main.cpp:5272",
-      "main/main.cpp:5422",
-      "main/main.cpp:5474",
-      "main/main.cpp:5538"
+      "main/main.cpp:5275",
+      "main/main.cpp:5425",
+      "main/main.cpp:5477",
+      "main/main.cpp:5541"
     ],
     "context": "const char* ftxt = footer ? footer : TRW(\"Please wait...\", 35);",
     "max_chars": 34
@@ -4932,8 +4949,8 @@
   {
     "en": "Position",
     "refs": [
-      "main/main.cpp:5130",
-      "main/ui/menu_renderer.cpp:5305"
+      "main/main.cpp:5133",
+      "main/ui/menu_renderer.cpp:5306"
     ],
     "context": "rows.push_back({TRW(\"Position\", 15),",
     "max_chars": 15
@@ -4941,8 +4958,8 @@
   {
     "en": "Power Draw mA",
     "refs": [
-      "main/main.cpp:5140",
-      "main/ui/menu_renderer.cpp:5312"
+      "main/main.cpp:5143",
+      "main/ui/menu_renderer.cpp:5313"
     ],
     "context": "rows.push_back({TRW(\"Power Draw mA\", 23), g_perf_osd.has_metric(perf_metric::POWER)   ? TRW(\"[ ON ]\", 10) : TRW(\"[OFF ]\", 10), false, false});",
     "max_chars": 19
@@ -4965,9 +4982,9 @@
   {
     "en": "Power Off",
     "refs": [
-      "main/ui/menu_renderer.cpp:4736",
-      "main/ui/menu_renderer.cpp:4939",
-      "main/ui/menu_renderer.cpp:4996"
+      "main/ui/menu_renderer.cpp:4737",
+      "main/ui/menu_renderer.cpp:4940",
+      "main/ui/menu_renderer.cpp:4997"
     ],
     "context": "draw_text_in_strip(sy, 18, ry + 1, TRW(\"Power Off\", 41), c_text, 41);",
     "max_chars": 33
@@ -4976,8 +4993,8 @@
     "en": "Powered by RetroAchievements (Softcore)",
     "refs": [
       "main/ui/menu_renderer.cpp:3235",
-      "main/ui/menu_renderer.cpp:5353",
-      "main/ui/menu_renderer.cpp:5567"
+      "main/ui/menu_renderer.cpp:5354",
+      "main/ui/menu_renderer.cpp:5568"
     ],
     "context": "{ TRW(\"Powered by RetroAchievements (Softcore)\", 43),                   p.accent },",
     "max_chars": 39
@@ -4985,8 +5002,8 @@
   {
     "en": "Preparing cartridge save sync...",
     "refs": [
-      "main/main.cpp:4575",
-      "main/main.cpp:5271"
+      "main/main.cpp:4578",
+      "main/main.cpp:5274"
     ],
     "context": "erows.push_back({want_sync ? TRW(\"Preparing cartridge save sync...\", 34) : TRW(\"Saving SD backup...\", 34), \"\", false, true});",
     "max_chars": 34
@@ -4994,7 +5011,7 @@
   {
     "en": "Press A to browse 13 themes & preview",
     "refs": [
-      "main/ui/menu_renderer.cpp:5245"
+      "main/ui/menu_renderer.cpp:5246"
     ],
     "context": "info_line = TRW(\"Press A to browse 13 themes & preview\", 41);",
     "max_chars": 41
@@ -5002,7 +5019,7 @@
   {
     "en": "Press A to choose display language",
     "refs": [
-      "main/ui/menu_renderer.cpp:5257"
+      "main/ui/menu_renderer.cpp:5258"
     ],
     "context": "info_line = TRW(\"Press A to choose display language\", 41);",
     "max_chars": 41
@@ -5028,7 +5045,7 @@
     "en": "Press POWER to wake",
     "refs": [
       "main/main.cpp:1624",
-      "main/main.cpp:4694",
+      "main/main.cpp:4697",
       "main/ui/menu_renderer.cpp:2453"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"SLEEP MODE\", 40), TRW(\"Press POWER to wake\", 40));",
@@ -5037,7 +5054,7 @@
   {
     "en": "Press Y for New Folder or Paste",
     "refs": [
-      "main/ui/menu_renderer.cpp:6102"
+      "main/ui/menu_renderer.cpp:6103"
     ],
     "context": "const char* empty_l2 = TRW(\"Press Y for New Folder or Paste\", 41);",
     "max_chars": 41
@@ -5053,7 +5070,7 @@
   {
     "en": "Progress Indicator",
     "refs": [
-      "main/ui/menu_renderer.cpp:5408"
+      "main/ui/menu_renderer.cpp:5409"
     ],
     "context": "{ TRW(\"Progress Indicator\", 22),",
     "max_chars": 22
@@ -5077,7 +5094,7 @@
   {
     "en": "RA PASS: %s",
     "refs": [
-      "main/main.cpp:8362"
+      "main/main.cpp:8370"
     ],
     "context": "osk_title       = TRF(\"RA PASS: %s\", ra_osk_username.c_str());"
   },
@@ -5092,8 +5109,8 @@
   {
     "en": "READING SAVE DATA...",
     "refs": [
-      "main/main.cpp:4577",
-      "main/main.cpp:5266"
+      "main/main.cpp:4580",
+      "main/main.cpp:5269"
     ],
     "context": "want_sync ? TRW(\"READING SAVE DATA...\", 29) : TRW(\"SAVING & EXITING...\", 29),",
     "max_chars": 29
@@ -5101,7 +5118,7 @@
   {
     "en": "READY TO LAUNCH (START or A on Launch)",
     "refs": [
-      "main/main.cpp:4073"
+      "main/main.cpp:4076"
     ],
     "context": "? std::string(TRW(\"READY TO LAUNCH (START or A on Launch)\", 40))",
     "max_chars": 40
@@ -5109,7 +5126,7 @@
   {
     "en": "REBOOT: CART SAVE SYNC",
     "refs": [
-      "main/main.cpp:4542"
+      "main/main.cpp:4545"
     ],
     "context": "is_reboot ? TRW(\"REBOOT: CART SAVE SYNC\", 29) : TRW(\"POWER OFF: CART SAVE SYNC\", 29),",
     "max_chars": 29
@@ -5117,10 +5134,10 @@
   {
     "en": "REBOOTING...",
     "refs": [
-      "main/main.cpp:4712",
-      "main/main.cpp:4714",
-      "main/main.cpp:6374",
-      "main/main.cpp:7333"
+      "main/main.cpp:4715",
+      "main/main.cpp:4717",
+      "main/main.cpp:6377",
+      "main/main.cpp:7341"
     ],
     "context": "g_ui.render_ingame_menu(g_fpga, TRW(\"REBOOTING...\", 29), rrows, 0, \"\", TRW(\"Do not power off\", 35));",
     "max_chars": 29
@@ -5136,7 +5153,7 @@
   {
     "en": "REFRESHING BOX ART...",
     "refs": [
-      "main/main.cpp:6662"
+      "main/main.cpp:6665"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"REFRESHING BOX ART...\", 40), rom_opt_title);",
     "max_chars": 40
@@ -5144,9 +5161,9 @@
   {
     "en": "REMOUNTING SD...",
     "refs": [
-      "main/main.cpp:8264",
-      "main/main.cpp:8267",
-      "main/main.cpp:8282"
+      "main/main.cpp:8272",
+      "main/main.cpp:8275",
+      "main/main.cpp:8290"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"REMOUNTING SD...\", 40), TRW(\"Stopping USB drive...\", 40));",
     "max_chars": 40
@@ -5154,7 +5171,7 @@
   {
     "en": "RENAME ITEM",
     "refs": [
-      "main/main.cpp:6908"
+      "main/main.cpp:6916"
     ],
     "context": "osk_title      = TRW(\"RENAME ITEM\", 42);",
     "max_chars": 42
@@ -5162,14 +5179,14 @@
   {
     "en": "REQUIRED: Select %s",
     "refs": [
-      "main/main.cpp:4074"
+      "main/main.cpp:4077"
     ],
     "context": ": TRF(\"REQUIRED: Select %s\", first_missing.c_str());"
   },
   {
     "en": "RESET",
     "refs": [
-      "main/ui/menu_renderer.cpp:5673"
+      "main/ui/menu_renderer.cpp:5674"
     ],
     "context": "count_str = TRW(\"RESET\", 10);",
     "max_chars": 10
@@ -5177,7 +5194,7 @@
   {
     "en": "RESTORING DOCK+SERIAL",
     "refs": [
-      "main/main.cpp:7818"
+      "main/main.cpp:7826"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"RESTORING DOCK+SERIAL\", 40), TRW(\"Re-enumerating USB...\", 40));",
     "max_chars": 40
@@ -5185,7 +5202,7 @@
   {
     "en": "RETROACHIEVEMENTS",
     "refs": [
-      "main/ui/menu_renderer.cpp:5519"
+      "main/ui/menu_renderer.cpp:5520"
     ],
     "context": ": std::string(TRW(\"RETROACHIEVEMENTS\", 24)),",
     "max_chars": 24
@@ -5193,7 +5210,7 @@
   {
     "en": "RETROACHIEVEMENTS (SOFTCORE)",
     "refs": [
-      "main/ui/menu_renderer.cpp:5352"
+      "main/ui/menu_renderer.cpp:5353"
     ],
     "context": "const char* hdr_txt = TRW(\"RETROACHIEVEMENTS (SOFTCORE)\", 40);",
     "max_chars": 40
@@ -5201,7 +5218,7 @@
   {
     "en": "RETROACHIEVEMENTS USERNAME",
     "refs": [
-      "main/main.cpp:7406"
+      "main/main.cpp:7414"
     ],
     "context": "osk_title      = TRW(\"RETROACHIEVEMENTS USERNAME\", 42);",
     "max_chars": 42
@@ -5209,8 +5226,8 @@
   {
     "en": "RETRYING CART SYNC...",
     "refs": [
-      "main/main.cpp:4651",
-      "main/main.cpp:5353"
+      "main/main.cpp:4654",
+      "main/main.cpp:5356"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"RETRYING CART SYNC...\", 40), TRW(\"Do not remove cartridge\", 40));",
     "max_chars": 40
@@ -5226,7 +5243,7 @@
   {
     "en": "RETURNING TO MENU...",
     "refs": [
-      "main/main.cpp:5269"
+      "main/main.cpp:5272"
     ],
     "context": ": TRW(\"RETURNING TO MENU...\", 29));",
     "max_chars": 29
@@ -5234,7 +5251,7 @@
   {
     "en": "ROM Library & Art",
     "refs": [
-      "main/ui/menu_renderer.cpp:4794"
+      "main/ui/menu_renderer.cpp:4795"
     ],
     "context": "{ 12,  68, 164, 45, TRW(\"PLAY GAMES\", 15),   TRW(\"ROM Library & Art\", 19),   p.accent,  false },",
     "max_chars": 19
@@ -5242,8 +5259,8 @@
   {
     "en": "ROM OPTIONS",
     "refs": [
-      "main/main.cpp:3905",
-      "main/ui/menu_renderer.cpp:6330"
+      "main/main.cpp:3908",
+      "main/ui/menu_renderer.cpp:6331"
     ],
     "context": "rom_opt_rows, rom_opt_sel, TRW(\"ROM OPTIONS\", 24));",
     "max_chars": 24
@@ -5251,7 +5268,7 @@
   {
     "en": "ROM hidden",
     "refs": [
-      "main/main.cpp:6714"
+      "main/main.cpp:6722"
     ],
     "context": "show_toast(rom_opt_hidden ? TRW(\"ROM hidden\", 38) : TRW(\"ROM unhidden\", 38), needs_redraw);",
     "max_chars": 38
@@ -5259,7 +5276,7 @@
   {
     "en": "ROM unhidden",
     "refs": [
-      "main/main.cpp:6714"
+      "main/main.cpp:6722"
     ],
     "context": "show_toast(rom_opt_hidden ? TRW(\"ROM hidden\", 38) : TRW(\"ROM unhidden\", 38), needs_redraw);",
     "max_chars": 38
@@ -5268,7 +5285,7 @@
     "en": "RTC Override",
     "refs": [
       "main/main.cpp:2655",
-      "main/main.cpp:5112"
+      "main/main.cpp:5115"
     ],
     "context": "rom_opt_rows.push_back({TRW(\"RTC Override\", 22), std::string(\"< \") + lbl + \" >\", false, false});",
     "max_chars": 18
@@ -5276,7 +5293,7 @@
   {
     "en": "RTC changed - Restart Core to apply",
     "refs": [
-      "main/main.cpp:6075"
+      "main/main.cpp:6078"
     ],
     "context": "? std::string(TRW(\"RTC changed - Restart Core to apply\", 35))",
     "max_chars": 35
@@ -5308,7 +5325,7 @@
   {
     "en": "Radio OFF (0 mA)",
     "refs": [
-      "main/main.cpp:4027"
+      "main/main.cpp:4030"
     ],
     "context": "wifi_diag = TRW(\"Radio OFF (0 mA)\", 28);",
     "max_chars": 28
@@ -5332,8 +5349,8 @@
   {
     "en": "Re-enumerating USB...",
     "refs": [
-      "main/main.cpp:7818",
-      "main/main.cpp:7870"
+      "main/main.cpp:7826",
+      "main/main.cpp:7878"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"RESTORING DOCK+SERIAL\", 40), TRW(\"Re-enumerating USB...\", 40));",
     "max_chars": 40
@@ -5349,9 +5366,9 @@
   {
     "en": "Reboot System",
     "refs": [
-      "main/ui/menu_renderer.cpp:4733",
-      "main/ui/menu_renderer.cpp:4938",
-      "main/ui/menu_renderer.cpp:4995"
+      "main/ui/menu_renderer.cpp:4734",
+      "main/ui/menu_renderer.cpp:4939",
+      "main/ui/menu_renderer.cpp:4996"
     ],
     "context": "draw_text_in_strip(sy, 18, ry + 1, TRW(\"Reboot System\", 41), c_text, 41);",
     "max_chars": 33
@@ -5359,7 +5376,7 @@
   {
     "en": "Rebooting...",
     "refs": [
-      "main/main.cpp:7793"
+      "main/main.cpp:7801"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"FACTORY RESET DONE\", 40), TRW(\"Rebooting...\", 40));",
     "max_chars": 40
@@ -5367,7 +5384,7 @@
   {
     "en": "Reboots game! Save in-game first.",
     "refs": [
-      "main/main.cpp:6090"
+      "main/main.cpp:6093"
     ],
     "context": "TRW(\"Reboots game! Save in-game first.\", 35),",
     "max_chars": 35
@@ -5391,8 +5408,8 @@
   {
     "en": "Refresh Rate",
     "refs": [
-      "main/main.cpp:5134",
-      "main/ui/menu_renderer.cpp:5307"
+      "main/main.cpp:5137",
+      "main/ui/menu_renderer.cpp:5308"
     ],
     "context": "rows.push_back({TRW(\"Refresh Rate\", 19),",
     "max_chars": 19
@@ -5401,7 +5418,7 @@
     "en": "Remove from Dock and connect to PC",
     "refs": [
       "main/main.cpp:3240",
-      "main/main.cpp:7304"
+      "main/main.cpp:7312"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"UNDOCK FOR FLASHGBX\", 40), TRW(\"Remove from Dock and connect to PC\", 40));",
     "max_chars": 40
@@ -5409,7 +5426,7 @@
   {
     "en": "Rename",
     "refs": [
-      "main/main.cpp:6909"
+      "main/main.cpp:6917"
     ],
     "context": "osk_submit_lbl = TRW(\"Rename\", 8);",
     "max_chars": 8
@@ -5417,7 +5434,7 @@
   {
     "en": "Rename failed",
     "refs": [
-      "main/main.cpp:8491"
+      "main/main.cpp:8499"
     ],
     "context": "show_toast(ok ? TRW(\"Renamed!\", 38) : TRW(\"Rename failed\", 38), needs_redraw);",
     "max_chars": 38
@@ -5425,7 +5442,7 @@
   {
     "en": "Rename...",
     "refs": [
-      "main/main.cpp:4144"
+      "main/main.cpp:4147"
     ],
     "context": "fm_action_labels.push_back(TRW(\"Rename...\", 30));",
     "max_chars": 30
@@ -5433,7 +5450,7 @@
   {
     "en": "Renamed!",
     "refs": [
-      "main/main.cpp:8491"
+      "main/main.cpp:8499"
     ],
     "context": "show_toast(ok ? TRW(\"Renamed!\", 38) : TRW(\"Rename failed\", 38), needs_redraw);",
     "max_chars": 38
@@ -5448,8 +5465,8 @@
   {
     "en": "Reseat cartridge and retry sync?",
     "refs": [
-      "main/main.cpp:4611",
-      "main/main.cpp:5330"
+      "main/main.cpp:4614",
+      "main/main.cpp:5333"
     ],
     "context": "TRW(\"Reseat cartridge and retry sync?\", 39),",
     "max_chars": 39
@@ -5473,7 +5490,7 @@
   {
     "en": "Reset Theme to Default",
     "refs": [
-      "main/ui/menu_renderer.cpp:5681"
+      "main/ui/menu_renderer.cpp:5682"
     ],
     "context": "const char* rst_lbl    = TRW(\"Reset Theme to Default\", 25);",
     "max_chars": 25
@@ -5481,7 +5498,7 @@
   {
     "en": "Restart Core",
     "refs": [
-      "main/main.cpp:5045"
+      "main/main.cpp:5048"
     ],
     "context": "rows.push_back({TRW(\"Restart Core\", 34), \"\", false, false});",
     "max_chars": 34
@@ -5489,7 +5506,7 @@
   {
     "en": "Restoring USB & cartridge power",
     "refs": [
-      "main/main.cpp:6165"
+      "main/main.cpp:6168"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"EXITING FLASHGBX...\", 40), TRW(\"Restoring USB & cartridge power\", 40));",
     "max_chars": 40
@@ -5497,7 +5514,7 @@
   {
     "en": "Resume Game",
     "refs": [
-      "main/main.cpp:5042"
+      "main/main.cpp:5045"
     ],
     "context": "rows.push_back({TRW(\"Resume Game\", 34), \"\", false, true});",
     "max_chars": 34
@@ -5505,7 +5522,7 @@
   {
     "en": "Retro Pip-Boy UI clicks &",
     "refs": [
-      "main/ui/menu_renderer.cpp:5948"
+      "main/ui/menu_renderer.cpp:5949"
     ],
     "context": "const char* snd_l1       = TRW(\"Retro Pip-Boy UI clicks &\", 27);",
     "max_chars": 27
@@ -5513,7 +5530,7 @@
   {
     "en": "RetroAchievements...",
     "refs": [
-      "main/ui/menu_renderer.cpp:4697"
+      "main/ui/menu_renderer.cpp:4698"
     ],
     "context": "draw_text_in_strip(sy, 18, ry + 1, TRW(\"RetroAchievements...\", 21), c_accent, 21);",
     "max_chars": 21
@@ -5521,8 +5538,8 @@
   {
     "en": "Retry Sync",
     "refs": [
-      "main/main.cpp:4608",
-      "main/main.cpp:5327"
+      "main/main.cpp:4611",
+      "main/main.cpp:5330"
     ],
     "context": "TRW(\"Retry Sync\", 17),",
     "max_chars": 17
@@ -5530,7 +5547,7 @@
   {
     "en": "Return to game",
     "refs": [
-      "main/ui/menu_renderer.cpp:4987"
+      "main/ui/menu_renderer.cpp:4988"
     ],
     "context": ": TRW(\"Return to game\", 33);",
     "max_chars": 33
@@ -5538,7 +5555,7 @@
   {
     "en": "Return to game menu",
     "refs": [
-      "main/ui/menu_renderer.cpp:4986"
+      "main/ui/menu_renderer.cpp:4987"
     ],
     "context": ": over_ingame_menu  ? TRW(\"Return to game menu\", 33)",
     "max_chars": 33
@@ -5546,7 +5563,7 @@
   {
     "en": "Returning to keyboard...",
     "refs": [
-      "main/main.cpp:5437"
+      "main/main.cpp:5440"
     ],
     "context": "mrows, 0, \"\", TRW(\"Returning to keyboard...\", 35));",
     "max_chars": 35
@@ -5562,7 +5579,7 @@
   {
     "en": "Revert UI theme to default Synthwave",
     "refs": [
-      "main/ui/menu_renderer.cpp:5687"
+      "main/ui/menu_renderer.cpp:5688"
     ],
     "context": ": TRW(\"Revert UI theme to default Synthwave\", 41);",
     "max_chars": 41
@@ -5570,7 +5587,7 @@
   {
     "en": "SAVE SYNCED TO CART!",
     "refs": [
-      "main/main.cpp:4654"
+      "main/main.cpp:4657"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"SAVE SYNCED TO CART!\", 40), TRW(\"Continuing...\", 40));",
     "max_chars": 40
@@ -5578,8 +5595,8 @@
   {
     "en": "SAVING & EXITING...",
     "refs": [
-      "main/main.cpp:4577",
-      "main/main.cpp:5268"
+      "main/main.cpp:4580",
+      "main/main.cpp:5271"
     ],
     "context": "want_sync ? TRW(\"READING SAVE DATA...\", 29) : TRW(\"SAVING & EXITING...\", 29),",
     "max_chars": 29
@@ -5596,8 +5613,8 @@
     "en": "SCANNING WI-FI...",
     "refs": [
       "main/main.cpp:2954",
-      "main/main.cpp:7198",
-      "main/main.cpp:8303"
+      "main/main.cpp:7206",
+      "main/main.cpp:8311"
     ],
     "context": "show_status(TRW(\"SCANNING WI-FI...\", 29), TRW(\"Searching nearby networks...\", 34));",
     "max_chars": 29
@@ -5605,7 +5622,7 @@
   {
     "en": "SCRAPE COMPLETE",
     "refs": [
-      "main/main.cpp:8226"
+      "main/main.cpp:8234"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"SCRAPE COMPLETE\", 40),",
     "max_chars": 40
@@ -5613,7 +5630,7 @@
   {
     "en": "SCRAPE STOPPED",
     "refs": [
-      "main/main.cpp:8210"
+      "main/main.cpp:8218"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"SCRAPE STOPPED\", 40), TRW(\"Wi-Fi connection lost\", 40));",
     "max_chars": 40
@@ -5621,15 +5638,15 @@
   {
     "en": "SCRAPING %lu/%lu (Hold B:Cancel)",
     "refs": [
-      "main/main.cpp:8244"
+      "main/main.cpp:8252"
     ],
     "context": "TRF(\"SCRAPING %lu/%lu (Hold B:Cancel)\","
   },
   {
     "en": "SD READY",
     "refs": [
-      "main/ui/menu_renderer.cpp:4782",
-      "main/ui/menu_renderer.cpp:5935"
+      "main/ui/menu_renderer.cpp:4783",
+      "main/ui/menu_renderer.cpp:5936"
     ],
     "context": "st.sd_mounted ? TRW(\"SD READY\", 14) : TRW(\"NO SD CARD\", 14),",
     "max_chars": 14
@@ -5637,7 +5654,7 @@
   {
     "en": "SD REMOUNT FAILED",
     "refs": [
-      "main/main.cpp:8285"
+      "main/main.cpp:8293"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"SD REMOUNT FAILED\", 40), TRW(\"Check SD card and retry\", 40));",
     "max_chars": 40
@@ -5703,8 +5720,8 @@
   {
     "en": "SEARCH FAILED",
     "refs": [
-      "main/main.cpp:5436",
-      "main/main.cpp:8427"
+      "main/main.cpp:5439",
+      "main/main.cpp:8435"
     ],
     "context": "g_ui.render_ingame_menu(g_fpga, sr.ok ? TRW(\"NO MATCHES FOUND\", 29) : TRW(\"SEARCH FAILED\", 29),",
     "max_chars": 29
@@ -5712,8 +5729,8 @@
   {
     "en": "SEARCHING CHEATS...",
     "refs": [
-      "main/main.cpp:5421",
-      "main/main.cpp:8421"
+      "main/main.cpp:5424",
+      "main/main.cpp:8429"
     ],
     "context": "g_ui.render_ingame_menu(g_fpga, TRW(\"SEARCHING CHEATS...\", 29), prows, 0,",
     "max_chars": 29
@@ -5728,8 +5745,8 @@
   {
     "en": "SELECT CHEAT SOURCE",
     "refs": [
-      "main/main.cpp:6117",
-      "main/ui/menu_renderer.cpp:6730"
+      "main/main.cpp:6120",
+      "main/ui/menu_renderer.cpp:6731"
     ],
     "context": "g_ui.render_ingame_menu(g_fpga, TRW(\"SELECT CHEAT SOURCE\", 29), rows, ingame_src_sel,",
     "max_chars": 29
@@ -5746,7 +5763,7 @@
     "en": "SELECT WI-FI NETWORK",
     "refs": [
       "main/main.cpp:2983",
-      "main/ui/menu_renderer.cpp:6910"
+      "main/ui/menu_renderer.cpp:6911"
     ],
     "context": "g_ui.render_ingame_menu(g_fpga, TRW(\"SELECT WI-FI NETWORK\", 29), rows, sel,",
     "max_chars": 29
@@ -5754,7 +5771,7 @@
   {
     "en": "SESSION CHEATS",
     "refs": [
-      "main/main.cpp:6126"
+      "main/main.cpp:6129"
     ],
     "context": "g_ui.render_ingame_menu(g_fpga, TRW(\"SESSION CHEATS\", 29), rows, ingame_cheat_sel,",
     "max_chars": 29
@@ -5762,15 +5779,15 @@
   {
     "en": "SESSION CHEATS (%u ON)",
     "refs": [
-      "main/main.cpp:6121"
+      "main/main.cpp:6124"
     ],
     "context": "std::string ctitle = TRF(\"SESSION CHEATS (%u ON)\","
   },
   {
     "en": "SETTINGS",
     "refs": [
-      "main/ui/menu_renderer.cpp:4797",
-      "main/ui/menu_renderer.cpp:5200"
+      "main/ui/menu_renderer.cpp:4798",
+      "main/ui/menu_renderer.cpp:5201"
     ],
     "context": "{184, 117, 164, 45, TRW(\"SETTINGS\", 15),     TRW(\"Audio, Dock, Wi-Fi\", 19),  p.amber,   false },",
     "max_chars": 15
@@ -5778,14 +5795,14 @@
   {
     "en": "SETTINGS  v%s",
     "refs": [
-      "main/ui/menu_renderer.cpp:5160"
+      "main/ui/menu_renderer.cpp:5161"
     ],
     "context": "const std::string hdr_txt = TRF(\"SETTINGS  v%s\", GEM_OS_VERSION);"
   },
   {
     "en": "SETTINGS > DISPLAY & AUDIO",
     "refs": [
-      "main/ui/menu_renderer.cpp:5203"
+      "main/ui/menu_renderer.cpp:5204"
     ],
     "context": "case SettingsCategory::DisplayAudio:   title = TRW(\"SETTINGS > DISPLAY & AUDIO\", 40);   accent = p.accent;  break;",
     "max_chars": 40
@@ -5793,7 +5810,7 @@
   {
     "en": "SETTINGS > DOCK & INPUT",
     "refs": [
-      "main/ui/menu_renderer.cpp:5205"
+      "main/ui/menu_renderer.cpp:5206"
     ],
     "context": "case SettingsCategory::DockInput:      title = TRW(\"SETTINGS > DOCK & INPUT\", 40);      accent = p.wifi_on; break;",
     "max_chars": 40
@@ -5801,7 +5818,7 @@
   {
     "en": "SETTINGS > EMULATION & CORES",
     "refs": [
-      "main/ui/menu_renderer.cpp:5204"
+      "main/ui/menu_renderer.cpp:5205"
     ],
     "context": "case SettingsCategory::Emulation:      title = TRW(\"SETTINGS > EMULATION & CORES\", 40); accent = p.gbc;     break;",
     "max_chars": 40
@@ -5809,7 +5826,7 @@
   {
     "en": "SETTINGS > NETWORK & STORAGE",
     "refs": [
-      "main/ui/menu_renderer.cpp:5206"
+      "main/ui/menu_renderer.cpp:5207"
     ],
     "context": "case SettingsCategory::NetworkStorage: title = TRW(\"SETTINGS > NETWORK & STORAGE\", 40); accent = p.amber;   break;",
     "max_chars": 40
@@ -5817,7 +5834,7 @@
   {
     "en": "SETTINGS > SYSTEM",
     "refs": [
-      "main/ui/menu_renderer.cpp:5207"
+      "main/ui/menu_renderer.cpp:5208"
     ],
     "context": "case SettingsCategory::System:         title = TRW(\"SETTINGS > SYSTEM\", 40);            accent = p.accent2; break;",
     "max_chars": 40
@@ -5842,7 +5859,7 @@
   {
     "en": "SHIFT",
     "refs": [
-      "main/ui/menu_renderer.cpp:6980"
+      "main/ui/menu_renderer.cpp:6981"
     ],
     "context": "shift ? TRW(\"SHIFT*\", 9) : TRW(\"SHIFT\", 9),",
     "max_chars": 9
@@ -5850,7 +5867,7 @@
   {
     "en": "SHIFT*",
     "refs": [
-      "main/ui/menu_renderer.cpp:6980"
+      "main/ui/menu_renderer.cpp:6981"
     ],
     "context": "shift ? TRW(\"SHIFT*\", 9) : TRW(\"SHIFT\", 9),",
     "max_chars": 9
@@ -5859,7 +5876,7 @@
     "en": "SLEEP MODE",
     "refs": [
       "main/main.cpp:1624",
-      "main/main.cpp:4695"
+      "main/main.cpp:4698"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"SLEEP MODE\", 40), TRW(\"Press POWER to wake\", 40));",
     "max_chars": 29
@@ -5867,7 +5884,7 @@
   {
     "en": "SNES RAM cheat OFF",
     "refs": [
-      "main/main.cpp:5840"
+      "main/main.cpp:5843"
     ],
     "context": "ingame_notice = ci.enabled ? TRW(\"SNES RAM cheat ON\", 35) : TRW(\"SNES RAM cheat OFF\", 35);",
     "max_chars": 35
@@ -5875,7 +5892,7 @@
   {
     "en": "SNES RAM cheat ON",
     "refs": [
-      "main/main.cpp:5840"
+      "main/main.cpp:5843"
     ],
     "context": "ingame_notice = ci.enabled ? TRW(\"SNES RAM cheat ON\", 35) : TRW(\"SNES RAM cheat OFF\", 35);",
     "max_chars": 35
@@ -5883,7 +5900,7 @@
   {
     "en": "SNES RAM+ROM cheat OFF",
     "refs": [
-      "main/main.cpp:5838"
+      "main/main.cpp:5841"
     ],
     "context": "ingame_notice = ci.enabled ? TRW(\"SNES RAM+ROM cheat ON\", 35) : TRW(\"SNES RAM+ROM cheat OFF\", 35);",
     "max_chars": 35
@@ -5891,7 +5908,7 @@
   {
     "en": "SNES RAM+ROM cheat ON",
     "refs": [
-      "main/main.cpp:5838"
+      "main/main.cpp:5841"
     ],
     "context": "ingame_notice = ci.enabled ? TRW(\"SNES RAM+ROM cheat ON\", 35) : TRW(\"SNES RAM+ROM cheat OFF\", 35);",
     "max_chars": 35
@@ -5899,7 +5916,7 @@
   {
     "en": "SNES ROM OFF (relaunch if cached)",
     "refs": [
-      "main/main.cpp:5846"
+      "main/main.cpp:5849"
     ],
     "context": ": TRW(\"SNES ROM OFF (relaunch if cached)\", 35);",
     "max_chars": 35
@@ -5907,7 +5924,7 @@
   {
     "en": "SNES ROM ON (relaunch if cached)",
     "refs": [
-      "main/main.cpp:5845"
+      "main/main.cpp:5848"
     ],
     "context": "ingame_notice = ci.enabled ? TRW(\"SNES ROM ON (relaunch if cached)\", 35)",
     "max_chars": 35
@@ -5915,7 +5932,7 @@
   {
     "en": "SOFTCORE",
     "refs": [
-      "main/ui/menu_renderer.cpp:5512"
+      "main/ui/menu_renderer.cpp:5513"
     ],
     "context": "std::snprintf(stat_buf, sizeof(stat_buf), \"%s\", TRW(\"SOFTCORE\", 12));",
     "max_chars": 12
@@ -5923,7 +5940,7 @@
   {
     "en": "SPACE",
     "refs": [
-      "main/ui/menu_renderer.cpp:6982"
+      "main/ui/menu_renderer.cpp:6983"
     ],
     "context": "TRW(\"SPACE\", 9),",
     "max_chars": 9
@@ -5977,8 +5994,8 @@
   {
     "en": "SRAM write-back failed",
     "refs": [
-      "main/main.cpp:4599",
-      "main/main.cpp:5318"
+      "main/main.cpp:4602",
+      "main/main.cpp:5321"
     ],
     "context": "? std::string(TRW(\"SRAM write-back failed\", 39))",
     "max_chars": 39
@@ -6011,7 +6028,7 @@
   {
     "en": "SWITCH TO GB (DMG) MODE?",
     "refs": [
-      "main/main.cpp:6087"
+      "main/main.cpp:6090"
     ],
     "context": "const char* gb_title = pending_gb_cart_dmg ? TRW(\"SWITCH TO GB (DMG) MODE?\", 29)",
     "max_chars": 29
@@ -6019,7 +6036,7 @@
   {
     "en": "SWITCH TO GBC/AUTO MODE?",
     "refs": [
-      "main/main.cpp:6088"
+      "main/main.cpp:6091"
     ],
     "context": ": TRW(\"SWITCH TO GBC/AUTO MODE?\", 29);",
     "max_chars": 29
@@ -6052,7 +6069,7 @@
   {
     "en": "Save & Exit",
     "refs": [
-      "main/main.cpp:5124"
+      "main/main.cpp:5127"
     ],
     "context": ": (g_launcher->has_save_file() ? TRW(\"Save & Exit\", 34) : TRW(\"Exit to Menu\", 34));",
     "max_chars": 34
@@ -6060,8 +6077,8 @@
   {
     "en": "Save & Sync to Cart",
     "refs": [
-      "main/main.cpp:4528",
-      "main/main.cpp:5161"
+      "main/main.cpp:4531",
+      "main/main.cpp:5164"
     ],
     "context": "crows.push_back({TRW(\"Save & Sync to Cart\", 21), TRW(\"Write Save\", 12), false, true});",
     "max_chars": 21
@@ -6077,7 +6094,7 @@
   {
     "en": "Save game & cleanly restart",
     "refs": [
-      "main/ui/menu_renderer.cpp:4995"
+      "main/ui/menu_renderer.cpp:4996"
     ],
     "context": "{ TRW(\"Reboot System\", 33), in_game ? TRW(\"Save game & cleanly restart\", 33) : TRW(\"Clean restart\", 33),  p.amber   },",
     "max_chars": 33
@@ -6085,7 +6102,7 @@
   {
     "en": "Save game & shut down",
     "refs": [
-      "main/ui/menu_renderer.cpp:4996"
+      "main/ui/menu_renderer.cpp:4997"
     ],
     "context": "{ TRW(\"Power Off\", 33),     in_game ? TRW(\"Save game & shut down\", 33) : TRW(\"Clean shutdown\", 33),       p.accent2 },",
     "max_chars": 33
@@ -6093,8 +6110,8 @@
   {
     "en": "Save synced & verified on cart!",
     "refs": [
-      "main/main.cpp:5299",
-      "main/main.cpp:5356"
+      "main/main.cpp:5302",
+      "main/main.cpp:5359"
     ],
     "context": "show_toast(TRW(\"Save synced & verified on cart!\", 38), needs_redraw);",
     "max_chars": 38
@@ -6102,7 +6119,7 @@
   {
     "en": "Saved - relaunch game to apply",
     "refs": [
-      "main/main.cpp:5843"
+      "main/main.cpp:5846"
     ],
     "context": "ingame_notice = TRW(\"Saved - relaunch game to apply\", 35);",
     "max_chars": 35
@@ -6119,7 +6136,7 @@
   {
     "en": "Saving SD backup...",
     "refs": [
-      "main/main.cpp:4575"
+      "main/main.cpp:4578"
     ],
     "context": "erows.push_back({want_sync ? TRW(\"Preparing cartridge save sync...\", 34) : TRW(\"Saving SD backup...\", 34), \"\", false, true});",
     "max_chars": 34
@@ -6127,7 +6144,7 @@
   {
     "en": "Saving states & loading new disc...",
     "refs": [
-      "main/main.cpp:5754"
+      "main/main.cpp:5757"
     ],
     "context": "drows.push_back({TRW(\"Saving states & loading new disc...\", 35), \"\", false, true});",
     "max_chars": 35
@@ -6143,7 +6160,7 @@
   {
     "en": "Scan Wi-Fi Networks...",
     "refs": [
-      "main/ui/menu_renderer.cpp:4694"
+      "main/ui/menu_renderer.cpp:4695"
     ],
     "context": "draw_text_in_strip(sy, 18, ry + 1, TRW(\"Scan Wi-Fi Networks...\", 41), c_text, 41);",
     "max_chars": 41
@@ -6167,7 +6184,7 @@
   {
     "en": "Scanning cores...",
     "refs": [
-      "main/main.cpp:8267"
+      "main/main.cpp:8275"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"REMOUNTING SD...\", 40), TRW(\"Scanning cores...\", 40));",
     "max_chars": 40
@@ -6183,7 +6200,7 @@
   {
     "en": "Scrape Active Folder",
     "refs": [
-      "main/ui/menu_renderer.cpp:4723"
+      "main/ui/menu_renderer.cpp:4724"
     ],
     "context": "draw_text_in_strip(sy, 18, ry + 1, TRW(\"Scrape Active Folder\", 41), c_text, 41);",
     "max_chars": 41
@@ -6191,7 +6208,7 @@
   {
     "en": "Scrape box art for this folder?",
     "refs": [
-      "main/main.cpp:7280"
+      "main/main.cpp:7288"
     ],
     "context": "} else if (!ensure_wifi_ready_for_action(TRW(\"Scrape box art for this folder?\", 39), false, cur)) {",
     "max_chars": 39
@@ -6199,14 +6216,14 @@
   {
     "en": "Screen: %s | Swap ABXY: %s",
     "refs": [
-      "main/ui/menu_renderer.cpp:5130"
+      "main/ui/menu_renderer.cpp:5131"
     ],
     "context": "dock_sub = TRF(\"Screen: %s | Swap ABXY: %s\","
   },
   {
     "en": "Screenshot failed",
     "refs": [
-      "main/main.cpp:4126"
+      "main/main.cpp:4129"
     ],
     "context": "show_toast(ok ? TRW(\"Screenshot saved!\", 38) : TRW(\"Screenshot failed\", 38), toast_redraw);",
     "max_chars": 38
@@ -6214,7 +6231,7 @@
   {
     "en": "Screenshot failed: no SD",
     "refs": [
-      "main/main.cpp:4112"
+      "main/main.cpp:4115"
     ],
     "context": "show_toast(TRW(\"Screenshot failed: no SD\", 38), toast_redraw);",
     "max_chars": 38
@@ -6222,7 +6239,7 @@
   {
     "en": "Screenshot saved!",
     "refs": [
-      "main/main.cpp:4126"
+      "main/main.cpp:4129"
     ],
     "context": "show_toast(ok ? TRW(\"Screenshot saved!\", 38) : TRW(\"Screenshot failed\", 38), toast_redraw);",
     "max_chars": 38
@@ -6230,9 +6247,9 @@
   {
     "en": "Search",
     "refs": [
-      "main/main.cpp:6108",
-      "main/main.cpp:6510",
-      "main/main.cpp:6782"
+      "main/main.cpp:6111",
+      "main/main.cpp:6513",
+      "main/main.cpp:6790"
     ],
     "context": "g_ui.render_osk(g_fpga, TRW(\"MANUAL CHEAT SEARCH\", 42), osk_text, osk_row, osk_col, osk_shift, TRW(\"Search\", 8),",
     "max_chars": 8
@@ -6240,10 +6257,10 @@
   {
     "en": "Search online cheat database?",
     "refs": [
-      "main/main.cpp:5389",
-      "main/main.cpp:5405",
-      "main/main.cpp:6504",
-      "main/main.cpp:8407"
+      "main/main.cpp:5392",
+      "main/main.cpp:5408",
+      "main/main.cpp:6507",
+      "main/main.cpp:8415"
     ],
     "context": "if (!ensure_wifi_ready_for_action(TRW(\"Search online cheat database?\", 39), true, cur)) {",
     "max_chars": 39
@@ -6251,7 +6268,7 @@
   {
     "en": "Search: %s",
     "refs": [
-      "main/main.cpp:8442"
+      "main/main.cpp:8450"
     ],
     "context": "cheat_src_subtitle = TRF(\"Search: %s\", sr.identified_name.c_str());"
   },
@@ -6276,7 +6293,7 @@
   {
     "en": "Select >",
     "refs": [
-      "main/main.cpp:5049"
+      "main/main.cpp:5052"
     ],
     "context": "rows.push_back({TRW(\"Change Disc...\", 21), TRW(\"Select >\", 12), false, false});",
     "max_chars": 12
@@ -6292,7 +6309,7 @@
   {
     "en": "Serial/JTAG disables Dock support",
     "refs": [
-      "main/main.cpp:7822"
+      "main/main.cpp:7830"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"UNDOCK FIRST\", 40), TRW(\"Serial/JTAG disables Dock support\", 40));",
     "max_chars": 40
@@ -6308,7 +6325,7 @@
   {
     "en": "Show Battery",
     "refs": [
-      "main/ui/menu_renderer.cpp:5311"
+      "main/ui/menu_renderer.cpp:5312"
     ],
     "context": "{ TRW(\"Show Battery\", 19),  cfg.has_metric(perf_metric::BATTERY) ? on_lbl : off_lbl, cfg.has_metric(perf_metric::BATTERY) },",
     "max_chars": 19
@@ -6316,7 +6333,7 @@
   {
     "en": "Show CPU %",
     "refs": [
-      "main/ui/menu_renderer.cpp:5309"
+      "main/ui/menu_renderer.cpp:5310"
     ],
     "context": "{ TRW(\"Show CPU %\", 19),    cfg.has_metric(perf_metric::CPU)     ? on_lbl : off_lbl, cfg.has_metric(perf_metric::CPU) },",
     "max_chars": 19
@@ -6324,7 +6341,7 @@
   {
     "en": "Show Clock",
     "refs": [
-      "main/ui/menu_renderer.cpp:5313"
+      "main/ui/menu_renderer.cpp:5314"
     ],
     "context": "{ TRW(\"Show Clock\", 19),    cfg.has_metric(perf_metric::CLOCK)   ? on_lbl : off_lbl, cfg.has_metric(perf_metric::CLOCK) },",
     "max_chars": 19
@@ -6332,7 +6349,7 @@
   {
     "en": "Show FPS",
     "refs": [
-      "main/ui/menu_renderer.cpp:5308"
+      "main/ui/menu_renderer.cpp:5309"
     ],
     "context": "{ TRW(\"Show FPS\", 19),      cfg.has_metric(perf_metric::FPS)     ? on_lbl : off_lbl, cfg.has_metric(perf_metric::FPS) },",
     "max_chars": 19
@@ -6340,7 +6357,7 @@
   {
     "en": "Show Free RAM",
     "refs": [
-      "main/ui/menu_renderer.cpp:5310"
+      "main/ui/menu_renderer.cpp:5311"
     ],
     "context": "{ TRW(\"Show Free RAM\", 19), cfg.has_metric(perf_metric::RAM)     ? on_lbl : off_lbl, cfg.has_metric(perf_metric::RAM) },",
     "max_chars": 19
@@ -6348,7 +6365,7 @@
   {
     "en": "Shows ROM & Cart box art in",
     "refs": [
-      "main/ui/menu_renderer.cpp:5952"
+      "main/ui/menu_renderer.cpp:5953"
     ],
     "context": ": TRW(\"Shows ROM & Cart box art in\", 27);",
     "max_chars": 27
@@ -6356,7 +6373,7 @@
   {
     "en": "Sign In",
     "refs": [
-      "main/main.cpp:8363"
+      "main/main.cpp:8371"
     ],
     "context": "osk_submit_lbl  = TRW(\"Sign In\", 8);",
     "max_chars": 8
@@ -6364,7 +6381,7 @@
   {
     "en": "Sign In (Keyboard)...",
     "refs": [
-      "main/ui/menu_renderer.cpp:5398"
+      "main/ui/menu_renderer.cpp:5399"
     ],
     "context": "{ view.signed_in ? TRW(\"Switch Account (Keyboard)...\", 36) : TRW(\"Sign In (Keyboard)...\", 36),",
     "max_chars": 36
@@ -6372,7 +6389,7 @@
   {
     "en": "Sign Out",
     "refs": [
-      "main/ui/menu_renderer.cpp:5402"
+      "main/ui/menu_renderer.cpp:5403"
     ],
     "context": "{ TRW(\"Sign Out\", 22),",
     "max_chars": 22
@@ -6380,8 +6397,8 @@
   {
     "en": "Sign in to RetroAchievements?",
     "refs": [
-      "main/main.cpp:7418",
-      "main/main.cpp:8376"
+      "main/main.cpp:7426",
+      "main/main.cpp:8384"
     ],
     "context": "} else if (ensure_wifi_ready_for_action(TRW(\"Sign in to RetroAchievements?\", 39), false, cur)) {",
     "max_chars": 39
@@ -6389,7 +6406,7 @@
   {
     "en": "Signed out (token cleared)",
     "refs": [
-      "main/main.cpp:7438"
+      "main/main.cpp:7446"
     ],
     "context": "ra_status_override = TRW(\"Signed out (token cleared)\", 39);",
     "max_chars": 39
@@ -6397,7 +6414,7 @@
   {
     "en": "Signed out of RetroAchievements",
     "refs": [
-      "main/main.cpp:7439"
+      "main/main.cpp:7447"
     ],
     "context": "show_toast(TRW(\"Signed out of RetroAchievements\", 38), needs_redraw);",
     "max_chars": 38
@@ -6405,8 +6422,8 @@
   {
     "en": "Signing in to RetroAchievements...",
     "refs": [
-      "main/main.cpp:8383",
-      "main/ui/menu_renderer.cpp:5359"
+      "main/main.cpp:8391",
+      "main/ui/menu_renderer.cpp:5360"
     ],
     "context": "ra_status_override = TRW(\"Signing in to RetroAchievements...\", 39);",
     "max_chars": 39
@@ -6414,7 +6431,7 @@
   {
     "en": "Skip Sync & Power Off",
     "refs": [
-      "main/main.cpp:4529"
+      "main/main.cpp:4532"
     ],
     "context": "crows.push_back({is_reboot ? TRW(\"Skip Sync & Reboot\", 21) : TRW(\"Skip Sync & Power Off\", 21), TRW(\"Skip Write\", 12), false, false});",
     "max_chars": 21
@@ -6422,7 +6439,7 @@
   {
     "en": "Skip Sync & Reboot",
     "refs": [
-      "main/main.cpp:4529"
+      "main/main.cpp:4532"
     ],
     "context": "crows.push_back({is_reboot ? TRW(\"Skip Sync & Reboot\", 21) : TRW(\"Skip Sync & Power Off\", 21), TRW(\"Skip Write\", 12), false, false});",
     "max_chars": 21
@@ -6430,8 +6447,8 @@
   {
     "en": "Skip Write",
     "refs": [
-      "main/main.cpp:4529",
-      "main/main.cpp:5162"
+      "main/main.cpp:4532",
+      "main/main.cpp:5165"
     ],
     "context": "crows.push_back({is_reboot ? TRW(\"Skip Sync & Reboot\", 21) : TRW(\"Skip Sync & Power Off\", 21), TRW(\"Skip Write\", 12), false, false});",
     "max_chars": 12
@@ -6439,8 +6456,8 @@
   {
     "en": "Sleep Mode",
     "refs": [
-      "main/ui/menu_renderer.cpp:4937",
-      "main/ui/menu_renderer.cpp:4994"
+      "main/ui/menu_renderer.cpp:4938",
+      "main/ui/menu_renderer.cpp:4995"
     ],
     "context": "{ TRW(\"Sleep Mode\", 39),              TRW(\"Low-power standby (Wake: POWER)\", 39),                 p.amber   },",
     "max_chars": 33
@@ -6456,7 +6473,7 @@
   {
     "en": "Slot: GB/GBC Mode  (X: Cheats)",
     "refs": [
-      "main/ui/menu_renderer.cpp:4934"
+      "main/ui/menu_renderer.cpp:4935"
     ],
     "context": "is_gb_cart ? TRW(\"Slot: GB/GBC Mode  (X: Cheats)\", 39) : TRW(\"Slot: GBA Mode  (X: Cheats)\", 39), p.accent  },",
     "max_chars": 39
@@ -6464,7 +6481,7 @@
   {
     "en": "Slot: GBA Mode  (X: Cheats)",
     "refs": [
-      "main/ui/menu_renderer.cpp:4934"
+      "main/ui/menu_renderer.cpp:4935"
     ],
     "context": "is_gb_cart ? TRW(\"Slot: GB/GBC Mode  (X: Cheats)\", 39) : TRW(\"Slot: GBA Mode  (X: Cheats)\", 39), p.accent  },",
     "max_chars": 39
@@ -6472,7 +6489,7 @@
   {
     "en": "Softcore >",
     "refs": [
-      "main/main.cpp:5062"
+      "main/main.cpp:5065"
     ],
     "context": "aval = TRW(\"Softcore >\", 14);",
     "max_chars": 14
@@ -6480,7 +6497,7 @@
   {
     "en": "Softcore Mode (Casual)",
     "refs": [
-      "main/ui/menu_renderer.cpp:5528"
+      "main/ui/menu_renderer.cpp:5529"
     ],
     "context": "sub_text = TRW(\"Softcore Mode (Casual)\", 38);",
     "max_chars": 38
@@ -6488,7 +6505,7 @@
   {
     "en": "Softcore only via retroachievements.org",
     "refs": [
-      "main/ui/menu_renderer.cpp:5227"
+      "main/ui/menu_renderer.cpp:5228"
     ],
     "context": "info_line = TRW(\"Softcore only via retroachievements.org\", 41);",
     "max_chars": 41
@@ -6513,7 +6530,7 @@
   {
     "en": "Standby active",
     "refs": [
-      "main/main.cpp:4695"
+      "main/main.cpp:4698"
     ],
     "context": "g_ui.render_ingame_menu(g_fpga, TRW(\"SLEEP MODE\", 29), srows, 0, \"\", TRW(\"Standby active\", 35));",
     "max_chars": 35
@@ -6521,7 +6538,7 @@
   {
     "en": "Status: Audio ACTIVE",
     "refs": [
-      "main/ui/menu_renderer.cpp:5950"
+      "main/ui/menu_renderer.cpp:5951"
     ],
     "context": "const char* snd_st       = crt_sound_on ? TRW(\"Status: Audio ACTIVE\", 27) : TRW(\"Status: Audio MUTED\", 27);",
     "max_chars": 27
@@ -6529,7 +6546,7 @@
   {
     "en": "Status: Audio MUTED",
     "refs": [
-      "main/ui/menu_renderer.cpp:5950"
+      "main/ui/menu_renderer.cpp:5951"
     ],
     "context": "const char* snd_st       = crt_sound_on ? TRW(\"Status: Audio ACTIVE\", 27) : TRW(\"Status: Audio MUTED\", 27);",
     "max_chars": 27
@@ -6545,7 +6562,7 @@
   {
     "en": "Stopping USB drive...",
     "refs": [
-      "main/main.cpp:8264"
+      "main/main.cpp:8272"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"REMOUNTING SD...\", 40), TRW(\"Stopping USB drive...\", 40));",
     "max_chars": 40
@@ -6553,8 +6570,8 @@
   {
     "en": "Style",
     "refs": [
-      "main/main.cpp:5132",
-      "main/ui/menu_renderer.cpp:5306"
+      "main/main.cpp:5135",
+      "main/ui/menu_renderer.cpp:5307"
     ],
     "context": "rows.push_back({TRW(\"Style\", 15),",
     "max_chars": 15
@@ -6562,7 +6579,7 @@
   {
     "en": "Switch & Reboot Game",
     "refs": [
-      "main/main.cpp:5165"
+      "main/main.cpp:5168"
     ],
     "context": "rows.push_back({TRW(\"Switch & Reboot Game\", 21), pending_gb_cart_dmg ? \"DMG\" : \"GBC\", false, true});",
     "max_chars": 21
@@ -6570,7 +6587,7 @@
   {
     "en": "Switch Account (Keyboard)...",
     "refs": [
-      "main/ui/menu_renderer.cpp:5398"
+      "main/ui/menu_renderer.cpp:5399"
     ],
     "context": "{ view.signed_in ? TRW(\"Switch Account (Keyboard)...\", 36) : TRW(\"Sign In (Keyboard)...\", 36),",
     "max_chars": 36
@@ -6586,7 +6603,7 @@
   {
     "en": "Switch themes if you hit any issues.",
     "refs": [
-      "main/main.cpp:3964"
+      "main/main.cpp:3967"
     ],
     "context": "TRW(\"Switch themes if you hit any issues.\", 39),",
     "max_chars": 39
@@ -6594,7 +6611,7 @@
   {
     "en": "System & Maintenance",
     "refs": [
-      "main/ui/menu_renderer.cpp:5158"
+      "main/ui/menu_renderer.cpp:5159"
     ],
     "context": "{ TRW(\"System & Maintenance\", 37), TRW(\"Language, Diagnostics, About, Reset\", 37),                p.accent2 },",
     "max_chars": 37
@@ -6602,7 +6619,7 @@
   {
     "en": "System Diagnostics...",
     "refs": [
-      "main/ui/menu_renderer.cpp:4730"
+      "main/ui/menu_renderer.cpp:4731"
     ],
     "context": "draw_text_in_strip(sy, 18, ry + 1, TRW(\"System Diagnostics...\", 41), c_amber, 41);",
     "max_chars": 41
@@ -6618,7 +6635,7 @@
   {
     "en": "Target name already exists",
     "refs": [
-      "main/main.cpp:4179"
+      "main/main.cpp:4182"
     ],
     "context": "show_toast(TRW(\"Target name already exists\", 38), needs_redraw);",
     "max_chars": 38
@@ -6642,8 +6659,8 @@
   {
     "en": "Theme reset to Synthwave",
     "refs": [
-      "main/main.cpp:7495",
-      "main/main.cpp:7504"
+      "main/main.cpp:7503",
+      "main/main.cpp:7512"
     ],
     "context": "show_toast(TRW(\"Theme reset to Synthwave\", 38), needs_redraw);",
     "max_chars": 38
@@ -6651,14 +6668,14 @@
   {
     "en": "Theme: %s",
     "refs": [
-      "main/main.cpp:7524"
+      "main/main.cpp:7532"
     ],
     "context": "show_toast(TRF(\"Theme: %s\", TR(gamebub::ui::ui_theme_label(g_ui_theme))), needs_redraw);"
   },
   {
     "en": "This cannot be undone.",
     "refs": [
-      "main/main.cpp:3939"
+      "main/main.cpp:3942"
     ],
     "context": "fm_del_is_dir ? TRW(\"All contents will be erased!\", 39) : TRW(\"This cannot be undone.\", 39),",
     "max_chars": 39
@@ -6675,7 +6692,7 @@
   {
     "en": "Time Zone",
     "refs": [
-      "main/ui/menu_renderer.cpp:4647"
+      "main/ui/menu_renderer.cpp:4648"
     ],
     "context": "draw_text_in_strip(sy, 18, ry + 1, TRW(\"Time Zone\", 18), c_text, 18);",
     "max_chars": 18
@@ -6683,7 +6700,7 @@
   {
     "en": "Tints UI, CRT glow, banner & boot",
     "refs": [
-      "main/ui/menu_renderer.cpp:5938"
+      "main/ui/menu_renderer.cpp:5939"
     ],
     "context": "const char* color_hint   = TRW(\"Tints UI, CRT glow, banner & boot\", 40);",
     "max_chars": 40
@@ -6691,7 +6708,7 @@
   {
     "en": "Toast Position",
     "refs": [
-      "main/ui/menu_renderer.cpp:5405"
+      "main/ui/menu_renderer.cpp:5406"
     ],
     "context": "{ TRW(\"Toast Position\", 22),",
     "max_chars": 22
@@ -6716,14 +6733,14 @@
   {
     "en": "Triggered: %s",
     "refs": [
-      "main/main.cpp:6025"
+      "main/main.cpp:6028"
     ],
     "context": "msg = TRF(\"Triggered: %s\", g_launcher->external_setting_label(entry.ext_idx).c_str());"
   },
   {
     "en": "Try a shorter or alternate game title",
     "refs": [
-      "main/main.cpp:8428"
+      "main/main.cpp:8436"
     ],
     "context": "sr.ok ? TRW(\"Try a shorter or alternate game title\", 40)",
     "max_chars": 40
@@ -6754,7 +6771,7 @@
   {
     "en": "U/D:Pick  A:Confirm  B/PWR:Back",
     "refs": [
-      "main/ui/menu_renderer.cpp:5012"
+      "main/ui/menu_renderer.cpp:5013"
     ],
     "context": "const char* menu_ftr  = TRW(\"U/D:Pick  A:Confirm  B/PWR:Back\", 35);",
     "max_chars": 35
@@ -6762,7 +6779,7 @@
   {
     "en": "U/D:Pick A:Select B/PWR:Back",
     "refs": [
-      "main/ui/menu_renderer.cpp:5010"
+      "main/ui/menu_renderer.cpp:5011"
     ],
     "context": "const char* ig_ftr    = over_ingame_menu ? TRW(\"U/D:Pick A:Select B/PWR:Back\", 35)",
     "max_chars": 35
@@ -6770,7 +6787,7 @@
   {
     "en": "U/D:Pick A:Select B/PWR:Resume",
     "refs": [
-      "main/ui/menu_renderer.cpp:5011"
+      "main/ui/menu_renderer.cpp:5012"
     ],
     "context": ": TRW(\"U/D:Pick A:Select B/PWR:Resume\", 35);",
     "max_chars": 35
@@ -6778,7 +6795,7 @@
   {
     "en": "U/D:Scroll  B:Back  Softcore",
     "refs": [
-      "main/ui/menu_renderer.cpp:5576"
+      "main/ui/menu_renderer.cpp:5577"
     ],
     "context": "const char* ftr_txt = TRW(\"U/D:Scroll  B:Back  Softcore\", 32);",
     "max_chars": 32
@@ -6802,7 +6819,7 @@
   {
     "en": "UI THEME",
     "refs": [
-      "main/ui/menu_renderer.cpp:5677"
+      "main/ui/menu_renderer.cpp:5678"
     ],
     "context": "const char* hdr_l      = TRW(\"UI THEME\", 16);",
     "max_chars": 16
@@ -6810,7 +6827,7 @@
   {
     "en": "UI Theme...",
     "refs": [
-      "main/ui/menu_renderer.cpp:4637"
+      "main/ui/menu_renderer.cpp:4638"
     ],
     "context": "draw_text_in_strip(sy, 18, ry + 1, TRW(\"UI Theme...\", 18), c_accent, 18);",
     "max_chars": 18
@@ -6818,7 +6835,7 @@
   {
     "en": "UNDOCK FIRST",
     "refs": [
-      "main/main.cpp:7822"
+      "main/main.cpp:7830"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"UNDOCK FIRST\", 40), TRW(\"Serial/JTAG disables Dock support\", 40));",
     "max_chars": 40
@@ -6834,7 +6851,7 @@
   {
     "en": "UNDOCK TO MOUNT USB SD",
     "refs": [
-      "main/main.cpp:7304"
+      "main/main.cpp:7312"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"UNDOCK TO MOUNT USB SD\", 40), TRW(\"Remove from Dock and connect to PC\", 40));",
     "max_chars": 40
@@ -6842,7 +6859,7 @@
   {
     "en": "USB JTAG override ON (toggle in Diag)",
     "refs": [
-      "main/ui/menu_renderer.cpp:5259"
+      "main/ui/menu_renderer.cpp:5260"
     ],
     "context": "info_line = TRW(\"USB JTAG override ON (toggle in Diag)\", 41);",
     "max_chars": 41
@@ -6857,7 +6874,7 @@
   {
     "en": "USB MOUNT FAILED",
     "refs": [
-      "main/main.cpp:7318"
+      "main/main.cpp:7326"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"USB MOUNT FAILED\", 40), err_sub);",
     "max_chars": 40
@@ -6896,7 +6913,7 @@
   {
     "en": "USB SD CARD MOUNTED",
     "refs": [
-      "main/main.cpp:3977"
+      "main/main.cpp:3980"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"USB SD CARD MOUNTED\", 40), TRW(\"Eject drive on PC, then press B\", 40));",
     "max_chars": 40
@@ -6904,7 +6921,7 @@
   {
     "en": "USB Serial/JTAG active (No Dock)",
     "refs": [
-      "main/main.cpp:7872"
+      "main/main.cpp:7880"
     ],
     "context": "show_toast(TRW(\"USB Serial/JTAG active (No Dock)\", 38), needs_redraw);",
     "max_chars": 38
@@ -6936,7 +6953,7 @@
   {
     "en": "USB restored to Dock+Serial",
     "refs": [
-      "main/main.cpp:7820"
+      "main/main.cpp:7828"
     ],
     "context": "show_toast(TRW(\"USB restored to Dock+Serial\", 38), needs_redraw);",
     "max_chars": 38
@@ -6959,7 +6976,7 @@
   {
     "en": "Undocked",
     "refs": [
-      "main/main.cpp:4282"
+      "main/main.cpp:4285"
     ],
     "context": ": TRW(\"Undocked\", 38);",
     "max_chars": 38
@@ -6975,7 +6992,7 @@
   {
     "en": "Unlock Vibration",
     "refs": [
-      "main/ui/menu_renderer.cpp:5411"
+      "main/ui/menu_renderer.cpp:5412"
     ],
     "context": "{ TRW(\"Unlock Vibration\", 22),",
     "max_chars": 22
@@ -7054,14 +7071,14 @@
   {
     "en": "VAULT #%s",
     "refs": [
-      "main/ui/menu_renderer.cpp:5925"
+      "main/ui/menu_renderer.cpp:5926"
     ],
     "context": "preview_hdr_r = TRF(\"VAULT #%s\", vnum_str);"
   },
   {
     "en": "VAULT DOOR NUMBER (0-999)",
     "refs": [
-      "main/main.cpp:7641"
+      "main/main.cpp:7649"
     ],
     "context": "osk_title      = TRW(\"VAULT DOOR NUMBER (0-999)\", 42);",
     "max_chars": 42
@@ -7093,7 +7110,7 @@
   {
     "en": "Vault #%s set!",
     "refs": [
-      "main/main.cpp:8404"
+      "main/main.cpp:8412"
     ],
     "context": "show_toast(TRF(\"Vault #%s set!\", g_pipboy_vault_num), needs_redraw);"
   },
@@ -7116,7 +7133,7 @@
   {
     "en": "Vault Number",
     "refs": [
-      "main/ui/menu_renderer.cpp:5910"
+      "main/ui/menu_renderer.cpp:5911"
     ],
     "context": "rows[rc++] = { PbRowId::VaultNum, TRW(\"Vault Number\", 18), vnum_val.c_str(), true, false };",
     "max_chars": 18
@@ -7148,14 +7165,14 @@
   {
     "en": "Vol %d%%  Bri %d%%  %s  %s",
     "refs": [
-      "main/ui/menu_renderer.cpp:5119"
+      "main/ui/menu_renderer.cpp:5120"
     ],
     "context": "const std::string disp_sub = TRF(\"Vol %d%%  Bri %d%%  %s  %s\","
   },
   {
     "en": "Volume",
     "refs": [
-      "main/ui/menu_renderer.cpp:4606"
+      "main/ui/menu_renderer.cpp:4607"
     ],
     "context": "draw_text_in_strip(sy, 18, ry + 1, TRW(\"Volume\", 16), c_text, 16);",
     "max_chars": 16
@@ -7163,7 +7180,7 @@
   {
     "en": "WAITING FOR PC (USB SD)",
     "refs": [
-      "main/main.cpp:3981"
+      "main/main.cpp:3984"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"WAITING FOR PC (USB SD)\", 40), TRW(\"Connect USB-C data cable  (B:Cancel)\", 40));",
     "max_chars": 40
@@ -7180,7 +7197,7 @@
   {
     "en": "WAKING...",
     "refs": [
-      "main/main.cpp:3841",
+      "main/main.cpp:3844",
       "main/ui/menu_renderer.cpp:4247"
     ],
     "context": "art_placeholder = TRW(\"WAKING...\", 14);",
@@ -7221,7 +7238,7 @@
   {
     "en": "WIPING SD CARD...",
     "refs": [
-      "main/main.cpp:7790"
+      "main/main.cpp:7798"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"WIPING SD CARD...\", 40), TRW(\"Deleting files, please wait\", 40));",
     "max_chars": 40
@@ -7229,8 +7246,8 @@
   {
     "en": "WORKING...",
     "refs": [
-      "main/main.cpp:4582",
-      "main/main.cpp:5291"
+      "main/main.cpp:4585",
+      "main/main.cpp:5294"
     ],
     "context": "g_ui.render_message(g_fpga, t ? TR(t) : TRW(\"WORKING...\", 40), s ? TR(s) : \"\");",
     "max_chars": 40
@@ -7263,7 +7280,7 @@
   {
     "en": "Wi-Fi IDLE (Save) | Files | USB",
     "refs": [
-      "main/ui/menu_renderer.cpp:5142"
+      "main/ui/menu_renderer.cpp:5143"
     ],
     "context": "net_sub = st.ui_classic ? TRW(\"Wi-Fi IDLE (Save) | Files | USB\", 37)",
     "max_chars": 37
@@ -7271,7 +7288,7 @@
   {
     "en": "Wi-Fi IDLE (Save) | USB SD | TZ",
     "refs": [
-      "main/ui/menu_renderer.cpp:5143"
+      "main/ui/menu_renderer.cpp:5144"
     ],
     "context": ": TRW(\"Wi-Fi IDLE (Save) | USB SD | TZ\", 37);",
     "max_chars": 37
@@ -7286,7 +7303,7 @@
   {
     "en": "Wi-Fi OFF",
     "refs": [
-      "main/ui/menu_renderer.cpp:6441"
+      "main/ui/menu_renderer.cpp:6442"
     ],
     "context": "const char* wifi_off_lbl = TRW(\"Wi-Fi OFF\", 16);",
     "max_chars": 16
@@ -7294,7 +7311,7 @@
   {
     "en": "Wi-Fi OFF | File Mgr | USB SD",
     "refs": [
-      "main/ui/menu_renderer.cpp:5136"
+      "main/ui/menu_renderer.cpp:5137"
     ],
     "context": "net_sub = st.ui_classic ? TRW(\"Wi-Fi OFF | File Mgr | USB SD\", 37)",
     "max_chars": 37
@@ -7302,7 +7319,7 @@
   {
     "en": "Wi-Fi OFF | USB SD | Time Zone",
     "refs": [
-      "main/ui/menu_renderer.cpp:5137"
+      "main/ui/menu_renderer.cpp:5138"
     ],
     "context": ": TRW(\"Wi-Fi OFF | USB SD | Time Zone\", 37);",
     "max_chars": 37
@@ -7310,7 +7327,7 @@
   {
     "en": "Wi-Fi Radio",
     "refs": [
-      "main/ui/menu_renderer.cpp:4683"
+      "main/ui/menu_renderer.cpp:4684"
     ],
     "context": "draw_text_in_strip(sy, 18, ry + 1, TRW(\"Wi-Fi Radio\", 18), c_text, 18);",
     "max_chars": 18
@@ -7318,7 +7335,7 @@
   {
     "en": "Wi-Fi connection lost",
     "refs": [
-      "main/main.cpp:8210"
+      "main/main.cpp:8218"
     ],
     "context": "g_ui.render_message(g_fpga, TRW(\"SCRAPE STOPPED\", 40), TRW(\"Wi-Fi connection lost\", 40));",
     "max_chars": 40
@@ -7326,8 +7343,8 @@
   {
     "en": "Wi-Fi required for cheat search",
     "refs": [
-      "main/main.cpp:5390",
-      "main/main.cpp:5406"
+      "main/main.cpp:5393",
+      "main/main.cpp:5409"
     ],
     "context": "ingame_notice = TRW(\"Wi-Fi required for cheat search\", 35);",
     "max_chars": 35
@@ -7335,8 +7352,8 @@
   {
     "en": "Wi-Fi required to download cheats",
     "refs": [
-      "main/main.cpp:5458",
-      "main/main.cpp:5524"
+      "main/main.cpp:5461",
+      "main/main.cpp:5527"
     ],
     "context": "ingame_notice = TRW(\"Wi-Fi required to download cheats\", 35);",
     "max_chars": 35
@@ -7344,38 +7361,38 @@
   {
     "en": "Wi-Fi: %s (%s)",
     "refs": [
-      "main/ui/menu_renderer.cpp:5231",
-      "main/ui/menu_renderer.cpp:6850"
+      "main/ui/menu_renderer.cpp:5232",
+      "main/ui/menu_renderer.cpp:6851"
     ],
     "context": "info_line = TRF(\"Wi-Fi: %s (%s)\", st.ssid.c_str(), st.ip.c_str());"
   },
   {
     "en": "Wi-Fi: %s | Files | USB SD",
     "refs": [
-      "main/ui/menu_renderer.cpp:5139"
+      "main/ui/menu_renderer.cpp:5140"
     ],
     "context": "net_sub = st.ui_classic ? TRF(\"Wi-Fi: %s | Files | USB SD\", st.ssid.c_str())"
   },
   {
     "en": "Wi-Fi: %s | USB SD | TZ",
     "refs": [
-      "main/ui/menu_renderer.cpp:5140"
+      "main/ui/menu_renderer.cpp:5141"
     ],
     "context": ": TRF(\"Wi-Fi: %s | USB SD | TZ\", st.ssid.c_str());"
   },
   {
     "en": "Wi-Fi: Connecting to %s...",
     "refs": [
-      "main/ui/menu_renderer.cpp:5235",
-      "main/ui/menu_renderer.cpp:6854"
+      "main/ui/menu_renderer.cpp:5236",
+      "main/ui/menu_renderer.cpp:6855"
     ],
     "context": "info_line = TRF(\"Wi-Fi: Connecting to %s...\", st.ssid.c_str());"
   },
   {
     "en": "Wi-Fi: Idle (Not configured)",
     "refs": [
-      "main/ui/menu_renderer.cpp:5237",
-      "main/ui/menu_renderer.cpp:6856"
+      "main/ui/menu_renderer.cpp:5238",
+      "main/ui/menu_renderer.cpp:6857"
     ],
     "context": "info_line = TRW(\"Wi-Fi: Idle (Not configured)\", 41);",
     "max_chars": 41
@@ -7383,8 +7400,8 @@
   {
     "en": "Wi-Fi: OFF (0 mA Power Save)",
     "refs": [
-      "main/ui/menu_renderer.cpp:5229",
-      "main/ui/menu_renderer.cpp:6848"
+      "main/ui/menu_renderer.cpp:5230",
+      "main/ui/menu_renderer.cpp:6849"
     ],
     "context": "info_line = TRW(\"Wi-Fi: OFF (0 mA Power Save)\", 41);",
     "max_chars": 41
@@ -7392,8 +7409,8 @@
   {
     "en": "Wi-Fi: Parked/Idle (%s)",
     "refs": [
-      "main/ui/menu_renderer.cpp:5233",
-      "main/ui/menu_renderer.cpp:6852"
+      "main/ui/menu_renderer.cpp:5234",
+      "main/ui/menu_renderer.cpp:6853"
     ],
     "context": "info_line = TRF(\"Wi-Fi: Parked/Idle (%s)\", st.ssid.c_str());"
   },
@@ -7408,9 +7425,9 @@
   {
     "en": "Working...",
     "refs": [
-      "main/main.cpp:5420",
-      "main/main.cpp:5472",
-      "main/main.cpp:5536"
+      "main/main.cpp:5423",
+      "main/main.cpp:5475",
+      "main/main.cpp:5539"
     ],
     "context": "prows.push_back({st ? TR(st) : TRW(\"Working...\", 34), \"\", false, true});",
     "max_chars": 34
@@ -7418,8 +7435,8 @@
   {
     "en": "Write Save",
     "refs": [
-      "main/main.cpp:4528",
-      "main/main.cpp:5161"
+      "main/main.cpp:4531",
+      "main/main.cpp:5164"
     ],
     "context": "crows.push_back({TRW(\"Save & Sync to Cart\", 21), TRW(\"Write Save\", 12), false, true});",
     "max_chars": 12
@@ -7427,8 +7444,8 @@
   {
     "en": "Write save changes back to cart?",
     "refs": [
-      "main/main.cpp:4544",
-      "main/main.cpp:6084"
+      "main/main.cpp:4547",
+      "main/main.cpp:6087"
     ],
     "context": "TRW(\"Write save changes back to cart?\", 35),",
     "max_chars": 35
@@ -7444,8 +7461,8 @@
   {
     "en": "Your save is safely backed up on SD.",
     "refs": [
-      "main/main.cpp:4607",
-      "main/main.cpp:5326"
+      "main/main.cpp:4610",
+      "main/main.cpp:5329"
     ],
     "context": "TRW(\"Your save is safely backed up on SD.\", 39),",
     "max_chars": 39
@@ -7461,7 +7478,7 @@
   {
     "en": "[ MISSING ]",
     "refs": [
-      "main/main.cpp:4076"
+      "main/main.cpp:4079"
     ],
     "context": "ready ? TRW(\"[ READY ]\", 21) : TRW(\"[ MISSING ]\", 21),",
     "max_chars": 21
@@ -7470,15 +7487,15 @@
     "en": "[ OFF ]",
     "refs": [
       "main/main.cpp:976",
-      "main/ui/menu_renderer.cpp:4627",
-      "main/ui/menu_renderer.cpp:4663",
-      "main/ui/menu_renderer.cpp:4674",
-      "main/ui/menu_renderer.cpp:4679",
-      "main/ui/menu_renderer.cpp:4684",
-      "main/ui/menu_renderer.cpp:4700",
-      "main/ui/menu_renderer.cpp:5296",
-      "main/ui/menu_renderer.cpp:5351",
-      "main/ui/menu_renderer.cpp:5913"
+      "main/ui/menu_renderer.cpp:4628",
+      "main/ui/menu_renderer.cpp:4664",
+      "main/ui/menu_renderer.cpp:4675",
+      "main/ui/menu_renderer.cpp:4680",
+      "main/ui/menu_renderer.cpp:4685",
+      "main/ui/menu_renderer.cpp:4701",
+      "main/ui/menu_renderer.cpp:5297",
+      "main/ui/menu_renderer.cpp:5352",
+      "main/ui/menu_renderer.cpp:5914"
     ],
     "context": "if (!cfg.enabled) return TRW(\"[ OFF ]\", 12);",
     "max_chars": 12
@@ -7486,14 +7503,14 @@
   {
     "en": "[ ON  ]",
     "refs": [
-      "main/ui/menu_renderer.cpp:4663",
-      "main/ui/menu_renderer.cpp:4674",
-      "main/ui/menu_renderer.cpp:4679",
-      "main/ui/menu_renderer.cpp:4685",
-      "main/ui/menu_renderer.cpp:4699",
-      "main/ui/menu_renderer.cpp:5295",
-      "main/ui/menu_renderer.cpp:5350",
-      "main/ui/menu_renderer.cpp:5913"
+      "main/ui/menu_renderer.cpp:4664",
+      "main/ui/menu_renderer.cpp:4675",
+      "main/ui/menu_renderer.cpp:4680",
+      "main/ui/menu_renderer.cpp:4686",
+      "main/ui/menu_renderer.cpp:4700",
+      "main/ui/menu_renderer.cpp:5296",
+      "main/ui/menu_renderer.cpp:5351",
+      "main/ui/menu_renderer.cpp:5914"
     ],
     "context": "draw_text_in_strip(sy, 166, ry + 1, st.gba_gbp ? TRW(\"[ ON  ]\", 16) : TRW(\"[ OFF ]\", 16),",
     "max_chars": 16
@@ -7502,14 +7519,14 @@
     "en": "[ ON ]",
     "refs": [
       "main/main.cpp:2379",
-      "main/main.cpp:5136",
-      "main/main.cpp:5137",
-      "main/main.cpp:5138",
       "main/main.cpp:5139",
       "main/main.cpp:5140",
       "main/main.cpp:5141",
       "main/main.cpp:5142",
-      "main/main.cpp:5148"
+      "main/main.cpp:5143",
+      "main/main.cpp:5144",
+      "main/main.cpp:5145",
+      "main/main.cpp:5151"
     ],
     "context": "std::string val = c.enabled ? TRW(\"[ ON ]\", 10) : (c.is_master ? TRW(\"[AUTO]\", 10) : TRW(\"[OFF ]\", 10));",
     "max_chars": 10
@@ -7517,7 +7534,7 @@
   {
     "en": "[ READY ]",
     "refs": [
-      "main/main.cpp:4076"
+      "main/main.cpp:4079"
     ],
     "context": "ready ? TRW(\"[ READY ]\", 21) : TRW(\"[ MISSING ]\", 21),",
     "max_chars": 21
@@ -7525,8 +7542,8 @@
   {
     "en": "[ACTIVE]",
     "refs": [
-      "main/ui/menu_renderer.cpp:5679",
-      "main/ui/menu_renderer.cpp:5817"
+      "main/ui/menu_renderer.cpp:5680",
+      "main/ui/menu_renderer.cpp:5818"
     ],
     "context": "const char* active_lbl = TRW(\"[ACTIVE]\", 14);",
     "max_chars": 14
@@ -7535,7 +7552,7 @@
     "en": "[AUTO]",
     "refs": [
       "main/main.cpp:2379",
-      "main/main.cpp:5148"
+      "main/main.cpp:5151"
     ],
     "context": "std::string val = c.enabled ? TRW(\"[ ON ]\", 10) : (c.is_master ? TRW(\"[AUTO]\", 10) : TRW(\"[OFF ]\", 10));",
     "max_chars": 10
@@ -7544,7 +7561,7 @@
     "en": "[DIR]",
     "refs": [
       "main/ui/menu_renderer.cpp:3788",
-      "main/ui/menu_renderer.cpp:6103"
+      "main/ui/menu_renderer.cpp:6104"
     ],
     "context": "const char* dir_tag   = TRW(\"[DIR]\", 8);",
     "max_chars": 8
@@ -7552,7 +7569,7 @@
   {
     "en": "[IDLE ]",
     "refs": [
-      "main/ui/menu_renderer.cpp:4686"
+      "main/ui/menu_renderer.cpp:4687"
     ],
     "context": ": TRW(\"[IDLE ]\", 16);",
     "max_chars": 16
@@ -7560,7 +7577,7 @@
   {
     "en": "[IN]",
     "refs": [
-      "main/main.cpp:5176"
+      "main/main.cpp:5179"
     ],
     "context": "rows.push_back({clean, inserted ? TRW(\"[IN]\", 8) : \"\", false, inserted});",
     "max_chars": 8
@@ -7577,14 +7594,14 @@
     "en": "[OFF ]",
     "refs": [
       "main/main.cpp:2379",
-      "main/main.cpp:5136",
-      "main/main.cpp:5137",
-      "main/main.cpp:5138",
       "main/main.cpp:5139",
       "main/main.cpp:5140",
       "main/main.cpp:5141",
       "main/main.cpp:5142",
-      "main/main.cpp:5148"
+      "main/main.cpp:5143",
+      "main/main.cpp:5144",
+      "main/main.cpp:5145",
+      "main/main.cpp:5151"
     ],
     "context": "std::string val = c.enabled ? TRW(\"[ ON ]\", 10) : (c.is_master ? TRW(\"[AUTO]\", 10) : TRW(\"[OFF ]\", 10));",
     "max_chars": 10
@@ -7631,7 +7648,7 @@
   {
     "en": "esptool. Disables Dock until reboot!",
     "refs": [
-      "main/main.cpp:7842"
+      "main/main.cpp:7850"
     ],
     "context": "TRW(\"esptool. Disables Dock until reboot!\", 39),",
     "max_chars": 39
@@ -7671,7 +7688,7 @@
   {
     "en": "matching Pip-Boy phosphor.",
     "refs": [
-      "main/ui/menu_renderer.cpp:5953"
+      "main/ui/menu_renderer.cpp:5954"
     ],
     "context": "const char* art_l2       = art_filter_on ? TRW(\"matching Pip-Boy phosphor.\", 27)",
     "max_chars": 27
@@ -7679,7 +7696,7 @@
   {
     "en": "mode. Only enable JTAG for OpenOCD or",
     "refs": [
-      "main/main.cpp:7838"
+      "main/main.cpp:7846"
     ],
     "context": "TRW(\"mode. Only enable JTAG for OpenOCD or\", 39),",
     "max_chars": 39
@@ -7687,7 +7704,7 @@
   {
     "en": "original full color on CRT.",
     "refs": [
-      "main/ui/menu_renderer.cpp:5954"
+      "main/ui/menu_renderer.cpp:5955"
     ],
     "context": ": TRW(\"original full color on CRT.\", 27);",
     "max_chars": 27
@@ -7695,7 +7712,7 @@
   {
     "en": "ra_login.txt imported & deleted",
     "refs": [
-      "main/main.cpp:7427"
+      "main/main.cpp:7435"
     ],
     "context": "show_toast(TRW(\"ra_login.txt imported & deleted\", 38), needs_redraw);",
     "max_chars": 38
@@ -7711,7 +7728,7 @@
   {
     "en": "some features may not work properly.",
     "refs": [
-      "main/main.cpp:3960"
+      "main/main.cpp:3963"
     ],
     "context": "TRW(\"some features may not work properly.\", 39),",
     "max_chars": 39
@@ -7727,14 +7744,14 @@
   {
     "en": "v%s (%lu pad%s%s)",
     "refs": [
-      "main/main.cpp:4016"
+      "main/main.cpp:4019"
     ],
     "context": "dock_status = TRF(\"v%s (%lu pad%s%s)\","
   },
   {
     "en": "v%s (%lu pads)",
     "refs": [
-      "main/main.cpp:4021"
+      "main/main.cpp:4024"
     ],
     "context": "dock_status = TRF(\"v%s (%lu pads)\","
   }

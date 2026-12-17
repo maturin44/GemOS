@@ -146,7 +146,7 @@ tinyusb_config_t              s_tusb_cfg{};
 alignas(4) uint8_t            s_ctrl_buf[256]{};
 
 // Thread-safe circular log buffer + multi-mode USB serial console router
-constexpr size_t  kLogRingSize          = 8192;
+constexpr size_t  kLogRingSize          = 4096;
 constexpr int64_t kCdcReplaySettleUs    = 400'000; // wait past esp-idf-monitor open/reset/PurgeComm
 constexpr int64_t kCdcOpenGraceUs       = 1'500'000; // DTR=0 right after SET_LINE_CODING is monitor init, not close
 char              s_log_ring[kLogRingSize]{};

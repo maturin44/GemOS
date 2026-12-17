@@ -3834,6 +3834,9 @@ static void ui_task(void*) {
                             } else if (wifi_active && browser_sel_art_retry_at_us != 0) {
                                 art_placeholder = TRW("RETRYING...", 14);
                                 showing_loading = true;
+                            } else if (wifi_active && browser_sel_art_enqueued &&
+                                       g_scraper.last_was_low_memory()) {
+                                art_placeholder = TRW("LOW MEMORY", 14);
                             } else if (wifi_st == gamebub::net::WifiState::Idle &&
                                        g_wifi.is_connecting() &&
                                        !browser_sel_art_enqueued &&
@@ -6666,7 +6669,12 @@ static void ui_task(void*) {
                         g_wifi.set_power_save(true);
                         g_art_dirty.store(true);
                         refresh_rom_options();
-                        show_toast(ok ? TRW("Box art updated!", 38) : TRW("No box art found", 38), needs_redraw);
+                        const char* art_toast = ok
+                            ? TRW("Box art updated!", 38)
+                            : (g_scraper.last_was_low_memory()
+                                   ? TRW("Low memory, retry later", 38)
+                                   : TRW("No box art found", 38));
+                        show_toast(art_toast, needs_redraw);
                         g_usb.get_snapshot(dock_snap);
                         cur = g_input.poll(g_fpga, &dock_snap);
                     }
@@ -8690,9 +8698,29 @@ static void ui_task(void*) {
     }
 }
 
+static void heap_alloc_failed_hook(size_t requested_size, uint32_t caps, const char* function_name) {
+    if (xPortInIsrContext()) return;
+    static std::atomic<bool> s_in_hook{false};
+    if (s_in_hook.exchange(true, std::memory_order_acq_rel)) return;
+    static std::atomic<int64_t> s_last_log_us{0};
+    const int64_t now = esp_timer_get_time();
+    const int64_t prev = s_last_log_us.load(std::memory_order_relaxed);
+    if (now - prev >= 250'000LL) {
+        s_last_log_us.store(now, std::memory_order_relaxed);
+        ESP_LOGW("heap_alloc", "Alloc failed: size=%u caps=0x%08lx fn=%s (free=%u, largest=%u)",
+                 static_cast<unsigned>(requested_size),
+                 static_cast<unsigned long>(caps),
+                 function_name ? function_name : "?",
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+    }
+    s_in_hook.store(false, std::memory_order_release);
+}
+
 extern "C" void app_main(void) {
     // Capture all boot logs from the very beginning so opening the USB COM monitor replays them
     gamebub::hal::UsbDock::install_log_hook();
+    heap_caps_register_failed_alloc_callback(&heap_alloc_failed_hook);
 
     // 0. Init NVS and check official v1.1.0 deep-sleep 1s power-on hold BEFORE powering hardware
     esp_err_t nvs_err = nvs_flash_init();
