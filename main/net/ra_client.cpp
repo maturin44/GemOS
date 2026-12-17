@@ -599,26 +599,47 @@ std::string RetroAchievementsClient::build_user_agent() const {
     return ua;
 }
 
-void RetroAchievementsClient::ensure_http_worker() {
+bool RetroAchievementsClient::ensure_http_worker() {
 #ifndef GEMOS_RA_HOST_TEST
-    if (http_task_) return;
+    if (http_task_.load(std::memory_order_acquire) != nullptr) return true;
     if (!req_queue_)  req_queue_  = xQueueCreate(12, sizeof(PendingHttpReq*));
     if (!resp_queue_) resp_queue_ = xQueueCreate(12, sizeof(CompletedHttpResp*));
     if (!queue_mtx_)  queue_mtx_  = xSemaphoreCreateMutex();
-    stop_worker_.store(false);
-    xTaskCreatePinnedToCore(http_worker_entry, "ra_http", 6144, this, 2, &http_task_, 0);
+    if (!req_queue_ || !resp_queue_ || !queue_mtx_) {
+        RA_LOGW("RA HTTP queue/mutex alloc failed (free=%u, largest=%u)",
+                static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+        return false;
+    }
+    stop_worker_.store(false, std::memory_order_release);
+    TaskHandle_t hdl = nullptr;
+    // TLS 1.2 + X.509 bundle verification + esp_http_client needs ~6-7 KiB stack on Xtensa;
+    // 10 KiB provides ample headroom and is reclaimed automatically once login/session ends.
+    const BaseType_t ok = xTaskCreatePinnedToCore(
+        http_worker_entry, "ra_http", 10 * 1024, this, 2, &hdl, 0);
+    if (ok != pdPASS || !hdl) {
+        RA_LOGW("Failed to start ra_http task (free=%u, largest=%u)",
+                static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+        http_task_.store(nullptr, std::memory_order_release);
+        return false;
+    }
+    http_task_.store(hdl, std::memory_order_release);
 #endif
+    return true;
 }
 
 void RetroAchievementsClient::stop_http_worker() {
 #ifndef GEMOS_RA_HOST_TEST
-    if (!http_task_) return;
-    stop_worker_.store(true);
+    if (http_task_.load(std::memory_order_acquire) == nullptr) return;
+    stop_worker_.store(true, std::memory_order_release);
     PendingHttpReq* sentinel = nullptr;
     if (req_queue_) xQueueSend(req_queue_, &sentinel, pdMS_TO_TICKS(50));
-    for (int i = 0; i < 60 && http_task_; ++i) {
+    for (int i = 0; i < 60 && http_task_.load(std::memory_order_acquire) != nullptr; ++i) {
         vTaskDelay(pdMS_TO_TICKS(20));
     }
+    // Give Core 0 IDLE task a moment to reclaim the deleted ra_http stack before callers allocate
+    vTaskDelay(pdMS_TO_TICKS(25));
     if (req_queue_) {
         PendingHttpReq* item = nullptr;
         while (xQueueReceive(req_queue_, &item, 0) == pdTRUE) delete item;
@@ -642,13 +663,12 @@ void RetroAchievementsClient::begin_login_with_password(const std::string& usern
         if (cb) cb(false, auth_msg_);
         return;
     }
-    if (!ensure_client()) {
+    if (!ensure_client() || !ensure_http_worker()) {
         auth_state_ = RaAuthState::Error;
-        auth_msg_   = "Out of memory";
+        auth_msg_   = "Low memory, retry later";
         if (cb) cb(false, auth_msg_);
         return;
     }
-    ensure_http_worker();
     login_cb_   = std::move(cb);
     auth_state_ = RaAuthState::SigningIn;
     auth_msg_   = "Signing in...";
@@ -665,7 +685,7 @@ void RetroAchievementsClient::begin_login_with_saved_token(LoginDoneCallback cb)
     }
     if (!ensure_client()) {
         auth_state_ = RaAuthState::Error;
-        auth_msg_   = "Out of memory";
+        auth_msg_   = "Low memory, retry later";
         if (cb) cb(false, auth_msg_);
         return;
     }
@@ -673,7 +693,12 @@ void RetroAchievementsClient::begin_login_with_saved_token(LoginDoneCallback cb)
         if (cb) cb(true, "Signed in");
         return;
     }
-    ensure_http_worker();
+    if (!ensure_http_worker()) {
+        auth_state_ = RaAuthState::Error;
+        auth_msg_   = "Low memory, retry later";
+        if (cb) cb(false, auth_msg_);
+        return;
+    }
     login_cb_   = std::move(cb);
     auth_state_ = RaAuthState::SigningIn;
     auth_msg_   = "Connecting...";
@@ -766,11 +791,10 @@ bool RetroAchievementsClient::begin_game_session(core::SystemType sys,
         return false;
     }
 
-    if (!ensure_client()) {
+    if (!ensure_client() || !ensure_http_worker()) {
         session_status_ = "RA out of memory";
         return false;
     }
-    ensure_http_worker();
 
     active_profile_  = std::move(prof);
     active_rom_hash_ = hash;
@@ -859,7 +883,7 @@ void RetroAchievementsClient::idle() {
 #ifndef GEMOS_RA_HOST_TEST
     if (!session_active_ && !game_loading_ &&
         auth_state_ != RaAuthState::SigningIn &&
-        in_flight_http_ == 0 && http_task_ != nullptr) {
+        in_flight_http_ == 0 && http_task_.load(std::memory_order_acquire) != nullptr) {
         stop_http_worker();
     }
 #endif
@@ -903,7 +927,16 @@ void RetroAchievementsClient::poll_responses() {
                 std::fseek(f, 0, SEEK_END);
                 long sz = std::ftell(f);
                 std::rewind(f);
-                if (sz > 0 && static_cast<size_t>(sz) <= RA_MAX_LOAD_MEM_B) {
+                bool fits = (sz > 0 && static_cast<size_t>(sz) <= RA_MAX_LOAD_MEM_B);
+#ifndef GEMOS_RA_HOST_TEST
+                if (fits) {
+                    const size_t need = static_cast<size_t>(sz) + 2048u;
+                    if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < need) {
+                        fits = false;
+                    }
+                }
+#endif
+                if (fits) {
                     loaded_body.resize(static_cast<size_t>(sz));
                     size_t got = std::fread(loaded_body.data(), 1, loaded_body.size(), f);
                     loaded_body.resize(got);
@@ -930,13 +963,19 @@ void RetroAchievementsClient::poll_responses() {
     };
 
 #ifndef GEMOS_RA_HOST_TEST
-    if (!resp_queue_) return;
-    CompletedHttpResp* item = nullptr;
-    while (xQueueReceive(resp_queue_, &item, 0) == pdTRUE) {
-        if (item) {
-            dispatch_one(*item);
-            delete item;
+    if (resp_queue_) {
+        CompletedHttpResp* item = nullptr;
+        while (xQueueReceive(resp_queue_, &item, 0) == pdTRUE) {
+            if (item) {
+                dispatch_one(*item);
+                delete item;
+            }
         }
+    }
+    if (!session_active_ && !game_loading_ &&
+        auth_state_ != RaAuthState::SigningIn &&
+        in_flight_http_ == 0 && http_task_.load(std::memory_order_acquire) != nullptr) {
+        stop_http_worker();
     }
 #else
     while (!host_resp_queue_.empty()) {
@@ -951,22 +990,23 @@ void RetroAchievementsClient::enqueue_http_request(PendingHttpReq* req) {
     if (!req) return;
     ++in_flight_http_;
 #ifndef GEMOS_RA_HOST_TEST
-    ensure_http_worker();
-    if (!req_queue_ || xQueueSend(req_queue_, &req, pdMS_TO_TICKS(50)) != pdTRUE) {
-        RA_LOGW("RA HTTP queue full, dropping request");
-        auto* fail = new CompletedHttpResp{};
-        fail->http_status       = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
-        fail->url               = req->url;
-        fail->post_data         = req->post_data;
-        fail->content_type      = req->content_type;
-        fail->user_agent        = req->user_agent;
-        fail->rc_callback       = req->rc_callback;
-        fail->rc_callback_data  = req->rc_callback_data;
-        fail->is_award          = req->is_award;
-        fail->is_offline_replay = req->is_offline_replay;
-        fail->generation        = req->generation;
+    if (!ensure_http_worker() || !req_queue_ || xQueueSend(req_queue_, &req, pdMS_TO_TICKS(50)) != pdTRUE) {
+        RA_LOGW("RA HTTP worker/queue unavailable, failing request cleanly");
+        auto* fail = new (std::nothrow) CompletedHttpResp{};
+        if (fail) {
+            fail->http_status       = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
+            fail->url               = req->url;
+            fail->post_data         = req->post_data;
+            fail->content_type      = req->content_type;
+            fail->user_agent        = req->user_agent;
+            fail->rc_callback       = req->rc_callback;
+            fail->rc_callback_data  = req->rc_callback_data;
+            fail->is_award          = req->is_award;
+            fail->is_offline_replay = req->is_offline_replay;
+            fail->generation        = req->generation;
+        }
         delete req;
-        if (!resp_queue_ || xQueueSend(resp_queue_, &fail, 0) != pdTRUE) {
+        if (!fail || !resp_queue_ || xQueueSend(resp_queue_, &fail, 0) != pdTRUE) {
             delete fail;
             if (in_flight_http_ > 0) --in_flight_http_;
         }
@@ -1007,17 +1047,24 @@ void RetroAchievementsClient::enqueue_http_request(PendingHttpReq* req) {
 void RetroAchievementsClient::http_worker_entry(void* arg) {
     auto* self = static_cast<RetroAchievementsClient*>(arg);
     self->http_worker_loop();
-    self->http_task_ = nullptr;
+    self->http_task_.store(nullptr, std::memory_order_release);
     vTaskDelete(nullptr);
 }
 
 void RetroAchievementsClient::http_worker_loop() {
-    while (!stop_worker_.load()) {
+    while (!stop_worker_.load(std::memory_order_acquire)) {
         PendingHttpReq* req = nullptr;
         if (xQueueReceive(req_queue_, &req, pdMS_TO_TICKS(250)) != pdTRUE) continue;
         if (!req) break;
 
-        auto* resp = new CompletedHttpResp{};
+        auto* resp = new (std::nothrow) CompletedHttpResp{};
+        if (!resp) {
+            RA_LOGW("RA HTTP response alloc failed (free=%u, largest=%u)",
+                    static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                    static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+            delete req;
+            continue;
+        }
         resp->url               = req->url;
         resp->post_data         = req->post_data;
         resp->content_type      = req->content_type;
@@ -1034,6 +1081,8 @@ void RetroAchievementsClient::http_worker_loop() {
         if (!resp_queue_ || xQueueSend(resp_queue_, &resp, pdMS_TO_TICKS(500)) != pdTRUE) {
             if (!resp->tmp_file.empty()) std::remove(resp->tmp_file.c_str());
             delete resp;
+        } else if (TaskHandle_t ui = notify_task_.load(std::memory_order_acquire)) {
+            xTaskNotifyGive(ui);
         }
     }
 }
@@ -1046,12 +1095,33 @@ void RetroAchievementsClient::perform_esp_http(const PendingHttpReq& req, Comple
 
     // Auto-wake parked Wi-Fi radio cleanly and hold a lease only for this transaction
     if (!wifi_->is_connected()) {
-        if (!wifi_->wake_and_wait(8000, [&]() { return stop_worker_.load(); })) {
+        if (!wifi_->wake_and_wait(8000, [&]() { return stop_worker_.load(std::memory_order_acquire); })) {
             out.http_status = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
             return;
         }
     }
     ScopedWifiLease lease(*wifi_);
+
+    constexpr size_t kMinFree    = 44 * 1024;
+    constexpr size_t kMinLargest = 30 * 1024;
+    const size_t free_now    = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    const size_t largest_now = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    if (free_now < kMinFree || largest_now < kMinLargest) {
+        RA_LOGW("RA HTTP deferred due to low SRAM (free=%u, largest=%u, need_free=%u, need_largest=%u)",
+                static_cast<unsigned>(free_now),
+                static_cast<unsigned>(largest_now),
+                static_cast<unsigned>(kMinFree),
+                static_cast<unsigned>(kMinLargest));
+        out.http_status = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
+        return;
+    }
+
+    // Keep chunk buffer on heap (not task stack!) so mbedTLS handshake has the full 10 KiB stack
+    std::unique_ptr<uint8_t[]> chunk(new (std::nothrow) uint8_t[1024]);
+    if (!chunk) {
+        out.http_status = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
+        return;
+    }
 
     esp_http_client_config_t cfg{};
     cfg.url               = req.url.c_str();
@@ -1075,7 +1145,10 @@ void RetroAchievementsClient::perform_esp_http(const PendingHttpReq& req, Comple
 
     esp_err_t err = esp_http_client_open(h, static_cast<int>(req.post_data.size()));
     if (err != ESP_OK) {
-        RA_LOGW("RA HTTP open failed (%s)", esp_err_to_name(err));
+        RA_LOGW("RA HTTP open failed (%s, free=%u, largest=%u)",
+                esp_err_to_name(err),
+                static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
         esp_http_client_cleanup(h);
         out.http_status = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
         return;
@@ -1099,9 +1172,8 @@ void RetroAchievementsClient::perform_esp_http(const PendingHttpReq& req, Comple
     // to SD so TLS socket closes and frees ~45 KiB mbedTLS RAM before rcheevos parses JSON!
     FILE* tmp_fp = nullptr;
     size_t total = 0;
-    uint8_t chunk[2048];
-    while (!stop_worker_.load()) {
-        int n = esp_http_client_read(h, reinterpret_cast<char*>(chunk), sizeof(chunk));
+    while (!stop_worker_.load(std::memory_order_acquire)) {
+        int n = esp_http_client_read(h, reinterpret_cast<char*>(chunk.get()), 1024);
         if (n < 0) {
             out.http_status = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
             break;
@@ -1118,9 +1190,9 @@ void RetroAchievementsClient::perform_esp_http(const PendingHttpReq& req, Comple
             }
         }
         if (tmp_fp) {
-            std::fwrite(chunk, 1, static_cast<size_t>(n), tmp_fp);
+            std::fwrite(chunk.get(), 1, static_cast<size_t>(n), tmp_fp);
         } else {
-            out.body.append(reinterpret_cast<const char*>(chunk), static_cast<size_t>(n));
+            out.body.append(reinterpret_cast<const char*>(chunk.get()), static_cast<size_t>(n));
         }
         total += static_cast<size_t>(n);
     }
@@ -1128,6 +1200,7 @@ void RetroAchievementsClient::perform_esp_http(const PendingHttpReq& req, Comple
     // Close & free mbedTLS immediately!
     esp_http_client_close(h);
     esp_http_client_cleanup(h);
+    chunk.reset();
 
     if (tmp_fp) {
         std::fclose(tmp_fp);
@@ -1218,7 +1291,8 @@ void RetroAchievementsClient::flush_offline_queue() {
     pending_queue_count_ = 0;
 
     for (auto& it : items) {
-        enqueue_http_request(new PendingHttpReq(std::move(it)));
+        auto* req = new (std::nothrow) PendingHttpReq(std::move(it));
+        if (req) enqueue_http_request(req);
     }
 }
 
@@ -1318,7 +1392,15 @@ void RetroAchievementsClient::rc_server_call_cb(const rc_api_request_t* request,
     auto* self = static_cast<RetroAchievementsClient*>(rc_client_get_userdata(client));
     if (!self || !request || !request->url) return;
 
-    auto* req = new PendingHttpReq{};
+    auto* req = new (std::nothrow) PendingHttpReq{};
+    if (!req) {
+        rc_api_server_response_t srv{};
+        srv.http_status_code = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
+        srv.body             = "";
+        srv.body_length      = 0;
+        if (callback) callback(&srv, callback_data);
+        return;
+    }
     req->url              = request->url;
     req->post_data        = request->post_data ? request->post_data : "";
     req->content_type     = request->content_type ? request->content_type : "";

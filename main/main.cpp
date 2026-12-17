@@ -7221,6 +7221,7 @@ static void ui_task(void*) {
                             if (g_ra.config().has_credentials() &&
                                 g_ra.auth_state() == gamebub::net::RaAuthState::SignedOut &&
                                 g_wifi.is_connected()) {
+                                g_scraper.disconnect_and_wait(1500);
                                 g_ra.begin_login_with_saved_token();
                             }
                             screen = UiScreen::RaSettings;
@@ -7424,6 +7425,7 @@ static void ui_task(void*) {
                         ra_status_override = TRW("Create /sdcard/ra_login.txt (user/pass)", 39);
                         show_toast(TRW("/sdcard/ra_login.txt not found", 38), needs_redraw);
                     } else if (ensure_wifi_ready_for_action(TRW("Sign in to RetroAchievements?", 39), false, cur)) {
+                        g_scraper.disconnect_and_wait(1500);
                         std::string err;
                         if (g_ra.begin_login_from_sd_file("/sdcard/ra_login.txt", err,
                                 [&ra_status_override, &needs_redraw](bool ok, const std::string& msg) {
@@ -8382,6 +8384,7 @@ static void ui_task(void*) {
                         std::fill(osk_text.begin(), osk_text.end(), '\0');
                         osk_text.clear();
                         if (ensure_wifi_ready_for_action(TRW("Sign in to RetroAchievements?", 39), false, cur)) {
+                            g_scraper.disconnect_and_wait(1500);
                             g_ra.begin_login_with_password(ra_osk_username, pw,
                                 [&ra_status_override, &needs_redraw](bool ok, const std::string& msg) {
                                     ra_status_override = msg;
@@ -8888,6 +8891,7 @@ extern "C" void app_main(void) {
     xTaskCreatePinnedToCore(&ui_task, "ui_task", 20 * 1024, nullptr, 5, &g_ui_task_hdl, 1);
     g_usb.set_notify_task(g_ui_task_hdl);
     g_wifi.set_notify_task(g_ui_task_hdl);
+    g_ra.set_notify_task(g_ui_task_hdl);
     ESP_ERROR_CHECK(gpio_isr_handler_add(gamebub::rev4::PIN_IRQ, &fpga_irq_isr, nullptr));
     ESP_ERROR_CHECK(gpio_isr_handler_add(gamebub::rev4::PIN_BTN_POWER, &fpga_irq_isr, nullptr));
 }

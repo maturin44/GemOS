@@ -137,6 +137,7 @@ public:
 
 #ifndef GEMOS_RA_HOST_TEST
     void init(WifiManager* wifi);
+    void set_notify_task(TaskHandle_t t) { notify_task_.store(t, std::memory_order_release); }
 #else
     void init_host(CustomHttpHandler http_handler);
 #endif
@@ -259,15 +260,16 @@ private:
     RaChallengeState    challenge_state_{};
 
 #ifndef GEMOS_RA_HOST_TEST
-    WifiManager*        wifi_{nullptr};
-    TaskHandle_t        http_task_{nullptr};
-    QueueHandle_t       req_queue_{nullptr};
-    QueueHandle_t       resp_queue_{nullptr};
-    SemaphoreHandle_t   queue_mtx_{nullptr};
-    std::atomic<bool>   stop_worker_{false};
-    static void         http_worker_entry(void* arg);
-    void                http_worker_loop();
-    void                perform_esp_http(const PendingHttpReq& req, CompletedHttpResp& out);
+    WifiManager*              wifi_{nullptr};
+    std::atomic<TaskHandle_t> http_task_{nullptr};
+    std::atomic<TaskHandle_t> notify_task_{nullptr};
+    QueueHandle_t             req_queue_{nullptr};
+    QueueHandle_t             resp_queue_{nullptr};
+    SemaphoreHandle_t         queue_mtx_{nullptr};
+    std::atomic<bool>         stop_worker_{false};
+    static void               http_worker_entry(void* arg);
+    void                      http_worker_loop();
+    void                      perform_esp_http(const PendingHttpReq& req, CompletedHttpResp& out);
 #else
     CustomHttpHandler   host_http_{};
     std::deque<CompletedHttpResp> host_resp_queue_;
@@ -276,7 +278,7 @@ private:
     void load_config_nvs();
     void save_config_nvs() const;
     bool ensure_client();
-    void ensure_http_worker();
+    bool ensure_http_worker();
     void stop_http_worker();
     void enqueue_http_request(PendingHttpReq* req);
     void push_toast(RaToastKind kind, const std::string& title, const std::string& sub,
