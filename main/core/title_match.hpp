@@ -168,9 +168,32 @@ inline void tokenize_title_stack(const char* src, size_t len, StackTokens& out) 
         } else if (uc == '\'') {
             continue; // Join apostrophes ("Link's" -> "links")
         } else if (uc == 0xC3 && i + 1 < len) {
-            char folded = fold_utf8_latin1(static_cast<unsigned char>(src[i + 1]));
+            const unsigned char b1 = static_cast<unsigned char>(src[i + 1]);
             ++i;
-            clean[clean_len++] = folded ? folded : ' ';
+            if (b1 == 0x9F) { // ß -> ss
+                clean[clean_len++] = 's';
+                if (clean_len + 1 < sizeof(clean)) clean[clean_len++] = 's';
+            } else if (b1 == 0x86 || b1 == 0xA6) { // Æ / æ -> ae
+                clean[clean_len++] = 'a';
+                if (clean_len + 1 < sizeof(clean)) clean[clean_len++] = 'e';
+            } else {
+                char folded = fold_utf8_latin1(b1);
+                clean[clean_len++] = folded ? folded : ' ';
+            }
+        } else if (uc == 0xC5 && i + 1 < len) {
+            const unsigned char b1 = static_cast<unsigned char>(src[i + 1]);
+            ++i;
+            if (b1 == 0x92 || b1 == 0x93) { // Œ / œ -> oe
+                clean[clean_len++] = 'o';
+                if (clean_len + 1 < sizeof(clean)) clean[clean_len++] = 'e';
+            } else {
+                clean[clean_len++] = ' ';
+            }
+        } else if ((uc == 0xCC || uc == 0xCD) && i + 1 < len) {
+            // Skip UTF-8 Combining Diacritical Marks (U+0300..U+036F) from macOS NFD filenames
+            // (e.g. "Poke\xCC\x81mon" -> "pokemon", "Ko\xCC\x88nig" -> "konig")
+            ++i;
+            continue;
         } else if (uc == 0xC2 && i + 1 < len) {
             ++i; // Strip ® / © / NBSP etc.
             clean[clean_len++] = ' ';

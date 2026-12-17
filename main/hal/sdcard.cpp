@@ -1,6 +1,7 @@
 #include "hal/sdcard.hpp"
 #include "hal/board_rev4.hpp"
 #include "hal/usb_dock.hpp"
+#include "ui/i18n.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -173,13 +174,13 @@ esp_err_t SdCard::begin_usb_msc(UsbDock& usb) {
     };
 
     esp_err_t err = sdmmc_host_init();
-    if (err != ESP_OK) return fail_step("sdmmc_host", err, false);
+    if (err != ESP_OK) return fail_step(TRW("SD host init", 16), err, false);
 
     err = sdmmc_host_init_slot(SDMMC_HOST_SLOT_1, &slot_cfg);
-    if (err != ESP_OK) return fail_step("sdmmc_slot", err, true);
+    if (err != ESP_OK) return fail_step(TRW("SD slot init", 16), err, true);
 
     usb_card_ = static_cast<sdmmc_card_t*>(std::calloc(1, sizeof(sdmmc_card_t)));
-    if (!usb_card_) return fail_step("card_alloc", ESP_ERR_NO_MEM, true);
+    if (!usb_card_) return fail_step(TRW("Out of memory", 16), ESP_ERR_NO_MEM, true);
 
     err = sdmmc_card_init(&host, usb_card_);
     if (err != ESP_OK) {
@@ -195,7 +196,7 @@ esp_err_t SdCard::begin_usb_msc(UsbDock& usb) {
             err = sdmmc_card_init(&host, usb_card_);
         }
     }
-    if (err != ESP_OK) return fail_step("card_init", err, true);
+    if (err != ESP_OK) return fail_step(TRW("SD card init", 16), err, true);
     card_inited = true;
 
     // 2. Stop active TinyUSB or Serial/JTAG session before registering MSC storage
@@ -209,7 +210,7 @@ esp_err_t SdCard::begin_usb_msc(UsbDock& usb) {
     drv_cfg.callback                  = &msc_noop_event_cb;
     drv_cfg.callback_arg              = nullptr;
     err = tinyusb_msc_install_driver(&drv_cfg);
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) return fail_step("msc_drv", err, true);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) return fail_step(TRW("USB MSC driver", 16), err, true);
     msc_driver_installed_ = (err == ESP_OK);
 
     tinyusb_msc_storage_config_t msc_cfg{};
@@ -217,11 +218,11 @@ esp_err_t SdCard::begin_usb_msc(UsbDock& usb) {
     msc_cfg.mount_point          = TINYUSB_MSC_STORAGE_MOUNT_USB;
     msc_cfg.fat_fs.do_not_format = true;
     err = tinyusb_msc_new_storage_sdmmc(&msc_cfg, &msc_hdl_);
-    if (err != ESP_OK) return fail_step("msc_storage", err, true);
+    if (err != ESP_OK) return fail_step(TRW("USB storage", 16), err, true);
 
     // 4. Reinstall TinyUSB in pure single-interface MassStorage mode (distinct VID/PID & BOT hex serial)
     err = usb.set_mode(UsbMode::MassStorage);
-    if (err != ESP_OK) return fail_step("usb_msc", err, true);
+    if (err != ESP_OK) return fail_step(TRW("USB MSC mode", 16), err, true);
 
     ESP_LOGI(TAG, "USB Mass Storage active (sectors=%lu, blk=%u)",
              static_cast<unsigned long>(usb_card_->csd.capacity),

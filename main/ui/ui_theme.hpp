@@ -1,6 +1,7 @@
 #pragma once
 
 #include "hal/board_rev4.hpp"
+#include "ui/i18n.hpp"
 #include <cstddef>
 #include <cstdint>
 
@@ -36,23 +37,23 @@ enum class PipBoyColor : uint8_t {
 
 inline constexpr const char* pipboy_color_label(PipBoyColor c) {
     switch (c) {
-        case PipBoyColor::Amber:  return "Amber";
-        case PipBoyColor::Blue:   return "Blue";
-        case PipBoyColor::Red:    return "Red";
-        case PipBoyColor::Purple: return "Purple";
+        case PipBoyColor::Amber:  return TRNW("Amber", 14);
+        case PipBoyColor::Blue:   return TRNW("Blue", 14);
+        case PipBoyColor::Red:    return TRNW("Red", 14);
+        case PipBoyColor::Purple: return TRNW("Purple", 14);
         case PipBoyColor::Green:
-        default:                  return "Green";
+        default:                  return TRNW("Green", 14);
     }
 }
 
 inline constexpr const char* pipboy_color_short_label(PipBoyColor c) {
     switch (c) {
-        case PipBoyColor::Amber:  return "AMB";
-        case PipBoyColor::Blue:   return "BLU";
-        case PipBoyColor::Red:    return "RED";
-        case PipBoyColor::Purple: return "PRP";
+        case PipBoyColor::Amber:  return TRNW("AMB", 5);
+        case PipBoyColor::Blue:   return TRNW("BLU", 5);
+        case PipBoyColor::Red:    return TRNW("RED", 5);
+        case PipBoyColor::Purple: return TRNW("PRP", 5);
         case PipBoyColor::Green:
-        default:                  return "GRN";
+        default:                  return TRNW("GRN", 5);
     }
 }
 
@@ -70,40 +71,40 @@ enum class PipBoyBanner : uint8_t {
 
 inline constexpr const char* pipboy_banner_label(PipBoyBanner b) {
     switch (b) {
-        case PipBoyBanner::GemBoyStat:     return "GemBoy STAT";
-        case PipBoyBanner::VaultBoy:       return "Vault Boy";
-        case PipBoyBanner::VaultDoor:      return "Vault Door";
-        case PipBoyBanner::WastelandRadio: return "Radio Scope";
-        case PipBoyBanner::VatsArmor:      return "V.A.T.S. Armor";
-        case PipBoyBanner::RadarCompass:   return "Radar Compass";
+        case PipBoyBanner::GemBoyStat:     return TRNW("GemBoy STAT", 17);
+        case PipBoyBanner::VaultBoy:       return TRNW("Vault Boy", 17);
+        case PipBoyBanner::VaultDoor:      return TRNW("Vault Door", 17);
+        case PipBoyBanner::WastelandRadio: return TRNW("Radio Scope", 17);
+        case PipBoyBanner::VatsArmor:      return TRNW("V.A.T.S. Armor", 17);
+        case PipBoyBanner::RadarCompass:   return TRNW("Radar Compass", 17);
         case PipBoyBanner::VaultTecStat:
-        default:                           return "Vault-Tec STAT";
+        default:                           return TRNW("Vault-Tec STAT", 17);
     }
 }
 
 inline constexpr const char* pipboy_banner_short_label(PipBoyBanner b) {
     switch (b) {
-        case PipBoyBanner::GemBoyStat:     return "GemBoy";
-        case PipBoyBanner::VaultBoy:       return "VBoy";
-        case PipBoyBanner::VaultDoor:      return "Vault";
-        case PipBoyBanner::WastelandRadio: return "Radio";
-        case PipBoyBanner::VatsArmor:      return "VATS";
-        case PipBoyBanner::RadarCompass:   return "Radar";
+        case PipBoyBanner::GemBoyStat:     return TRNW("GemBoy", 8);
+        case PipBoyBanner::VaultBoy:       return TRNW("VBoy", 8);
+        case PipBoyBanner::VaultDoor:      return TRNW("Vault", 8);
+        case PipBoyBanner::WastelandRadio: return TRNW("Radio", 8);
+        case PipBoyBanner::VatsArmor:      return TRNW("VATS", 8);
+        case PipBoyBanner::RadarCompass:   return TRNW("Radar", 8);
         case PipBoyBanner::VaultTecStat:
-        default:                           return "STAT";
+        default:                           return TRNW("STAT", 8);
     }
 }
 
 inline constexpr const char* pipboy_banner_desc(PipBoyBanner b) {
     switch (b) {
-        case PipBoyBanner::GemBoyStat:     return "Bub phosphor mascot + limb & HP/AP bars";
-        case PipBoyBanner::VaultBoy:       return "Winking Vault Boy face + S.P.E.C.I.A.L.";
-        case PipBoyBanner::VaultDoor:      return "Vault blast door cog w/ custom Vault #";
-        case PipBoyBanner::WastelandRadio: return "Radio oscilloscope, sliced sun & tower";
-        case PipBoyBanner::VatsArmor:      return "T-51b Power Armor + V.A.T.S. 95% lock";
-        case PipBoyBanner::RadarCompass:   return "CRT radar sweep, blips & compass bar";
+        case PipBoyBanner::GemBoyStat:     return TRNW("Bub phosphor mascot + limb & HP/AP bars", 41);
+        case PipBoyBanner::VaultBoy:       return TRNW("Winking Vault Boy face + S.P.E.C.I.A.L.", 41);
+        case PipBoyBanner::VaultDoor:      return TRNW("Vault blast door cog w/ custom Vault #", 41);
+        case PipBoyBanner::WastelandRadio: return TRNW("Radio oscilloscope, sliced sun & tower", 41);
+        case PipBoyBanner::VatsArmor:      return TRNW("T-51b Power Armor + V.A.T.S. 95% lock", 41);
+        case PipBoyBanner::RadarCompass:   return TRNW("CRT radar sweep, blips & compass bar", 41);
         case PipBoyBanner::VaultTecStat:
-        default:                           return "Vault-Tec wordmark + Pip-Boy CRT monitor";
+        default:                           return TRNW("Vault-Tec wordmark + Pip-Boy CRT monitor", 41);
     }
 }
 
@@ -144,19 +145,19 @@ struct ThemeMeta {
 
 // Curated display order for the Theme Picker (Signature -> Minimal -> Hardware -> Moods)
 inline constexpr ThemeMeta kThemeCatalog[static_cast<size_t>(UiTheme::Count)] = {
-    { UiTheme::Synthwave,      "Synthwave",       "Synth",  "GEM",  "Default retro neon sunset & grid" },
-    { UiTheme::Mascot,         "Gem Mascot",      "Mascot", "GEM",  "Bub pixel dino & emerald PCB" },
-    { UiTheme::Light,          "Minimal Light",   "Light",  "MIN",  "Crisp black-on-white monochrome" },
-    { UiTheme::Dark,           "Minimal Dark",    "Dark",   "MIN",  "Pure white-on-black OLED" },
-    { UiTheme::DmgClassic,     "DMG Classic",     "DMG",    "HW",   "1989 olive dot-matrix LCD & LED" },
-    { UiTheme::SuperFamicom,   "Super Famicom",   "SFC",    "HW",   "16-bit light shell & 4-color buttons" },
-    { UiTheme::AtomicPurple,   "Atomic Purple",   "Atomic", "HW",   "90s translucent amethyst & gold PCB" },
-    { UiTheme::GbaIndigo,      "GBA Indigo",      "Indigo", "HW",   "2001 royal indigo & green power LED" },
-    { UiTheme::PipBoy,         "Pip-Boy CRT",     "PipCRT", "MOOD", "Curved 3D CRT (Color / SFX / Box Art)" },
-    { UiTheme::AmberCrt,       "Amber CRT",       "Amber",  "MOOD", "Zero-blue warm amber phosphor CRT" },
-    { UiTheme::QuestRpg,       "8-Bit Quest",     "Quest",  "MOOD", "Classic RPG blue & gold windows" },
-    { UiTheme::SakuraTwilight, "Sakura Twilight", "Sakura", "MOOD", "Cozy plum dusk & cherry blossoms" },
-    { UiTheme::ArcadeCabinet,  "Arcade Cabinet",  "Arcade", "MOOD", "Midnight coin-op marquee neon" },
+    { UiTheme::Synthwave,      "Synthwave",       "Synth",  "GEM",          TRNW("Default retro neon sunset & grid", 41) },
+    { UiTheme::Mascot,         "Gem Mascot",      "Mascot", "GEM",          TRNW("Bub pixel dino & emerald PCB", 41) },
+    { UiTheme::Light,          "Minimal Light",   "Light",  TRNW("MIN", 5), TRNW("Crisp black-on-white monochrome", 41) },
+    { UiTheme::Dark,           "Minimal Dark",    "Dark",   TRNW("MIN", 5), TRNW("Pure white-on-black OLED", 41) },
+    { UiTheme::DmgClassic,     "DMG Classic",     "DMG",    TRNW("HW", 5),  TRNW("1989 olive dot-matrix LCD & LED", 41) },
+    { UiTheme::SuperFamicom,   "Super Famicom",   "SFC",    TRNW("HW", 5),  TRNW("16-bit light shell & 4-color buttons", 41) },
+    { UiTheme::AtomicPurple,   "Atomic Purple",   "Atomic", TRNW("HW", 5),  TRNW("90s translucent amethyst & gold PCB", 41) },
+    { UiTheme::GbaIndigo,      "GBA Indigo",      "Indigo", TRNW("HW", 5),  TRNW("2001 royal indigo & green power LED", 41) },
+    { UiTheme::PipBoy,         "Pip-Boy CRT",     "PipCRT", TRNW("MOOD", 5), TRNW("Curved 3D CRT (Color / SFX / Box Art)", 41) },
+    { UiTheme::AmberCrt,       "Amber CRT",       "Amber",  TRNW("MOOD", 5), TRNW("Zero-blue warm amber phosphor CRT", 41) },
+    { UiTheme::QuestRpg,       "8-Bit Quest",     "Quest",  TRNW("MOOD", 5), TRNW("Classic RPG blue & gold windows", 41) },
+    { UiTheme::SakuraTwilight, "Sakura Twilight", "Sakura", TRNW("MOOD", 5), TRNW("Cozy plum dusk & cherry blossoms", 41) },
+    { UiTheme::ArcadeCabinet,  "Arcade Cabinet",  "Arcade", TRNW("MOOD", 5), TRNW("Midnight coin-op marquee neon", 41) },
 };
 
 inline constexpr bool ui_theme_has_crt_curve(UiTheme t) {

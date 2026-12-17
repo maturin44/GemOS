@@ -103,7 +103,7 @@ struct PendingUsbActions {
     bool    dock_changed{false};
     bool    now_docked{false};
     bool    gamepad_toast_valid{false};
-    char    gamepad_toast[40]{};
+    char    gamepad_toast[128]{};
     bool    request_screenshot{false};
     bool    request_reboot{false};
     bool    request_reboot_dfu{false};

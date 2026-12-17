@@ -1,6 +1,7 @@
 #include "hal/usb_dock.hpp"
 #include "hal/board_rev4.hpp"
 #include "hal/usb_console.hpp"
+#include "ui/i18n.hpp"
 #include "version.hpp"
 
 #include <algorithm>
@@ -1510,7 +1511,7 @@ bool UsbDock::handle_control_out(uint8_t req, uint16_t wValue, const uint8_t* da
                         ++s_snap.input_seq;
                         s_pending.gamepad_toast_valid = true;
                         std::snprintf(s_pending.gamepad_toast, sizeof(s_pending.gamepad_toast),
-                                      "USB device connected");
+                                      "%s", TRW("USB device connected", 38));
                     }
                 }
                 xSemaphoreGive(s_mutex);
@@ -1541,10 +1542,10 @@ bool UsbDock::handle_control_out(uint8_t req, uint16_t wValue, const uint8_t* da
                     recount_and_assign_slots_locked();
                     ++s_snap.input_seq;
                     s_pending.gamepad_toast_valid = true;
-                    const char* lbl = (old_kind == DockDeviceKind::Mouse)    ? "USB mouse disconnected"
-                                    : (old_kind == DockDeviceKind::Keyboard) ? "USB keyboard disconnected"
-                                    : (old_kind == DockDeviceKind::LightGun) ? "Light gun disconnected"
-                                                                             : "Gamepad disconnected";
+                    const char* lbl = (old_kind == DockDeviceKind::Mouse)    ? TRW("USB mouse disconnected", 38)
+                                    : (old_kind == DockDeviceKind::Keyboard) ? TRW("USB keyboard disconnected", 38)
+                                    : (old_kind == DockDeviceKind::LightGun) ? TRW("Light gun disconnected", 38)
+                                                                             : TRW("Gamepad disconnected", 38);
                     std::snprintf(s_pending.gamepad_toast, sizeof(s_pending.gamepad_toast), "%s", lbl);
                 }
                 xSemaphoreGive(s_mutex);

@@ -46,6 +46,7 @@ public:
     bool is_pending_or_active(core::SystemType sys, const char* rom_stem) const;
     bool is_busy() const { return busy_.load(std::memory_order_acquire); }
     bool scrape_sync(core::SystemType sys, const char* rom_stem);
+    std::string last_error() const;
 
     static bool is_supported(core::SystemType sys) { return libretro_system_dir(sys) != nullptr; }
     static std::string art_path_for(core::SystemType sys, const char* rom_stem);
@@ -74,12 +75,14 @@ private:
     std::atomic<bool>        abort_active_{false};
     std::atomic<bool>        busy_{false};
     std::string              active_path_;
+    std::string              last_error_;
 
     std::unordered_set<std::string>          attempted_;
     std::unordered_map<uint8_t, int64_t>     index_retry_after_us_;
     std::unordered_map<uint8_t, int64_t>     lb_retry_after_us_;
     esp_http_client_handle_t                 http_client_{nullptr};
     std::string                              http_host_;
+    void set_last_error(const std::string& msg);
 
     struct DownloadCtx {
         FILE*  fp{nullptr};

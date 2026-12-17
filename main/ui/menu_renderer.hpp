@@ -4,6 +4,7 @@
 #include "hal/fpga_bus.hpp"
 #include "hal/perf_osd.hpp"
 #include "net/wifi_mgr.hpp"
+#include "ui/i18n.hpp"
 #include "ui/ui_theme.hpp"
 
 #include <cstdint>
@@ -51,6 +52,7 @@ enum class SettingsItem : int {
     PowerOff,
     About,
     FactoryReset,
+    Language,
     Count
 };
 
@@ -386,6 +388,9 @@ public:
     void render_theme_picker(hal::FpgaBus& fpga,
                              int selected_row,
                              UiTheme saved_theme);
+    void render_language_picker(hal::FpgaBus& fpga,
+                                int selected_row,
+                                i18n::Lang saved_lang);
     void render_pipboy_options(hal::FpgaBus& fpga,
                                int selected_row,
                                PipBoyColor color,
@@ -542,7 +547,12 @@ private:
     void draw_sprite_4bpp_scaled_in_strip(int strip_y, int x, int y, int w, int h,
                                           const uint8_t* data4bpp, const uint16_t* palette16,
                                           int scale);
+    void draw_glyph8x8_in_strip(int strip_y, int x, int y, const uint8_t* glyph, uint16_t fg,
+                                int clip_x0 = 0, int clip_x1 = WIDTH);
+    void draw_unicode_glyph_in_strip(int strip_y, int x, int y, uint32_t cp, uint16_t fg,
+                                     int clip_x0 = 0, int clip_x1 = WIDTH);
     void draw_char_in_strip(int strip_y, int x, int y, char c, uint16_t fg);
+    void draw_text_px_in_strip(int strip_y, int x, int y, const char* text, uint16_t fg, int max_px);
     void draw_text_in_strip(int strip_y, int x, int y, const char* text, uint16_t fg, int max_chars);
     void draw_micro_text_in_strip(int strip_y, int x, int y, const char* text, uint16_t fg);
     void draw_text_clipped_in_strip(int strip_y, int clip_x, int clip_w,
@@ -555,8 +565,8 @@ private:
     void draw_pipboy_hero_banner_at(int strip_y, int y_off, const char* hero_sub,
                                     PipBoyBanner banner, const char* vault_num);
     void draw_home_hero_banner(int strip_y, const char* hero_sub);
-    void draw_header_bar(int strip_y, const char* title, uint16_t title_col, int max_chars = 36);
-    void draw_footer_bar(int strip_y, const char* hint, int max_chars = 42);
+    void draw_header_bar(int strip_y, const char* title, uint16_t title_col, int max_chars = 38);
+    void draw_footer_bar(int strip_y, const char* hint, int max_chars = 43);
     void draw_meter_osd_in_strip(int strip_y, const char* prefix, int pct, bool warn_zero, bool mono_2bit);
     void draw_volume_osd_in_strip(int strip_y, uint8_t volume, bool headphones, bool mono_2bit = false);
     void draw_brightness_osd_in_strip(int strip_y, float brightness, bool mono_2bit = false);

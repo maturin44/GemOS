@@ -168,6 +168,7 @@ bool WifiManager::fetch_auto_tz_offset_min(int& out_offset_min) {
     cfg.url         = "http://ip-api.com/line/?fields=offset";
     cfg.timeout_ms  = 5000;
     cfg.buffer_size = 256;
+    cfg.addr_type   = HTTP_ADDR_TYPE_INET;
 
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) return false;
@@ -301,6 +302,8 @@ esp_err_t WifiManager::init(const char* fallback_cfg_path, TimeSyncCallback on_t
         wifi_config_t wcfg{};
         std::strncpy(reinterpret_cast<char*>(wcfg.sta.ssid), loaded_ssid.c_str(), sizeof(wcfg.sta.ssid) - 1);
         std::strncpy(reinterpret_cast<char*>(wcfg.sta.password), loaded_pass.c_str(), sizeof(wcfg.sta.password) - 1);
+        wcfg.sta.pmf_cfg.capable  = true;
+        wcfg.sta.pmf_cfg.required = false;
         esp_wifi_set_config(WIFI_IF_STA, &wcfg);
     }
 
@@ -493,6 +496,8 @@ bool WifiManager::wake_async() {
     const size_t pn = std::min(saved_pass.size(), sizeof(wcfg.sta.password) - 1);
     std::memcpy(wcfg.sta.ssid, saved_ssid.data(), sn);
     std::memcpy(wcfg.sta.password, saved_pass.data(), pn);
+    wcfg.sta.pmf_cfg.capable  = true;
+    wcfg.sta.pmf_cfg.required = false;
     esp_wifi_set_config(WIFI_IF_STA, &wcfg);
 
     if (!sta_started_.load() && !start_issued_.load()) {
@@ -547,6 +552,8 @@ bool WifiManager::wake_and_wait(uint32_t timeout_ms, const std::function<bool()>
         wifi_config_t wcfg{};
         std::strncpy(reinterpret_cast<char*>(wcfg.sta.ssid), saved_ssid.c_str(), sizeof(wcfg.sta.ssid) - 1);
         std::strncpy(reinterpret_cast<char*>(wcfg.sta.password), saved_pass.c_str(), sizeof(wcfg.sta.password) - 1);
+        wcfg.sta.pmf_cfg.capable  = true;
+        wcfg.sta.pmf_cfg.required = false;
         esp_wifi_set_config(WIFI_IF_STA, &wcfg);
 
         if (!sta_started_.load() && !start_issued_.load()) {
@@ -699,6 +706,8 @@ esp_err_t WifiManager::connect_and_save(const std::string& ssid, const std::stri
     wifi_config_t wcfg{};
     std::strncpy(reinterpret_cast<char*>(wcfg.sta.ssid), ssid.c_str(), sizeof(wcfg.sta.ssid) - 1);
     std::strncpy(reinterpret_cast<char*>(wcfg.sta.password), pass.c_str(), sizeof(wcfg.sta.password) - 1);
+    wcfg.sta.pmf_cfg.capable  = true;
+    wcfg.sta.pmf_cfg.required = false;
     esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &wcfg);
     if (err != ESP_OK) return err;
 

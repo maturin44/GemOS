@@ -1,0 +1,5 @@
+out/
+harness
+harness.tmp.*
+.build.log.*
+*.o

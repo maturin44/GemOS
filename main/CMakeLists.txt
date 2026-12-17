@@ -24,6 +24,8 @@ idf_component_register(
         "net/wifi_mgr.cpp"
         "net/scraper.cpp"
         "ui/menu_renderer.cpp"
+        "ui/i18n.cpp"
+        "ui/font_unicode.cpp"
     INCLUDE_DIRS "."
     EMBED_FILES
         "assets/boot_crt.bit.hs"

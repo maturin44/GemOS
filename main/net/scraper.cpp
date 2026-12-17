@@ -777,7 +777,7 @@ bool BoxArtScraper::enqueue(core::SystemType sys, const char* rom_stem, bool hig
     if (!work_sem_ || !libretro_system_dir(sys) || !rom_stem || !rom_stem[0]) return false;
     std::string path = art_path_for(sys, rom_stem);
     struct stat st{};
-    if (stat(path.c_str(), &st) == 0) return false;
+    if (stat(path.c_str(), &st) == 0 && st.st_size >= static_cast<off_t>(sizeof(ArtHeader))) return false;
 
     ScrapeJob job{};
     job.system = sys;
@@ -828,16 +828,29 @@ bool BoxArtScraper::enqueue(core::SystemType sys, const char* rom_stem, bool hig
 bool BoxArtScraper::is_cached(core::SystemType sys, const char* rom_stem) const {
     if (!libretro_system_dir(sys)) return true;
     struct stat st{};
-    return stat(art_path_for(sys, rom_stem).c_str(), &st) == 0;
+    return stat(art_path_for(sys, rom_stem).c_str(), &st) == 0 &&
+           st.st_size >= static_cast<off_t>(sizeof(ArtHeader));
 }
 
 bool BoxArtScraper::needs_scrape(core::SystemType sys, const char* rom_stem) const {
     if (!state_mtx_ || !libretro_system_dir(sys) || !rom_stem || !rom_stem[0]) return false;
     std::string path = art_path_for(sys, rom_stem);
     struct stat st{};
-    if (stat(path.c_str(), &st) == 0) return false;
+    if (stat(path.c_str(), &st) == 0 && st.st_size >= static_cast<off_t>(sizeof(ArtHeader))) return false;
     ScopedLock lock(state_mtx_);
     return attempted_.count(path) == 0;
+}
+
+std::string BoxArtScraper::last_error() const {
+    if (!state_mtx_) return {};
+    ScopedLock lock(state_mtx_);
+    return last_error_;
+}
+
+void BoxArtScraper::set_last_error(const std::string& msg) {
+    if (!state_mtx_) return;
+    ScopedLock lock(state_mtx_);
+    last_error_ = msg;
 }
 
 bool BoxArtScraper::is_pending_or_active(core::SystemType sys, const char* rom_stem) const {
@@ -1068,11 +1081,12 @@ bool BoxArtScraper::ensure_http_client(const std::string& url) {
     cfg.event_handler         = &BoxArtScraper::http_event_handler;
     cfg.user_data             = this;
     cfg.crt_bundle_attach     = esp_crt_bundle_attach;
-    cfg.timeout_ms            = 6000;
+    cfg.addr_type             = HTTP_ADDR_TYPE_INET;
+    cfg.timeout_ms            = 15000;
     cfg.buffer_size           = 4096;
     cfg.buffer_size_tx        = 1024;
     cfg.disable_auto_redirect = false;
-    cfg.max_redirection_count = 3;
+    cfg.max_redirection_count = 4;
     cfg.keep_alive_enable     = true;
     cfg.keep_alive_idle       = 30;
     cfg.keep_alive_interval   = 5;
@@ -1081,6 +1095,7 @@ bool BoxArtScraper::ensure_http_client(const std::string& url) {
 
     http_client_ = esp_http_client_init(&cfg);
     if (http_client_) {
+        esp_http_client_set_header(http_client_, "Accept", "image/png,image/jpeg,*/*");
         http_host_ = host;
     }
     return http_client_ != nullptr;
@@ -1106,12 +1121,18 @@ BoxArtScraper::DownloadStatus BoxArtScraper::download_to_file(const std::string&
 
         for (int attempt = 0; attempt < 2; ++attempt) {
             if (abort_active_.load(std::memory_order_relaxed)) return DownloadStatus::TransportError;
-            if (!ensure_http_client(cur_url)) return DownloadStatus::TransportError;
+            if (!ensure_http_client(cur_url)) {
+                set_last_error("Low SRAM");
+                return DownloadStatus::TransportError;
+            }
 
             dl_ctx_.fp       = std::fopen(tmp_path, "wb");
             dl_ctx_.total    = 0;
             dl_ctx_.write_ok = true;
-            if (!dl_ctx_.fp) return DownloadStatus::TransportError;
+            if (!dl_ctx_.fp) {
+                set_last_error("SD write err");
+                return DownloadStatus::TransportError;
+            }
 
             esp_err_t err = esp_http_client_perform(http_client_);
             int status    = esp_http_client_get_status_code(http_client_);
@@ -1185,16 +1206,28 @@ BoxArtScraper::DownloadStatus BoxArtScraper::download_to_file(const std::string&
 
             if (err == ESP_OK && status > 0) {
                 ESP_LOGD(TAG, "HTTP %d: %s", status, cur_url.c_str());
-                return (status == 404 || status == 410) ? DownloadStatus::NotFound
-                                                        : DownloadStatus::TransportError;
+                if (status == 404 || status == 410) {
+                    return DownloadStatus::NotFound;
+                }
+                char ebuf[24];
+                std::snprintf(ebuf, sizeof(ebuf), "HTTP %d", status);
+                set_last_error(ebuf);
+                reset_http_client();
+                if (attempt == 0 && (status == 408 || status == 429 || status >= 500) &&
+                    !abort_active_.load(std::memory_order_relaxed)) {
+                    vTaskDelay(pdMS_TO_TICKS(350));
+                    continue;
+                }
+                return DownloadStatus::TransportError;
             }
 
+            set_last_error(esp_err_to_name(err));
             ESP_LOGW(TAG, "Transport err (%s, free=%u), resetting keep-alive client",
                      esp_err_to_name(err),
                      static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
             reset_http_client();
             if (attempt == 0 && !abort_active_.load(std::memory_order_relaxed)) {
-                vTaskDelay(pdMS_TO_TICKS(250));
+                vTaskDelay(pdMS_TO_TICKS(300));
             }
         }
 
@@ -1237,59 +1270,100 @@ BoxArtScraper::IndexStatus BoxArtScraper::ensure_system_index(core::SystemType s
 
     const std::string tmp_gz  = out_index_path + ".gz.tmp";
     const std::string tmp_idx = out_index_path + ".tmp";
-    // Fetch ONLY the Named_Boxarts tree with gzip (~47 KB - 374 KB vs 6-16.5 MB recursive JSON)
+    // Fetch ONLY the Named_Boxarts tree with gzip (~47 KB - 374 KB vs 6-16.5 MB recursive JSON).
+    // If api.github.com fails (e.g. 403 rate-limit on ISP CGNAT/DS-Lite), fall back to prebuilt
+    // plain-text gzipped indexes hosted on Fastly (raw.githubusercontent.com) and jsDelivr CDN.
     const std::string api_url = "https://api.github.com/repos/libretro-thumbnails/" + gh_repo +
                                 "/git/trees/master:Named_Boxarts";
+    const std::string mirror_raw = std::string("https://raw.githubusercontent.com/maturin44/GemOS/main/data/libretro_index/") +
+                                   short_system_dir(sys) + ".txt.gz";
+    const std::string mirror_cdn = std::string("https://cdn.jsdelivr.net/gh/maturin44/GemOS@main/data/libretro_index/") +
+                                   short_system_dir(sys) + ".txt.gz";
 
-    // Phase 1: Stream compressed response directly to SD with ZERO zlib memory overhead
-    RawFileDownloadCtx dl{};
-    dl.abort_flag = &abort_active_;
-    dl.fp = std::fopen(tmp_gz.c_str(), "wb");
-    if (!dl.fp) return IndexStatus::TransientError;
+    auto fetch_url_to_file = [&](const std::string& url, bool github_api, size_t& out_rx, int& out_status) -> bool {
+        out_rx = 0;
+        out_status = 0;
+        RawFileDownloadCtx dl{};
+        dl.abort_flag = &abort_active_;
+        dl.fp = std::fopen(tmp_gz.c_str(), "wb");
+        if (!dl.fp) return false;
 
-    esp_http_client_config_t cfg{};
-    cfg.url                   = api_url.c_str();
-    cfg.event_handler         = &raw_file_http_event_handler;
-    cfg.user_data             = &dl;
-    cfg.crt_bundle_attach     = esp_crt_bundle_attach;
-    cfg.timeout_ms            = 20000;
-    cfg.buffer_size           = 4096;
-    cfg.buffer_size_tx        = 1024;
-    cfg.disable_auto_redirect = false;
-    cfg.max_redirection_count = 3;
-    cfg.user_agent            = "GemOS/" GEM_OS_VERSION;
+        esp_http_client_config_t cfg{};
+        cfg.url                   = url.c_str();
+        cfg.event_handler         = &raw_file_http_event_handler;
+        cfg.user_data             = &dl;
+        cfg.crt_bundle_attach     = esp_crt_bundle_attach;
+        cfg.addr_type             = HTTP_ADDR_TYPE_INET;
+        cfg.timeout_ms            = 25000;
+        cfg.buffer_size           = 4096;
+        cfg.buffer_size_tx        = 1024;
+        cfg.disable_auto_redirect = false;
+        cfg.max_redirection_count = 4;
+        cfg.user_agent            = "GemOS/" GEM_OS_VERSION;
 
-    ESP_LOGI(TAG, "Fetching gzipped Named_Boxarts index for %s (free=%u, largest=%u)...",
+        bool ok_dl = false;
+        esp_http_client_handle_t client = esp_http_client_init(&cfg);
+        if (client) {
+            if (github_api) {
+                esp_http_client_set_header(client, "Accept-Encoding", "gzip");
+                esp_http_client_set_header(client, "Accept", "application/vnd.github+json");
+            }
+            esp_err_t err = esp_http_client_perform(client);
+            out_status = esp_http_client_get_status_code(client);
+            esp_http_client_cleanup(client);
+            out_rx = dl.rx_bytes;
+            ok_dl = (err == ESP_OK && out_status == 200 && dl.write_ok && dl.rx_bytes > 32 &&
+                     !abort_active_.load(std::memory_order_relaxed));
+            if (!ok_dl) {
+                ESP_LOGW(TAG, "Index fetch failed (%s): err=%s, status=%d, rx=%u",
+                         url.c_str(), esp_err_to_name(err), out_status,
+                         static_cast<unsigned>(dl.rx_bytes));
+            }
+        }
+        std::fclose(dl.fp);
+        dl.fp = nullptr;
+        if (!ok_dl) std::remove(tmp_gz.c_str());
+        return ok_dl;
+    };
+
+    ESP_LOGI(TAG, "Fetching Named_Boxarts index for %s (free=%u, largest=%u)...",
              gh_repo.c_str(),
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
              static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
 
-    bool dl_ok = false;
-    int  http_status = 0;
-    esp_http_client_handle_t client = esp_http_client_init(&cfg);
-    if (client) {
-        esp_http_client_set_header(client, "Accept-Encoding", "gzip");
-        esp_http_client_set_header(client, "Accept", "application/vnd.github+json");
-        esp_err_t err = esp_http_client_perform(client);
-        http_status = esp_http_client_get_status_code(client);
-        esp_http_client_cleanup(client);
-        dl_ok = (err == ESP_OK && http_status == 200 && dl.write_ok && dl.rx_bytes > 32 &&
-                 !abort_active_.load(std::memory_order_relaxed));
-        if (!dl_ok) {
-            ESP_LOGW(TAG, "Index fetch failed for %s (err=%s, status=%d, rx=%u)",
-                     gh_repo.c_str(), esp_err_to_name(err), http_status,
-                     static_cast<unsigned>(dl.rx_bytes));
+    bool   dl_ok       = false;
+    bool   is_plain_gz = false;
+    size_t rx_bytes    = 0;
+    int    http_status = 0;
+
+    if (fetch_url_to_file(api_url, true, rx_bytes, http_status)) {
+        dl_ok = true;
+    } else if (!abort_active_.load(std::memory_order_relaxed)) {
+        int m_status = 0;
+        if (fetch_url_to_file(mirror_raw, false, rx_bytes, m_status) ||
+            (!abort_active_.load(std::memory_order_relaxed) &&
+             fetch_url_to_file(mirror_cdn, false, rx_bytes, m_status))) {
+            dl_ok = true;
+            is_plain_gz = true;
+            http_status = 200;
         }
     }
-    std::fclose(dl.fp);
-    dl.fp = nullptr;
 
     // Phase 2: Now that mbedTLS + HTTP buffers are 100% freed, inflate & parse offline
     bool ok = false;
     bool parse_oom = false;
     size_t parsed_count = 0;
     bool was_gzip = false;
-    if (dl_ok) {
+    if (dl_ok && is_plain_gz) {
+        ok = inflate_gzip_file_to_file(tmp_gz.c_str(), tmp_idx.c_str(), &abort_active_);
+        if (ok) {
+            struct stat out_st{};
+            ok = (stat(tmp_idx.c_str(), &out_st) == 0 && out_st.st_size > 64);
+            was_gzip = true;
+        } else if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 48 * 1024) {
+            parse_oom = true;
+        }
+    } else if (dl_ok) {
         std::unique_ptr<TreeIndexCtx> ctx(new (std::nothrow) TreeIndexCtx());
         core::ScopedFile in_fp(std::fopen(tmp_gz.c_str(), "rb"));
         core::ScopedFile out_fp(std::fopen(tmp_idx.c_str(), "wb"));
@@ -1315,7 +1389,7 @@ BoxArtScraper::IndexStatus BoxArtScraper::ensure_system_index(core::SystemType s
                     parse_oom = true;
                 }
                 ESP_LOGW(TAG, "Index parse failed for %s (rx=%u, count=%u, zerr=%d, wok=%d)",
-                         gh_repo.c_str(), static_cast<unsigned>(dl.rx_bytes),
+                         gh_repo.c_str(), static_cast<unsigned>(rx_bytes),
                          static_cast<unsigned>(ctx->count), ctx->z_err ? 1 : 0,
                          ctx->write_ok ? 1 : 0);
             }
@@ -1330,9 +1404,9 @@ BoxArtScraper::IndexStatus BoxArtScraper::ensure_system_index(core::SystemType s
     if (ok) {
         std::remove(out_index_path.c_str());
         if (std::rename(tmp_idx.c_str(), out_index_path.c_str()) == 0) {
-            ESP_LOGI(TAG, "Cached %u boxart entries for %s (%u B %s)",
-                     static_cast<unsigned>(parsed_count), gh_repo.c_str(),
-                     static_cast<unsigned>(dl.rx_bytes), was_gzip ? "gzip" : "raw");
+            ESP_LOGI(TAG, "Cached boxart index for %s (%u B %s, %u entries)",
+                     gh_repo.c_str(), static_cast<unsigned>(rx_bytes),
+                     was_gzip ? "gzip" : "raw", static_cast<unsigned>(parsed_count));
             ScopedLock lock(state_mtx_);
             index_retry_after_us_.erase(static_cast<uint8_t>(sys));
             return IndexStatus::Ready;
@@ -1366,7 +1440,18 @@ bool BoxArtScraper::find_best_index_match(const std::string& index_path, const c
     const bool q_wants_proto = contains_ci(query_raw, "proto");
     const bool q_wants_demo  = contains_ci(query_raw, "demo");
     const bool q_wants_unl   = contains_ci(query_raw, "unl") || contains_ci(query_raw, "pirate");
-    const bool q_wants_eu    = contains_ci(query_raw, "(Europe)") || contains_ci(query_raw, "(E)");
+    const bool q_wants_de    = contains_ci(query_raw, "(Germany)") || contains_ci(query_raw, "(G)") ||
+                               contains_ci(query_raw, "(DE)") || contains_ci(query_raw, "(D)") ||
+                               contains_ci(query_raw, "(Austria)");
+    const bool q_wants_fr    = contains_ci(query_raw, "(France)") || contains_ci(query_raw, "(F)") ||
+                               contains_ci(query_raw, "(FR)");
+    const bool q_wants_es    = contains_ci(query_raw, "(Spain)") || contains_ci(query_raw, "(S)") ||
+                               contains_ci(query_raw, "(ES)");
+    const bool q_wants_it    = contains_ci(query_raw, "(Italy)") || contains_ci(query_raw, "(I)") ||
+                               contains_ci(query_raw, "(IT)");
+    const bool q_wants_eu    = q_wants_de || q_wants_fr || q_wants_es || q_wants_it ||
+                               contains_ci(query_raw, "(Europe") || contains_ci(query_raw, "(E)") ||
+                               contains_ci(query_raw, "(En,Fr,De");
     const bool q_wants_jp    = contains_ci(query_raw, "(Japan)")  || contains_ci(query_raw, "(J)");
 
     int best_score = 0;
@@ -1465,13 +1550,17 @@ bool BoxArtScraper::find_best_index_match(const std::string& index_path, const c
         if (score < 760) return;
 
         // Region preference tie-breakers (honor explicit ROM region if present, else USA-first)
-        if (q_wants_eu && contains_ci_raw(line, len, "(Europe)"))         score += 34;
+        if (q_wants_de && contains_ci_raw(line, len, "(Germany)"))        score += 38;
+        else if (q_wants_fr && contains_ci_raw(line, len, "(France)"))    score += 38;
+        else if (q_wants_es && contains_ci_raw(line, len, "(Spain)"))     score += 38;
+        else if (q_wants_it && contains_ci_raw(line, len, "(Italy)"))     score += 38;
+        else if (q_wants_eu && contains_ci_raw(line, len, "(Europe"))     score += 34;
         else if (q_wants_jp && contains_ci_raw(line, len, "(Japan)"))     score += 34;
         else if (contains_ci_raw(line, len, "(USA)"))                     score += 30;
         else if (contains_ci_raw(line, len, "(USA, Europe)"))             score += 28;
         else if (contains_ci_raw(line, len, "(World)"))                   score += 24;
         else if (contains_ci_raw(line, len, "(Japan, USA)"))              score += 18;
-        else if (contains_ci_raw(line, len, "(Europe)"))                  score += 16;
+        else if (contains_ci_raw(line, len, "(Europe"))                   score += 16;
         else if (contains_ci_raw(line, len, "(Japan)"))                   score += 8;
 
         // Prefer clean canonical retail releases over variants/demos/collections/hacks
@@ -1561,51 +1650,57 @@ BoxArtScraper::IndexStatus BoxArtScraper::ensure_launchbox_index(core::SystemTyp
     const std::string tmp_idx = out_index_path + ".tmp";
 
     // Pre-indexed LaunchBox Games DB bulk Metadata.zip table on public maturin44/GemOS:main
-    const std::string url = std::string("https://raw.githubusercontent.com/maturin44/GemOS/main/data/launchbox_index/") +
-                            short_system_dir(sys) + ".tsv.gz";
+    // Primary: Fastly (raw.githubusercontent.com); fallback: jsDelivr multi-CDN (Cloudflare+Fastly+Gcore).
+    const std::string urls[2] = {
+        std::string("https://raw.githubusercontent.com/maturin44/GemOS/main/data/launchbox_index/") +
+            short_system_dir(sys) + ".tsv.gz",
+        std::string("https://cdn.jsdelivr.net/gh/maturin44/GemOS@main/data/launchbox_index/") +
+            short_system_dir(sys) + ".tsv.gz",
+    };
 
     bool dl_ok = false;
     size_t rx_bytes = 0;
     int last_status = 0;
-    if (!abort_active_.load(std::memory_order_relaxed)) {
+    for (int ui = 0; ui < 2 && !dl_ok && !abort_active_.load(std::memory_order_relaxed); ++ui) {
         RawFileDownloadCtx dl{};
         dl.abort_flag = &abort_active_;
         dl.fp = std::fopen(tmp_gz.c_str(), "wb");
-        if (dl.fp) {
-            esp_http_client_config_t cfg{};
-            cfg.url                   = url.c_str();
-            cfg.event_handler         = &raw_file_http_event_handler;
-            cfg.user_data             = &dl;
-            cfg.crt_bundle_attach     = esp_crt_bundle_attach;
-            cfg.timeout_ms            = 15000;
-            cfg.buffer_size           = 4096;
-            cfg.buffer_size_tx        = 1024;
-            cfg.disable_auto_redirect = false;
-            cfg.max_redirection_count = 3;
-            cfg.user_agent            = "GemOS/" GEM_OS_VERSION;
+        if (!dl.fp) break;
 
-            ESP_LOGI(TAG, "Fetching LaunchBox index (%s)...", short_system_dir(sys));
+        esp_http_client_config_t cfg{};
+        cfg.url                   = urls[ui].c_str();
+        cfg.event_handler         = &raw_file_http_event_handler;
+        cfg.user_data             = &dl;
+        cfg.crt_bundle_attach     = esp_crt_bundle_attach;
+        cfg.addr_type             = HTTP_ADDR_TYPE_INET;
+        cfg.timeout_ms            = 25000;
+        cfg.buffer_size           = 4096;
+        cfg.buffer_size_tx        = 1024;
+        cfg.disable_auto_redirect = false;
+        cfg.max_redirection_count = 4;
+        cfg.user_agent            = "GemOS/" GEM_OS_VERSION;
 
-            esp_err_t err = ESP_FAIL;
-            esp_http_client_handle_t client = esp_http_client_init(&cfg);
-            if (client) {
-                err = esp_http_client_perform(client);
-                last_status = esp_http_client_get_status_code(client);
-                esp_http_client_cleanup(client);
-            }
-            std::fclose(dl.fp);
-            dl.fp = nullptr;
+        ESP_LOGI(TAG, "Fetching LaunchBox index (%s, mirror %d)...", short_system_dir(sys), ui);
 
-            if (err == ESP_OK && last_status == 200 && dl.write_ok && dl.rx_bytes > 32 &&
-                !abort_active_.load(std::memory_order_relaxed)) {
-                dl_ok = true;
-                rx_bytes = dl.rx_bytes;
-            } else {
-                std::remove(tmp_gz.c_str());
-                ESP_LOGW(TAG, "LaunchBox index fetch (%s) failed (err=%s, status=%d, rx=%u)",
-                         short_system_dir(sys), esp_err_to_name(err), last_status,
-                         static_cast<unsigned>(dl.rx_bytes));
-            }
+        esp_err_t err = ESP_FAIL;
+        esp_http_client_handle_t client = esp_http_client_init(&cfg);
+        if (client) {
+            err = esp_http_client_perform(client);
+            last_status = esp_http_client_get_status_code(client);
+            esp_http_client_cleanup(client);
+        }
+        std::fclose(dl.fp);
+        dl.fp = nullptr;
+
+        if (err == ESP_OK && last_status == 200 && dl.write_ok && dl.rx_bytes > 32 &&
+            !abort_active_.load(std::memory_order_relaxed)) {
+            dl_ok = true;
+            rx_bytes = dl.rx_bytes;
+        } else {
+            std::remove(tmp_gz.c_str());
+            ESP_LOGW(TAG, "LaunchBox index fetch (%s, mirror %d) failed (err=%s, status=%d, rx=%u)",
+                     short_system_dir(sys), ui, esp_err_to_name(err), last_status,
+                     static_cast<unsigned>(dl.rx_bytes));
         }
     }
 
@@ -1843,17 +1938,28 @@ BoxArtScraper::ScrapeOutcome BoxArtScraper::process_job(const ScrapeJob& job) {
 
     const std::string out_path = art_path_for(job.system, job.rom_stem);
     struct stat st{};
-    if (stat(out_path.c_str(), &st) == 0) return ScrapeOutcome::Found;
+    if (stat(out_path.c_str(), &st) == 0 && st.st_size >= static_cast<off_t>(sizeof(ArtHeader))) {
+        return ScrapeOutcome::Found;
+    }
 
     ESP_LOGD(TAG, "Scraping '%s' (%s)", job.rom_stem, short_system_dir(job.system));
 
     std::string gh_repo = sys_dir;
     for (char& c : gh_repo) if (c == ' ') c = '_';
 
+    // Try raw.githubusercontent.com (Fastly) first; if a transport/TLS/ISP error occurs,
+    // automatically retry via jsDelivr multi-CDN (Cloudflare + Fastly + Gcore).
     auto try_download = [&](const char* folder, const std::string& name) {
+        const std::string enc = url_encode(name);
         std::string url = "https://raw.githubusercontent.com/libretro-thumbnails/" + gh_repo +
-                          "/master/" + folder + "/" + url_encode(name) + ".png";
-        return download_to_file(url, TMP_IMG_PATH);
+                          "/master/" + folder + "/" + enc + ".png";
+        DownloadStatus ds = download_to_file(url, TMP_IMG_PATH);
+        if (ds == DownloadStatus::TransportError && !abort_active_.load(std::memory_order_relaxed)) {
+            std::string mirror_url = "https://cdn.jsdelivr.net/gh/libretro-thumbnails/" + gh_repo +
+                                     "@master/" + folder + "/" + enc + ".png";
+            ds = download_to_file(mirror_url, TMP_IMG_PATH);
+        }
+        return ds;
     };
 
     const std::string exact   = sanitize_libretro_name(job.rom_stem);
@@ -1919,11 +2025,15 @@ BoxArtScraper::ScrapeOutcome BoxArtScraper::process_job(const ScrapeJob& job) {
                     add_unique(base + " (USA, Europe)");
                     add_unique(base + " (World)");
                     add_unique(base + " (Europe)");
+                    add_unique(base + " (Europe) (En,Fr,De,Es,It)");
+                    add_unique(base + " (Europe) (En,Fr,De)");
+                    add_unique(base + " (Germany)");
                     add_unique(base + " (Japan)");
                 }
                 if (!shifted.empty()) {
                     add_unique(shifted + " (USA)");
                     add_unique(shifted + " (USA, Europe)");
+                    add_unique(shifted + " (Europe)");
                 }
                 for (const auto& cand : fallback) {
                     DownloadStatus ds = try_download("Named_Boxarts", cand);
@@ -1942,8 +2052,12 @@ BoxArtScraper::ScrapeOutcome BoxArtScraper::process_job(const ScrapeJob& job) {
     if (got) {
         const DecodeStatus dec = stream_decode_resize_save(TMP_IMG_PATH, out_path);
         std::remove(TMP_IMG_PATH);
-        if (dec == DecodeStatus::Ok) return ScrapeOutcome::Found;
+        if (dec == DecodeStatus::Ok) {
+            set_last_error("OK");
+            return ScrapeOutcome::Found;
+        }
         if (dec == DecodeStatus::LowMemory) {
+            set_last_error("Low SRAM");
             saw_transport_err = true;
         }
         // Fall through to LaunchBox fallback only if primary PNG was genuinely invalid
@@ -1951,9 +2065,10 @@ BoxArtScraper::ScrapeOutcome BoxArtScraper::process_job(const ScrapeJob& job) {
     }
 
     // Fallback source: LaunchBox Games DB (official bulk Metadata.zip index + images.launchbox-app.com CDN).
+    // Runs even if libretro/GitHub had a transport error so an ISP hiccup on one host never blocks the other.
     // Covers ROM hacks (e.g. Pokemon Unbound), homebrews (e.g. Apotris), and ModRetro Chromatic releases
     // missing from libretro-thumbnails. For GB/GBC, cross-checks sibling platform if primary has no match.
-    if (!got && !saw_transport_err && !abort_active_.load(std::memory_order_relaxed)) {
+    if (!got && !abort_active_.load(std::memory_order_relaxed)) {
         core::SystemType lb_systems[2] = { job.system, job.system };
         int lb_sys_count = 1;
         if (job.system == core::SystemType::GB) {
@@ -1962,6 +2077,7 @@ BoxArtScraper::ScrapeOutcome BoxArtScraper::process_job(const ScrapeJob& job) {
             lb_systems[lb_sys_count++] = core::SystemType::GB;
         }
 
+        bool lb_transport_err = false;
         auto try_lb_image = [&](const std::string& rel_file) -> bool {
             if (rel_file.empty() || abort_active_.load(std::memory_order_relaxed)) return false;
             std::string url = "https://images.launchbox-app.com/" + rel_file;
@@ -1971,17 +2087,18 @@ BoxArtScraper::ScrapeOutcome BoxArtScraper::process_job(const ScrapeJob& job) {
                 std::remove(TMP_IMG_PATH);
                 if (dec == DecodeStatus::Ok) return true;
                 if (dec == DecodeStatus::LowMemory) {
-                    saw_transport_err = true;
+                    set_last_error("Low SRAM");
+                    lb_transport_err = true;
                     return false;
                 }
                 ESP_LOGW(TAG, "LaunchBox image decode failed (e.g. progressive JPEG): %s", rel_file.c_str());
             } else if (ds == DownloadStatus::TransportError) {
-                saw_transport_err = true;
+                lb_transport_err = true;
             }
             return false;
         };
 
-        for (int si = 0; si < lb_sys_count && !saw_transport_err; ++si) {
+        for (int si = 0; si < lb_sys_count && !lb_transport_err; ++si) {
             std::string lb_idx;
             const IndexStatus lb_st = ensure_launchbox_index(lb_systems[si], lb_idx);
             if (lb_st != IndexStatus::Ready) {
@@ -1996,22 +2113,26 @@ BoxArtScraper::ScrapeOutcome BoxArtScraper::process_job(const ScrapeJob& job) {
                 continue;
             }
             if (try_lb_image(primary_file)) {
+                set_last_error("OK");
                 return ScrapeOutcome::Found;
             }
-            if (!saw_transport_err && !fallback_png.empty() && fallback_png != primary_file) {
+            if (!lb_transport_err && !fallback_png.empty() && fallback_png != primary_file) {
                 ESP_LOGD(TAG, "Trying LaunchBox PNG fallback for '%s'", matched_title.c_str());
                 if (try_lb_image(fallback_png)) {
+                    set_last_error("OK");
                     return ScrapeOutcome::Found;
                 }
             }
             break;
         }
+        if (lb_transport_err) saw_transport_err = true;
     }
 
     if (saw_transport_err || saw_index_transient_err || abort_active_.load(std::memory_order_relaxed)) {
         ESP_LOGW(TAG, "Transient scrape error for '%s' (will retry later)", job.rom_stem);
         return ScrapeOutcome::NetworkError;
     }
+    set_last_error("Not found");
     ESP_LOGD(TAG, "No box art match found for '%s'", job.rom_stem);
     return ScrapeOutcome::NotFound;
 }

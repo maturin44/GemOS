@@ -3,6 +3,7 @@
 #include "core/raii.hpp"
 #include "hal/board_rev4.hpp"
 #include "hal/sdcard.hpp"
+#include "ui/i18n.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -2097,14 +2098,14 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core,
     };
 
     if (core.firmware_too_new) {
-        last_launch_error_ = "Requires fw " + core.min_firmware;
+        last_launch_error_ = TRF("Requires fw %s", core.min_firmware.c_str());
         ESP_LOGE(TAG, "External core '%s' requires firmware %s",
                  core.id.c_str(), core.min_firmware.c_str());
         return ESP_ERR_NOT_SUPPORTED;
     }
 
     if (core.bitstream_path.empty() || !file_exists(core.bitstream_path)) {
-        last_launch_error_ = "Bitstream not found";
+        last_launch_error_ = TRW("Bitstream not found", 40);
         ESP_LOGE(TAG, "Bitstream missing for core %s", core.id.c_str());
         return ESP_ERR_NOT_FOUND;
     }
@@ -2112,11 +2113,11 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core,
     esp_err_t err = reprogram_with_lcd_guard(core.bitstream_path, 10 * 1024 * 1024, true);
     if (err != ESP_OK) {
         return fail_launch(err, err == ESP_ERR_NOT_SUPPORTED
-                                    ? "Incompatible bitstream (not Rev 4)"
-                                    : "FPGA program failed");
+                                    ? TRW("Incompatible bitstream (not Rev 4)", 40)
+                                    : TRW("FPGA program failed", 40));
     }
     if ((err = poll_status(cmd::STATUS_SETUP, 2000)) != ESP_OK) {
-        return fail_launch(err, "Core setup timeout");
+        return fail_launch(err, TRW("Core setup timeout", 40));
     }
     sync_hw_sysclk_and_runtime_info();
 
@@ -2246,11 +2247,11 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core,
         // v1.1.0 on-demand files are served dynamically via CORE_REQUEST commands, not preloaded
         if (slot.on_demand) {
             if (!slot.optional && resolved_path.empty()) {
-                return fail_launch(ESP_ERR_NOT_FOUND, "Missing required: " + slot.label);
+                return fail_launch(ESP_ERR_NOT_FOUND, TRF("Missing required: %s", slot.label.c_str()));
             }
             if (slot.read_only && !resolved_path.empty() && !file_exists(resolved_path)) {
                 if (!slot.optional) {
-                    return fail_launch(ESP_ERR_NOT_FOUND, "Cannot open " + slot.label);
+                    return fail_launch(ESP_ERR_NOT_FOUND, TRF("Cannot open %s", slot.label.c_str()));
                 }
                 // Optional missing read-only slot: skip registering so core gets FILE_STATUS_ERR_INVALID_FILE
                 continue;
@@ -2278,18 +2279,18 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core,
             if (slot.optional) {
                 if (slot.initialize && clear_len > 0) {
                     if (static_cast<uint64_t>(slot.address) + clear_len > 0xF000'0000ULL) {
-                        return fail_launch(ESP_ERR_INVALID_SIZE, "Slot address overflow: " + slot.label);
+                        return fail_launch(ESP_ERR_INVALID_SIZE, TRF("Slot address overflow: %s", slot.label.c_str()));
                     }
                     ESP_LOGI(TAG, "No file selected for '%s' (id=%u), clearing %lu B",
                              slot.label.c_str(), static_cast<unsigned>(slot.id),
                              static_cast<unsigned long>(clear_len));
                     if ((err = clear_file_slot(slot.id, slot.address, clear_len, max_hz, slot.word_size)) != ESP_OK) {
-                        return fail_launch(err, "Failed clearing " + slot.label);
+                        return fail_launch(err, TRF("Failed clearing %s", slot.label.c_str()));
                     }
                 }
                 continue;
             }
-            return fail_launch(ESP_ERR_NOT_FOUND, "Missing required: " + slot.label);
+            return fail_launch(ESP_ERR_NOT_FOUND, TRF("Missing required: %s", slot.label.c_str()));
         }
 
         // Resolve source file: if missing (or 0 bytes when a blank template is declared), fall back
@@ -2319,13 +2320,13 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core,
             if (slot.optional) {
                 if (slot.initialize && clear_len > 0) {
                     if (static_cast<uint64_t>(slot.address) + clear_len > 0xF000'0000ULL) {
-                        return fail_launch(ESP_ERR_INVALID_SIZE, "Slot address overflow: " + slot.label);
+                        return fail_launch(ESP_ERR_INVALID_SIZE, TRF("Slot address overflow: %s", slot.label.c_str()));
                     }
                     ESP_LOGI(TAG, "Initializing slot %u (%s) with %lu B of 0xFF",
                              static_cast<unsigned>(slot.id), slot.label.c_str(),
                              static_cast<unsigned long>(clear_len));
                     if ((err = clear_file_slot(slot.id, slot.address, clear_len, max_hz, slot.word_size)) != ESP_OK) {
-                        return fail_launch(err, "Failed clearing " + slot.label);
+                        return fail_launch(err, TRF("Failed clearing %s", slot.label.c_str()));
                     }
                 }
                 if (!slot.read_only) {
@@ -2344,28 +2345,26 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core,
                 }
                 continue;
             }
-            return fail_launch(ESP_ERR_NOT_FOUND, "Cannot open " + slot.label);
+            return fail_launch(ESP_ERR_NOT_FOUND, TRF("Cannot open %s", slot.label.c_str()));
         }
 
         // Validate exact_size, max_size, and FPGA SDRAM upper bound (< 0xF000_0000)
         if (slot.exact_size != 0 && fsz64 != static_cast<uint64_t>(slot.exact_size)) {
-            char msg[64];
-            std::snprintf(msg, sizeof(msg), "%s: need %lu B, got %llu B",
-                          slot.label.c_str(),
-                          static_cast<unsigned long>(slot.exact_size),
-                          static_cast<unsigned long long>(fsz64));
-            return fail_launch(ESP_ERR_INVALID_SIZE, msg);
+            return fail_launch(ESP_ERR_INVALID_SIZE,
+                               TRF("%s: need %lu B, got %llu B",
+                                   slot.label.c_str(),
+                                   static_cast<unsigned long>(slot.exact_size),
+                                   static_cast<unsigned long long>(fsz64)));
         }
         if (slot.max_size != 0 && fsz64 > static_cast<uint64_t>(slot.max_size)) {
-            char msg[64];
-            std::snprintf(msg, sizeof(msg), "%s: max %lu B, got %llu B",
-                          slot.label.c_str(),
-                          static_cast<unsigned long>(slot.max_size),
-                          static_cast<unsigned long long>(fsz64));
-            return fail_launch(ESP_ERR_INVALID_SIZE, msg);
+            return fail_launch(ESP_ERR_INVALID_SIZE,
+                               TRF("%s: max %lu B, got %llu B",
+                                   slot.label.c_str(),
+                                   static_cast<unsigned long>(slot.max_size),
+                                   static_cast<unsigned long long>(fsz64)));
         }
         if (static_cast<uint64_t>(slot.address) + fsz64 > 0xF000'0000ULL) {
-            return fail_launch(ESP_ERR_INVALID_SIZE, slot.label + " exceeds FPGA memory");
+            return fail_launch(ESP_ERR_INVALID_SIZE, TRF("%s exceeds FPGA memory", slot.label.c_str()));
         }
 
         // Record writable preloaded slot ONLY after file validation succeeds so rejected oversized files are never overwritten
@@ -2407,7 +2406,7 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core,
         if ((err = load_file_to_fpga(slot.id, load_path, slot.address, max_hz, slot.word_size,
                                      &loaded_sz, nullptr, nullptr, 0, show_prog,
                                      rom_overrides.empty() ? nullptr : &rom_overrides)) != ESP_OK) {
-            return fail_launch(err, "Failed loading " + slot.label);
+            return fail_launch(err, TRF("Failed loading %s", slot.label.c_str()));
         }
         if (is_cheat_rom_slot) {
             active_rom_size_ = loaded_sz;
@@ -2440,7 +2439,7 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core,
     }
 
     if ((err = start_core_execution(3000)) != ESP_OK) {
-        return fail_launch(err, "Core failed to start");
+        return fail_launch(err, TRW("Core failed to start", 40));
     }
 
     // Persist chosen file_paths & settings immediately so paths are remembered even after sudden power loss
@@ -2508,14 +2507,14 @@ bool CoreLauncher::probe_physical_cart(bool is_gb_cart, PhysicalCartProbeResult&
         hal::LkCartClient lk(fpga_);
         std::string err_msg;
         if (!lk.begin_dmg_session(resolve_system_file("fw_cart_backup.bin"), err_msg)) {
-            out.shadow_error = err_msg.empty() ? "Cartridge reader init failed" : err_msg;
+            out.shadow_error = err_msg.empty() ? TRW("Cartridge reader init failed", 40) : err_msg;
             return false;
         }
 
         hal::GbCartHeaderInfo hdr{};
         if (!lk.read_dmg_header(hdr, err_msg)) {
             lk.end_session();
-            out.shadow_error = err_msg.empty() ? "No valid GB/GBC cartridge detected" : err_msg;
+            out.shadow_error = err_msg.empty() ? TRW("No valid GB/GBC cartridge detected", 39) : err_msg;
             return false;
         }
 
@@ -2730,7 +2729,7 @@ esp_err_t CoreLauncher::launch_physical_cart(
         } else if (!detected_cart.code.empty()) {
             active_rom_title_ = "GBA: " + detected_cart.code;
         } else {
-            active_rom_title_ = is_gb_cart ? "GB / GBC Cartridge" : "GBA Cartridge";
+            active_rom_title_ = is_gb_cart ? TRW("GB / GBC Cartridge", 29) : TRW("GBA Cartridge", 29);
         }
         active_rom_sdram_base_   = 0x3000'0000u;
         active_rom_size_         = detected_cart.rom_size;
@@ -2825,7 +2824,7 @@ bool CoreLauncher::prepare_gb_cart_cheat_mode(PhysicalCartProbeResult& out) {
     out = {};
     out.is_gb_slot = true;
     if (running_) {
-        out.shadow_error = "Stop active game first";
+        out.shadow_error = TRW("Stop active game first", 40);
         return false;
     }
 
@@ -2835,14 +2834,14 @@ bool CoreLauncher::prepare_gb_cart_cheat_mode(PhysicalCartProbeResult& out) {
     hal::LkCartClient lk(fpga_);
     std::string err_msg;
     if (!lk.begin_dmg_session(resolve_system_file("fw_cart_backup.bin"), err_msg)) {
-        out.shadow_error = err_msg.empty() ? "Cartridge reader init failed" : err_msg;
+        out.shadow_error = err_msg.empty() ? TRW("Cartridge reader init failed", 40) : err_msg;
         return false;
     }
 
     hal::GbCartHeaderInfo hdr{};
     if (!lk.read_dmg_header(hdr, err_msg)) {
         lk.end_session();
-        out.shadow_error = err_msg.empty() ? "No valid GB/GBC cartridge detected" : err_msg;
+        out.shadow_error = err_msg.empty() ? TRW("No valid GB/GBC cartridge detected", 39) : err_msg;
         return false;
     }
 
@@ -2851,7 +2850,7 @@ bool CoreLauncher::prepare_gb_cart_cheat_mode(PhysicalCartProbeResult& out) {
     if (!hdr.mapper_supported) {
         lk.end_session();
         out.shadow_error = hdr.unsupported_reason.empty()
-                               ? "Special mapper - use Direct Hardware"
+                               ? TRW("Special mapper - use Direct Hardware", 39)
                                : hdr.unsupported_reason;
         return false;
     }
@@ -2861,7 +2860,7 @@ bool CoreLauncher::prepare_gb_cart_cheat_mode(PhysicalCartProbeResult& out) {
     lk.end_session();
     if (!dumped) {
         cleanup_ephemeral_cart_shadow();
-        out.shadow_error = err_msg.empty() ? "Cartridge ROM dump failed" : err_msg;
+        out.shadow_error = err_msg.empty() ? TRW("Cartridge ROM dump failed", 40) : err_msg;
         return false;
     }
 
@@ -2954,7 +2953,7 @@ esp_err_t CoreLauncher::launch_gb_cart_cheat_mode(
     active_is_physical_cart_ = true;
     active_gb_cart_shadow_   = true;
     active_phys_cart_        = prepared.cart;
-    active_rom_title_        = !prepared.cart.title.empty() ? prepared.cart.title : "GB / GBC Cartridge";
+    active_rom_title_        = !prepared.cart.title.empty() ? prepared.cart.title : TRW("GB / GBC Cartridge", 29);
     shadow_gb_hdr_           = prepared.gb_hdr;
     shadow_pre_sav_crc32_    = pre_sav_crc;
     shadow_backup_sav_path_  = std::move(backup_sav_path);
@@ -2969,7 +2968,7 @@ esp_err_t CoreLauncher::launch_gb_cart_cheat_mode(
 bool CoreLauncher::retry_shadow_save_sync(std::string& out_err) {
     out_err.clear();
     if (!pending_sync_valid_ || pending_sync_sav_path_.empty() || running_) {
-        out_err = "No pending cartridge save to sync";
+        out_err = TRW("No pending cartridge save to sync", 39);
         return false;
     }
 
@@ -2991,7 +2990,7 @@ bool CoreLauncher::retry_shadow_save_sync(std::string& out_err) {
         return true;
     }
     last_cart_sync_status_ = CartSyncStatus::Failed;
-    last_cart_sync_error_  = out_err.empty() ? "SRAM write verification failed" : out_err;
+    last_cart_sync_error_  = out_err.empty() ? TRW("SRAM write verification failed", 39) : out_err;
     return false;
 }
 
@@ -3074,7 +3073,7 @@ bool CoreLauncher::persist_external_writable_slots(
                 continue;
             }
             if (status_cb) {
-                status_cb("SAVING CORE DATA...", ws.label.c_str());
+                status_cb(TRW("SAVING CORE DATA...", 40), ws.label.c_str());
             }
             fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_RESP_UNDERFLOW);
 
@@ -3321,14 +3320,15 @@ esp_err_t CoreLauncher::exit_game(bool sync_gb_cart,
             ESP_LOGI(TAG, "GB/GBC cart SRAM sync skipped by user/BIOS exit; physical cart untouched");
         } else if (!save_finalized || boot_err != ESP_OK) {
             last_cart_sync_status_ = CartSyncStatus::Failed;
-            last_cart_sync_error_  = !save_finalized ? "Failed reading save from FPGA" : "Failed loading boot bitstream";
+            last_cart_sync_error_  = !save_finalized ? TRW("Failed reading save from FPGA", 39)
+                                                     : TRW("Failed loading boot bitstream", 39);
         } else {
             uint32_t post_crc = 0;
             const bool crc_ok = hal::LkCartClient::compute_sram_file_crc32(
                 exit_backup_path, exit_hdr.sram_size, exit_hdr.mbc_family == 2, post_crc);
             if (!crc_ok) {
                 last_cart_sync_status_ = CartSyncStatus::Failed;
-                last_cart_sync_error_  = "Failed reading SD save backup";
+                last_cart_sync_error_  = TRW("Failed reading SD save backup", 39);
             } else if (post_crc == exit_pre_crc) {
                 last_cart_sync_status_ = CartSyncStatus::Unchanged;
                 ESP_LOGI(TAG, "GB/GBC cart SRAM unchanged (CRC=%08lX); cart left untouched",
@@ -3339,7 +3339,7 @@ esp_err_t CoreLauncher::exit_game(bool sync_gb_cart,
                 pending_sync_crc32_    = post_crc;
                 pending_sync_valid_    = true;
                 if (status_cb) {
-                    status_cb("WRITING SAVE TO CART...", "Do not remove cartridge");
+                    status_cb(TRW("WRITING SAVE TO CART...", 40), TRW("Do not remove cartridge", 40));
                 }
                 std::string sync_err;
                 retry_shadow_save_sync(sync_err);
@@ -4359,11 +4359,9 @@ std::string CoreLauncher::poll_external_action_result(size_t idx) {
         }
     }
     if (value == 0) {
-        return spec.label + ": no answer";
+        return TRF("%s: no answer", spec.label.c_str());
     }
-    char rbuf[24];
-    std::snprintf(rbuf, sizeof(rbuf), ": result %lu", static_cast<unsigned long>(value));
-    return spec.label + rbuf;
+    return TRF("%s: result %lu", spec.label.c_str(), static_cast<unsigned long>(value));
 }
 
 bool CoreLauncher::has_save_on_pause_slots() const {
@@ -4384,14 +4382,14 @@ bool CoreLauncher::persist_pause_saves(std::string* out_summary) {
     const bool ok = persist_external_writable_slots(/*only_save_on_pause=*/true, nullptr, &saved);
     if (out_summary) {
         if (!ok) {
-            *out_summary = "Save failed";
+            *out_summary = TRW("Save failed", 35);
         } else if (saved.empty()) {
-            *out_summary = "Nothing saved";
+            *out_summary = TRW("Nothing saved", 35);
         } else {
             std::string s;
             for (size_t i = 0; i < saved.size(); ++i) {
                 if (i > 0) s += ", ";
-                s += saved[i] + " saved";
+                s += TRF("%s saved", saved[i].c_str());
             }
             *out_summary = std::move(s);
         }
@@ -4445,16 +4443,16 @@ esp_err_t CoreLauncher::change_disc(const std::string& new_path, std::string& ou
     out_msg.clear();
     if (!supports_disc_change() ||
         static_cast<size_t>(active_disc_idx_) >= active_ext_files_.size()) {
-        out_msg = "Disc change unsupported";
+        out_msg = TRW("Disc change unsupported", 35);
         return ESP_ERR_NOT_SUPPORTED;
     }
     const CoreFileSlot disc = active_ext_files_[static_cast<size_t>(active_disc_idx_)];
     if (new_path == active_disc_path_) {
-        out_msg = "Disc already inserted";
+        out_msg = TRW("Disc already inserted", 35);
         return ESP_ERR_INVALID_STATE;
     }
     if (!file_exists(new_path)) {
-        out_msg = "Cannot open " + disc.label;
+        out_msg = TRF("Cannot open %s", disc.label.c_str());
         return ESP_ERR_NOT_FOUND;
     }
     ESP_LOGI(TAG, "Changing disc (slot %u): %s -> %s", static_cast<unsigned>(disc.id),
@@ -4573,12 +4571,15 @@ esp_err_t CoreLauncher::change_disc(const std::string& new_path, std::string& ou
 
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Core did not accept disc change notification (%s)", esp_err_to_name(err));
-        out_msg = "Core did not accept the disc";
+        out_msg = TRW("Core did not accept the disc", 35);
         return err;
     }
-    out_msg = "Inserted " + make_rom_title(new_path);
-    if (!failed.empty()) {
-        out_msg += " (" + std::to_string(failed.size()) + " failed)";
+    const std::string disc_title = make_rom_title(new_path);
+    if (failed.empty()) {
+        out_msg = TRF("Inserted %s", disc_title.c_str());
+    } else {
+        out_msg = TRF("Inserted %s (%u failed)", disc_title.c_str(),
+                      static_cast<unsigned>(failed.size()));
     }
     return ESP_OK;
 }
@@ -4587,8 +4588,10 @@ std::string CoreLauncher::external_setting_value_label(size_t idx) const {
     if (idx >= active_ext_settings_.size() || idx >= active_ext_setting_vals_.size()) return {};
     const auto& spec = active_ext_settings_[idx];
     const uint32_t val = active_ext_setting_vals_[idx].second;
-    if (spec.kind == CoreSettingKind::Action) return "[Run]";
-    if (spec.kind == CoreSettingKind::Checkbox) return (val != 0) ? "< On >" : "< Off >";
+    if (spec.kind == CoreSettingKind::Action) return TRW("[Run]", 18);
+    if (spec.kind == CoreSettingKind::Checkbox) {
+        return std::string("< ") + ((val != 0) ? TRW("On", 14) : TRW("Off", 14)) + " >";
+    }
     for (const auto& it : spec.items) {
         if (it.value == val) return std::string("< ") + it.label + " >";
     }

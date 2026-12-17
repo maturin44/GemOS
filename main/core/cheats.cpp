@@ -2,6 +2,7 @@
 #include "core/raii.hpp"
 #include "core/title_match.hpp"
 #include "hal/board_rev4.hpp"
+#include "ui/i18n.hpp"
 #include "version.hpp"
 
 #include <algorithm>
@@ -370,7 +371,7 @@ bool ensure_cheat_index(SystemType sys, std::string& out_index_path,
     // Remove legacy v1 index cache (which omitted extensionless cheat files like "Pokemon Unbound")
     std::remove((std::string("/sdcard/cheats/.idx_") + sdir + ".txt").c_str());
 
-    if (progress_cb) progress_cb("Downloading cheat catalog...");
+    if (progress_cb) progress_cb(TRW("Downloading cheat catalog...", 34));
 
     const std::string tmp_gz  = out_index_path + ".gz.tmp";
     const std::string tmp_idx = out_index_path + ".tmp";
@@ -414,7 +415,7 @@ bool ensure_cheat_index(SystemType sys, std::string& out_index_path,
     bool ok = false;
     size_t parsed_count = 0;
     if (dl_ok) {
-        if (progress_cb) progress_cb("Indexing cheat database...");
+        if (progress_cb) progress_cb(TRW("Indexing cheat database...", 34));
         std::unique_ptr<ChtTreeIndexCtx> ctx(new (std::nothrow) ChtTreeIndexCtx());
         ScopedFile in_fp(std::fopen(tmp_gz.c_str(), "rb"));
         ScopedFile out_fp(std::fopen(tmp_idx.c_str(), "wb"));
@@ -658,7 +659,7 @@ bool ensure_dat_index(SystemType sys, std::string& out_dat_path,
         return true;
     }
 
-    if (progress_cb) progress_cb("Downloading ROM database...");
+    if (progress_cb) progress_cb(TRW("Downloading ROM database...", 34));
 
     const std::string tmp_gz  = out_dat_path + ".gz.tmp";
     const std::string tmp_idx = out_dat_path + ".tmp";
@@ -701,7 +702,7 @@ bool ensure_dat_index(SystemType sys, std::string& out_dat_path,
     bool ok = false;
     size_t parsed_count = 0;
     if (dl_ok) {
-        if (progress_cb) progress_cb("Indexing ROM database...");
+        if (progress_cb) progress_cb(TRW("Indexing ROM database...", 34));
         std::unique_ptr<DatIndexCtx> ctx(new (std::nothrow) DatIndexCtx());
         ScopedFile in_fp(std::fopen(tmp_gz.c_str(), "rb"));
         ScopedFile out_fp(std::fopen(tmp_idx.c_str(), "wb"));
@@ -3833,7 +3834,7 @@ bool fetch_cht_file_to_path(const char* sdir, const char* ldir,
                             const std::string& matched, const std::string& final_path,
                             const std::function<void(const char*)>& progress_cb,
                             std::string& out_err) {
-    if (progress_cb) progress_cb("Downloading cheat file...");
+    if (progress_cb) progress_cb(TRW("Downloading cheat file...", 34));
     mkdir("/sdcard/cheats", 0755);
     const std::string sys_out_dir = std::string("/sdcard/cheats/") + sdir;
     mkdir(sys_out_dir.c_str(), 0755);
@@ -3852,7 +3853,7 @@ bool fetch_cht_file_to_path(const char* sdir, const char* ldir,
         RawDlCtx dl{};
         dl.fp = std::fopen(tmp_path.c_str(), "wb");
         if (!dl.fp) {
-            out_err = "SD card write failed";
+            out_err = TRW("SD card write failed", 34);
             return false;
         }
 
@@ -3886,14 +3887,14 @@ bool fetch_cht_file_to_path(const char* sdir, const char* ldir,
 
     if (!dl_ok) {
         std::remove(tmp_path.c_str());
-        out_err = (status == 404) ? "Cheat file missing upstream" : "Network download error";
+        out_err = (status == 404) ? TRW("Cheat file missing upstream", 34) : TRW("Network download error", 34);
         return false;
     }
 
     std::remove(final_path.c_str());
     if (std::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
         std::remove(tmp_path.c_str());
-        out_err = "Failed to save .cht file";
+        out_err = TRW("Failed to save .cht file", 34);
         return false;
     }
     return true;
@@ -3911,7 +3912,7 @@ CheatSearchResult CheatEngine::search_for_rom(
     const char* sdir = short_sys_dir(eff);
     const char* ldir = libretro_cht_dir(eff);
     if (!sdir || !ldir) {
-        res.error_msg = "Cheats unsupported for system";
+        res.error_msg = TRW("Cheats unsupported for system", 34);
         return res;
     }
 
@@ -3925,7 +3926,7 @@ CheatSearchResult CheatEngine::search_for_rom(
     bool        crc_matched = false;
     SystemType  matched_sys = eff;
 
-    if (progress_cb) progress_cb("Checking ROM CRC32...");
+    if (progress_cb) progress_cb(TRW("Checking ROM CRC32...", 34));
     uint32_t crc_pri = 0, crc_fb = 0;
     bool     has_fb  = false;
     if (compute_rom_crcs(eff, rom_path, crc_pri, has_fb, crc_fb)) {
@@ -3971,7 +3972,7 @@ CheatSearchResult CheatEngine::search_for_rom(
     auto try_catalog = [&](SystemType cat_sys) -> bool {
         std::string index_path;
         if (!ensure_cheat_index(cat_sys, index_path, progress_cb)) return false;
-        if (progress_cb) progress_cb("Searching cheat catalog...");
+        if (progress_cb) progress_cb(TRW("Searching cheat catalog...", 34));
         bool ok = find_cheat_candidates(cat_sys, index_path, query_title, target_rev, hdr_region,
                                         prefer_snes_wram, MAX_CANDIDATES, res.candidates);
         if (!ok) {
@@ -3994,7 +3995,7 @@ CheatSearchResult CheatEngine::search_for_rom(
         catalog_ready = false;
     }
     if (!catalog_ready) {
-        res.error_msg = "Catalog fetch failed";
+        res.error_msg = TRW("Catalog fetch failed", 34);
         return res;
     }
 
@@ -4008,7 +4009,7 @@ CheatSearchResult CheatEngine::search_for_rom(
     res.crc_matched     = crc_matched;
     res.identified_name = query_title;
     if (!found || res.candidates.empty()) {
-        res.error_msg = "No matching cheat file found";
+        res.error_msg = TRW("No matching cheat file found", 34);
         return res;
     }
     res.exact_match = crc_matched && is_exact_version_match(res.candidates[0].name, query_title);
@@ -4056,7 +4057,7 @@ bool CheatEngine::identify_physical_cart_nointro(
 
     // Step 1 (PRIMARY): Full-ROM CRC32 lookup in No-Intro DAT (with GB <-> GBC fallback for dual-mode carts)
     if (cart.has_crc32) {
-        if (progress_cb) progress_cb("Matching cart CRC32...");
+        if (progress_cb) progress_cb(TRW("Matching cart CRC32...", 34));
         auto try_cart_crc = [&](SystemType dat_sys) -> bool {
             std::string dat_path;
             if (!resolve_dat_path(dat_sys, dat_path)) return false;
@@ -4099,7 +4100,7 @@ CheatSearchResult CheatEngine::search_for_physical_cart(
     CheatSearchResult res{};
     if (!cart.valid() ||
         (cart.sys != SystemType::GB && cart.sys != SystemType::GBC && cart.sys != SystemType::GBA)) {
-        res.error_msg = "Unrecognized physical cartridge";
+        res.error_msg = TRW("Unrecognized physical cartridge", 34);
         return res;
     }
 
@@ -4125,21 +4126,21 @@ CheatSearchResult CheatEngine::search_for_physical_cart(
     }
 
     if (query_title.empty()) {
-        res.error_msg = "Unrecognized cartridge header";
+        res.error_msg = TRW("Unrecognized cartridge header", 34);
         return res;
     }
 
     // Step 3: Search libretro cheat catalog (with GB <-> GBC fallback for dual-mode cartridges)
     std::string primary_idx;
     if (!ensure_cheat_index(matched_sys, primary_idx, progress_cb)) {
-        res.error_msg = "Catalog fetch failed";
+        res.error_msg = TRW("Catalog fetch failed", 34);
         return res;
     }
 
     auto try_cart_catalog = [&](SystemType cat_sys) -> bool {
         std::string index_path;
         if (!ensure_cheat_index(cat_sys, index_path, progress_cb)) return false;
-        if (progress_cb) progress_cb("Searching cheat catalog...");
+        if (progress_cb) progress_cb(TRW("Searching cheat catalog...", 34));
         bool ok = find_cheat_candidates(cat_sys, index_path, query_title,
                                         target_rev, region_hint, false,
                                         MAX_CANDIDATES, res.candidates,
@@ -4167,7 +4168,7 @@ CheatSearchResult CheatEngine::search_for_physical_cart(
     res.crc_matched     = dat_hit;
     res.identified_name = query_title;
     if (!found || res.candidates.empty()) {
-        res.error_msg = "No matching cheat file found";
+        res.error_msg = TRW("No matching cheat file found", 34);
         return res;
     }
     res.exact_match = dat_hit && is_exact_version_match(res.candidates[0].name, query_title);
@@ -4181,7 +4182,7 @@ CheatSearchResult CheatEngine::search_catalog_by_query(
     bool prefer_snes_wram) {
     CheatSearchResult res{};
     if (!short_sys_dir(sys) || !libretro_cht_dir(sys)) {
-        res.error_msg = "Cheats unsupported for system";
+        res.error_msg = TRW("Cheats unsupported for system", 34);
         return res;
     }
 
@@ -4192,20 +4193,20 @@ CheatSearchResult CheatEngine::search_catalog_by_query(
     const std::string query = custom_query.substr(a, b - a);
     if (query.empty()) {
         res.ok        = true;
-        res.error_msg = "Enter a game title to search";
+        res.error_msg = TRW("Enter a game title to search", 34);
         return res;
     }
 
     std::string primary_idx;
     if (!ensure_cheat_index(sys, primary_idx, progress_cb)) {
-        res.error_msg = "Catalog fetch failed";
+        res.error_msg = TRW("Catalog fetch failed", 34);
         return res;
     }
 
     auto try_manual = [&](SystemType cat_sys) -> bool {
         std::string index_path;
         if (!ensure_cheat_index(cat_sys, index_path, progress_cb)) return false;
-        if (progress_cb) progress_cb("Searching cheat catalog...");
+        if (progress_cb) progress_cb(TRW("Searching cheat catalog...", 34));
         bool ok = find_cheat_candidates(cat_sys, index_path, query, -1, 0,
                                         prefer_snes_wram, MAX_CANDIDATES, res.candidates,
                                         /*allow_relaxed_substring=*/true);
@@ -4227,7 +4228,7 @@ CheatSearchResult CheatEngine::search_catalog_by_query(
     res.exact_match     = false;
     res.identified_name = query;
     if (!found || res.candidates.empty()) {
-        res.error_msg = "No matching cheat file found";
+        res.error_msg = TRW("No matching cheat file found", 34);
     }
     return res;
 }
@@ -4246,7 +4247,7 @@ CheatDownloadResult CheatEngine::download_candidate_for_rom(
     const char* sdir = short_sys_dir(eff);
     const char* ldir = libretro_cht_dir(csys);
     if (!sdir || !ldir || candidate_name.empty()) {
-        res.error_msg = "Cheats unsupported for system";
+        res.error_msg = TRW("Cheats unsupported for system", 34);
         return res;
     }
 
@@ -4289,7 +4290,7 @@ CheatDownloadResult CheatEngine::download_candidate_for_physical_cart(
     CheatDownloadResult res{};
     if (!cart.valid() || candidate_name.empty() ||
         (cart.sys != SystemType::GB && cart.sys != SystemType::GBC && cart.sys != SystemType::GBA)) {
-        res.error_msg = "Invalid physical cartridge";
+        res.error_msg = TRW("Invalid physical cartridge", 34);
         return res;
     }
 
@@ -4298,7 +4299,7 @@ CheatDownloadResult CheatEngine::download_candidate_for_physical_cart(
     const char* ldir = libretro_cht_dir(csys);
     const std::string final_path = physical_cart_cheat_path(cart);
     if (!sdir || !ldir || final_path.empty()) {
-        res.error_msg = "Invalid cartridge header";
+        res.error_msg = TRW("Invalid cartridge header", 34);
         return res;
     }
 
@@ -4746,7 +4747,7 @@ bool CheatEngine::load_for_rom(SystemType sys,
 
         CheatItem item{};
         item.desc = desc.empty()
-                        ? ("Cheat #" + std::to_string(idx + 1))
+                        ? TRF("Cheat #%u", static_cast<unsigned>(idx + 1))
                         : std::move(desc);
         item.enabled = false;
 
@@ -6363,12 +6364,12 @@ void CheatEngine::sync_master_cheats(hal::FpgaBus* fpga) {
 bool CheatEngine::set_enabled(hal::FpgaBus* fpga, size_t idx, bool enable) {
     last_error_.clear();
     if (idx >= cheats_.size()) {
-        last_error_ = "Invalid cheat";
+        last_error_ = TRW("Invalid cheat", 35);
         return false;
     }
     auto& c = cheats_[idx];
     if (!c.supported) {
-        last_error_ = std::string("Unavailable (") + (c.tag[0] ? c.tag : "N/A") + ")";
+        last_error_ = TRF("Unavailable (%s)", c.tag[0] ? c.tag : "N/A");
         return false;
     }
     if (c.enabled == enable) return true;
@@ -6380,7 +6381,7 @@ bool CheatEngine::set_enabled(hal::FpgaBus* fpga, size_t idx, bool enable) {
         std::vector<uint32_t> test_stub;
         if (!build_gba_iwram_stub(test_stub)) {
             c.enabled   = false;
-            last_error_ = "IWRAM cheat slot limit reached";
+            last_error_ = TRW("IWRAM cheat slot limit reached", 35);
             return false;
         }
     }
@@ -6389,7 +6390,7 @@ bool CheatEngine::set_enabled(hal::FpgaBus* fpga, size_t idx, bool enable) {
         uint16_t test_entry = 0;
         if (!build_gb_wram_stub(test_stub, test_entry)) {
             c.enabled   = false;
-            last_error_ = "WRAM cheat slot limit reached";
+            last_error_ = TRW("WRAM cheat slot limit reached", 35);
             return false;
         }
     }
@@ -6397,7 +6398,7 @@ bool CheatEngine::set_enabled(hal::FpgaBus* fpga, size_t idx, bool enable) {
         std::vector<uint8_t> test_stub;
         if (!build_md_wram_stub(test_stub, md_hook_cave_size_)) {
             c.enabled   = false;
-            last_error_ = "WRAM cheat slot limit reached";
+            last_error_ = TRW("WRAM cheat slot limit reached", 35);
             return false;
         }
     }
