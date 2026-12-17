@@ -652,6 +652,7 @@ bool CoreRegistry::parse_core_dir(const std::string& dir_path, ExternalCoreInfo&
         if (const auto* id = meta->get("id"); id && id->is_string()) out.id = id->sval;
         if (const auto* nm = meta->get("name"); nm && nm->is_string()) out.name = nm->sval;
         if (const auto* au = meta->get("author"); au && au->is_string()) out.author = au->sval;
+        if (const auto* vr = meta->get("version"); vr && vr->is_string()) out.version = vr->sval;
     }
 
     if (const auto* hw = cj.get("hardware"); hw && hw->is_object()) {

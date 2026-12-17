@@ -3,6 +3,7 @@
 #include "core/rom_index.hpp"
 #include "hal/fpga_bus.hpp"
 #include "hal/perf_osd.hpp"
+#include "net/ra_client.hpp"
 #include "net/wifi_mgr.hpp"
 #include "ui/i18n.hpp"
 #include "ui/ui_theme.hpp"
@@ -40,6 +41,7 @@ enum class SettingsItem : int {
     PowerOnHold,
     WifiRadio,
     WifiScan,
+    RetroAchievements,
     FileManager,
     LaunchCore,
     BootCart,
@@ -54,6 +56,19 @@ enum class SettingsItem : int {
     FactoryReset,
     Language,
     Count
+};
+
+struct RaSettingsView {
+    bool                 enabled{false};
+    bool                 signed_in{false};
+    bool                 signing_in{false};
+    std::string          username;
+    uint32_t             softcore_points{0};
+    std::string          status_line;
+    size_t               pending_sync_count{0};
+    net::RaToastPosition toast_pos{net::RaToastPosition::Top};
+    bool                 progress_hud{true};
+    bool                 unlock_haptic{true};
 };
 
 struct SettingsViewState {
@@ -81,6 +96,8 @@ struct SettingsViewState {
     bool           wifi_parked{false};
     std::string    ssid;
     std::string    ip;
+    bool           ra_enabled{false};
+    std::string    ra_summary;
 };
 
 struct HomeViewState {
@@ -222,6 +239,15 @@ public:
     // Configurable minimal in-game performance / diagnostic HUD (2-bit monochrome overlay)
     void render_perf_osd_ingame(hal::FpgaBus& fpga, const PerfOsdConfig& cfg, const PerfOsdSnapshot& snap);
     void clear_perf_osd_ingame(hal::FpgaBus& fpga);
+
+    // Live non-blocking RetroAchievements in-game toast & progress/challenge indicator (2-bit monochrome safe)
+    void render_ra_toast_ingame(hal::FpgaBus& fpga, const net::RaToast& toast, net::RaToastPosition pos);
+    void clear_ra_toast_ingame(hal::FpgaBus& fpga);
+    void render_ra_indicator_ingame(hal::FpgaBus& fpga,
+                                    const net::RaProgressState& prog,
+                                    const net::RaChallengeState& chal,
+                                    net::RaToastPosition toast_pos);
+    void clear_ra_indicator_ingame(hal::FpgaBus& fpga);
 
     // Modern retro synthwave OS Home screen + Power & Cart screen + Power button modal
     void render_home(hal::FpgaBus& fpga, int selected_tile, const HomeViewState& st);
@@ -385,6 +411,14 @@ public:
     void render_hud_config(hal::FpgaBus& fpga,
                            const PerfOsdConfig& cfg,
                            int selected_row);
+    void render_ra_settings(hal::FpgaBus& fpga,
+                            const RaSettingsView& view,
+                            int selected_row);
+    void render_ra_achievements(hal::FpgaBus& fpga,
+                                const net::RaGameSummary& summary,
+                                const std::vector<net::RaAchievementEntry>& items,
+                                int selected_idx,
+                                int scroll_top);
     void render_theme_picker(hal::FpgaBus& fpga,
                              int selected_row,
                              UiTheme saved_theme);
@@ -415,7 +449,8 @@ public:
                     int col,
                     bool shift,
                     const std::string& submit_label = "Connect",
-                    bool mono_2bit = false);
+                    bool mono_2bit = false,
+                    bool mask_input = false);
 
     // Smooth pixel-clipped ping-pong marquee for highlighted long list items.
     // Repaints only the 8 scanlines of the highlighted text box (zero full-frame redraw or SD I/O)
@@ -525,9 +560,13 @@ private:
     MarqueeState marquee_{};
     bool         marquee_frame_armed_{false};
 
-    // Track last in-game performance HUD strip bounds for fast zero-flicker clearing
+    // Track last in-game performance HUD & RetroAchievements overlay strip bounds for fast zero-flicker clearing
     int       last_hud_y0_{-1};
     int       last_hud_y1_{-1};
+    int       last_ra_toast_y0_{-1};
+    int       last_ra_toast_y1_{-1};
+    int       last_ra_ind_y0_{-1};
+    int       last_ra_ind_y1_{-1};
 
     // Active streaming PNG screenshot state (opaque pointers to avoid pulling <png.h> into header)
     FILE*       cap_fp_{nullptr};

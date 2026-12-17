@@ -2085,6 +2085,7 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core,
         close_on_demand_file();
         on_demand_files_.clear();
         active_ext_core_id_.clear();
+        active_ext_core_ver_.clear();
         active_ext_files_.clear();
         active_ext_dir_.clear();
         active_disc_idx_ = -1;
@@ -2178,6 +2179,7 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core,
     active_rom_sdram_base_ = 0x3000'0000u;
     active_rom_size_       = 0;
     active_ext_core_id_    = core.id;
+    active_ext_core_ver_   = core.version;
     active_phys_cart_      = {};
     cheats_.clear();
 
@@ -3278,6 +3280,7 @@ esp_err_t CoreLauncher::exit_game(bool sync_gb_cart,
     }
     on_demand_files_.clear();
     active_ext_core_id_.clear();
+    active_ext_core_ver_.clear();
     active_ext_files_.clear();
     active_ext_dir_.clear();
     active_disc_idx_ = -1;
@@ -4765,6 +4768,45 @@ esp_err_t CoreLauncher::set_active_rtc_override(RtcOverride mode) {
              RomOverrides::rtc_label(mode, active_default_rtc_),
              active_has_rtc_ ? 1 : 0);
     return ESP_OK;
+}
+
+std::string CoreLauncher::active_ra_rom_path() const {
+    if (!running_) return {};
+    if (active_gb_cart_shadow_) return kCartShadowRomPath;
+    if (active_is_physical_cart_) return {};
+    if (active_disc_idx_ >= 0 && !active_disc_path_.empty()) return active_disc_path_;
+    return active_rom_path_;
+}
+
+bool CoreLauncher::ra_read_bus(uint32_t addr, uint8_t* out, size_t len) {
+    if (!running_ || !out || len == 0) return false;
+    if ((addr & 3u) == 0 && len == 4) {
+        uint32_t w = 0;
+        if (fpga_.read_u32(addr, w) != ESP_OK) return false;
+        std::memcpy(out, &w, 4);
+        return true;
+    }
+    if ((addr & 3u) == 0 && (len & 3u) == 0) {
+        return fpga_.read_block(10'000'000, hal::WordSize::Bits32, addr, {out, len}) == ESP_OK;
+    }
+    // Fallback for unaligned small reads
+    const uint32_t aligned_addr = addr & ~3u;
+    const uint32_t lead         = addr - aligned_addr;
+    const size_t   aligned_len  = (lead + len + 3u) & ~size_t(3u);
+    if (aligned_len <= 64) {
+        uint8_t tmp[64]{};
+        if (fpga_.read_block(10'000'000, hal::WordSize::Bits32, aligned_addr, {tmp, aligned_len}) != ESP_OK) {
+            return false;
+        }
+        std::memcpy(out, tmp + lead, len);
+        return true;
+    }
+    return false;
+}
+
+void CoreLauncher::ra_pulse_haptic(uint32_t haptic_reg_addr) {
+    if (!running_ || haptic_reg_addr == 0 || docked_) return;
+    fpga_.write_u32(haptic_reg_addr, 1u);
 }
 
 } // namespace gamebub::core

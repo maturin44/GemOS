@@ -1,0 +1,1506 @@
+#include "net/ra_client.hpp"
+#include "version.hpp"
+
+#include "rc_client.h"
+#include "rc_consoles.h"
+#include "rc_hash.h"
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <sys/stat.h>
+
+#ifndef GEMOS_RA_HOST_TEST
+#include "net/wifi_mgr.hpp"
+#include <esp_crt_bundle.h>
+#include <esp_heap_caps.h>
+#include <esp_http_client.h>
+#include <esp_log.h>
+#include <esp_timer.h>
+#include <nvs.h>
+#endif
+
+namespace gamebub::net {
+
+namespace {
+
+#ifndef GEMOS_RA_HOST_TEST
+static constexpr const char* TAG = "ra_client";
+#define RA_LOGI(fmt, ...) ESP_LOGI(TAG, fmt, ##__VA_ARGS__)
+#define RA_LOGW(fmt, ...) ESP_LOGW(TAG, fmt, ##__VA_ARGS__)
+#define RA_LOGE(fmt, ...) ESP_LOGE(TAG, fmt, ##__VA_ARGS__)
+static constexpr const char* RA_TMP_RESP_PATH   = "/sdcard/.gemos_ra_resp.tmp";
+static constexpr const char* RA_TMP_COMP_PATH   = "/sdcard/.gemos_ra_comp.tmp";
+static constexpr const char* RA_OFFLINE_Q_PATH  = "/sdcard/system/ra_queue.dat";
+#else
+#define RA_LOGI(fmt, ...) ((void)0)
+#define RA_LOGW(fmt, ...) ((void)0)
+#define RA_LOGE(fmt, ...) ((void)0)
+static constexpr const char* RA_TMP_RESP_PATH   = "/tmp/gemos_ra_resp_test.tmp";
+static constexpr const char* RA_TMP_COMP_PATH   = "/tmp/gemos_ra_comp_test.tmp";
+static constexpr const char* RA_OFFLINE_Q_PATH  = "/tmp/gemos_ra_queue_test.dat";
+#endif
+
+static constexpr const char* NVS_RA_NS          = "ra_cfg";
+static constexpr size_t      RA_INLINE_MAX_B    = 16 * 1024;
+static constexpr size_t      RA_COMPACT_THRESH  = 36 * 1024;
+static constexpr size_t      RA_MAX_LOAD_MEM_B  = 96 * 1024;
+
+int64_t now_millis() {
+#ifndef GEMOS_RA_HOST_TEST
+    return esp_timer_get_time() / 1000LL;
+#else
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+#endif
+}
+
+// --- JSON Scanner Helpers for Streaming Patch Compaction ---
+// Preserves 100% of fields required by rc_api_process_fetch_game_data_server_response()
+// while stripping unused Leaderboards (never active in softcore), unofficial entries
+// (Flags != 3), and redundant optional metadata (BadgeURL/BadgeLockedURL/Rarity/etc.).
+
+bool skip_json_ws(const std::string& s, size_t& i) {
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) ++i;
+    return i < s.size();
+}
+
+bool skip_json_string(const std::string& s, size_t& i) {
+    if (i >= s.size() || s[i] != '"') return false;
+    ++i;
+    while (i < s.size()) {
+        char c = s[i++];
+        if (c == '\\') {
+            if (i >= s.size()) return false;
+            ++i;
+        } else if (c == '"') {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool skip_json_value(const std::string& s, size_t& i);
+
+bool skip_json_container(const std::string& s, size_t& i, char open_ch, char close_ch) {
+    if (i >= s.size() || s[i] != open_ch) return false;
+    ++i;
+    int depth = 1;
+    while (i < s.size() && depth > 0) {
+        char c = s[i];
+        if (c == '"') {
+            if (!skip_json_string(s, i)) return false;
+        } else if (c == open_ch) {
+            ++depth;
+            ++i;
+        } else if (c == close_ch) {
+            --depth;
+            ++i;
+        } else {
+            ++i;
+        }
+    }
+    return depth == 0;
+}
+
+bool skip_json_value(const std::string& s, size_t& i) {
+    if (!skip_json_ws(s, i)) return false;
+    char c = s[i];
+    if (c == '"') return skip_json_string(s, i);
+    if (c == '{') return skip_json_container(s, i, '{', '}');
+    if (c == '[') return skip_json_container(s, i, '[', ']');
+    while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != ']' &&
+           s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n') {
+        ++i;
+    }
+    return true;
+}
+
+bool is_droppable_ach_key(const std::string& key) {
+    return key == "BadgeURL" || key == "BadgeLockedURL" ||
+           key == "Rarity" || key == "RarityHardcore" ||
+           key == "TrueRatio" || key == "AuthorULID" ||
+           key == "DisplayOrder";
+}
+
+// Compact a single achievement JSON object; returns false if it should be dropped (unofficial Flags != 3).
+bool compact_achievement_obj(const std::string& s, size_t start, size_t end, std::string& out_obj) {
+    size_t i = start;
+    if (!skip_json_ws(s, i) || i >= end || s[i] != '{') return false;
+    ++i;
+
+    std::string buf;
+    buf.reserve(end - start);
+    buf.push_back('{');
+    bool first = true;
+    int  flags_val = 3; // Default keep if missing
+
+    while (i < end) {
+        skip_json_ws(s, i);
+        if (i >= end || s[i] == '}') { ++i; break; }
+        if (s[i] == ',') { ++i; continue; }
+        size_t ks = i;
+        if (!skip_json_string(s, i) || i > end) return false;
+        std::string key = s.substr(ks + 1, i - ks - 2);
+
+        skip_json_ws(s, i);
+        if (i >= end || s[i] != ':') return false;
+        ++i;
+        skip_json_ws(s, i);
+        size_t vs = i;
+        if (!skip_json_value(s, i) || i > end) return false;
+        size_t ve = i;
+
+        if (key == "Flags") {
+            flags_val = std::atoi(s.substr(vs, ve - vs).c_str());
+        }
+        if (is_droppable_ach_key(key)) {
+            continue;
+        }
+        if (!first) buf.push_back(',');
+        first = false;
+        buf.append(s, ks, key.size() + 2);
+        buf.push_back(':');
+        buf.append(s, vs, ve - vs);
+    }
+    buf.push_back('}');
+
+    // Keep only core (Flags == 3) achievements when compacting; unofficial is always disabled in softcore.
+    if (flags_val != 3) return false;
+    out_obj = std::move(buf);
+    return true;
+}
+
+bool compact_achievements_array(const std::string& s, size_t start, size_t end, std::string& out) {
+    size_t i = start;
+    if (!skip_json_ws(s, i) || i >= end || s[i] != '[') return false;
+    ++i;
+    out.push_back('[');
+    bool first = true;
+    while (i < end) {
+        skip_json_ws(s, i);
+        if (i >= end || s[i] == ']') { ++i; break; }
+        if (s[i] == ',') { ++i; continue; }
+        size_t os = i;
+        if (!skip_json_value(s, i) || i > end) return false;
+        std::string item;
+        if (compact_achievement_obj(s, os, i, item)) {
+            if (!first) out.push_back(',');
+            first = false;
+            out.append(item);
+        }
+    }
+    out.push_back(']');
+    return true;
+}
+
+void compact_patch_object(const std::string& s, size_t start, size_t end, std::string& out) {
+    size_t i = start;
+    if (!skip_json_ws(s, i) || i >= end || s[i] != '{') {
+        out.append(s, start, end - start);
+        return;
+    }
+    ++i;
+    out.push_back('{');
+    bool first = true;
+    while (i < end) {
+        skip_json_ws(s, i);
+        if (i >= end || s[i] == '}') { ++i; break; }
+        if (s[i] == ',') { ++i; continue; }
+        size_t ks = i;
+        if (!skip_json_string(s, i) || i > end) break;
+        std::string key = s.substr(ks + 1, i - ks - 2);
+        skip_json_ws(s, i);
+        if (i >= end || s[i] != ':') break;
+        ++i;
+        skip_json_ws(s, i);
+        size_t vs = i;
+        if (!skip_json_value(s, i) || i > end) break;
+        size_t ve = i;
+
+        if (!first) out.push_back(',');
+        first = false;
+        out.append(s, ks, key.size() + 2);
+        out.push_back(':');
+
+        if (key == "Leaderboards") {
+            out.append("[]");
+        } else if (key == "Achievements") {
+            std::string arr;
+            if (compact_achievements_array(s, vs, ve, arr)) {
+                out.append(arr);
+            } else {
+                out.append(s, vs, ve - vs);
+            }
+        } else if (key == "PatchData" || key == "Sets") {
+            if (s[vs] == '{') {
+                compact_patch_object(s, vs, ve, out);
+            } else if (s[vs] == '[') {
+                // Multiset array: compact each subset object recursively
+                out.push_back('[');
+                size_t j = vs + 1;
+                bool fsub = true;
+                while (j < ve) {
+                    skip_json_ws(s, j);
+                    if (j >= ve || s[j] == ']') break;
+                    if (s[j] == ',') { ++j; continue; }
+                    size_t ss = j;
+                    if (!skip_json_value(s, j) || j > ve) break;
+                    if (!fsub) out.push_back(',');
+                    fsub = false;
+                    compact_patch_object(s, ss, j, out);
+                }
+                out.push_back(']');
+            } else {
+                out.append(s, vs, ve - vs);
+            }
+        } else {
+            out.append(s, vs, ve - vs);
+        }
+    }
+    out.push_back('}');
+}
+
+// Escape/unescape helpers for newline-delimited offline queue records on SD
+std::string q_escape(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    for (char c : in) {
+        if (c == '\\')      out.append("\\\\");
+        else if (c == '\t') out.append("\\t");
+        else if (c == '\n') out.append("\\n");
+        else if (c == '\r') out.append("\\r");
+        else                out.push_back(c);
+    }
+    return out;
+}
+
+std::string q_unescape(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == '\\' && i + 1 < in.size()) {
+            char n = in[++i];
+            if (n == 't')      out.push_back('\t');
+            else if (n == 'n') out.push_back('\n');
+            else if (n == 'r') out.push_back('\r');
+            else               out.push_back(n);
+        } else {
+            out.push_back(in[i]);
+        }
+    }
+    return out;
+}
+
+std::string trim_line(std::string s) {
+    while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    size_t st = 0;
+    while (st < s.size() && (s[st] == ' ' || s[st] == '\t')) ++st;
+    return st > 0 ? s.substr(st) : s;
+}
+
+} // namespace
+
+bool compact_ra_patch_json(const std::string& input_json, std::string& output_json) {
+    output_json.clear();
+    if (input_json.empty()) return false;
+    output_json.reserve(input_json.size() / 2 + 256);
+    compact_patch_object(input_json, 0, input_json.size(), output_json);
+    return !output_json.empty() && output_json.front() == '{';
+}
+
+// Streaming file-to-file compactor: reads only small chunks/objects at a time so even a 250 KiB
+// patch JSON never has to be loaded in full into ESP32-S3's 512 KiB internal SRAM!
+bool compact_ra_patch_file(const std::string& in_path, const std::string& out_path) {
+    FILE* in = std::fopen(in_path.c_str(), "rb");
+    if (!in) return false;
+    if (std::fseek(in, 0, SEEK_END) != 0) { std::fclose(in); return false; }
+    long fsz = std::ftell(in);
+    std::rewind(in);
+    if (fsz <= 0) { std::fclose(in); return false; }
+
+    // If small enough to fit safely in one shot (~56 KiB), do fast in-memory compaction
+    if (static_cast<size_t>(fsz) <= 56 * 1024) {
+        std::string raw(static_cast<size_t>(fsz), '\0');
+        size_t got = std::fread(raw.data(), 1, raw.size(), in);
+        std::fclose(in);
+        raw.resize(got);
+        std::string comp;
+        if (!compact_ra_patch_json(raw, comp)) return false;
+        FILE* out = std::fopen(out_path.c_str(), "wb");
+        if (!out) return false;
+        bool ok = (std::fwrite(comp.data(), 1, comp.size(), out) == comp.size());
+        std::fclose(out);
+        return ok;
+    }
+
+    // True streaming state machine for massive > 56 KiB patch responses (uses < 8 KiB RAM!)
+    FILE* out = std::fopen(out_path.c_str(), "wb");
+    if (!out) { std::fclose(in); return false; }
+
+    auto read_ch = [&]() -> int { return std::fgetc(in); };
+    auto write_str = [&](const char* s, size_t n) { std::fwrite(s, 1, n, out); };
+
+    // Stream token-by-token: drop Leaderboards arrays and buffer only 1 achievement object at a time.
+    int ch = 0;
+    std::string last_key;
+    bool in_str = false;
+    bool esc = false;
+    bool reading_key = false;
+    std::string cur_str;
+
+    auto skip_stream_container = [&](char open_c, char close_c) -> bool {
+        int depth = 1;
+        bool istr = false, iesc = false;
+        int c = 0;
+        while ((c = read_ch()) != EOF && depth > 0) {
+            if (istr) {
+                if (iesc) iesc = false;
+                else if (c == '\\') iesc = true;
+                else if (c == '"') istr = false;
+            } else {
+                if (c == '"') istr = true;
+                else if (c == open_c) ++depth;
+                else if (c == close_c) --depth;
+            }
+        }
+        return depth == 0;
+    };
+
+    auto stream_compact_ach_array = [&]() -> bool {
+        std::fputc('[', out);
+        bool first = true;
+        int c = 0;
+        while ((c = read_ch()) != EOF) {
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',') continue;
+            if (c == ']') {
+                std::fputc(']', out);
+                return true;
+            }
+            if (c != '{') return false;
+            // Buffer just this single achievement object (~500-1500 bytes)
+            std::string obj;
+            obj.reserve(1024);
+            obj.push_back('{');
+            int depth = 1;
+            bool istr = false, iesc = false;
+            while ((c = read_ch()) != EOF && depth > 0) {
+                obj.push_back(static_cast<char>(c));
+                if (istr) {
+                    if (iesc) iesc = false;
+                    else if (c == '\\') iesc = true;
+                    else if (c == '"') istr = false;
+                } else {
+                    if (c == '"') istr = true;
+                    else if (c == '{') ++depth;
+                    else if (c == '}') --depth;
+                }
+            }
+            std::string compacted;
+            if (compact_achievement_obj(obj, 0, obj.size(), compacted)) {
+                if (!first) std::fputc(',', out);
+                first = false;
+                write_str(compacted.data(), compacted.size());
+            }
+        }
+        return false;
+    };
+
+    // Track whether the string we just saw is followed by ':' (a JSON object key)
+    bool saw_colon_after_key = false;
+    while ((ch = read_ch()) != EOF) {
+        if (in_str) {
+            std::fputc(ch, out);
+            if (esc) {
+                esc = false;
+                if (reading_key && cur_str.size() < 48) cur_str.push_back(static_cast<char>(ch));
+            } else if (ch == '\\') {
+                esc = true;
+            } else if (ch == '"') {
+                in_str = false;
+                if (reading_key) {
+                    last_key = cur_str;
+                    reading_key = false;
+                }
+            } else if (reading_key && cur_str.size() < 48) {
+                cur_str.push_back(static_cast<char>(ch));
+            }
+            continue;
+        }
+
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue;
+
+        if (ch == '"') {
+            in_str = true;
+            esc = false;
+            reading_key = true;
+            cur_str.clear();
+            saw_colon_after_key = false;
+            std::fputc('"', out);
+            continue;
+        }
+
+        if (ch == ':') {
+            saw_colon_after_key = true;
+            std::fputc(':', out);
+            continue;
+        }
+
+        if (saw_colon_after_key && ch == '[') {
+            saw_colon_after_key = false;
+            if (last_key == "Leaderboards") {
+                if (!skip_stream_container('[', ']')) { std::fclose(in); std::fclose(out); return false; }
+                write_str("[]", 2);
+                last_key.clear();
+                continue;
+            }
+            if (last_key == "Achievements") {
+                if (!stream_compact_ach_array()) { std::fclose(in); std::fclose(out); return false; }
+                last_key.clear();
+                continue;
+            }
+        }
+
+        saw_colon_after_key = false;
+        std::fputc(ch, out);
+    }
+
+    std::fclose(in);
+    std::fclose(out);
+    return true;
+}
+
+RetroAchievementsClient::~RetroAchievementsClient() {
+    shutdown();
+}
+
+#ifndef GEMOS_RA_HOST_TEST
+void RetroAchievementsClient::init(WifiManager* wifi) {
+    wifi_ = wifi;
+    load_config_nvs();
+    refresh_offline_queue_count();
+    if (cfg_.enabled && cfg_.has_credentials()) {
+        auth_state_ = RaAuthState::SignedOut;
+        user_display_name_ = cfg_.username;
+    }
+}
+#else
+void RetroAchievementsClient::init_host(CustomHttpHandler http_handler) {
+    host_http_ = std::move(http_handler);
+}
+#endif
+
+void RetroAchievementsClient::shutdown() {
+    end_game_session();
+    stop_http_worker();
+    if (client_) {
+        rc_client_destroy(client_);
+        client_ = nullptr;
+    }
+    auth_state_ = RaAuthState::SignedOut;
+}
+
+void RetroAchievementsClient::load_config_nvs() {
+#ifndef GEMOS_RA_HOST_TEST
+    nvs_handle_t h{};
+    if (nvs_open(NVS_RA_NS, NVS_READONLY, &h) != ESP_OK) return;
+    uint8_t u8 = 0;
+    if (nvs_get_u8(h, "en", &u8) == ESP_OK)    cfg_.enabled       = (u8 != 0);
+    if (nvs_get_u8(h, "tpos", &u8) == ESP_OK)  cfg_.toast_pos     = (u8 == 1) ? RaToastPosition::Bottom : RaToastPosition::Top;
+    if (nvs_get_u8(h, "prog", &u8) == ESP_OK)  cfg_.progress_hud  = (u8 != 0);
+    if (nvs_get_u8(h, "hap", &u8) == ESP_OK)   cfg_.unlock_haptic = (u8 != 0);
+
+    char buf[96]{};
+    size_t len = sizeof(buf);
+    if (nvs_get_str(h, "user", buf, &len) == ESP_OK) cfg_.username = buf;
+    len = sizeof(buf);
+    if (nvs_get_str(h, "tok", buf, &len) == ESP_OK)  cfg_.token    = buf;
+    nvs_close(h);
+#endif
+}
+
+void RetroAchievementsClient::save_config_nvs() const {
+#ifndef GEMOS_RA_HOST_TEST
+    nvs_handle_t h{};
+    if (nvs_open(NVS_RA_NS, NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_u8(h, "en",   cfg_.enabled ? 1 : 0);
+    nvs_set_u8(h, "tpos", static_cast<uint8_t>(cfg_.toast_pos));
+    nvs_set_u8(h, "prog", cfg_.progress_hud ? 1 : 0);
+    nvs_set_u8(h, "hap",  cfg_.unlock_haptic ? 1 : 0);
+    if (cfg_.username.empty()) nvs_erase_key(h, "user");
+    else                       nvs_set_str(h, "user", cfg_.username.c_str());
+    if (cfg_.token.empty())    nvs_erase_key(h, "tok");
+    else                       nvs_set_str(h, "tok", cfg_.token.c_str());
+    nvs_commit(h);
+    nvs_close(h);
+#endif
+}
+
+void RetroAchievementsClient::set_enabled(bool enabled) {
+    if (cfg_.enabled == enabled) return;
+    cfg_.enabled = enabled;
+    save_config_nvs();
+    if (!enabled) {
+        end_game_session();
+        stop_http_worker();
+    }
+}
+
+void RetroAchievementsClient::set_toast_position(RaToastPosition pos) {
+    cfg_.toast_pos = pos;
+    save_config_nvs();
+}
+
+void RetroAchievementsClient::set_progress_hud(bool enabled) {
+    cfg_.progress_hud = enabled;
+    save_config_nvs();
+}
+
+void RetroAchievementsClient::set_unlock_haptic(bool enabled) {
+    cfg_.unlock_haptic = enabled;
+    save_config_nvs();
+}
+
+bool RetroAchievementsClient::ensure_client() {
+    if (client_) return true;
+    client_ = rc_client_create(rc_read_memory_cb, rc_server_call_cb);
+    if (!client_) return false;
+    rc_client_set_userdata(client_, this);
+    // MANDATORY RetroAchievements policy for unapproved / casual-only clients:
+    // hardcore is enabled by default in rcheevos and MUST be explicitly disabled!
+    rc_client_set_hardcore_enabled(client_, 0);
+    rc_client_set_unofficial_enabled(client_, 0);
+    rc_client_set_encore_mode_enabled(client_, 0);
+    rc_client_set_event_handler(client_, rc_event_handler_cb);
+    rc_client_set_get_time_millisecs_function(client_, rc_get_time_ms_cb);
+    rc_client_enable_logging(client_, RC_CLIENT_LOG_LEVEL_WARN, rc_log_message_cb);
+    return true;
+}
+
+std::string RetroAchievementsClient::build_user_agent() const {
+    char rc_clause[48]{};
+    if (client_) {
+        rc_client_get_user_agent_clause(client_, rc_clause, sizeof(rc_clause));
+    } else {
+        std::snprintf(rc_clause, sizeof(rc_clause), "rcheevos/12.5");
+    }
+    std::string ua = std::string("GemOS/") + GEM_OS_VERSION + " (ESP32-S3)";
+    if (!active_profile_.core_name.empty()) {
+        ua += " " + active_profile_.core_name + "/" +
+              (active_profile_.core_version.empty() ? "1.0.0" : active_profile_.core_version);
+    }
+    if (rc_clause[0]) {
+        ua += " ";
+        ua += rc_clause;
+    }
+    return ua;
+}
+
+void RetroAchievementsClient::ensure_http_worker() {
+#ifndef GEMOS_RA_HOST_TEST
+    if (http_task_) return;
+    if (!req_queue_)  req_queue_  = xQueueCreate(12, sizeof(PendingHttpReq*));
+    if (!resp_queue_) resp_queue_ = xQueueCreate(12, sizeof(CompletedHttpResp*));
+    if (!queue_mtx_)  queue_mtx_  = xSemaphoreCreateMutex();
+    stop_worker_.store(false);
+    xTaskCreatePinnedToCore(http_worker_entry, "ra_http", 6144, this, 2, &http_task_, 0);
+#endif
+}
+
+void RetroAchievementsClient::stop_http_worker() {
+#ifndef GEMOS_RA_HOST_TEST
+    if (!http_task_) return;
+    stop_worker_.store(true);
+    PendingHttpReq* sentinel = nullptr;
+    if (req_queue_) xQueueSend(req_queue_, &sentinel, pdMS_TO_TICKS(50));
+    for (int i = 0; i < 60 && http_task_; ++i) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    if (req_queue_) {
+        PendingHttpReq* item = nullptr;
+        while (xQueueReceive(req_queue_, &item, 0) == pdTRUE) delete item;
+    }
+    if (resp_queue_) {
+        CompletedHttpResp* item = nullptr;
+        while (xQueueReceive(resp_queue_, &item, 0) == pdTRUE) {
+            if (!item->tmp_file.empty()) std::remove(item->tmp_file.c_str());
+            delete item;
+        }
+    }
+#endif
+}
+
+void RetroAchievementsClient::begin_login_with_password(const std::string& username,
+                                                        const std::string& password,
+                                                        LoginDoneCallback cb) {
+    if (username.empty() || password.empty()) {
+        auth_state_ = RaAuthState::Error;
+        auth_msg_   = "Username and password required";
+        if (cb) cb(false, auth_msg_);
+        return;
+    }
+    if (!ensure_client()) {
+        auth_state_ = RaAuthState::Error;
+        auth_msg_   = "Out of memory";
+        if (cb) cb(false, auth_msg_);
+        return;
+    }
+    ensure_http_worker();
+    login_cb_   = std::move(cb);
+    auth_state_ = RaAuthState::SigningIn;
+    auth_msg_   = "Signing in...";
+    // Note: password is used strictly in-flight by rcheevos and NEVER saved to NVS or SD.
+    rc_client_begin_login_with_password(client_, username.c_str(), password.c_str(), rc_login_cb, this);
+}
+
+void RetroAchievementsClient::begin_login_with_saved_token(LoginDoneCallback cb) {
+    if (!cfg_.has_credentials()) {
+        auth_state_ = RaAuthState::SignedOut;
+        auth_msg_   = "Not signed in";
+        if (cb) cb(false, auth_msg_);
+        return;
+    }
+    if (!ensure_client()) {
+        auth_state_ = RaAuthState::Error;
+        auth_msg_   = "Out of memory";
+        if (cb) cb(false, auth_msg_);
+        return;
+    }
+    if (rc_client_get_user_info(client_) != nullptr && auth_state_ == RaAuthState::SignedIn) {
+        if (cb) cb(true, "Signed in");
+        return;
+    }
+    ensure_http_worker();
+    login_cb_   = std::move(cb);
+    auth_state_ = RaAuthState::SigningIn;
+    auth_msg_   = "Connecting...";
+    rc_client_begin_login_with_token(client_, cfg_.username.c_str(), cfg_.token.c_str(), rc_login_cb, this);
+}
+
+bool RetroAchievementsClient::begin_login_from_sd_file(const std::string& path,
+                                                       std::string& out_err,
+                                                       LoginDoneCallback cb) {
+    out_err.clear();
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        out_err = "Create /sdcard/ra_login.txt (line 1: user, line 2: pass)";
+        return false;
+    }
+    char line1[128]{};
+    char line2[128]{};
+    bool ok1 = (std::fgets(line1, sizeof(line1), f) != nullptr);
+    bool ok2 = (std::fgets(line2, sizeof(line2), f) != nullptr);
+    std::fclose(f);
+    // Immediately wipe the SD credential file so plaintext password never remains on FAT32!
+    std::remove(path.c_str());
+
+    std::string user = ok1 ? trim_line(line1) : "";
+    std::string pass = ok2 ? trim_line(line2) : "";
+    std::memset(line1, 0, sizeof(line1));
+    std::memset(line2, 0, sizeof(line2));
+
+    if (user.empty() || pass.empty()) {
+        out_err = "ra_login.txt needs 2 lines: username + password";
+        return false;
+    }
+    begin_login_with_password(user, pass, std::move(cb));
+    std::fill(pass.begin(), pass.end(), '\0');
+    return true;
+}
+
+void RetroAchievementsClient::logout() {
+    end_game_session();
+    if (client_) rc_client_logout(client_);
+    cfg_.username.clear();
+    cfg_.token.clear();
+    user_display_name_.clear();
+    user_score_softcore_ = 0;
+    auth_state_          = RaAuthState::SignedOut;
+    auth_msg_            = "Signed out";
+    save_config_nvs();
+}
+
+std::string RetroAchievementsClient::user_display_name() const {
+    if (!user_display_name_.empty()) return user_display_name_;
+    return cfg_.username;
+}
+
+bool RetroAchievementsClient::begin_game_session(core::SystemType sys,
+                                                 const std::string& ext_core_id,
+                                                 const std::string& ext_core_dir,
+                                                 const std::string& ext_core_version,
+                                                 const std::string& rom_path,
+                                                 bool is_physical_cart,
+                                                 RaBusReadFn bus_read,
+                                                 RaYieldFn yield_fn) {
+    end_game_session();
+    if (!cfg_.enabled || !cfg_.has_credentials()) return false;
+    if (rom_path.empty()) return false;
+
+    RaCoreMemoryProfile prof{};
+    if (!resolve_ra_memory_profile(sys, ext_core_id, ext_core_dir, ext_core_version, is_physical_cart, prof)) {
+        session_status_ = "Core unsupported for RA";
+        return false;
+    }
+
+    std::string probe_err;
+    if (!probe_ra_memory_profile(prof, bus_read, probe_err)) {
+        session_status_ = probe_err;
+        push_toast(RaToastKind::Warning, "RetroAchievements", probe_err, 0, 3800);
+        RA_LOGW("RA probe failed for %s: %s", prof.core_name.c_str(), probe_err.c_str());
+        return false;
+    }
+
+    // Compute official RetroAchievements ROM/disc MD5 hash directly from the unmodified SD file
+    char hash[33]{};
+    rc_hash_iterator_t it{};
+    rc_hash_initialize_iterator(&it, rom_path.c_str(), nullptr, 0);
+    int hashed = rc_hash_generate(hash, prof.console_id, &it);
+    rc_hash_destroy_iterator(&it);
+    if (!hashed || hash[0] == '\0') {
+        session_status_ = "ROM hash failed";
+        RA_LOGW("RA hash failed for console=%u path=%s", static_cast<unsigned>(prof.console_id), rom_path.c_str());
+        return false;
+    }
+
+    if (!ensure_client()) {
+        session_status_ = "RA out of memory";
+        return false;
+    }
+    ensure_http_worker();
+
+    active_profile_  = std::move(prof);
+    active_rom_hash_ = hash;
+    reader_.configure(active_profile_, std::move(bus_read), std::move(yield_fn));
+    session_active_  = true;
+    game_loading_    = true;
+    game_identified_ = false;
+    session_status_  = "Identifying game...";
+    ++http_gen_;
+
+    RA_LOGI("RA session start: core=%s console=%u hash=%s",
+            active_profile_.core_name.c_str(),
+            static_cast<unsigned>(active_profile_.console_id),
+            active_rom_hash_.c_str());
+
+    if (rc_client_get_user_info(client_) != nullptr && auth_state_ == RaAuthState::SignedIn) {
+        rc_client_begin_load_game(client_, active_rom_hash_.c_str(), rc_load_game_cb, this);
+    } else {
+        waiting_login_for_game_ = true;
+        pending_game_hash_      = active_rom_hash_;
+        begin_login_with_saved_token();
+    }
+    return true;
+}
+
+void RetroAchievementsClient::change_disc(const std::string& new_disc_path) {
+    if (!session_active_ || !client_ || new_disc_path.empty()) return;
+    char hash[33]{};
+    rc_hash_iterator_t it{};
+    rc_hash_initialize_iterator(&it, new_disc_path.c_str(), nullptr, 0);
+    int hashed = rc_hash_generate(hash, active_profile_.console_id, &it);
+    rc_hash_destroy_iterator(&it);
+    if (hashed && hash[0]) {
+        active_rom_hash_ = hash;
+        rc_client_begin_change_media(client_, hash, rc_change_media_cb, this);
+    }
+}
+
+void RetroAchievementsClient::reset_game() {
+    if (session_active_ && client_ && game_identified_) {
+        rc_client_reset(client_);
+    }
+}
+
+void RetroAchievementsClient::end_game_session() {
+    if (!session_active_ && !game_loading_) return;
+    ++http_gen_;
+    waiting_login_for_game_ = false;
+    pending_game_hash_.clear();
+    if (client_ && rc_client_is_game_loaded(client_)) {
+        rc_client_unload_game(client_);
+    }
+    reader_.reset();
+    active_profile_  = {};
+    active_rom_hash_.clear();
+    session_active_  = false;
+    game_loading_    = false;
+    game_identified_ = false;
+    session_status_.clear();
+    progress_state_  = {};
+    challenge_state_ = {};
+}
+
+void RetroAchievementsClient::do_frame() {
+    poll_responses();
+    if (!session_active_ || !client_ || !game_identified_) return;
+    reader_.begin_frame();
+    rc_client_do_frame(client_);
+}
+
+void RetroAchievementsClient::idle() {
+    poll_responses();
+    const int64_t now = now_millis();
+    if (client_ && (now - last_idle_ms_) >= 1000LL) {
+        last_idle_ms_ = now;
+        rc_client_idle(client_);
+    }
+    if (pending_queue_count_ > 0 && auth_state_ == RaAuthState::SignedIn &&
+        (now - last_queue_flush_ms_) >= 30'000LL && in_flight_http_ == 0) {
+        last_queue_flush_ms_ = now;
+        flush_offline_queue();
+    }
+}
+
+void RetroAchievementsClient::poll_responses() {
+    auto dispatch_one = [&](CompletedHttpResp& resp) {
+        if (in_flight_http_ > 0) --in_flight_http_;
+
+        if (resp.is_offline_replay) {
+            // Replaying queued offline unlock: if still failing, re-queue at tail
+            if (resp.http_status < 200 || resp.http_status >= 300) {
+                if (resp.http_status <= 0 || resp.http_status >= 500) {
+                    append_offline_unlock(resp.url, resp.post_data, resp.content_type, resp.user_agent);
+                }
+            } else {
+                RA_LOGI("RA offline queued unlock synced successfully!");
+            }
+            if (!resp.tmp_file.empty()) std::remove(resp.tmp_file.c_str());
+            return;
+        }
+
+        // If an award failed with a transport error, also persist to SD offline queue across reboots!
+        if (resp.is_award && (resp.http_status <= 0 || resp.http_status >= 500)) {
+            append_offline_unlock(resp.url, resp.post_data, resp.content_type, resp.user_agent);
+        }
+
+        // Skip stale callbacks from an ended session (except login callbacks)
+        if (!resp.rc_callback) {
+            if (!resp.tmp_file.empty()) std::remove(resp.tmp_file.c_str());
+            return;
+        }
+
+        std::string loaded_body;
+        const char* body_ptr = resp.body.c_str();
+        size_t      body_len = resp.body.size();
+
+        if (!resp.tmp_file.empty()) {
+            FILE* f = std::fopen(resp.tmp_file.c_str(), "rb");
+            if (f) {
+                std::fseek(f, 0, SEEK_END);
+                long sz = std::ftell(f);
+                std::rewind(f);
+                if (sz > 0 && static_cast<size_t>(sz) <= RA_MAX_LOAD_MEM_B) {
+                    loaded_body.resize(static_cast<size_t>(sz));
+                    size_t got = std::fread(loaded_body.data(), 1, loaded_body.size(), f);
+                    loaded_body.resize(got);
+                    body_ptr = loaded_body.c_str();
+                    body_len = loaded_body.size();
+                } else {
+                    RA_LOGE("RA response too large for SRAM (%ld B)", sz);
+                    resp.http_status = RC_API_SERVER_RESPONSE_CLIENT_ERROR;
+                    body_ptr = "";
+                    body_len = 0;
+                }
+                std::fclose(f);
+            }
+            std::remove(resp.tmp_file.c_str());
+        }
+
+        rc_api_server_response_t srv{};
+        srv.http_status_code = resp.http_status;
+        srv.body             = body_ptr;
+        srv.body_length      = body_len;
+
+        auto cb = reinterpret_cast<void (*)(const rc_api_server_response_t*, void*)>(resp.rc_callback);
+        cb(&srv, resp.rc_callback_data);
+    };
+
+#ifndef GEMOS_RA_HOST_TEST
+    if (!resp_queue_) return;
+    CompletedHttpResp* item = nullptr;
+    while (xQueueReceive(resp_queue_, &item, 0) == pdTRUE) {
+        if (item) {
+            dispatch_one(*item);
+            delete item;
+        }
+    }
+#else
+    while (!host_resp_queue_.empty()) {
+        CompletedHttpResp item = std::move(host_resp_queue_.front());
+        host_resp_queue_.pop_front();
+        dispatch_one(item);
+    }
+#endif
+}
+
+void RetroAchievementsClient::enqueue_http_request(PendingHttpReq* req) {
+    if (!req) return;
+    ++in_flight_http_;
+#ifndef GEMOS_RA_HOST_TEST
+    ensure_http_worker();
+    if (!req_queue_ || xQueueSend(req_queue_, &req, pdMS_TO_TICKS(50)) != pdTRUE) {
+        RA_LOGW("RA HTTP queue full, dropping request");
+        auto* fail = new CompletedHttpResp{};
+        fail->http_status       = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
+        fail->url               = req->url;
+        fail->post_data         = req->post_data;
+        fail->content_type      = req->content_type;
+        fail->user_agent        = req->user_agent;
+        fail->rc_callback       = req->rc_callback;
+        fail->rc_callback_data  = req->rc_callback_data;
+        fail->is_award          = req->is_award;
+        fail->is_offline_replay = req->is_offline_replay;
+        fail->generation        = req->generation;
+        delete req;
+        if (!resp_queue_ || xQueueSend(resp_queue_, &fail, 0) != pdTRUE) {
+            delete fail;
+            if (in_flight_http_ > 0) --in_flight_http_;
+        }
+    }
+#else
+    if (!host_http_) {
+        CompletedHttpResp fail{};
+        fail.http_status      = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
+        fail.rc_callback      = req->rc_callback;
+        fail.rc_callback_data = req->rc_callback_data;
+        fail.is_award         = req->is_award;
+        host_resp_queue_.push_back(std::move(fail));
+        delete req;
+        return;
+    }
+    PendingHttpReq copy = *req;
+    delete req;
+    host_http_(copy.url, copy.post_data, copy.content_type, copy.user_agent,
+               [this, copy](int status, std::string body) {
+                   CompletedHttpResp resp{};
+                   resp.http_status       = status;
+                   resp.body              = std::move(body);
+                   resp.url               = copy.url;
+                   resp.post_data         = copy.post_data;
+                   resp.content_type      = copy.content_type;
+                   resp.user_agent        = copy.user_agent;
+                   resp.rc_callback       = copy.rc_callback;
+                   resp.rc_callback_data  = copy.rc_callback_data;
+                   resp.is_award          = copy.is_award;
+                   resp.is_offline_replay = copy.is_offline_replay;
+                   resp.generation        = copy.generation;
+                   host_resp_queue_.push_back(std::move(resp));
+               });
+#endif
+}
+
+#ifndef GEMOS_RA_HOST_TEST
+void RetroAchievementsClient::http_worker_entry(void* arg) {
+    auto* self = static_cast<RetroAchievementsClient*>(arg);
+    self->http_worker_loop();
+    self->http_task_ = nullptr;
+    vTaskDelete(nullptr);
+}
+
+void RetroAchievementsClient::http_worker_loop() {
+    while (!stop_worker_.load()) {
+        PendingHttpReq* req = nullptr;
+        if (xQueueReceive(req_queue_, &req, pdMS_TO_TICKS(250)) != pdTRUE) continue;
+        if (!req) break;
+
+        auto* resp = new CompletedHttpResp{};
+        resp->url               = req->url;
+        resp->post_data         = req->post_data;
+        resp->content_type      = req->content_type;
+        resp->user_agent        = req->user_agent;
+        resp->rc_callback       = req->rc_callback;
+        resp->rc_callback_data  = req->rc_callback_data;
+        resp->is_award          = req->is_award;
+        resp->is_offline_replay = req->is_offline_replay;
+        resp->generation        = req->generation;
+
+        perform_esp_http(*req, *resp);
+        delete req;
+
+        if (!resp_queue_ || xQueueSend(resp_queue_, &resp, pdMS_TO_TICKS(500)) != pdTRUE) {
+            if (!resp->tmp_file.empty()) std::remove(resp->tmp_file.c_str());
+            delete resp;
+        }
+    }
+}
+
+void RetroAchievementsClient::perform_esp_http(const PendingHttpReq& req, CompletedHttpResp& out) {
+    if (!wifi_ || !wifi_->is_enabled() || !wifi_->has_credentials()) {
+        out.http_status = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
+        return;
+    }
+
+    // Auto-wake parked Wi-Fi radio cleanly and hold a lease only for this transaction
+    if (!wifi_->is_connected()) {
+        if (!wifi_->wake_and_wait(8000, [&]() { return stop_worker_.load(); })) {
+            out.http_status = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
+            return;
+        }
+    }
+    ScopedWifiLease lease(*wifi_);
+
+    esp_http_client_config_t cfg{};
+    cfg.url               = req.url.c_str();
+    cfg.method            = req.post_data.empty() ? HTTP_METHOD_GET : HTTP_METHOD_POST;
+    cfg.timeout_ms        = 20000;
+    cfg.buffer_size       = 4096;
+    cfg.buffer_size_tx    = 1024;
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    cfg.addr_type         = HTTP_ADDR_TYPE_INET;
+    cfg.user_agent        = req.user_agent.c_str();
+
+    esp_http_client_handle_t h = esp_http_client_init(&cfg);
+    if (!h) {
+        out.http_status = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
+        return;
+    }
+    if (!req.post_data.empty()) {
+        esp_http_client_set_header(h, "Content-Type",
+            req.content_type.empty() ? "application/x-www-form-urlencoded" : req.content_type.c_str());
+    }
+
+    esp_err_t err = esp_http_client_open(h, static_cast<int>(req.post_data.size()));
+    if (err != ESP_OK) {
+        RA_LOGW("RA HTTP open failed (%s)", esp_err_to_name(err));
+        esp_http_client_cleanup(h);
+        out.http_status = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
+        return;
+    }
+
+    if (!req.post_data.empty()) {
+        int written = esp_http_client_write(h, req.post_data.data(), static_cast<int>(req.post_data.size()));
+        if (written < 0) {
+            esp_http_client_close(h);
+            esp_http_client_cleanup(h);
+            out.http_status = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
+            return;
+        }
+    }
+
+    (void)esp_http_client_fetch_headers(h);
+    const int status = esp_http_client_get_status_code(h);
+    out.http_status  = (status > 0) ? status : RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
+
+    // Stream response: keep tiny responses (< 16 KiB) in RAM, spill larger ones (e.g. patch JSON)
+    // to SD so TLS socket closes and frees ~45 KiB mbedTLS RAM before rcheevos parses JSON!
+    FILE* tmp_fp = nullptr;
+    size_t total = 0;
+    uint8_t chunk[2048];
+    while (!stop_worker_.load()) {
+        int n = esp_http_client_read(h, reinterpret_cast<char*>(chunk), sizeof(chunk));
+        if (n < 0) {
+            out.http_status = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
+            break;
+        }
+        if (n == 0) break;
+        if (!tmp_fp && total + static_cast<size_t>(n) > RA_INLINE_MAX_B) {
+            tmp_fp = std::fopen(RA_TMP_RESP_PATH, "wb");
+            if (tmp_fp) {
+                if (!out.body.empty()) {
+                    std::fwrite(out.body.data(), 1, out.body.size(), tmp_fp);
+                    out.body.clear();
+                    out.body.shrink_to_fit();
+                }
+            }
+        }
+        if (tmp_fp) {
+            std::fwrite(chunk, 1, static_cast<size_t>(n), tmp_fp);
+        } else {
+            out.body.append(reinterpret_cast<const char*>(chunk), static_cast<size_t>(n));
+        }
+        total += static_cast<size_t>(n);
+    }
+
+    // Close & free mbedTLS immediately!
+    esp_http_client_close(h);
+    esp_http_client_cleanup(h);
+
+    if (tmp_fp) {
+        std::fclose(tmp_fp);
+        if (total > RA_COMPACT_THRESH && compact_ra_patch_file(RA_TMP_RESP_PATH, RA_TMP_COMP_PATH)) {
+            std::remove(RA_TMP_RESP_PATH);
+            out.tmp_file = RA_TMP_COMP_PATH;
+        } else {
+            out.tmp_file = RA_TMP_RESP_PATH;
+        }
+    }
+}
+#endif
+
+void RetroAchievementsClient::append_offline_unlock(const std::string& url,
+                                                    const std::string& post_data,
+                                                    const std::string& content_type,
+                                                    const std::string& user_agent) {
+#ifndef GEMOS_RA_HOST_TEST
+    mkdir("/sdcard/system", 0775);
+#endif
+    const std::string esc_post = q_escape(post_data);
+    // Deduplicate against existing queued entries (rcheevos performs its own retry on failure)
+    if (FILE* rf = std::fopen(RA_OFFLINE_Q_PATH, "rb")) {
+        char line[1024];
+        bool dup = false;
+        while (std::fgets(line, sizeof(line), rf)) {
+            std::string s = trim_line(line);
+            size_t t1 = s.find('\t');
+            size_t t2 = (t1 != std::string::npos) ? s.find('\t', t1 + 1) : std::string::npos;
+            if (t1 != std::string::npos && t2 != std::string::npos) {
+                if (s.compare(t1 + 1, t2 - t1 - 1, esc_post) == 0) {
+                    dup = true;
+                    break;
+                }
+            }
+        }
+        std::fclose(rf);
+        if (dup) return;
+    }
+
+    FILE* f = std::fopen(RA_OFFLINE_Q_PATH, "ab");
+    if (!f) return;
+    std::fprintf(f, "%s\t%s\t%s\t%s\n",
+                 q_escape(url).c_str(),
+                 esc_post.c_str(),
+                 q_escape(content_type).c_str(),
+                 q_escape(user_agent).c_str());
+    std::fclose(f);
+    ++pending_queue_count_;
+}
+
+void RetroAchievementsClient::refresh_offline_queue_count() {
+    pending_queue_count_ = 0;
+    FILE* f = std::fopen(RA_OFFLINE_Q_PATH, "rb");
+    if (!f) return;
+    char line[512];
+    while (std::fgets(line, sizeof(line), f)) {
+        if (line[0] != '\0' && line[0] != '\n' && line[0] != '\r') ++pending_queue_count_;
+    }
+    std::fclose(f);
+}
+
+void RetroAchievementsClient::flush_offline_queue() {
+    FILE* f = std::fopen(RA_OFFLINE_Q_PATH, "rb");
+    if (!f) {
+        pending_queue_count_ = 0;
+        return;
+    }
+    std::vector<PendingHttpReq> items;
+    char line[1024];
+    while (std::fgets(line, sizeof(line), f)) {
+        std::string s = trim_line(line);
+        if (s.empty()) continue;
+        size_t t1 = s.find('\t');
+        size_t t2 = (t1 != std::string::npos) ? s.find('\t', t1 + 1) : std::string::npos;
+        size_t t3 = (t2 != std::string::npos) ? s.find('\t', t2 + 1) : std::string::npos;
+        if (t1 == std::string::npos || t2 == std::string::npos || t3 == std::string::npos) continue;
+        PendingHttpReq r{};
+        r.url               = q_unescape(s.substr(0, t1));
+        r.post_data         = q_unescape(s.substr(t1 + 1, t2 - t1 - 1));
+        r.content_type      = q_unescape(s.substr(t2 + 1, t3 - t2 - 1));
+        r.user_agent        = q_unescape(s.substr(t3 + 1));
+        r.is_offline_replay = true;
+        items.push_back(std::move(r));
+    }
+    std::fclose(f);
+    std::remove(RA_OFFLINE_Q_PATH);
+    pending_queue_count_ = 0;
+
+    for (auto& it : items) {
+        enqueue_http_request(new PendingHttpReq(std::move(it)));
+    }
+}
+
+void RetroAchievementsClient::push_toast(RaToastKind kind,
+                                         const std::string& title,
+                                         const std::string& sub,
+                                         uint32_t points,
+                                         uint32_t duration_ms) {
+    if (toast_queue_.size() >= 8) toast_queue_.pop_front();
+    toast_queue_.push_back({kind, title, sub, points, duration_ms});
+}
+
+bool RetroAchievementsClient::pop_toast(RaToast& out_toast) {
+    if (toast_queue_.empty()) return false;
+    out_toast = std::move(toast_queue_.front());
+    toast_queue_.pop_front();
+    return true;
+}
+
+RaGameSummary RetroAchievementsClient::game_summary() const {
+    RaGameSummary s{};
+    s.active          = session_active_;
+    s.loading         = game_loading_;
+    s.identified      = game_identified_;
+    s.offline_pending = (pending_queue_count_ > 0);
+    s.console_id      = active_profile_.console_id;
+    s.rom_hash        = active_rom_hash_;
+    s.status_text     = session_status_;
+    s.core_name       = active_profile_.core_name;
+
+    if (client_ && game_identified_) {
+        if (const auto* g = rc_client_get_game_info(client_)) {
+            s.game_id    = g->id;
+            s.game_title = g->title ? g->title : "";
+        }
+        rc_client_user_game_summary_t sum{};
+        rc_client_get_user_game_summary(client_, &sum);
+        s.num_core        = sum.num_core_achievements;
+        s.num_unlocked    = sum.num_unlocked_achievements;
+        s.points_core     = sum.points_core;
+        s.points_unlocked = sum.points_unlocked;
+
+        if (rc_client_has_rich_presence(client_)) {
+            char rp[128]{};
+            rc_client_get_rich_presence_message(client_, rp, sizeof(rp));
+            s.rich_presence = rp;
+        }
+    }
+    return s;
+}
+
+std::vector<RaAchievementEntry> RetroAchievementsClient::list_achievements() const {
+    std::vector<RaAchievementEntry> out;
+    if (!client_ || !game_identified_) return out;
+
+    rc_client_achievement_list_t* list = rc_client_create_achievement_list(
+        client_, RC_CLIENT_ACHIEVEMENT_CATEGORY_CORE, RC_CLIENT_ACHIEVEMENT_LIST_GROUPING_PROGRESS);
+    if (!list) return out;
+
+    for (uint32_t b = 0; b < list->num_buckets; ++b) {
+        const auto& bucket = list->buckets[b];
+        for (uint32_t a = 0; a < bucket.num_achievements; ++a) {
+            const rc_client_achievement_t* ach = bucket.achievements[a];
+            if (!ach) continue;
+            RaAchievementEntry e{};
+            e.id                = ach->id;
+            e.points            = ach->points;
+            e.title             = ach->title ? ach->title : "";
+            e.description       = ach->description ? ach->description : "";
+            e.measured_progress = ach->measured_progress;
+            e.unlocked          = (ach->unlocked != RC_CLIENT_ACHIEVEMENT_UNLOCKED_NONE);
+            e.missable          = (ach->type == RC_CLIENT_ACHIEVEMENT_TYPE_MISSABLE);
+            e.progression       = (ach->type == RC_CLIENT_ACHIEVEMENT_TYPE_PROGRESSION);
+            e.win_condition     = (ach->type == RC_CLIENT_ACHIEVEMENT_TYPE_WIN);
+            out.push_back(std::move(e));
+        }
+    }
+    rc_client_destroy_achievement_list(list);
+    return out;
+}
+
+// --- rcheevos Static Callbacks ---
+
+uint32_t RetroAchievementsClient::rc_read_memory_cb(uint32_t address,
+                                                    uint8_t* buffer,
+                                                    uint32_t num_bytes,
+                                                    rc_client_t* client) {
+    auto* self = static_cast<RetroAchievementsClient*>(rc_client_get_userdata(client));
+    if (!self) return 0;
+    return self->reader_.read_memory(address, buffer, num_bytes);
+}
+
+void RetroAchievementsClient::rc_server_call_cb(const rc_api_request_t* request,
+                                                void (*callback)(const rc_api_server_response_t*, void*),
+                                                void* callback_data,
+                                                rc_client_t* client) {
+    auto* self = static_cast<RetroAchievementsClient*>(rc_client_get_userdata(client));
+    if (!self || !request || !request->url) return;
+
+    auto* req = new PendingHttpReq{};
+    req->url              = request->url;
+    req->post_data        = request->post_data ? request->post_data : "";
+    req->content_type     = request->content_type ? request->content_type : "";
+    req->user_agent       = self->build_user_agent();
+    req->rc_callback      = reinterpret_cast<void*>(callback);
+    req->rc_callback_data = callback_data;
+    req->is_award         = (req->post_data.find("r=awardachievement") != std::string::npos ||
+                             req->url.find("r=awardachievement") != std::string::npos);
+    req->generation       = self->http_gen_;
+    self->enqueue_http_request(req);
+}
+
+void RetroAchievementsClient::rc_event_handler_cb(const rc_client_event_t* event, rc_client_t* client) {
+    auto* self = static_cast<RetroAchievementsClient*>(rc_client_get_userdata(client));
+    if (self && event) self->handle_event(event);
+}
+
+void RetroAchievementsClient::rc_log_message_cb(const char* message, const rc_client_t* /*client*/) {
+    if (message) RA_LOGI("rcheevos: %s", message);
+}
+
+uint64_t RetroAchievementsClient::rc_get_time_ms_cb(const rc_client_t* /*client*/) {
+    return static_cast<uint64_t>(now_millis());
+}
+
+void RetroAchievementsClient::rc_login_cb(int result, const char* error_message, rc_client_t* client, void* userdata) {
+    auto* self = static_cast<RetroAchievementsClient*>(userdata);
+    if (!self && client) self = static_cast<RetroAchievementsClient*>(rc_client_get_userdata(client));
+    if (self) self->handle_login_result(result, error_message);
+}
+
+void RetroAchievementsClient::rc_load_game_cb(int result, const char* error_message, rc_client_t* client, void* userdata) {
+    auto* self = static_cast<RetroAchievementsClient*>(userdata);
+    if (!self && client) self = static_cast<RetroAchievementsClient*>(rc_client_get_userdata(client));
+    if (self) self->handle_load_game_result(result, error_message);
+}
+
+void RetroAchievementsClient::rc_change_media_cb(int result, const char* error_message, rc_client_t* /*client*/, void* userdata) {
+    auto* self = static_cast<RetroAchievementsClient*>(userdata);
+    if (!self) return;
+    if (result == RC_OK) {
+        self->push_toast(RaToastKind::Info, "RetroAchievements", "Disc recognized (Softcore)", 0, 3000);
+    } else if (error_message && error_message[0]) {
+        self->push_toast(RaToastKind::Warning, "RetroAchievements", error_message, 0, 3500);
+    }
+}
+
+void RetroAchievementsClient::handle_login_result(int result, const char* error_message) {
+    if (result == RC_OK) {
+        const auto* u = rc_client_get_user_info(client_);
+        if (u) {
+            cfg_.username        = u->username ? u->username : cfg_.username;
+            cfg_.token           = u->token ? u->token : cfg_.token;
+            user_display_name_   = u->display_name ? u->display_name : cfg_.username;
+            user_score_softcore_ = u->score_softcore;
+            save_config_nvs();
+        }
+        auth_state_ = RaAuthState::SignedIn;
+        auth_msg_   = "Signed in (Softcore)";
+        RA_LOGI("RA login ok: %s (%lu softcore pts)",
+                user_display_name_.c_str(), static_cast<unsigned long>(user_score_softcore_));
+
+        if (pending_queue_count_ > 0) flush_offline_queue();
+
+        if (waiting_login_for_game_ && session_active_ && !pending_game_hash_.empty()) {
+            waiting_login_for_game_ = false;
+            std::string h = pending_game_hash_;
+            pending_game_hash_.clear();
+            rc_client_begin_load_game(client_, h.c_str(), rc_load_game_cb, this);
+        }
+    } else {
+        auth_state_ = RaAuthState::Error;
+        auth_msg_   = (error_message && error_message[0]) ? error_message : "Login failed";
+        RA_LOGW("RA login failed (%d): %s", result, auth_msg_.c_str());
+        if (waiting_login_for_game_) {
+            waiting_login_for_game_ = false;
+            game_loading_           = false;
+            session_status_         = auth_msg_;
+            push_toast(RaToastKind::Warning, "RA Offline", auth_msg_, 0, 3500);
+        }
+    }
+
+    if (login_cb_) {
+        auto cb = std::move(login_cb_);
+        login_cb_ = {};
+        cb(result == RC_OK, auth_msg_);
+    }
+}
+
+void RetroAchievementsClient::handle_load_game_result(int result, const char* error_message) {
+    game_loading_ = false;
+    if (!session_active_) return;
+
+    if (result == RC_OK) {
+        const auto* g = rc_client_get_game_info(client_);
+        if (g && g->id != 0) {
+            game_identified_ = true;
+            rc_client_user_game_summary_t sum{};
+            rc_client_get_user_game_summary(client_, &sum);
+            char sub[96]{};
+            if (sum.num_core_achievements > 0) {
+                std::snprintf(sub, sizeof(sub), "Softcore • %lu/%lu (%lu pts)",
+                              static_cast<unsigned long>(sum.num_unlocked_achievements),
+                              static_cast<unsigned long>(sum.num_core_achievements),
+                              static_cast<unsigned long>(sum.points_unlocked));
+            } else {
+                std::snprintf(sub, sizeof(sub), "Softcore • No achievements yet");
+            }
+            session_status_ = sub;
+            push_toast(RaToastKind::Info, g->title ? g->title : "RetroAchievements", sub, 0, 4200);
+            RA_LOGI("RA game loaded: id=%lu title=%s (%s)",
+                    static_cast<unsigned long>(g->id), g->title ? g->title : "", sub);
+        } else {
+            game_identified_ = false;
+            session_status_  = "Game not recognized by RA";
+            push_toast(RaToastKind::Warning, "RetroAchievements", session_status_, 0, 3200);
+        }
+    } else {
+        game_identified_ = false;
+        session_status_  = (error_message && error_message[0]) ? error_message : "Failed to load RA set";
+        push_toast(RaToastKind::Warning, "RetroAchievements", session_status_, 0, 3500);
+        RA_LOGW("RA load game failed (%d): %s", result, session_status_.c_str());
+    }
+}
+
+void RetroAchievementsClient::handle_event(const rc_client_event_t* event) {
+    switch (event->type) {
+        case RC_CLIENT_EVENT_ACHIEVEMENT_TRIGGERED:
+            if (event->achievement) {
+                const std::string title = event->achievement->title ? event->achievement->title : "Achievement Unlocked!";
+                const std::string desc  = event->achievement->description ? event->achievement->description : "";
+                push_toast(RaToastKind::Unlock, title, desc, event->achievement->points, 5000);
+                user_score_softcore_ += event->achievement->points;
+                if (cfg_.unlock_haptic && haptic_cb_) haptic_cb_();
+                RA_LOGI("RA UNLOCKED (Softcore): %s (+%lu pts)",
+                        title.c_str(), static_cast<unsigned long>(event->achievement->points));
+            }
+            break;
+
+        case RC_CLIENT_EVENT_GAME_COMPLETED:
+        case RC_CLIENT_EVENT_SUBSET_COMPLETED:
+            if (const auto* g = rc_client_get_game_info(client_)) {
+                push_toast(RaToastKind::Mastered, "Completed! (Softcore)",
+                           g->title ? g->title : "All achievements earned", 0, 5500);
+                if (cfg_.unlock_haptic && haptic_cb_) haptic_cb_();
+            }
+            break;
+
+        case RC_CLIENT_EVENT_ACHIEVEMENT_PROGRESS_INDICATOR_SHOW:
+        case RC_CLIENT_EVENT_ACHIEVEMENT_PROGRESS_INDICATOR_UPDATE:
+            if (cfg_.progress_hud && event->achievement) {
+                progress_state_.visible        = true;
+                progress_state_.achievement_id = event->achievement->id;
+                progress_state_.title          = event->achievement->title ? event->achievement->title : "";
+                progress_state_.progress_text  = event->achievement->measured_progress;
+                progress_state_.percent        = event->achievement->measured_percent;
+            }
+            break;
+
+        case RC_CLIENT_EVENT_ACHIEVEMENT_PROGRESS_INDICATOR_HIDE:
+            progress_state_ = {};
+            break;
+
+        case RC_CLIENT_EVENT_ACHIEVEMENT_CHALLENGE_INDICATOR_SHOW:
+            if (cfg_.progress_hud && event->achievement) {
+                challenge_state_.visible        = true;
+                challenge_state_.achievement_id = event->achievement->id;
+                challenge_state_.title          = event->achievement->title ? event->achievement->title : "";
+            }
+            break;
+
+        case RC_CLIENT_EVENT_ACHIEVEMENT_CHALLENGE_INDICATOR_HIDE:
+            challenge_state_ = {};
+            break;
+
+        case RC_CLIENT_EVENT_DISCONNECTED:
+            push_toast(RaToastKind::Warning, "RA Disconnected", "Unlock queued for sync", 0, 3500);
+            break;
+
+        case RC_CLIENT_EVENT_RECONNECTED:
+            push_toast(RaToastKind::Info, "RA Reconnected", "Pending unlocks synced!", 0, 3200);
+            break;
+
+        case RC_CLIENT_EVENT_SERVER_ERROR:
+            if (event->server_error && event->server_error->error_message) {
+                push_toast(RaToastKind::Warning, "RA Server Error", event->server_error->error_message, 0, 3500);
+            }
+            break;
+
+        default:
+            break;
+    }
+}
+
+} // namespace gamebub::net

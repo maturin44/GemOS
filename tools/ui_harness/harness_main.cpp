@@ -508,6 +508,8 @@ static SettingsViewState make_settings_view(UiTheme theme, bool docked) {
     st.wifi_parked         = false;
     st.ssid                = "RetroLab_5G";
     st.ip                  = "192.168.1.42";
+    st.ra_enabled          = true;
+    st.ra_summary          = "RetroFan";
     return st;
 }
 
@@ -633,8 +635,11 @@ static std::vector<ScreenEntry> build_screen_registry() {
     }});
     s.push_back({"settings_cat_network", [](MenuRenderer& ui, hal::FpgaBus& fpga, UiTheme theme, i18n::Lang) {
         using SI = SettingsItem;
-        std::vector<SI> items = { SI::WifiRadio, SI::WifiScan, SI::FileManager, SI::UsbMsc, SI::TimeZone };
-        ui.render_settings_category(fpga, SettingsCategory::NetworkStorage, items, 0, make_settings_view(theme, false));
+        std::vector<SI> items = {
+            SI::WifiRadio, SI::WifiScan, SI::RetroAchievements,
+            SI::FileManager, SI::UsbMsc, SI::TimeZone
+        };
+        ui.render_settings_category(fpga, SettingsCategory::NetworkStorage, items, 2, make_settings_view(theme, false));
     }});
     s.push_back({"settings_cat_system", [](MenuRenderer& ui, hal::FpgaBus& fpga, UiTheme theme, i18n::Lang) {
         using SI = SettingsItem;
@@ -870,11 +875,12 @@ static std::vector<ScreenEntry> build_screen_registry() {
         ui.render_loading_progress(fpga, TR("LOADING GAME..."), "Chrono Trigger (USA).sfc", 68, false);
     }});
 
-    // 12. In-Game Menu & In-Game Perf OSD
+    // 12. In-Game Menu, In-Game Perf OSD, and RetroAchievements Screens
     s.push_back({"ingame_menu", [](MenuRenderer& ui, hal::FpgaBus& fpga, UiTheme, i18n::Lang) {
         std::vector<MenuRenderer::InGameMenuRow> rows = {
             {TR("Resume Game"), "", false, true},
             {TR("Restart Core"), "", false, false},
+            {TR("Achievements..."), "12/45 >", false, true},
             {TR("Cheats..."), TRF("%u/%u On >", 3u, 18u), false, true},
             {TR("Overlay HUD..."), TR("< On >"), false, false},
             {TR("Color Profile"), std::string("< ") + TR("GBC / GBA") + " >", false, false},
@@ -899,6 +905,79 @@ static std::vector<ScreenEntry> build_screen_registry() {
         snap.stall_pct_x10 = 2;
         std::snprintf(snap.clock_str, sizeof(snap.clock_str), "14:35");
         ui.render_perf_osd_ingame(fpga, make_hud_cfg(), snap);
+    }});
+    s.push_back({"ra_settings", [](MenuRenderer& ui, hal::FpgaBus& fpga, UiTheme, i18n::Lang) {
+        RaSettingsView v{};
+        v.enabled            = true;
+        v.signed_in          = true;
+        v.signing_in         = false;
+        v.username           = "RetroFan";
+        v.softcore_points    = 1420;
+        v.status_line        = "";
+        v.pending_sync_count = 2;
+        v.toast_pos          = net::RaToastPosition::Top;
+        v.progress_hud       = true;
+        v.unlock_haptic      = true;
+        ui.render_ra_settings(fpga, v, 0);
+    }});
+    s.push_back({"ra_settings_signed_out", [](MenuRenderer& ui, hal::FpgaBus& fpga, UiTheme, i18n::Lang) {
+        RaSettingsView v{};
+        v.enabled            = true;
+        v.signed_in          = false;
+        v.signing_in         = false;
+        v.username           = "";
+        v.softcore_points    = 0;
+        v.status_line        = TR("Sign in with RA account");
+        v.pending_sync_count = 0;
+        v.toast_pos          = net::RaToastPosition::Bottom;
+        v.progress_hud       = true;
+        v.unlock_haptic      = true;
+        ui.render_ra_settings(fpga, v, 1);
+    }});
+    s.push_back({"ra_achievements", [](MenuRenderer& ui, hal::FpgaBus& fpga, UiTheme, i18n::Lang) {
+        net::RaGameSummary sum{};
+        sum.active          = true;
+        sum.loading         = false;
+        sum.identified      = true;
+        sum.offline_pending = false;
+        sum.game_id         = 1446;
+        sum.console_id      = 7;
+        sum.num_core        = 45;
+        sum.num_unlocked    = 12;
+        sum.points_core     = 480;
+        sum.points_unlocked = 125;
+        sum.game_title      = "Super Mario Bros. 3";
+        sum.rom_hash        = "0123456789abcdef0123456789abcdef";
+        sum.rich_presence   = "World 1-3 - Score: 18400";
+        sum.core_name       = "jeremy.NES";
+        std::vector<net::RaAchievementEntry> items = {
+            {101, 5,  "Grass Land Hero", "Defeat Larry Koopa aboard the World 1 Airship without losing a life.", "", true,  false, true,  false},
+            {102, 10, "Coin Collector",  "Collect 50 coins in a single stage before reaching the goal card.",      "32/50", false, false, false, false},
+            {103, 10, "Warp Whistle",    "Discover the hidden Magic Whistle behind the white block in World 1-3.", "", false, true,  false, false},
+            {104, 15, "Tanooki Master",  "Clear Fortress 5 while wearing the Tanooki Suit from start to finish.",  "", false, false, false, false},
+            {105, 25, "King of Koopas",  "Rescue Princess Toadstool from Bowser in Dark Land Castle.",             "", false, false, false, true},
+            {106, 5,  "Mushroom House",  "Open three Toad House chests during a single adventure.",                "2/3", false, false, false, false},
+            {107, 10, "Hammer Bro Bane", "Defeat every Hammer Brother patrol on the World 1 map screen.",          "", true,  false, false, false},
+        };
+        ui.render_ra_achievements(fpga, sum, items, 1, 0);
+    }});
+    s.push_back({"ra_toast_ingame", [](MenuRenderer& ui, hal::FpgaBus& fpga, UiTheme, i18n::Lang) {
+        net::RaToast toast{};
+        toast.kind     = net::RaToastKind::Unlock;
+        toast.title    = "Grass Land Hero";
+        toast.subtitle = "Defeat Larry Koopa aboard the World 1 Airship";
+        toast.points   = 5;
+        ui.render_ra_toast_ingame(fpga, toast, net::RaToastPosition::Top);
+
+        net::RaProgressState prog{};
+        prog.visible       = true;
+        prog.title         = "Coin Collector";
+        prog.progress_text = "32/50";
+        prog.percent       = 64.0f;
+        net::RaChallengeState chal{};
+        chal.visible = true;
+        chal.title   = "No Damage Boss";
+        ui.render_ra_indicator_ingame(fpga, prog, chal, net::RaToastPosition::Top);
     }});
 
     // 13. Diagnostics, Diagnostics Warning, About (top + bottom), FlashGBX, Splash, Pip-Boy Boot

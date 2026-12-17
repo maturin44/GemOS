@@ -81,6 +81,7 @@ struct ExternalCoreInfo {
     std::string                  id;
     std::string                  name;
     std::string                  author;
+    std::string                  version;
     std::string                  dir_path;
     std::string                  bitstream_path;
     std::string                  min_firmware;

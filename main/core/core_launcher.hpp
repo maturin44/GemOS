@@ -127,6 +127,11 @@ public:
 
     // External community core settings.json exposed live in the Home menu
     const std::string& active_external_core_id() const { return active_ext_core_id_; }
+    const std::string& active_external_core_dir() const { return active_ext_dir_; }
+    const std::string& active_external_core_version() const { return active_ext_core_ver_; }
+    std::string        active_ra_rom_path() const;
+    bool               ra_read_bus(uint32_t addr, uint8_t* out, size_t len);
+    void               ra_pulse_haptic(uint32_t haptic_reg_addr);
     size_t             external_settings_count() const { return active_ext_settings_.size(); }
     std::string        external_setting_label(size_t idx) const;
     std::string        external_setting_value_label(size_t idx) const;
@@ -318,6 +323,7 @@ private:
     };
     std::string                                   last_launch_error_;
     std::string                                   active_ext_core_id_;
+    std::string                                   active_ext_core_ver_;
     std::vector<CoreSettingSpec>                  active_ext_settings_;
     std::vector<std::pair<uint16_t, uint32_t>>    active_ext_setting_vals_;
     std::vector<std::pair<uint16_t, std::string>> active_ext_file_paths_;

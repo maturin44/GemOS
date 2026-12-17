@@ -3014,6 +3014,161 @@ void MenuRenderer::render_perf_osd_ingame(hal::FpgaBus& fpga,
     last_hud_y1_ = new_y1;
 }
 
+void MenuRenderer::clear_ra_toast_ingame(hal::FpgaBus& fpga) {
+    if (!strip_ || last_ra_toast_y0_ < 0 || last_ra_toast_y1_ <= last_ra_toast_y0_) return;
+    for (int sy = last_ra_toast_y0_; sy < last_ra_toast_y1_; sy += STRIP_H) {
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
+        if (osd_visible_ && sy < 32) {
+            if (osd_is_bri_) draw_brightness_osd_in_strip(sy, osd_bri_, true);
+            else             draw_volume_osd_in_strip(sy, osd_volume_, osd_hp_, true);
+        }
+        flush_strip(fpga, sy, /*allow_crt=*/false);
+    }
+    last_ra_toast_y0_ = -1;
+    last_ra_toast_y1_ = -1;
+}
+
+void MenuRenderer::render_ra_toast_ingame(hal::FpgaBus& fpga,
+                                          const net::RaToast& toast,
+                                          net::RaToastPosition pos) {
+    if (!strip_) return;
+
+    constexpr int BOX_W = 328;
+    constexpr int BOX_H = 34;
+    constexpr int BOX_X = (WIDTH - BOX_W) / 2; // 16
+    const int box_y     = (pos == net::RaToastPosition::Bottom) ? (HEIGHT - BOX_H - 8) : 8;
+
+    const int new_y0 = (box_y / STRIP_H) * STRIP_H;
+    const int new_y1 = std::min<int>(HEIGHT, ((box_y + BOX_H + STRIP_H - 1) / STRIP_H) * STRIP_H);
+
+    // Clear previous toast band if position moved
+    if (last_ra_toast_y0_ >= 0 && (last_ra_toast_y0_ != new_y0 || last_ra_toast_y1_ != new_y1)) {
+        clear_ra_toast_ingame(fpga);
+    }
+
+    char pts_buf[20]{};
+    if (toast.kind == net::RaToastKind::Unlock && toast.points > 0) {
+        std::snprintf(pts_buf, sizeof(pts_buf), "+%lu", static_cast<unsigned long>(toast.points));
+    } else if (toast.kind == net::RaToastKind::Mastered) {
+        std::snprintf(pts_buf, sizeof(pts_buf), "100%%");
+    } else if (toast.kind == net::RaToastKind::Info) {
+        std::snprintf(pts_buf, sizeof(pts_buf), "RA");
+    } else {
+        std::snprintf(pts_buf, sizeof(pts_buf), "!");
+    }
+    const int pts_px       = measure_text_px(pts_buf);
+    const int text_x       = BOX_X + 32;
+    const int title_max_px = std::max(64, (BOX_X + BOX_W - 8) - text_x - pts_px - 8);
+    const int sub_max_px   = (BOX_X + BOX_W - 8) - text_x;
+    const std::string t_str = truncate_text_end_px(toast.title, title_max_px);
+    const std::string s_str = truncate_text_end_px(toast.subtitle, sub_max_px);
+
+    const bool is_trophy = (toast.kind == net::RaToastKind::Unlock || toast.kind == net::RaToastKind::Mastered);
+
+    for (int sy = new_y0; sy < new_y1; sy += STRIP_H) {
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
+
+        // High-contrast 2-bit monochrome framed toast banner
+        fill_rect_in_strip(sy, BOX_X, box_y, BOX_W, BOX_H, osd_theme::BLACK);
+        const uint16_t bcol = is_trophy ? osd_theme::WHITE : osd_theme::GRAY;
+        fill_rect_in_strip(sy, BOX_X, box_y, BOX_W, 1, bcol);
+        fill_rect_in_strip(sy, BOX_X, box_y + BOX_H - 1, BOX_W, 1, bcol);
+        fill_rect_in_strip(sy, BOX_X, box_y, 2, BOX_H, bcol);
+        fill_rect_in_strip(sy, BOX_X + BOX_W - 1, box_y, 1, BOX_H, bcol);
+
+        // Left 22x22 icon badge (trophy cup for unlocks, RA crest for info/warning)
+        const int ix = BOX_X + 6;
+        const int iy = box_y + 6;
+        fill_rect_in_strip(sy, ix, iy, 22, 22, osd_theme::GRAY);
+        fill_rect_in_strip(sy, ix + 1, iy + 1, 20, 20, osd_theme::BLACK);
+        if (is_trophy) {
+            // Crisp pixel trophy cup
+            fill_rect_in_strip(sy, ix + 6, iy + 4, 10, 7, osd_theme::WHITE);
+            fill_rect_in_strip(sy, ix + 4, iy + 5, 2, 4, osd_theme::WHITE);
+            fill_rect_in_strip(sy, ix + 16, iy + 5, 2, 4, osd_theme::WHITE);
+            fill_rect_in_strip(sy, ix + 8, iy + 11, 6, 2, osd_theme::WHITE);
+            fill_rect_in_strip(sy, ix + 10, iy + 13, 2, 3, osd_theme::WHITE);
+            fill_rect_in_strip(sy, ix + 6, iy + 16, 10, 2, osd_theme::WHITE);
+        } else {
+            draw_text_in_strip(sy, ix + 3, iy + 7, toast.kind == net::RaToastKind::Warning ? "!!" : "RA",
+                               osd_theme::WHITE, 2);
+        }
+
+        // Title + points pill + subtitle
+        draw_text_px_in_strip(sy, text_x, box_y + 5, t_str.c_str(), osd_theme::WHITE, title_max_px);
+        draw_text_px_in_strip(sy, BOX_X + BOX_W - 8 - pts_px, box_y + 5, pts_buf, osd_theme::WHITE, pts_px + 2);
+        draw_text_px_in_strip(sy, text_x, box_y + 19, s_str.c_str(), osd_theme::GRAY, sub_max_px);
+
+        if (osd_visible_ && sy < 32) {
+            if (osd_is_bri_) draw_brightness_osd_in_strip(sy, osd_bri_, true);
+            else             draw_volume_osd_in_strip(sy, osd_volume_, osd_hp_, true);
+        }
+        flush_strip(fpga, sy, /*allow_crt=*/false);
+    }
+
+    last_ra_toast_y0_ = new_y0;
+    last_ra_toast_y1_ = new_y1;
+}
+
+void MenuRenderer::clear_ra_indicator_ingame(hal::FpgaBus& fpga) {
+    if (!strip_ || last_ra_ind_y0_ < 0 || last_ra_ind_y1_ <= last_ra_ind_y0_) return;
+    for (int sy = last_ra_ind_y0_; sy < last_ra_ind_y1_; sy += STRIP_H) {
+        if (last_ra_toast_y0_ >= 0 && sy >= last_ra_toast_y0_ && sy < last_ra_toast_y1_) continue;
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
+        flush_strip(fpga, sy, /*allow_crt=*/false);
+    }
+    last_ra_ind_y0_ = -1;
+    last_ra_ind_y1_ = -1;
+}
+
+void MenuRenderer::render_ra_indicator_ingame(hal::FpgaBus& fpga,
+                                              const net::RaProgressState& prog,
+                                              const net::RaChallengeState& chal,
+                                              net::RaToastPosition toast_pos) {
+    if (!strip_) return;
+    if (!prog.visible && !chal.visible) {
+        clear_ra_indicator_ingame(fpga);
+        return;
+    }
+
+    std::string pill;
+    if (prog.visible) {
+        pill = "RA " + (prog.progress_text.empty() ? std::string("...") : prog.progress_text);
+    } else {
+        pill = "RA [!]";
+    }
+    const int txt_px = std::min(measure_text_px(pill), 120);
+    const int box_w  = txt_px + 10;
+    const int box_h  = 14;
+    const int box_x  = WIDTH - box_w - 6;
+    // Place indicator on opposite vertical edge from toast to avoid overlap
+    const int box_y  = (toast_pos == net::RaToastPosition::Top) ? (HEIGHT - box_h - 4) : 4;
+
+    const int new_y0 = (box_y / STRIP_H) * STRIP_H;
+    const int new_y1 = std::min<int>(HEIGHT, ((box_y + box_h + STRIP_H - 1) / STRIP_H) * STRIP_H);
+
+    // Do not clobber an active toast in the same strip band
+    if (last_ra_toast_y0_ >= 0 && new_y0 < last_ra_toast_y1_ && new_y1 > last_ra_toast_y0_) return;
+
+    if (last_ra_ind_y0_ >= 0 && (last_ra_ind_y0_ != new_y0 || last_ra_ind_y1_ != new_y1)) {
+        clear_ra_indicator_ingame(fpga);
+    }
+
+    for (int sy = new_y0; sy < new_y1; sy += STRIP_H) {
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
+        fill_rect_in_strip(sy, box_x, box_y, box_w, box_h, osd_theme::BLACK);
+        fill_rect_in_strip(sy, box_x, box_y, box_w, 1, osd_theme::GRAY);
+        fill_rect_in_strip(sy, box_x, box_y + box_h - 1, box_w, 1, osd_theme::GRAY);
+        fill_rect_in_strip(sy, box_x, box_y, 1, box_h, osd_theme::GRAY);
+        fill_rect_in_strip(sy, box_x + box_w - 1, box_y, 1, box_h, osd_theme::GRAY);
+        draw_text_px_in_strip(sy, box_x + 5, box_y + 3, pill.c_str(), osd_theme::WHITE, txt_px);
+        flush_strip(fpga, sy, /*allow_crt=*/false);
+    }
+
+    last_ra_ind_y0_ = new_y0;
+    last_ra_ind_y1_ = new_y1;
+}
+
 void MenuRenderer::render_splash(hal::FpgaBus& fpga) {
     if (!strip_) return;
     core::ScopedFile f(fmemopen(const_cast<uint8_t*>(kSplashLogoHs), kSplashHsByteCount, "rb"));
@@ -3076,6 +3231,9 @@ void MenuRenderer::render_about(hal::FpgaBus& fpga, int scroll_offset, int& out_
         { TRW("SameBoy Boot ROMs & Cult-of-GBA-BIOS - MIT", 43),                p.dim },
         { TRW("ESP-IDF (Espressif Systems) - Apache-2.0", 43),                  p.dim },
         { TRW("Heatshrink (Scott Vokes) - ISC License", 43),                    p.dim },
+        { TRW("rcheevos v12.5.0 (RetroAchievements) - MIT", 43),                p.dim },
+        { TRW("Powered by RetroAchievements (Softcore)", 43),                   p.accent },
+        { "  https://retroachievements.org",                                    p.dim },
         { TRW("GEM OS Release License: GPL-3.0-or-later", 43),                  p.text },
     };
     constexpr int kTotalLines = static_cast<int>(sizeof(kLines) / sizeof(kLines[0]));
@@ -3894,6 +4052,10 @@ void MenuRenderer::render_ingame_menu(hal::FpgaBus& fpga,
     if (!strip_) return;
     last_hud_y0_ = -1;
     last_hud_y1_ = -1;
+    last_ra_toast_y0_ = -1;
+    last_ra_toast_y1_ = -1;
+    last_ra_ind_y0_ = -1;
+    last_ra_ind_y1_ = -1;
 
     constexpr int CARD_W   = 308;
     constexpr int CARD_X   = (WIDTH - CARD_W) / 2;
@@ -4531,6 +4693,16 @@ void MenuRenderer::draw_settings_row_in_strip(int sy, int ry, SettingsItem item,
         case SettingsItem::WifiScan:
             draw_text_in_strip(sy, 18, ry + 1, TRW("Scan Wi-Fi Networks...", 41), c_text, 41);
             break;
+        case SettingsItem::RetroAchievements: {
+            draw_text_in_strip(sy, 18, ry + 1, TRW("RetroAchievements...", 21), c_accent, 21);
+            const std::string ra_val = st.ra_enabled
+                                           ? (st.ra_summary.empty() ? std::string(TRW("[ ON  ]", 16)) : st.ra_summary)
+                                           : std::string(TRW("[ OFF ]", 16));
+            draw_text_in_strip(sy, 192, ry + 1, ra_val.c_str(),
+                               st.ra_enabled ? c_good : c_dim, 17);
+            draw_text_in_strip(sy, 336, ry + 1, ">", c_dim, 1);
+            break;
+        }
         case SettingsItem::FileManager:
             draw_text_in_strip(sy, 18, ry + 1, TRW("Open File Manager...", 41), c_gbc, 41);
             break;
@@ -5047,7 +5219,13 @@ void MenuRenderer::render_settings_category(hal::FpgaBus& fpga,
             info_line = TRW("Dock: Not connected (plug into Dock)", 41);
         }
     } else if (cat == SettingsCategory::NetworkStorage) {
-        if (st.wifi_state == net::WifiState::Off) {
+        const SettingsItem cur_item =
+            (selected_row >= 0 && selected_row < static_cast<int>(items.size()))
+                ? items[static_cast<size_t>(selected_row)]
+                : SettingsItem::WifiRadio;
+        if (cur_item == SettingsItem::RetroAchievements) {
+            info_line = TRW("Softcore only via retroachievements.org", 41);
+        } else if (st.wifi_state == net::WifiState::Off) {
             info_line = TRW("Wi-Fi: OFF (0 mA Power Save)", 41);
         } else if (st.wifi_state == net::WifiState::Active) {
             info_line = TRF("Wi-Fi: %s (%s)", st.ssid.c_str(), st.ip.c_str());
@@ -5162,6 +5340,313 @@ void MenuRenderer::render_hud_config(hal::FpgaBus& fpga, const PerfOsdConfig& cf
         draw_footer_bar(sy, ftr_txt);
         draw_overlays_in_strip(sy);
         flush_strip(fpga, sy);
+    }
+}
+
+void MenuRenderer::render_ra_settings(hal::FpgaBus& fpga, const RaSettingsView& view, int selected_row) {
+    if (!strip_) return;
+    const auto& p = pal();
+
+    const char* on_lbl  = TRW("[ ON  ]", 16);
+    const char* off_lbl = TRW("[ OFF ]", 16);
+    const char* hdr_txt = TRW("RETROACHIEVEMENTS (SOFTCORE)", 40);
+    const char* attr_tx = TRW("Powered by RetroAchievements (Softcore)", 41);
+    const char* ftr_txt = TRW("A/L/R:Toggle or Select   B:Back", 43);
+
+    std::string acct_line;
+    uint16_t acct_col = p.dim;
+    if (view.signing_in) {
+        acct_line = TRW("Signing in to RetroAchievements...", 39);
+        acct_col  = p.amber;
+    } else if (view.signed_in) {
+        acct_line = TRF("Account: %s (%lu pts)",
+                        view.username.c_str(),
+                        static_cast<unsigned long>(view.softcore_points));
+        acct_col  = p.fill;
+    } else {
+        acct_line = TRW("Account: Not signed in", 39);
+        acct_col  = p.dim;
+    }
+    acct_line = truncate_text_end_px(acct_line, 316);
+
+    std::string sub_line;
+    uint16_t sub_col = p.dim;
+    if (!view.status_line.empty()) {
+        sub_line = view.status_line;
+        sub_col  = p.text;
+    } else if (view.pending_sync_count > 0) {
+        sub_line = TRF("Pending offline sync: %lu", static_cast<unsigned long>(view.pending_sync_count));
+        sub_col  = p.amber;
+    } else {
+        sub_line = TRW("Mode: Softcore (Casual) only", 39);
+        sub_col  = p.dim;
+    }
+    sub_line = truncate_text_end_px(sub_line, 316);
+
+    struct RaRow {
+        const char* label;
+        std::string value;
+        bool        is_action;
+        bool        is_on;
+        bool        is_cycle;
+        bool        is_danger;
+    };
+    const RaRow rows[7] = {
+        { TRW("Enable Achievements", 22),
+          view.enabled ? on_lbl : off_lbl,
+          false, view.enabled, false, false },
+        { view.signed_in ? TRW("Switch Account (Keyboard)...", 36) : TRW("Sign In (Keyboard)...", 36),
+          "", true, true, false, false },
+        { TRW("Import /sdcard/ra_login.txt", 36),
+          "", true, true, false, false },
+        { TRW("Sign Out", 22),
+          view.signed_in ? std::string(TRW("Clear Token", 16)) : std::string("[ -- ]"),
+          false, view.signed_in, false, true },
+        { TRW("Toast Position", 22),
+          (view.toast_pos == net::RaToastPosition::Top) ? TRW("< Top >", 16) : TRW("< Bottom >", 16),
+          false, true, true, false },
+        { TRW("Progress Indicator", 22),
+          view.progress_hud ? on_lbl : off_lbl,
+          false, view.progress_hud, false, false },
+        { TRW("Unlock Vibration", 22),
+          view.unlock_haptic ? on_lbl : off_lbl,
+          false, view.unlock_haptic, false, false },
+    };
+
+    for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg_dark);
+        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, p.bar_dk);
+        draw_header_divider(sy, 21, p.accent, p.accent2);
+        draw_text_in_strip(sy, 8, 7, hdr_txt, p.accent, 40);
+        draw_header_theme_badge_right(sy);
+
+        // Account & status summary card
+        fill_rect_in_strip(sy, 12, 26, 336, 32, p.panel);
+        fill_rect_in_strip(sy, 12, 26, 336, 1, p.border);
+        fill_rect_in_strip(sy, 12, 57, 336, 1, p.border);
+        fill_rect_in_strip(sy, 12, 26, 3, 32, view.signed_in ? p.fill : p.accent);
+        fill_rect_in_strip(sy, 347, 26, 1, 32, p.border);
+        draw_text_px_in_strip(sy, 22, 31, acct_line.c_str(), acct_col, 316);
+        draw_text_px_in_strip(sy, 22, 44, sub_line.c_str(), sub_col, 316);
+
+        for (int i = 0; i < 7; ++i) {
+            const int ry   = 64 + i * 18;
+            const bool sel = (i == selected_row);
+            if (sel) {
+                fill_rect_in_strip(sy, 12, ry - 2, 336, 14, p.sel_dk);
+                fill_rect_in_strip(sy, 12, ry - 2, 3, 14, p.sel_bar);
+            }
+            if (rows[i].is_action) {
+                const uint16_t lcol = sel ? p.sel_text : ((i == 1) ? p.accent : p.gbc);
+                draw_text_in_strip(sy, 22, ry + 1, rows[i].label, lcol, 36);
+                draw_text_in_strip(sy, 334, ry + 1, ">", sel ? p.sel_accent : p.dim, 1);
+            } else {
+                const uint16_t lcol = sel ? p.sel_text : (rows[i].is_danger && rows[i].is_on ? p.warn : p.text);
+                draw_text_in_strip(sy, 22, ry + 1, rows[i].label, lcol, 22);
+                uint16_t vcol = sel ? p.sel_dim : p.dim;
+                if (rows[i].is_cycle) {
+                    vcol = sel ? p.sel_accent : p.accent;
+                } else if (rows[i].is_danger) {
+                    vcol = rows[i].is_on ? (sel ? p.sel_text : p.warn) : (sel ? p.sel_dim : p.dim);
+                } else if (rows[i].is_on) {
+                    vcol = sel ? p.sel_good : p.fill;
+                }
+                draw_text_in_strip(sy, 204, ry + 1, rows[i].value.c_str(), vcol, 16);
+            }
+        }
+
+        // Required RetroAchievements attribution banner
+        fill_rect_in_strip(sy, 10, 194, 340, 20, p.panel);
+        fill_rect_in_strip(sy, 10, 194, 340, 1, p.border);
+        draw_text_in_strip(sy, 18, 200, attr_tx, p.dim, 41);
+
+        draw_footer_bar(sy, ftr_txt);
+        draw_overlays_in_strip(sy);
+        flush_strip(fpga, sy);
+    }
+}
+
+void MenuRenderer::render_ra_achievements(hal::FpgaBus& fpga,
+                                          const net::RaGameSummary& summary,
+                                          const std::vector<net::RaAchievementEntry>& items,
+                                          int selected_idx,
+                                          int scroll_top) {
+    if (!strip_) return;
+    last_hud_y0_ = -1;
+    last_hud_y1_ = -1;
+    last_ra_toast_y0_ = -1;
+    last_ra_toast_y1_ = -1;
+    last_ra_ind_y0_ = -1;
+    last_ra_ind_y1_ = -1;
+
+    constexpr int CARD_W   = 336;
+    constexpr int CARD_X   = (WIDTH - CARD_W) / 2;
+    constexpr int CARD_Y   = 12;
+    constexpr int CARD_H   = 216;
+    constexpr int MAX_VIS  = 7;
+    constexpr int ROW_H    = 16;
+    constexpr int LIST_Y   = 54;
+    constexpr int DESC_Y   = 168;
+    constexpr int FOOTER_Y = 208;
+
+    const int total = static_cast<int>(items.size());
+    if (total > 0) {
+        selected_idx = std::clamp(selected_idx, 0, total - 1);
+        int max_top  = std::max(0, total - MAX_VIS);
+        scroll_top   = std::clamp(scroll_top, 0, max_top);
+        if (selected_idx < scroll_top) scroll_top = selected_idx;
+        if (selected_idx >= scroll_top + MAX_VIS) scroll_top = selected_idx - MAX_VIS + 1;
+    } else {
+        selected_idx = 0;
+        scroll_top   = 0;
+    }
+    const int vis = std::min(total, MAX_VIS);
+
+    char stat_buf[48]{};
+    if (summary.identified) {
+        std::snprintf(stat_buf, sizeof(stat_buf), "%lu/%lu %lup",
+                      static_cast<unsigned long>(summary.num_unlocked),
+                      static_cast<unsigned long>(summary.num_core),
+                      static_cast<unsigned long>(summary.points_unlocked));
+    } else {
+        std::snprintf(stat_buf, sizeof(stat_buf), "%s", TRW("SOFTCORE", 12));
+    }
+    const int stat_px      = std::min(measure_text_px(stat_buf), 120);
+    const int title_max_px = CARD_W - 28 - stat_px;
+    const std::string hdr_title = truncate_text_end_px(
+        (summary.identified && !summary.game_title.empty())
+            ? summary.game_title
+            : std::string(TRW("RETROACHIEVEMENTS", 24)),
+        title_max_px);
+
+    std::string sub_text;
+    if (summary.identified && !summary.rich_presence.empty()) {
+        sub_text = summary.rich_presence;
+    } else if (!summary.status_text.empty()) {
+        sub_text = summary.status_text;
+    } else {
+        sub_text = TRW("Softcore Mode (Casual)", 38);
+    }
+    sub_text = truncate_text_end_px(sub_text, CARD_W - 20);
+
+    std::string row_titles[MAX_VIS];
+    std::string row_metas[MAX_VIS];
+    int row_meta_px[MAX_VIS]{};
+    int row_title_px[MAX_VIS]{};
+    for (int vi = 0; vi < vis; ++vi) {
+        const int idx = scroll_top + vi;
+        const auto& it = items[static_cast<size_t>(idx)];
+        char mbuf[32]{};
+        if (!it.unlocked && !it.measured_progress.empty()) {
+            std::snprintf(mbuf, sizeof(mbuf), "%s %lup",
+                          it.measured_progress.c_str(), static_cast<unsigned long>(it.points));
+        } else if (it.missable) {
+            std::snprintf(mbuf, sizeof(mbuf), "[M] %lup", static_cast<unsigned long>(it.points));
+        } else {
+            std::snprintf(mbuf, sizeof(mbuf), "%lup", static_cast<unsigned long>(it.points));
+        }
+        row_metas[vi]   = mbuf;
+        row_meta_px[vi] = std::min(measure_text_px(row_metas[vi]), 96);
+        const int t_px  = std::max(80, CARD_W - 56 - row_meta_px[vi]);
+        row_title_px[vi] = t_px;
+        if (idx == selected_idx) {
+            configure_marquee(it.title, CARD_X + 38, t_px,
+                              LIST_Y + vi * ROW_H + 1, osd_theme::BLACK, osd_theme::WHITE);
+        } else {
+            row_titles[vi] = truncate_text_end_px(it.title, t_px);
+        }
+    }
+
+    std::string desc1, desc2;
+    if (total > 0) {
+        wrap_two_lines_px(items[static_cast<size_t>(selected_idx)].description, CARD_W - 20, desc1, desc2);
+    } else {
+        desc1 = truncate_text_end_px(
+            summary.status_text.empty() ? std::string(TRW("No achievements loaded", 38)) : summary.status_text,
+            CARD_W - 20);
+        desc2 = truncate_text_end_px(TRW("Powered by RetroAchievements (Softcore)", 39), CARD_W - 20);
+    }
+
+    char pg_buf[32]{};
+    int pg_px = 0;
+    if (total > 0) {
+        std::snprintf(pg_buf, sizeof(pg_buf), "%d/%d", selected_idx + 1, total);
+        pg_px = measure_text_px(pg_buf);
+    }
+    const char* ftr_txt = TRW("U/D:Scroll  B:Back  Softcore", 32);
+
+    for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
+
+        // Card frame (2-bit monochrome overlay safe)
+        fill_rect_in_strip(sy, CARD_X, CARD_Y, CARD_W, CARD_H, osd_theme::BLACK);
+        fill_rect_in_strip(sy, CARD_X, CARD_Y, 1, CARD_H, osd_theme::GRAY);
+        fill_rect_in_strip(sy, CARD_X + CARD_W - 1, CARD_Y, 1, CARD_H, osd_theme::GRAY);
+        fill_rect_in_strip(sy, CARD_X, CARD_Y + CARD_H - 1, CARD_W, 1, osd_theme::GRAY);
+        fill_rect_in_strip(sy, CARD_X, CARD_Y, CARD_W, 2, osd_theme::WHITE);
+
+        // Header bar
+        fill_rect_in_strip(sy, CARD_X + 1, CARD_Y + 21, CARD_W - 2, 1, osd_theme::GRAY);
+        draw_text_px_in_strip(sy, CARD_X + 10, CARD_Y + 7, hdr_title.c_str(), osd_theme::WHITE, title_max_px);
+        draw_text_px_in_strip(sy, CARD_X + CARD_W - 10 - stat_px, CARD_Y + 7, stat_buf, osd_theme::GRAY, stat_px);
+
+        // Sub-header (Rich Presence / Status)
+        fill_rect_in_strip(sy, CARD_X + 1, 50, CARD_W - 2, 1, osd_theme::GRAY);
+        draw_text_px_in_strip(sy, CARD_X + 10, 38, sub_text.c_str(),
+                              (summary.identified && !summary.rich_presence.empty()) ? osd_theme::WHITE : osd_theme::GRAY,
+                              CARD_W - 20);
+
+        // Achievement rows
+        if (vis == 0) {
+            const char* empty_msg = summary.loading
+                                        ? TRW("Loading achievements...", 36)
+                                        : TRW("No achievements for this game", 36);
+            const int em_px = std::min(measure_text_px(empty_msg), CARD_W - 20);
+            draw_text_px_in_strip(sy, CARD_X + (CARD_W - em_px) / 2, 102, empty_msg, osd_theme::WHITE, em_px);
+        } else {
+            for (int vi = 0; vi < vis; ++vi) {
+                const int idx  = scroll_top + vi;
+                const auto& it = items[static_cast<size_t>(idx)];
+                const int ry   = LIST_Y + vi * ROW_H;
+                const bool sel = (idx == selected_idx);
+                if (sel) {
+                    fill_rect_in_strip(sy, CARD_X + 6, ry - 2, CARD_W - 12, 13, osd_theme::WHITE);
+                }
+                const uint16_t fg = sel ? osd_theme::BLACK
+                                        : (it.unlocked ? osd_theme::WHITE : osd_theme::GRAY);
+                const char* box = it.unlocked ? "[X]"
+                                : (!it.measured_progress.empty() ? "[%]" : "[ ]");
+                draw_text_in_strip(sy, CARD_X + 10, ry + 1, box, fg, 3);
+                if (sel) {
+                    draw_text_clipped_in_strip(sy, CARD_X + 38, row_title_px[vi],
+                                               CARD_X + 38 - active_marquee_offset(), ry + 1,
+                                               it.title.c_str(), fg);
+                } else {
+                    draw_text_px_in_strip(sy, CARD_X + 38, ry + 1, row_titles[vi].c_str(), fg, row_title_px[vi]);
+                }
+                draw_text_px_in_strip(sy, CARD_X + CARD_W - 10 - row_meta_px[vi], ry + 1,
+                                      row_metas[vi].c_str(), fg, row_meta_px[vi]);
+            }
+        }
+
+        // Description box (2 lines)
+        fill_rect_in_strip(sy, CARD_X + 1, DESC_Y, CARD_W - 2, 1, osd_theme::GRAY);
+        if (!desc1.empty()) {
+            draw_text_px_in_strip(sy, CARD_X + 10, DESC_Y + 7, desc1.c_str(), osd_theme::WHITE, CARD_W - 20);
+        }
+        if (!desc2.empty()) {
+            draw_text_px_in_strip(sy, CARD_X + 10, DESC_Y + 21, desc2.c_str(), osd_theme::GRAY, CARD_W - 20);
+        }
+
+        // Footer bar
+        fill_rect_in_strip(sy, CARD_X + 1, FOOTER_Y, CARD_W - 2, 1, osd_theme::GRAY);
+        draw_text_px_in_strip(sy, CARD_X + 10, FOOTER_Y + 6, ftr_txt, osd_theme::GRAY,
+                              CARD_W - 24 - pg_px);
+        if (pg_px > 0) {
+            draw_text_px_in_strip(sy, CARD_X + CARD_W - 10 - pg_px, FOOTER_Y + 6, pg_buf, osd_theme::GRAY, pg_px);
+        }
+
+        flush_strip(fpga, sy, /*allow_crt=*/false);
     }
 }
 
@@ -6462,7 +6947,8 @@ void MenuRenderer::render_osk(hal::FpgaBus& fpga,
                               int col,
                               bool shift,
                               const std::string& submit_label,
-                              bool mono_2bit) {
+                              bool mono_2bit,
+                              bool mask_input) {
     if (!strip_) return;
     const auto& p = pal();
 
@@ -6480,7 +6966,11 @@ void MenuRenderer::render_osk(hal::FpgaBus& fpga,
     };
     const char** keys = shift ? ROWS_UPPER : ROWS_LOWER;
 
-    const std::string shown = truncate_path_tail_px(input_text + "_", 39 * 8, /*add_ellipsis=*/false);
+    std::string disp_input = input_text;
+    if (mask_input && disp_input.size() > 1) {
+        std::fill(disp_input.begin(), disp_input.end() - 1, '*');
+    }
+    const std::string shown = truncate_path_tail_px(disp_input + "_", 39 * 8, /*add_ellipsis=*/false);
     const char* sub_txt = submit_label.empty()
                               ? TRW("Done", 12)
                               : (submit_label == "Connect" ? TRW("Connect", 12) : TR(submit_label.c_str()));

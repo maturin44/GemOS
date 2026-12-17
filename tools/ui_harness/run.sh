@@ -35,6 +35,7 @@ compile_harness() {
 
     g++ -std=gnu++20 -O2 -Wall -Wextra -Wno-missing-field-initializers \
         -DGEMOS_UI_HARNESS \
+        -DGEMOS_RA_HOST_TEST \
         -DGEM_OS_VERSION="\"${VERSION_STR}\"" \
         -I"$SCRIPT_DIR/stubs" \
         -I"$REPO_ROOT/main" \
