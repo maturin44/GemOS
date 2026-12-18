@@ -227,6 +227,22 @@ static int rc_api_process_fetch_game_data_achievements(rc_api_response_t* respon
   return RC_OK;
 }
 
+int rc_api_process_single_achievement_json(rc_api_response_t* response,
+                                           rc_api_achievement_definition_t* achievement,
+                                           const char* obj_json, size_t obj_json_len) {
+  rc_json_field_t array_field;
+  int result;
+  memset(&array_field, 0, sizeof(array_field));
+  memset(achievement, 0, sizeof(*achievement));
+  array_field.value_start = obj_json;
+  array_field.value_end = obj_json + obj_json_len;
+  array_field.array_size = 1;
+  result = rc_api_process_fetch_game_data_achievements(response, achievement, &array_field);
+  if (result == RC_OK && !achievement->title)
+    return RC_INVALID_JSON;
+  return result;
+}
+
 static int rc_api_process_fetch_game_data_leaderboards(rc_api_response_t* response, rc_api_leaderboard_definition_t* leaderboard, rc_json_field_t* array_field) {
   rc_json_iterator_t iterator;
   size_t len;

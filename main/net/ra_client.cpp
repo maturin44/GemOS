@@ -1281,43 +1281,73 @@ void RetroAchievementsClient::poll_responses() {
 
         std::unique_ptr<char[]> loaded_buf;
         std::string err_body;
+        std::string stream_marker;
         const char* body_ptr = resp.body.c_str();
         size_t      body_len = resp.body.size();
         const bool  spilled  = !resp.tmp_file.empty();
+        bool        streamed = false;
 
-        if (spilled) {
+        if (spilled && resp.is_game_sets && resp.http_status == 200) {
+            // Stream r=achievementsets directly from SD one achievement at a time inside
+            // rcheevos (0 B monolithic JSON buffer!). Peak contiguous allocation drops from
+            // ~90-120 KiB down to ~11-15 KiB (subset->achievements array only).
+            struct stat st{};
+            if (stat(resp.tmp_file.c_str(), &st) == 0 && st.st_size > 0) {
+#ifndef GEMOS_RA_HOST_TEST
+                const size_t file_sz = static_cast<size_t>(st.st_size);
+                if (file_sz > 24 * 1024u ||
+                    heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 96 * 1024u ||
+                    heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < 24 * 1024u) {
+                    if (reclaim_ram_cb_) reclaim_ram_cb_();
+                }
+                if (in_flight_http_ == 0 &&
+                    (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 80 * 1024u ||
+                     heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < 20 * 1024u)) {
+                    stop_http_worker();
+                }
+                if (in_flight_http_ == 0 &&
+                    (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 56 * 1024u ||
+                     heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < 16 * 1024u)) {
+                    RA_LOGI("RA stream load (%u B): SRAM tight (free=%u, largest=%u), parking Wi-Fi temporarily",
+                            static_cast<unsigned>(file_sz),
+                            static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                            static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+                    if (wifi_) wifi_->park_now();
+                }
+                RA_LOGI("RA streaming game set from %s (%ld B; free=%u, largest=%u)",
+                        resp.tmp_file.c_str(),
+                        static_cast<long>(st.st_size),
+                        static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                        static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+#endif
+                stream_marker = std::string("@@RC_FILE:") + resp.tmp_file;
+                body_ptr      = stream_marker.c_str();
+                body_len      = stream_marker.size();
+                streamed      = true;
+            } else {
+                err_body         = "SD temp file read failed";
+                resp.http_status = RC_API_SERVER_RESPONSE_CLIENT_ERROR;
+                body_ptr         = err_body.c_str();
+                body_len         = err_body.size();
+            }
+        } else if (spilled) {
             FILE* f = std::fopen(resp.tmp_file.c_str(), "rb");
             if (f) {
                 std::fseek(f, 0, SEEK_END);
                 long sz = std::ftell(f);
                 std::rewind(f);
 #ifndef GEMOS_RA_HOST_TEST
-                // On ESP32-S3 (no PSRAM), first reclaim non-network transient RAM (UI strip,
-                // transient DMA, and the 10 KiB ra_http stack) while keeping Wi-Fi associated
-                // so r=startsession and unlocks send immediately without a cold Wi-Fi reconnect.
-                // Only park Wi-Fi as a last resort for truly massive sets that still don't fit.
                 if (sz > 0 && static_cast<size_t>(sz) <= RA_MAX_LOAD_MEM_B && in_flight_http_ == 0) {
                     const size_t need_largest = static_cast<size_t>(sz) + 16 * 1024u;
                     const size_t need_free    = static_cast<size_t>(sz) + 48 * 1024u;
                     if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < need_largest ||
                         heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < need_free) {
-                        RA_LOGI("RA set parse (%ld B): reclaiming idle RAM (before: free=%u, largest=%u)",
-                                sz,
-                                static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
-                                static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
                         if (reclaim_ram_cb_) reclaim_ram_cb_();
                         stop_http_worker();
                         if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < need_largest ||
                             heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < need_free) {
-                            RA_LOGI("RA set parse (%ld B): still tight (free=%u, largest=%u), parking Wi-Fi temporarily",
-                                    sz,
-                                    static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
-                                    static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
                             if (wifi_) wifi_->park_now();
                         }
-                        RA_LOGI("RA set parse: SRAM ready (free=%u, largest=%u)",
-                                static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
-                                static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
                     }
                 }
 #endif
@@ -1362,7 +1392,6 @@ void RetroAchievementsClient::poll_responses() {
                 body_ptr = err_body.c_str();
                 body_len = err_body.size();
             }
-            std::remove(resp.tmp_file.c_str());
         }
 
         rc_api_server_response_t srv{};
@@ -1371,17 +1400,27 @@ void RetroAchievementsClient::poll_responses() {
         srv.body_length      = body_len;
 
         // Defer any synchronous follow-up HTTP requests (e.g. r=startsession triggered inside
-        // rc_client_fetch_game_sets_callback) until AFTER loaded_buf and parse temps are freed!
+        // rc_client_fetch_game_sets_callback) until AFTER streaming / parse temps are freed!
         if (spilled) defer_http_dispatch_ = true;
 
         auto cb = reinterpret_cast<void (*)(const rc_api_server_response_t*, void*)>(resp.rc_callback);
         cb(&srv, resp.rc_callback_data);
 
-        // Immediately release loaded_buf before waking ra_http / Wi-Fi for follow-up requests
+        // Immediately release buffers and delete temp file before waking ra_http / Wi-Fi
         loaded_buf.reset();
         err_body.clear();
-
+        stream_marker.clear();
         if (spilled) {
+            std::remove(resp.tmp_file.c_str());
+#ifndef GEMOS_RA_HOST_TEST
+            if (streamed) {
+                RA_LOGI("RA streamed game set complete (free=%u, largest=%u)",
+                        static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                        static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+            }
+#else
+            (void)streamed;
+#endif
             defer_http_dispatch_ = false;
             std::vector<PendingHttpReq*> queued;
             queued.swap(deferred_reqs_);
@@ -1442,6 +1481,7 @@ void RetroAchievementsClient::enqueue_http_request(PendingHttpReq* req) {
             fail->rc_callback       = req->rc_callback;
             fail->rc_callback_data  = req->rc_callback_data;
             fail->is_award          = req->is_award;
+            fail->is_game_sets      = req->is_game_sets;
             fail->is_offline_replay = req->is_offline_replay;
             fail->generation        = req->generation;
         }
@@ -1459,6 +1499,7 @@ void RetroAchievementsClient::enqueue_http_request(PendingHttpReq* req) {
         fail.rc_callback      = req->rc_callback;
         fail.rc_callback_data = req->rc_callback_data;
         fail.is_award         = req->is_award;
+        fail.is_game_sets     = req->is_game_sets;
         host_resp_queue_.push_back(std::move(fail));
         delete req;
         return;
@@ -1469,7 +1510,22 @@ void RetroAchievementsClient::enqueue_http_request(PendingHttpReq* req) {
                [this, copy](int status, std::string body) {
                    CompletedHttpResp resp{};
                    resp.http_status       = status;
-                   resp.body              = std::move(body);
+                   if (copy.is_game_sets && status == 200 && body.size() > RA_INLINE_MAX_B) {
+                       if (FILE* tf = std::fopen(RA_TMP_RESP_PATH, "wb")) {
+                           std::fwrite(body.data(), 1, body.size(), tf);
+                           std::fclose(tf);
+                           if (compact_ra_patch_file(RA_TMP_RESP_PATH, RA_TMP_COMP_PATH)) {
+                               std::remove(RA_TMP_RESP_PATH);
+                               resp.tmp_file = RA_TMP_COMP_PATH;
+                           } else {
+                               resp.tmp_file = RA_TMP_RESP_PATH;
+                           }
+                       } else {
+                           resp.body = std::move(body);
+                       }
+                   } else {
+                       resp.body = std::move(body);
+                   }
                    resp.url               = copy.url;
                    resp.post_data         = copy.post_data;
                    resp.content_type      = copy.content_type;
@@ -1477,6 +1533,7 @@ void RetroAchievementsClient::enqueue_http_request(PendingHttpReq* req) {
                    resp.rc_callback       = copy.rc_callback;
                    resp.rc_callback_data  = copy.rc_callback_data;
                    resp.is_award          = copy.is_award;
+                   resp.is_game_sets      = copy.is_game_sets;
                    resp.is_offline_replay = copy.is_offline_replay;
                    resp.generation        = copy.generation;
                    host_resp_queue_.push_back(std::move(resp));
@@ -1513,6 +1570,7 @@ void RetroAchievementsClient::http_worker_loop() {
         resp->rc_callback       = req->rc_callback;
         resp->rc_callback_data  = req->rc_callback_data;
         resp->is_award          = req->is_award;
+        resp->is_game_sets      = req->is_game_sets;
         resp->is_offline_replay = req->is_offline_replay;
         resp->generation        = req->generation;
 
@@ -1935,6 +1993,8 @@ void RetroAchievementsClient::rc_server_call_cb(const rc_api_request_t* request,
     req->rc_callback_data = callback_data;
     req->is_award         = (req->post_data.find("r=awardachievement") != std::string::npos ||
                              req->url.find("r=awardachievement") != std::string::npos);
+    req->is_game_sets     = (req->post_data.find("r=achievementsets") != std::string::npos ||
+                             req->url.find("r=achievementsets") != std::string::npos);
     req->generation       = self->http_gen_;
     self->enqueue_http_request(req);
 }

@@ -89,6 +89,12 @@ int rc_api_url_build_dorequest(rc_api_url_builder_t* builder, const char* api, c
 
 const char* rc_api_build_avatar_url(rc_buffer_t* buffer, uint32_t image_type, const char* image_name);
 
+struct rc_api_achievement_definition_t;
+
+int rc_api_process_single_achievement_json(rc_api_response_t* response,
+                                           struct rc_api_achievement_definition_t* achievement,
+                                           const char* obj_json, size_t obj_json_len);
+
 RC_END_C_DECLS
 
 #endif /* RC_API_COMMON_H */

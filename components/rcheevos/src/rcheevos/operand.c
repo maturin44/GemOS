@@ -303,7 +303,11 @@ void rc_operand_set_float_const(rc_operand_t* self, double value) {
   self->size = RC_MEMSIZE_FLOAT;
   self->type = RC_OPERAND_FP;
   self->memref_access_type = RC_OPERAND_NONE;
+#ifdef ESP_PLATFORM
+  self->value.dbl = (float)value;
+#else
   self->value.dbl = value;
+#endif
 }
 
 int rc_operands_are_equal(const rc_operand_t* left, const rc_operand_t* right) {

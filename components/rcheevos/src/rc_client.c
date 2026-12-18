@@ -2032,6 +2032,107 @@ static void rc_client_begin_start_session(rc_client_load_state_t* load_state)
   }
 }
 
+static void rc_client_copy_single_achievement(rc_client_load_state_t* load_state,
+    rc_buffer_t* buffer,
+    rc_client_achievement_info_t* achievements,
+    rc_client_achievement_info_t* achievement,
+    const rc_api_achievement_definition_t* read)
+{
+  rc_client_achievement_info_t* scan;
+  rc_preparse_state_t preparse;
+  const char* memaddr;
+  rc_trigger_t* trigger;
+  int trigger_size;
+  char* copied;
+
+  copied = rc_buffer_strcpy(buffer, read->title ? read->title : "");
+  achievement->public_.title = copied ? copied : "";
+  copied = rc_buffer_strcpy(buffer, read->description ? read->description : "");
+  achievement->public_.description = copied ? copied : "";
+  snprintf(achievement->public_.badge_name, sizeof(achievement->public_.badge_name), "%s",
+           read->badge_name ? read->badge_name : "");
+  achievement->public_.id = read->id;
+  achievement->public_.points = read->points;
+  achievement->public_.category = (read->category != RC_ACHIEVEMENT_CATEGORY_CORE) ?
+    RC_CLIENT_ACHIEVEMENT_CATEGORY_UNOFFICIAL : RC_CLIENT_ACHIEVEMENT_CATEGORY_CORE;
+  achievement->public_.rarity = read->rarity;
+  achievement->public_.rarity_hardcore = read->rarity_hardcore;
+  achievement->public_.type = read->type; /* assert: mapping is 1:1 */
+#ifndef ESP_PLATFORM
+  copied = rc_buffer_strcpy(buffer, read->badge_url ? read->badge_url : "");
+  achievement->public_.badge_url = copied ? copied : "";
+  copied = rc_buffer_strcpy(buffer, read->badge_locked_url ? read->badge_locked_url : "");
+  achievement->public_.badge_locked_url = copied ? copied : "";
+#else
+  achievement->public_.badge_url = "";
+  achievement->public_.badge_locked_url = "";
+#endif
+
+  memaddr = read->definition ? read->definition : "";
+  rc_runtime_checksum(memaddr, achievement->md5);
+
+  rc_init_preparse_state(&preparse);
+  preparse.parse.existing_memrefs = load_state->game->runtime.memrefs;
+  trigger = RC_ALLOC(rc_trigger_t, &preparse.parse);
+  rc_parse_trigger_internal(trigger, &memaddr, &preparse.parse);
+
+  trigger_size = preparse.parse.offset;
+  if (trigger_size < 0) {
+    RC_CLIENT_LOG_WARN_FORMATTED(load_state->client, "Parse error %d processing achievement %u", trigger_size, read->id);
+    achievement->public_.state = RC_CLIENT_ACHIEVEMENT_STATE_DISABLED;
+    achievement->public_.bucket = RC_CLIENT_ACHIEVEMENT_BUCKET_UNSUPPORTED;
+  }
+  else {
+    /* populate the item, using the communal memrefs pool */
+    uint8_t* trig_buf = rc_buffer_reserve(buffer, trigger_size);
+    if (!trig_buf) {
+      RC_CLIENT_LOG_WARN_FORMATTED(load_state->client, "Out of memory processing achievement %u", read->id);
+      achievement->public_.state = RC_CLIENT_ACHIEVEMENT_STATE_DISABLED;
+      achievement->public_.bucket = RC_CLIENT_ACHIEVEMENT_BUCKET_UNSUPPORTED;
+    }
+    else {
+      rc_reset_parse_state(&preparse.parse, trig_buf);
+      rc_preparse_reserve_memrefs(&preparse, load_state->game->runtime.memrefs);
+      achievement->trigger = RC_ALLOC(rc_trigger_t, &preparse.parse);
+      memaddr = read->definition ? read->definition : "";
+      rc_parse_trigger_internal(achievement->trigger, &memaddr, &preparse.parse);
+
+      if (preparse.parse.offset < 0) {
+        RC_CLIENT_LOG_WARN_FORMATTED(load_state->client, "Parse error %d processing achievement %u", preparse.parse.offset, read->id);
+        achievement->public_.state = RC_CLIENT_ACHIEVEMENT_STATE_DISABLED;
+        achievement->public_.bucket = RC_CLIENT_ACHIEVEMENT_BUCKET_UNSUPPORTED;
+      }
+      else {
+        rc_buffer_consume(buffer, (const uint8_t*)preparse.parse.buffer, (uint8_t*)preparse.parse.buffer + preparse.parse.offset);
+      }
+    }
+  }
+
+  rc_destroy_preparse_state(&preparse);
+
+  achievement->created_time = read->created;
+  achievement->updated_time = read->updated;
+
+#ifndef ESP_PLATFORM
+  scan = achievement;
+  while (scan > achievements) {
+    --scan;
+    if (scan->author && read->author && strcmp(scan->author, read->author) == 0) {
+      achievement->author = scan->author;
+      break;
+    }
+  }
+  if (!achievement->author) {
+    copied = rc_buffer_strcpy(buffer, read->author ? read->author : "");
+    achievement->author = copied ? copied : "";
+  }
+#else
+  (void)scan;
+  (void)achievements;
+  achievement->author = "";
+#endif
+}
+
 static void rc_client_copy_achievements(rc_client_load_state_t* load_state,
     rc_client_subset_info_t* subset,
     const rc_api_achievement_definition_t* achievement_definitions, uint32_t num_achievements)
@@ -2040,13 +2141,8 @@ static void rc_client_copy_achievements(rc_client_load_state_t* load_state,
   const rc_api_achievement_definition_t* stop;
   rc_client_achievement_info_t* achievements;
   rc_client_achievement_info_t* achievement;
-  rc_client_achievement_info_t* scan;
   rc_buffer_t* buffer;
-  rc_preparse_state_t preparse;
-  const char* memaddr;
   size_t size;
-  rc_trigger_t* trigger;
-  int trigger_size;
 
   subset->achievements = NULL;
   subset->public_.num_achievements = num_achievements;
@@ -2096,80 +2192,7 @@ static void rc_client_copy_achievements(rc_client_load_state_t* load_state,
     if (read->category != RC_ACHIEVEMENT_CATEGORY_CORE && !load_state->client->state.unofficial_enabled)
       continue;
 
-    achievement->public_.title = rc_buffer_strcpy(buffer, read->title);
-    achievement->public_.description = rc_buffer_strcpy(buffer, read->description);
-    snprintf(achievement->public_.badge_name, sizeof(achievement->public_.badge_name), "%s", read->badge_name);
-    achievement->public_.id = read->id;
-    achievement->public_.points = read->points;
-    achievement->public_.category = (read->category != RC_ACHIEVEMENT_CATEGORY_CORE) ?
-      RC_CLIENT_ACHIEVEMENT_CATEGORY_UNOFFICIAL : RC_CLIENT_ACHIEVEMENT_CATEGORY_CORE;
-    achievement->public_.rarity = read->rarity;
-    achievement->public_.rarity_hardcore = read->rarity_hardcore;
-    achievement->public_.type = read->type; /* assert: mapping is 1:1 */
-#ifndef ESP_PLATFORM
-    achievement->public_.badge_url = rc_buffer_strcpy(buffer, read->badge_url);
-    achievement->public_.badge_locked_url = rc_buffer_strcpy(buffer, read->badge_locked_url);
-#else
-    achievement->public_.badge_url = "";
-    achievement->public_.badge_locked_url = "";
-#endif
-
-    memaddr = read->definition;
-    rc_runtime_checksum(memaddr, achievement->md5);
-
-    rc_init_preparse_state(&preparse);
-    preparse.parse.existing_memrefs = load_state->game->runtime.memrefs;
-    trigger = RC_ALLOC(rc_trigger_t, &preparse.parse);
-    rc_parse_trigger_internal(trigger, &memaddr, &preparse.parse);
-
-    trigger_size = preparse.parse.offset;
-    if (trigger_size < 0) {
-      RC_CLIENT_LOG_WARN_FORMATTED(load_state->client, "Parse error %d processing achievement %u", trigger_size, read->id);
-      achievement->public_.state = RC_CLIENT_ACHIEVEMENT_STATE_DISABLED;
-      achievement->public_.bucket = RC_CLIENT_ACHIEVEMENT_BUCKET_UNSUPPORTED;
-    }
-    else {
-      /* populate the item, using the communal memrefs pool */
-      uint8_t* trig_buf = rc_buffer_reserve(buffer, trigger_size);
-      if (!trig_buf) {
-        RC_CLIENT_LOG_WARN_FORMATTED(load_state->client, "Out of memory processing achievement %u", read->id);
-        achievement->public_.state = RC_CLIENT_ACHIEVEMENT_STATE_DISABLED;
-        achievement->public_.bucket = RC_CLIENT_ACHIEVEMENT_BUCKET_UNSUPPORTED;
-      }
-      else {
-        rc_reset_parse_state(&preparse.parse, trig_buf);
-        rc_preparse_reserve_memrefs(&preparse, load_state->game->runtime.memrefs);
-        achievement->trigger = RC_ALLOC(rc_trigger_t, &preparse.parse);
-        memaddr = read->definition;
-        rc_parse_trigger_internal(achievement->trigger, &memaddr, &preparse.parse);
-
-        if (preparse.parse.offset < 0) {
-          RC_CLIENT_LOG_WARN_FORMATTED(load_state->client, "Parse error %d processing achievement %u", preparse.parse.offset, read->id);
-          achievement->public_.state = RC_CLIENT_ACHIEVEMENT_STATE_DISABLED;
-          achievement->public_.bucket = RC_CLIENT_ACHIEVEMENT_BUCKET_UNSUPPORTED;
-        }
-        else {
-          rc_buffer_consume(buffer, (const uint8_t*)preparse.parse.buffer, (uint8_t*)preparse.parse.buffer + preparse.parse.offset);
-        }
-      }
-    }
-
-    rc_destroy_preparse_state(&preparse);
-
-    achievement->created_time = read->created;
-    achievement->updated_time = read->updated;
-
-    scan = achievement;
-    while (scan > achievements) {
-      --scan;
-      if (strcmp(scan->author, read->author) == 0) {
-        achievement->author = scan->author;
-        break;
-      }
-    }
-    if (!achievement->author)
-      achievement->author = rc_buffer_strcpy(buffer, read->author);
-
+    rc_client_copy_single_achievement(load_state, buffer, achievements, achievement, read);
     ++achievement;
   }
 
@@ -2312,6 +2335,325 @@ static void rc_client_copy_leaderboards(rc_client_load_state_t* load_state,
   subset->leaderboards = leaderboards;
 }
 
+#define RC_CLIENT_STREAM_MAX_SUBSETS 16
+
+typedef struct rc_client_stream_subset_t {
+  long ach_offset;
+  uint32_t ach_count;
+} rc_client_stream_subset_t;
+
+typedef struct rc_client_dynbuf_t {
+  char* data;
+  size_t len;
+  size_t cap;
+} rc_client_dynbuf_t;
+
+static int rc_client_dynbuf_push(rc_client_dynbuf_t* b, char c)
+{
+  if (b->len + 2 > b->cap) {
+    size_t new_cap = b->cap ? (b->cap * 2) : 1024;
+    char* next = (char*)realloc(b->data, new_cap);
+    if (!next)
+      return 0;
+    b->data = next;
+    b->cap = new_cap;
+  }
+  b->data[b->len++] = c;
+  b->data[b->len] = '\0';
+  return 1;
+}
+
+static int rc_client_stream_skip_json_array(FILE* fp, uint32_t* out_obj_count)
+{
+  int depth = 1;
+  int in_str = 0;
+  int esc = 0;
+  uint32_t count = 0;
+  int ch;
+
+  while (depth > 0 && (ch = fgetc(fp)) != EOF) {
+    if (in_str) {
+      if (esc)
+        esc = 0;
+      else if (ch == '\\')
+        esc = 1;
+      else if (ch == '"')
+        in_str = 0;
+    }
+    else {
+      if (ch == '"') {
+        in_str = 1;
+      }
+      else if (ch == '{') {
+        if (depth == 1)
+          ++count;
+        ++depth;
+      }
+      else if (ch == '[') {
+        ++depth;
+      }
+      else if (ch == '}' || ch == ']') {
+        --depth;
+      }
+    }
+  }
+
+  if (out_obj_count)
+    *out_obj_count = count;
+  return (depth == 0);
+}
+
+static int rc_client_stream_build_skeleton(FILE* fp,
+                                           rc_client_dynbuf_t* skel,
+                                           rc_client_stream_subset_t subsets[RC_CLIENT_STREAM_MAX_SUBSETS],
+                                           uint32_t* out_num_subsets)
+{
+  int obj_depth = 0;
+  int in_sets_array = 0;
+  int cur_subset_idx = -1;
+  int saw_colon = 0;
+  char last_key[32];
+  size_t key_len = 0;
+  int ch;
+
+  memset(subsets, 0, sizeof(rc_client_stream_subset_t) * RC_CLIENT_STREAM_MAX_SUBSETS);
+  *out_num_subsets = 0;
+  last_key[0] = '\0';
+
+  while ((ch = fgetc(fp)) != EOF) {
+    if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n')
+      continue;
+
+    if (ch == '"') {
+      int esc = 0;
+      int capture_key = (!saw_colon && (obj_depth == 1 || (in_sets_array && obj_depth == 2)));
+      key_len = 0;
+      if (capture_key)
+        last_key[0] = '\0';
+      if (!rc_client_dynbuf_push(skel, '"'))
+        return 0;
+      while ((ch = fgetc(fp)) != EOF) {
+        if (!rc_client_dynbuf_push(skel, (char)ch))
+          return 0;
+        if (esc) {
+          esc = 0;
+        }
+        else if (ch == '\\') {
+          esc = 1;
+        }
+        else if (ch == '"') {
+          break;
+        }
+        else if (capture_key && key_len + 1 < sizeof(last_key)) {
+          last_key[key_len++] = (char)ch;
+          last_key[key_len] = '\0';
+        }
+      }
+      continue;
+    }
+
+    if (ch == ':') {
+      saw_colon = 1;
+      if (!rc_client_dynbuf_push(skel, ':'))
+        return 0;
+      continue;
+    }
+
+    if (ch == '[') {
+      if (obj_depth == 1 && saw_colon && strcmp(last_key, "Sets") == 0) {
+        in_sets_array = 1;
+        saw_colon = 0;
+        last_key[0] = '\0';
+        if (!rc_client_dynbuf_push(skel, '['))
+          return 0;
+        continue;
+      }
+      if (in_sets_array && obj_depth == 2 && saw_colon && strcmp(last_key, "Achievements") == 0) {
+        long arr_pos = ftell(fp);
+        uint32_t elem_count = 0;
+        if (!rc_client_stream_skip_json_array(fp, &elem_count))
+          return 0;
+        if (cur_subset_idx >= 0 && cur_subset_idx < RC_CLIENT_STREAM_MAX_SUBSETS) {
+          subsets[cur_subset_idx].ach_offset = arr_pos;
+          subsets[cur_subset_idx].ach_count = elem_count;
+        }
+        saw_colon = 0;
+        last_key[0] = '\0';
+        if (!rc_client_dynbuf_push(skel, '[') || !rc_client_dynbuf_push(skel, ']'))
+          return 0;
+        continue;
+      }
+      if (in_sets_array && obj_depth == 2 && saw_colon && strcmp(last_key, "Leaderboards") == 0) {
+        if (!rc_client_stream_skip_json_array(fp, NULL))
+          return 0;
+        saw_colon = 0;
+        last_key[0] = '\0';
+        if (!rc_client_dynbuf_push(skel, '[') || !rc_client_dynbuf_push(skel, ']'))
+          return 0;
+        continue;
+      }
+      saw_colon = 0;
+      if (!rc_client_dynbuf_push(skel, '['))
+        return 0;
+      continue;
+    }
+
+    if (ch == ']') {
+      if (in_sets_array && obj_depth == 1)
+        in_sets_array = 0;
+      saw_colon = 0;
+      last_key[0] = '\0';
+      if (!rc_client_dynbuf_push(skel, ']'))
+        return 0;
+      continue;
+    }
+
+    if (ch == '{') {
+      if (in_sets_array && obj_depth == 1) {
+        ++cur_subset_idx;
+        if (cur_subset_idx < RC_CLIENT_STREAM_MAX_SUBSETS)
+          *out_num_subsets = (uint32_t)(cur_subset_idx + 1);
+      }
+      ++obj_depth;
+      saw_colon = 0;
+      last_key[0] = '\0';
+      if (!rc_client_dynbuf_push(skel, '{'))
+        return 0;
+      continue;
+    }
+
+    if (ch == '}') {
+      if (obj_depth > 0)
+        --obj_depth;
+      saw_colon = 0;
+      last_key[0] = '\0';
+      if (!rc_client_dynbuf_push(skel, '}'))
+        return 0;
+      continue;
+    }
+
+    if (ch == ',') {
+      saw_colon = 0;
+      last_key[0] = '\0';
+      if (!rc_client_dynbuf_push(skel, ','))
+        return 0;
+      continue;
+    }
+
+    if (!rc_client_dynbuf_push(skel, (char)ch))
+      return 0;
+  }
+
+  return (skel->len > 0);
+}
+
+static int rc_client_stream_copy_subset_achievements(rc_client_load_state_t* load_state,
+                                                     rc_client_subset_info_t* subset,
+                                                     FILE* fp,
+                                                     long ach_offset,
+                                                     uint32_t expected_count)
+{
+  rc_buffer_t* buffer = &load_state->game->buffer;
+  rc_client_achievement_info_t* achievements;
+  uint32_t kept = 0;
+  rc_client_dynbuf_t obj_buf;
+  size_t alloc_size;
+  int ch;
+
+  subset->achievements = NULL;
+  subset->public_.num_achievements = 0;
+  if (expected_count == 0)
+    return 1;
+
+  alloc_size = sizeof(rc_client_achievement_info_t) * expected_count;
+  achievements = (rc_client_achievement_info_t*)rc_buffer_alloc(buffer, alloc_size);
+  if (!achievements)
+    return 0;
+  memset(achievements, 0, alloc_size);
+
+  memset(&obj_buf, 0, sizeof(obj_buf));
+  obj_buf.cap = 2048;
+  obj_buf.data = (char*)malloc(obj_buf.cap);
+  if (!obj_buf.data)
+    return 0;
+
+  if (fseek(fp, ach_offset, SEEK_SET) != 0) {
+    free(obj_buf.data);
+    return 0;
+  }
+
+  while (kept < expected_count) {
+    int depth;
+    int in_str;
+    int esc;
+    rc_api_response_t one_resp;
+    rc_api_achievement_definition_t one_ach;
+    int pres;
+
+    do {
+      ch = fgetc(fp);
+    } while (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == ',');
+
+    if (ch == ']' || ch == EOF || ch != '{')
+      break;
+
+    obj_buf.len = 0;
+    if (!rc_client_dynbuf_push(&obj_buf, '{')) {
+      free(obj_buf.data);
+      return 0;
+    }
+
+    depth = 1;
+    in_str = 0;
+    esc = 0;
+    while (depth > 0 && (ch = fgetc(fp)) != EOF) {
+      if (!rc_client_dynbuf_push(&obj_buf, (char)ch)) {
+        depth = -1;
+        break;
+      }
+      if (in_str) {
+        if (esc)
+          esc = 0;
+        else if (ch == '\\')
+          esc = 1;
+        else if (ch == '"')
+          in_str = 0;
+      }
+      else {
+        if (ch == '"')
+          in_str = 1;
+        else if (ch == '{')
+          ++depth;
+        else if (ch == '}')
+          --depth;
+      }
+    }
+
+    if (depth < 0) {
+      free(obj_buf.data);
+      return 0;
+    }
+    if (depth != 0)
+      break;
+
+    memset(&one_resp, 0, sizeof(one_resp));
+    rc_buffer_init(&one_resp.buffer);
+    pres = rc_api_process_single_achievement_json(&one_resp, &one_ach, obj_buf.data, obj_buf.len);
+    if (pres == RC_OK) {
+      if (one_ach.category == RC_ACHIEVEMENT_CATEGORY_CORE || load_state->client->state.unofficial_enabled) {
+        rc_client_copy_single_achievement(load_state, buffer, achievements, &achievements[kept], &one_ach);
+        ++kept;
+      }
+    }
+    rc_buffer_destroy(&one_resp.buffer);
+  }
+
+  free(obj_buf.data);
+  subset->achievements = achievements;
+  subset->public_.num_achievements = kept;
+  return 1;
+}
+
 static void rc_client_fetch_game_sets_callback(const rc_api_server_response_t* server_response, void* callback_data)
 {
   rc_client_load_state_t* load_state = (rc_client_load_state_t*)callback_data;
@@ -2319,6 +2661,11 @@ static void rc_client_fetch_game_sets_callback(const rc_api_server_response_t* s
   int outstanding_requests;
   const char* error_message;
   int result;
+  FILE* stream_fp = NULL;
+  char* stream_io_buf = NULL;
+  rc_client_stream_subset_t stream_subsets[RC_CLIENT_STREAM_MAX_SUBSETS];
+  uint32_t stream_num_subsets = 0;
+  int stream_oom = 0;
 
   result = rc_client_end_async(load_state->client, &load_state->async_handle);
   if (result) {
@@ -2332,8 +2679,51 @@ static void rc_client_fetch_game_sets_callback(const rc_api_server_response_t* s
     return;
   }
 
-  result = rc_api_process_fetch_game_sets_server_response(&fetch_game_sets_response, server_response);
-  error_message = rc_client_server_error_message(&result, server_response->http_status_code, &fetch_game_sets_response.response);
+  if (server_response->http_status_code == 200 &&
+      server_response->body && server_response->body_length > 10 &&
+      memcmp(server_response->body, "@@RC_FILE:", 10) == 0) {
+    char file_path[256];
+    size_t plen = server_response->body_length - 10;
+    rc_client_dynbuf_t skel;
+    memset(&skel, 0, sizeof(skel));
+    memset(&fetch_game_sets_response, 0, sizeof(fetch_game_sets_response));
+    rc_buffer_init(&fetch_game_sets_response.response.buffer);
+
+    if (plen >= sizeof(file_path))
+      plen = sizeof(file_path) - 1;
+    memcpy(file_path, server_response->body + 10, plen);
+    file_path[plen] = '\0';
+
+    stream_fp = fopen(file_path, "rb");
+    if (!stream_fp) {
+      result = RC_API_FAILURE;
+      error_message = "Failed to open RA set file";
+    }
+    else {
+      stream_io_buf = (char*)malloc(2048);
+      if (stream_io_buf)
+        setvbuf(stream_fp, stream_io_buf, _IOFBF, 2048);
+
+      if (!rc_client_stream_build_skeleton(stream_fp, &skel, stream_subsets, &stream_num_subsets)) {
+        result = RC_OUT_OF_MEMORY;
+        error_message = "Out of memory scanning RA set";
+      }
+      else {
+        rc_api_server_response_t skel_srv;
+        memset(&skel_srv, 0, sizeof(skel_srv));
+        skel_srv.http_status_code = server_response->http_status_code;
+        skel_srv.body = skel.data;
+        skel_srv.body_length = skel.len;
+        result = rc_api_process_fetch_game_sets_server_response(&fetch_game_sets_response, &skel_srv);
+        error_message = rc_client_server_error_message(&result, skel_srv.http_status_code, &fetch_game_sets_response.response);
+      }
+      free(skel.data);
+    }
+  }
+  else {
+    result = rc_api_process_fetch_game_sets_server_response(&fetch_game_sets_response, server_response);
+    error_message = rc_client_server_error_message(&result, server_response->http_status_code, &fetch_game_sets_response.response);
+  }
 
   outstanding_requests = rc_client_end_load_state(load_state);
 
@@ -2385,14 +2775,29 @@ static void rc_client_fetch_game_sets_callback(const rc_api_server_response_t* s
       rc_client_subset_info_t* subset;
 
       subset = (rc_client_subset_info_t*)rc_buffer_alloc(&load_state->game->buffer, sizeof(rc_client_subset_info_t));
+      if (!subset) {
+        stream_oom = 1;
+        break;
+      }
       memset(subset, 0, sizeof(*subset));
       subset->public_.id = set->id;
       subset->active = 1;
       snprintf(subset->public_.badge_name, sizeof(subset->public_.badge_name), "%s", set->image_name);
       subset->public_.badge_url = rc_buffer_strcpy(&load_state->game->buffer, set->image_url);
+      if (!subset->public_.badge_url) subset->public_.badge_url = "";
       subset->public_.title = rc_buffer_strcpy(&load_state->game->buffer, set->title);
+      if (!subset->public_.title) subset->public_.title = "";
 
-      rc_client_copy_achievements(load_state, subset, set->achievements, set->num_achievements);
+      if (stream_fp && set_index < stream_num_subsets && stream_subsets[set_index].ach_count > 0) {
+        if (!rc_client_stream_copy_subset_achievements(load_state, subset, stream_fp,
+              stream_subsets[set_index].ach_offset, stream_subsets[set_index].ach_count)) {
+          stream_oom = 1;
+          break;
+        }
+      }
+      else {
+        rc_client_copy_achievements(load_state, subset, set->achievements, set->num_achievements);
+      }
       rc_client_copy_leaderboards(load_state, subset, set->leaderboards, set->num_leaderboards);
 
       if (set->type == RC_ACHIEVEMENT_SET_TYPE_CORE) {
@@ -2407,7 +2812,10 @@ static void rc_client_fetch_game_sets_callback(const rc_api_server_response_t* s
       }
     }
 
-    if (!first_subset) {
+    if (stream_oom) {
+      rc_client_load_error(load_state, RC_OUT_OF_MEMORY, "Out of memory loading RA set");
+    }
+    else if (!first_subset) {
       rc_client_load_error(load_state, RC_NOT_FOUND, "Response contained no sets");
     } else {
       load_state->subset = first_subset;
@@ -2415,6 +2823,7 @@ static void rc_client_fetch_game_sets_callback(const rc_api_server_response_t* s
       /* core set */
       rc_mutex_lock(&load_state->client->state.mutex);
       load_state->game->public_.title = rc_buffer_strcpy(&load_state->game->buffer, fetch_game_sets_response.title);
+      if (!load_state->game->public_.title) load_state->game->public_.title = "";
       load_state->game->subsets = first_subset;
       load_state->game->public_.badge_name = first_subset->public_.badge_name;
       load_state->game->public_.badge_url = first_subset->public_.badge_url;
@@ -2446,6 +2855,10 @@ static void rc_client_fetch_game_sets_callback(const rc_api_server_response_t* s
     }
   }
 
+  if (stream_fp)
+    fclose(stream_fp);
+  if (stream_io_buf)
+    free(stream_io_buf);
   rc_api_destroy_fetch_game_sets_response(&fetch_game_sets_response);
 }
 

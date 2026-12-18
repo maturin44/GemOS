@@ -222,6 +222,7 @@ private:
         void*       rc_callback{nullptr};
         void*       rc_callback_data{nullptr};
         bool        is_award{false};
+        bool        is_game_sets{false};
         bool        is_offline_replay{false};
         uint32_t    generation{0};
     };
@@ -237,6 +238,7 @@ private:
         void*       rc_callback{nullptr};
         void*       rc_callback_data{nullptr};
         bool        is_award{false};
+        bool        is_game_sets{false};
         bool        is_offline_replay{false};
         uint32_t    generation{0};
     };

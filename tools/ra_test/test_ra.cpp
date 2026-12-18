@@ -1062,6 +1062,165 @@ static void test_streaming_rom_hashers() {
     }
 }
 
+static void test_streamed_large_smw_game_set() {
+    std::cout << "[10/10] Testing 96-achievement (>95 KB) Super Mario World-scale @@RC_FILE: SD streaming...\n";
+
+    // Build a realistic >130 KB raw / >95 KB compacted r=achievementsets payload with:
+    //  - 96 core achievements (each with multi-clause SNES MemAddr ~650 B + escaped quotes/brackets)
+    //  - 1 unofficial achievement (Flags:5) inside core set (dropped by compactor)
+    //  - 25 bonus subset achievements + leaderboards + 6 KB RichPresencePatch (dropped by compactor)
+    std::string big_json;
+    big_json.reserve(160 * 1024);
+    big_json += R"JSON({"Success":true,"GameId":228,"Title":"Super Mario World","ConsoleId":3,"ImageIconUrl":"https://media.retroachievements.org/Images/042001.png","RichPresencePatch":")JSON";
+    for (int i = 0; i < 120; ++i) big_json += "Display:\\nYoshi Island Stage Lookup Table Entry 0123456789\\n";
+    big_json += R"JSON(","Sets":[{"AchievementSetId":228,"GameId":228,"Title":"","Type":"core","ImageIconUrl":"https://media.retroachievements.org/Images/042001.png","Achievements":[)JSON";
+
+    for (int i = 1; i <= 96; ++i) {
+        if (i > 1) big_json += ",";
+        std::string memaddr;
+        // First & last achievements have clean trigger bytes on SNES WRAM offsets 0x0019 / 0x0096
+        // plus 30 extra guard clauses (~650 bytes total) to exercise realistic SMW trigger density!
+        if (i == 1) {
+            memaddr = "0xH000100=20_0xH000019=1";
+        } else if (i == 96) {
+            memaddr = "0xH000100=20_0xH000096=96";
+        } else {
+            char head[64];
+            std::snprintf(head, sizeof(head), "0xH000100=20_0xH%06x=%u", 0x200u + static_cast<unsigned>(i), static_cast<unsigned>((i % 200) + 1));
+            memaddr = head;
+        }
+        for (int c = 0; c < 45; ++c) {
+            char clause[32];
+            std::snprintf(clause, sizeof(clause), "_0xH%06x=0", 0x1000u + static_cast<unsigned>((i * 7 + c) & 0x3FFu));
+            memaddr += clause;
+        }
+        char hdr[2048];
+        std::snprintf(hdr, sizeof(hdr),
+                      R"JSON({"ID":%d,"MemAddr":"%s","Title":"Stage %d: \"Star\" [Exit]","Description":"Clear stage #%d with {100%%} dragon coins","Points":10,"Author":"SMWDev","Modified":1700000000,"Created":1700000000,"BadgeName":"%05d","BadgeURL":"https://media.retroachievements.org/Badge/%05d.png","BadgeLockedURL":"https://media.retroachievements.org/Badge/%05d_lock.png","Flags":3,"Type":"progression"})JSON",
+                      5000 + i, memaddr.c_str(), i, i, 20000 + i, 20000 + i, 20000 + i);
+        big_json += hdr;
+    }
+    // Add an unofficial achievement (Flags:5) that must be filtered out
+    big_json += R"JSON(,{"ID":5999,"MemAddr":"0xH000100=99","Title":"Unofficial Test","Description":"Should be dropped","Points":5,"Author":"SMWDev","Modified":1700000000,"Created":1700000000,"BadgeName":"29999","Flags":5})JSON";
+    big_json += R"JSON(],"Leaderboards":[{"ID":9001,"Mem":"STA:0xH000100=1::CAN:0=1::SUB:0xH000100=2::VAL:0xH000100","Format":"SCORE","Title":"Speedrun","Description":"Fastest run"}]},)JSON";
+
+    // Bonus subset (should be stripped by compactor)
+    big_json += R"JSON({"AchievementSetId":9999,"GameId":228,"Title":"Bonus [Kaizo]","Type":"bonus","ImageIconUrl":"https://media.retroachievements.org/Images/042002.png","Achievements":[)JSON";
+    for (int i = 1; i <= 25; ++i) {
+        if (i > 1) big_json += ",";
+        char item[320];
+        std::snprintf(item, sizeof(item),
+                      R"JSON({"ID":%d,"MemAddr":"0xH000100=20_0xH0013bf=%d_0xH001493=1","Title":"Bonus %d","Description":"Bonus challenge %d","Points":25,"Author":"Kaizo","Modified":1700000000,"Created":1700000000,"BadgeName":"30001","Flags":3})JSON",
+                      8000 + i, i, i, i);
+        big_json += item;
+    }
+    big_json += R"JSON(],"Leaderboards":[]}]} )JSON";
+
+    CHECK(big_json.size() > 100u * 1024u, "Synthetic SMW r=achievementsets payload exceeds 100 KB");
+
+    // 64 KiB synthetic SNES ROM
+    std::vector<uint8_t> smw_rom(64u * 1024u, 0xEA);
+    smw_rom[0] = 0x78; smw_rom[1] = 0x18;
+    const std::string smw_path = write_temp_file("/tmp/gemos_ra_smw_stream.sfc", smw_rom);
+
+    // Simulated 128 KiB SNES WRAM mapped at jeremy.SNES 0x4004_0000
+    std::vector<uint8_t> wram(128u * 1024u, 0);
+    auto bus_read = [&](uint32_t addr, uint8_t* out, size_t len) -> bool {
+        if (addr >= 0x40040000u && addr + len <= 0x40040000u + wram.size()) {
+            std::memcpy(out, wram.data() + (addr - 0x40040000u), len);
+            return true;
+        }
+        std::memset(out, 0, len);
+        return true;
+    };
+
+    std::vector<uint32_t> awarded_ids;
+    std::string last_user_agent;
+    RetroAchievementsClient ra;
+    ra.init_host([&](const std::string& url, const std::string& post,
+                     const std::string&, const std::string& ua,
+                     std::function<void(int, std::string)> done) {
+        last_user_agent = ua;
+        const std::string req = url + "&" + post;
+        if (req.find("r=login2") != std::string::npos) {
+            done(200, R"({"Success":true,"User":"MarioFan","Token":"TOKSMW","Score":0,"SoftcoreScore":100,"Messages":0})");
+        } else if (req.find("r=gameid") != std::string::npos) {
+            done(200, R"({"Success":true,"GameID":228})");
+        } else if (req.find("r=achievementsets") != std::string::npos) {
+            done(200, big_json);
+        } else if (req.find("r=startsession") != std::string::npos) {
+            done(200, R"({"Success":true,"HardcoreUnlocks":[],"Unlocks":[],"ServerNow":1700000100})");
+        } else if (req.find("r=awardachievement") != std::string::npos) {
+            auto p = req.find("a=");
+            if (p != std::string::npos) awarded_ids.push_back(static_cast<uint32_t>(std::strtoul(req.c_str() + p + 2, nullptr, 10)));
+            done(200, R"({"Success":true,"Score":0,"SoftcoreScore":110,"AchievementID":5001,"AchievementsRemaining":95})");
+        } else {
+            done(200, R"({"Success":true})");
+        }
+    });
+
+    ra.set_enabled(true);
+    ra.begin_login_with_password("MarioFan", "pw", nullptr);
+    ra.poll_responses();
+    CHECK(ra.begin_game_session(core::SystemType::SNES, "jeremy.SNES", "", "1.0.0", smw_path, false, bus_read),
+          "SMW-scale streamed SNES session starts cleanly");
+    for (int i = 0; i < 8; ++i) ra.poll_responses();
+
+    auto sum = ra.game_summary();
+    CHECK(sum.identified && sum.game_id == 228 && sum.game_title == "Super Mario World",
+          "Streamed >95 KB SMW set identifies GameId 228 (Super Mario World)");
+    CHECK(sum.num_core == 96 && sum.points_core == 960,
+          "Streamed SMW set loads all 96 core achievements (960 pts) and drops bonus/unofficial");
+
+    auto achs = ra.list_achievements();
+    CHECK(achs.size() == 96, "list_achievements() returns all 96 streamed achievements");
+    bool found_first = false, found_last = false;
+    for (const auto& a : achs) {
+        if (a.id == 5001 && a.title == "Stage 1: \"Star\" [Exit]" &&
+            a.description == "Clear stage #1 with {100%} dragon coins") {
+            found_first = true;
+        }
+        if (a.id == 5096 && a.title == "Stage 96: \"Star\" [Exit]" &&
+            a.description == "Clear stage #96 with {100%} dragon coins") {
+            found_last = true;
+        }
+    }
+    CHECK(found_first && found_last,
+          "First (#5001) and last (#5096) streamed achievements preserve escaped quotes and braces");
+
+    // Temp files must be cleaned up after streaming completes
+    FILE* f_resp = std::fopen("/tmp/gemos_ra_resp_test.tmp", "rb");
+    FILE* f_comp = std::fopen("/tmp/gemos_ra_comp_test.tmp", "rb");
+    if (f_resp) std::fclose(f_resp);
+    if (f_comp) std::fclose(f_comp);
+    CHECK(!f_resp && !f_comp, "SD/tmp spill and compacted files cleaned up after streaming load");
+
+    // Step initial idle frame (all WRAM zeros -> triggers become ACTIVE)
+    ra.do_frame();
+    ra.poll_responses();
+    CHECK(awarded_ids.empty(), "No premature unlocks while WRAM is idle");
+
+    // Trigger BOTH achievement #1 (5001) and achievement #96 (5096) live via SNES WRAM
+    wram[0x0100] = 20;
+    wram[0x0019] = 1;
+    wram[0x0096] = 96;
+    ra.do_frame();
+    ra.poll_responses();
+    ra.poll_responses();
+
+    bool awarded_1 = false, awarded_96 = false;
+    for (uint32_t id : awarded_ids) {
+        if (id == 5001) awarded_1 = true;
+        if (id == 5096) awarded_96 = true;
+    }
+    CHECK(awarded_1 && awarded_96,
+          "Both first (#5001) and last (#5096) streamed triggers evaluate and unlock live on SNES WRAM");
+
+    ra.end_game_session();
+    ra.shutdown();
+    std::remove(smw_path.c_str());
+}
+
 int main() {
     test_profiles_and_frame_reader();
     test_patch_compactor();
@@ -1072,6 +1231,7 @@ int main() {
     test_large_nes_multiset_and_client_error();
     test_suppress_unknown_emulator_warning();
     test_streaming_rom_hashers();
+    test_streamed_large_smw_game_set();
 
     std::cout << "\nSummary: " << g_pass << " passed, " << g_fail << " failed.\n";
     return (g_fail == 0) ? 0 : 1;

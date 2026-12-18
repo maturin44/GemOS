@@ -112,8 +112,12 @@ typedef struct rc_operand_t {
     /* An integer value. */
     uint32_t num;
 
-    /* A floating point value. */
+    /* A floating point value. (rcheevos always evaluates FP operands as f32) */
+#ifdef ESP_PLATFORM
+    float dbl;
+#else
     double dbl;
+#endif
   } value;
 
   /* specifies which member of the value union is being used (RC_OPERAND_*) */
