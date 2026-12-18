@@ -4776,6 +4776,12 @@ bool CheatEngine::load_for_rom(SystemType sys,
         return false;
     }
 
+    for (size_t i = 0; i < cheats_.size(); ++i) {
+        cheats_[i].catalog_index = static_cast<uint16_t>(i);
+    }
+    compacted_                 = false;
+    compacted_supported_count_ = 0;
+
     ESP_LOGD(TAG, "Loaded %u working cheats (filtered from %u raw, snes_wram=%d, gba_bios_words=%lu, gb_cave=%uB/%u, md_cave=%uB) from %s",
              static_cast<unsigned>(cheats_.size()),
              static_cast<unsigned>(raw_parsed_count_),
@@ -4789,10 +4795,12 @@ bool CheatEngine::load_for_rom(SystemType sys,
 }
 
 void CheatEngine::clear() {
-    sys_                   = SystemType::Unknown;
-    is_cgb_mode_           = false;
-    snes_wram_direct_      = false;
-    rom_sdram_base_        = 0x3000'0000u;
+    sys_                       = SystemType::Unknown;
+    is_cgb_mode_               = false;
+    snes_wram_direct_          = false;
+    rom_sdram_base_            = 0x3000'0000u;
+    compacted_                 = false;
+    compacted_supported_count_ = 0;
     cht_path_.clear();
     cht_path_.shrink_to_fit();
     last_error_.clear();
@@ -4834,6 +4842,77 @@ void CheatEngine::clear() {
     std::memset(md_csum_orig_word_, 0, sizeof(md_csum_orig_word_));
     md_csum_end_           = 0;
     md_rom_path_.clear();
+    md_rom_path_.shrink_to_fit();
+}
+
+void CheatEngine::compact_for_gameplay() {
+    if (compacted_ || cheats_.empty()) return;
+    const size_t sup = supported_count();
+    compacted_supported_count_ = static_cast<uint16_t>(std::min<size_t>(sup, 65535u));
+
+    const size_t en = enabled_count();
+    std::vector<CheatItem> active;
+    if (en > 0) {
+        active.reserve(en);
+        for (auto& c : cheats_) {
+            if (!c.enabled) continue;
+            // Descriptions are only shown in the Cheats menu and re-hydrated on demand.
+            c.desc.clear();
+            c.desc.shrink_to_fit();
+            active.push_back(std::move(c));
+        }
+    }
+    cheats_.swap(active);
+    if (cheats_.empty()) {
+        std::vector<CheatItem>().swap(cheats_);
+    }
+    if (active_live_count_ == 0) {
+        std::vector<SnesWordPatch>().swap(snes_words_buf_);
+    }
+    compacted_ = true;
+}
+
+bool CheatEngine::expand_from_disk(SystemType sys,
+                                   const std::string& rom_path,
+                                   uint32_t rom_sdram_base,
+                                   uint32_t rom_size,
+                                   uint32_t cart_sram_size,
+                                   bool is_cgb_mode,
+                                   const GbaBiosHookInfo* gba_bios,
+                                   bool snes_wram_direct,
+                                   const std::string& explicit_cht_path) {
+    if (!compacted_) return has_cheats();
+
+    // Parse full .cht into a temporary engine so active hardware hooks, ping-pong slots,
+    // and orig_byte restore records on *this remain completely untouched if SD read fails.
+    std::unique_ptr<CheatEngine> fresh(new (std::nothrow) CheatEngine());
+    if (!fresh) return false;
+    const std::string& cht_override = !explicit_cht_path.empty() ? explicit_cht_path : cht_path_;
+    if (!fresh->load_for_rom(sys, rom_path, rom_sdram_base, rom_size, cart_sram_size,
+                             is_cgb_mode, gba_bios, snes_wram_direct, cht_override)) {
+        return false;
+    }
+
+    // Re-attach every currently enabled cheat (preserving exact orig_byte undo records!)
+    for (auto& act : cheats_) {
+        if (!act.enabled) continue;
+        if (act.catalog_index < fresh->cheats_.size()) {
+            auto& dst = fresh->cheats_[act.catalog_index];
+            dst.enabled     = true;
+            dst.applied_rom = act.applied_rom;
+            if (!act.rom_patches.empty() && act.rom_patches.size() == dst.rom_patches.size()) {
+                dst.rom_patches = std::move(act.rom_patches);
+            }
+        }
+    }
+
+    cheats_.swap(fresh->cheats_);
+    cht_path_                  = std::move(fresh->cht_path_);
+    raw_parsed_count_          = fresh->raw_parsed_count_;
+    compacted_                 = false;
+    compacted_supported_count_ = 0;
+    recompute_active_live_count();
+    return !cheats_.empty();
 }
 
 size_t CheatEngine::enabled_count() const {
@@ -4845,6 +4924,7 @@ size_t CheatEngine::enabled_count() const {
 }
 
 size_t CheatEngine::supported_count() const {
+    if (compacted_) return static_cast<size_t>(compacted_supported_count_);
     size_t n = 0;
     for (const auto& c : cheats_) {
         if (c.supported) ++n;
@@ -4854,8 +4934,8 @@ size_t CheatEngine::supported_count() const {
 
 std::vector<uint16_t> CheatEngine::enabled_indices() const {
     std::vector<uint16_t> out;
-    for (size_t i = 0; i < cheats_.size(); ++i) {
-        if (cheats_[i].enabled) out.push_back(static_cast<uint16_t>(i));
+    for (const auto& c : cheats_) {
+        if (c.enabled) out.push_back(c.catalog_index);
     }
     return out;
 }
@@ -6334,6 +6414,10 @@ void CheatEngine::sync_master_cheats(hal::FpgaBus* fpga) {
 
 bool CheatEngine::set_enabled(hal::FpgaBus* fpga, size_t idx, bool enable) {
     last_error_.clear();
+    if (compacted_) {
+        last_error_ = TRW("Cheats compacted", 35);
+        return false;
+    }
     if (idx >= cheats_.size()) {
         last_error_ = TRW("Invalid cheat", 35);
         return false;
@@ -6413,7 +6497,7 @@ bool CheatEngine::set_enabled(hal::FpgaBus* fpga, size_t idx, bool enable) {
 }
 
 bool CheatEngine::toggle(hal::FpgaBus* fpga, size_t idx) {
-    if (idx >= cheats_.size()) return false;
+    if (compacted_ || idx >= cheats_.size()) return false;
     return set_enabled(fpga, idx, !cheats_[idx].enabled);
 }
 
@@ -6451,6 +6535,9 @@ void CheatEngine::disable_all(hal::FpgaBus* fpga) {
         if (sys_ == SystemType::MegaDrive && (!to_restore.empty() || had_md_wram || had_md_hook)) {
             flush_md_checksum(*fpga);
         }
+    }
+    if (compacted_) {
+        std::vector<CheatItem>().swap(cheats_);
     }
     active_live_count_  = 0;
     active_live_keypad_ = false;

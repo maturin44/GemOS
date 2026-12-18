@@ -5490,7 +5490,7 @@ void MenuRenderer::render_ra_settings(hal::FpgaBus& fpga, const RaSettingsView& 
 
 void MenuRenderer::render_ra_achievements(hal::FpgaBus& fpga,
                                           const net::RaGameSummary& summary,
-                                          const std::vector<net::RaAchievementEntry>& items,
+                                          const std::vector<net::RaAchievementView>& items,
                                           int selected_idx,
                                           int scroll_top) {
     if (!ensure_strip()) return;
@@ -5558,10 +5558,11 @@ void MenuRenderer::render_ra_achievements(hal::FpgaBus& fpga,
     for (int vi = 0; vi < vis; ++vi) {
         const int idx = scroll_top + vi;
         const auto& it = items[static_cast<size_t>(idx)];
+        const bool has_prog = (it.measured_progress && it.measured_progress[0] != '\0');
         char mbuf[32]{};
-        if (!it.unlocked && !it.measured_progress.empty()) {
+        if (!it.unlocked && has_prog) {
             std::snprintf(mbuf, sizeof(mbuf), "%s %lup",
-                          it.measured_progress.c_str(), static_cast<unsigned long>(it.points));
+                          it.measured_progress, static_cast<unsigned long>(it.points));
         } else if (it.missable) {
             std::snprintf(mbuf, sizeof(mbuf), "[M] %lup", static_cast<unsigned long>(it.points));
         } else {
@@ -5571,17 +5572,19 @@ void MenuRenderer::render_ra_achievements(hal::FpgaBus& fpga,
         row_meta_px[vi] = std::min(measure_text_px(row_metas[vi]), 96);
         const int t_px  = std::max(80, CARD_W - 56 - row_meta_px[vi]);
         row_title_px[vi] = t_px;
+        const char* t_cstr = it.title ? it.title : "";
         if (idx == selected_idx) {
-            configure_marquee(it.title, CARD_X + 38, t_px,
+            configure_marquee(t_cstr, CARD_X + 38, t_px,
                               LIST_Y + vi * ROW_H + 1, osd_theme::BLACK, osd_theme::WHITE);
         } else {
-            row_titles[vi] = truncate_text_end_px(it.title, t_px);
+            row_titles[vi] = truncate_text_end_px(t_cstr, t_px);
         }
     }
 
     std::string desc1, desc2;
     if (total > 0) {
-        wrap_two_lines_px(items[static_cast<size_t>(selected_idx)].description, CARD_W - 20, desc1, desc2);
+        const char* d_cstr = items[static_cast<size_t>(selected_idx)].description;
+        wrap_two_lines_px(d_cstr ? d_cstr : "", CARD_W - 20, desc1, desc2);
     } else {
         desc1 = truncate_text_end_px(
             summary.status_text.empty() ? std::string(TRW("No achievements loaded", 38)) : summary.status_text,
@@ -5636,13 +5639,14 @@ void MenuRenderer::render_ra_achievements(hal::FpgaBus& fpga,
                 }
                 const uint16_t fg = sel ? osd_theme::BLACK
                                         : (it.unlocked ? osd_theme::WHITE : osd_theme::GRAY);
+                const bool has_prog = (it.measured_progress && it.measured_progress[0] != '\0');
                 const char* box = it.unlocked ? "[X]"
-                                : (!it.measured_progress.empty() ? "[%]" : "[ ]");
+                                : (has_prog ? "[%]" : "[ ]");
                 draw_text_in_strip(sy, CARD_X + 10, ry + 1, box, fg, 3);
                 if (sel) {
                     draw_text_clipped_in_strip(sy, CARD_X + 38, row_title_px[vi],
                                                CARD_X + 38 - active_marquee_offset(), ry + 1,
-                                               it.title.c_str(), fg);
+                                               it.title ? it.title : "", fg);
                 } else {
                     draw_text_px_in_strip(sy, CARD_X + 38, ry + 1, row_titles[vi].c_str(), fg, row_title_px[vi]);
                 }

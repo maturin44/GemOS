@@ -950,7 +950,7 @@ static std::vector<ScreenEntry> build_screen_registry() {
         sum.rom_hash        = "0123456789abcdef0123456789abcdef";
         sum.rich_presence   = "World 1-3 - Score: 18400";
         sum.core_name       = "jeremy.NES";
-        std::vector<net::RaAchievementEntry> items = {
+        std::vector<net::RaAchievementView> items = {
             {101, 5,  "Grass Land Hero", "Defeat Larry Koopa aboard the World 1 Airship without losing a life.", "", true,  false, true,  false},
             {102, 10, "Coin Collector",  "Collect 50 coins in a single stage before reaching the goal card.",      "32/50", false, false, false, false},
             {103, 10, "Warp Whistle",    "Discover the hidden Magic Whistle behind the white block in World 1-3.", "", false, true,  false, false},

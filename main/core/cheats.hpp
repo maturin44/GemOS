@@ -103,6 +103,7 @@ struct CheatItem {
     bool                        supported{false};
     bool                        is_master{false};
     bool                        applied_rom{false};
+    uint16_t                    catalog_index{0}; // Stable index in full .cht catalog across gameplay compaction
     char                        tag[16]{};   // Short badge: "RAM", "GENIE", "RAM+GG", "MASTER"
 };
 
@@ -219,9 +220,24 @@ public:
 
     void clear();
 
+    // Compact cheats_ down to ONLY enabled entries (~150 B/active cheat, 0 B when 0 enabled)
+    // during gameplay while retaining supported_count() and exact orig_byte undo data.
+    // Call expand_from_disk() when opening the Cheats menu to restore all ON+OFF entries.
+    void compact_for_gameplay();
+    bool expand_from_disk(SystemType sys,
+                          const std::string& rom_path,
+                          uint32_t rom_sdram_base,
+                          uint32_t rom_size,
+                          uint32_t cart_sram_size = 0,
+                          bool is_cgb_mode = false,
+                          const GbaBiosHookInfo* gba_bios = nullptr,
+                          bool snes_wram_direct = false,
+                          const std::string& explicit_cht_path = {});
+    bool is_compacted() const { return compacted_; }
+
     SystemType system() const { return sys_; }
     bool   snes_wram_direct() const { return snes_wram_direct_; }
-    bool   has_cheats() const { return !cheats_.empty(); }
+    bool   has_cheats() const { return !cheats_.empty() || (compacted_ && compacted_supported_count_ > 0); }
     size_t count() const { return cheats_.size(); }
     size_t raw_parsed_count() const { return raw_parsed_count_; }
     size_t enabled_count() const;
@@ -260,6 +276,8 @@ private:
     bool                   is_cgb_mode_{false};
     bool                   snes_wram_direct_{false};
     uint32_t               rom_sdram_base_{0x3000'0000u};
+    bool                   compacted_{false};
+    uint16_t               compacted_supported_count_{0};
     std::string            cht_path_;
     std::string            last_error_;
     std::vector<CheatItem> cheats_;

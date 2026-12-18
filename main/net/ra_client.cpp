@@ -1081,6 +1081,7 @@ bool RetroAchievementsClient::begin_login_from_sd_file(const std::string& path,
 
 void RetroAchievementsClient::logout() {
     end_game_session();
+    ++game_gen_;
     if (client_) rc_client_logout(client_);
     cfg_.username.clear();
     cfg_.token.clear();
@@ -1158,6 +1159,7 @@ bool RetroAchievementsClient::begin_game_session(core::SystemType sys,
     game_identified_ = false;
     session_status_  = "Identifying game...";
     ++http_gen_;
+    ++game_gen_;
 
     RA_LOGI("RA session start: core=%s console=%u hash=%s%s",
             active_profile_.core_name.c_str(),
@@ -1180,6 +1182,7 @@ void RetroAchievementsClient::change_disc(const std::string& new_disc_path) {
     char hash[33]{};
     std::string hash_err;
     if (hash_rom_file_streaming(active_profile_.console_id, new_disc_path, nullptr, hash, hash_err)) {
+        ++game_gen_;
         active_rom_hash_ = hash;
         fallback_rom_hash_.clear();
         rc_client_begin_change_media(client_, hash, rc_change_media_cb, this);
@@ -1199,6 +1202,7 @@ void RetroAchievementsClient::reset_game() {
 void RetroAchievementsClient::end_game_session() {
     if (!session_active_ && !game_loading_) return;
     ++http_gen_;
+    ++game_gen_;
     waiting_login_for_game_ = false;
     pending_fallback_load_  = false;
     defer_http_dispatch_    = false;
@@ -1442,6 +1446,7 @@ void RetroAchievementsClient::poll_responses() {
         // Dispatch deferred fallback hash load strictly AFTER rcheevos callback finishes freeing load_state
         if (pending_fallback_load_ && session_active_ && client_ && !active_rom_hash_.empty()) {
             pending_fallback_load_ = false;
+            ++game_gen_;
             rc_client_begin_load_game(client_, active_rom_hash_.c_str(), rc_load_game_cb, this);
         }
     };
@@ -1611,6 +1616,25 @@ void RetroAchievementsClient::perform_esp_http(const PendingHttpReq& req, Comple
     // Hold a network lease BEFORE waking so poll_idle_park() can never race with connecting
     ScopedWifiLease lease(*wifi_);
     if (!wifi_->is_connected()) {
+        // Reclaim transient UI/menu RAM BEFORE esp_wifi_start() allocates DMA buffers,
+        // preventing "Wi-Fi wake failed (low RAM)" when waking cold mid-game.
+        constexpr size_t kMinWakeFree    = 52 * 1024;
+        constexpr size_t kMinWakeLargest = 20 * 1024;
+        if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < kMinWakeFree ||
+            heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < kMinWakeLargest) {
+            ram_reclaim_requested_.store(true, std::memory_order_release);
+            if (TaskHandle_t ui = notify_task_.load(std::memory_order_acquire)) {
+                xTaskNotifyGive(ui);
+            }
+            for (int w = 0; w < 6 && !stop_worker_.load(std::memory_order_acquire); ++w) {
+                vTaskDelay(pdMS_TO_TICKS(40));
+                if (!ram_reclaim_requested_.load(std::memory_order_acquire) ||
+                    (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) >= kMinWakeFree &&
+                     heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) >= kMinWakeLargest)) {
+                    break;
+                }
+            }
+        }
         if (!wifi_->wake_and_wait(12000, [&]() { return stop_worker_.load(std::memory_order_acquire); })) {
             const esp_err_t werr = wifi_->last_wake_error();
             if (werr == ESP_ERR_NO_MEM) {
@@ -1974,6 +1998,46 @@ std::vector<RaAchievementEntry> RetroAchievementsClient::list_achievements() con
     return out;
 }
 
+std::vector<RaAchievementView> RetroAchievementsClient::list_achievements_view() const {
+    std::vector<RaAchievementView> out;
+    if (!client_ || !game_identified_) return out;
+
+    rc_client_achievement_list_t* list = rc_client_create_achievement_list(
+        client_, RC_CLIENT_ACHIEVEMENT_CATEGORY_CORE, RC_CLIENT_ACHIEVEMENT_LIST_GROUPING_PROGRESS);
+    if (!list) return out;
+
+    size_t total = 0;
+    for (uint32_t b = 0; b < list->num_buckets; ++b) {
+        const auto& bucket = list->buckets[b];
+        for (uint32_t a = 0; a < bucket.num_achievements; ++a) {
+            const rc_client_achievement_t* ach = bucket.achievements[a];
+            if (ach && ach->id < kRaWarningAchievementId) ++total;
+        }
+    }
+    out.reserve(total);
+
+    for (uint32_t b = 0; b < list->num_buckets; ++b) {
+        const auto& bucket = list->buckets[b];
+        for (uint32_t a = 0; a < bucket.num_achievements; ++a) {
+            const rc_client_achievement_t* ach = bucket.achievements[a];
+            if (!ach || ach->id >= kRaWarningAchievementId) continue;
+            RaAchievementView v{};
+            v.id                = ach->id;
+            v.points            = ach->points;
+            v.title             = ach->title ? ach->title : "";
+            v.description       = ach->description ? ach->description : "";
+            v.measured_progress = ach->measured_progress;
+            v.unlocked          = (ach->unlocked != RC_CLIENT_ACHIEVEMENT_UNLOCKED_NONE);
+            v.missable          = (ach->type == RC_CLIENT_ACHIEVEMENT_TYPE_MISSABLE);
+            v.progression       = (ach->type == RC_CLIENT_ACHIEVEMENT_TYPE_PROGRESSION);
+            v.win_condition     = (ach->type == RC_CLIENT_ACHIEVEMENT_TYPE_WIN);
+            out.push_back(v);
+        }
+    }
+    rc_client_destroy_achievement_list(list);
+    return out;
+}
+
 // --- rcheevos Static Callbacks ---
 
 uint32_t RetroAchievementsClient::rc_read_memory_cb(uint32_t address,
@@ -2043,6 +2107,7 @@ void RetroAchievementsClient::rc_load_game_cb(int result, const char* error_mess
 void RetroAchievementsClient::rc_change_media_cb(int result, const char* error_message, rc_client_t* /*client*/, void* userdata) {
     auto* self = static_cast<RetroAchievementsClient*>(userdata);
     if (!self) return;
+    ++self->game_gen_;
     if (result == RC_OK) {
         self->push_toast(RaToastKind::Info, "RetroAchievements", "Disc recognized (Softcore)", 0, 3000);
     } else if (error_message && error_message[0]) {
@@ -2071,6 +2136,7 @@ void RetroAchievementsClient::handle_login_result(int result, const char* error_
             waiting_login_for_game_ = false;
             std::string h = pending_game_hash_;
             pending_game_hash_.clear();
+            ++game_gen_;
             rc_client_begin_load_game(client_, h.c_str(), rc_load_game_cb, this);
         }
     } else {
@@ -2094,6 +2160,7 @@ void RetroAchievementsClient::handle_login_result(int result, const char* error_
 
 void RetroAchievementsClient::handle_load_game_result(int result, const char* error_message) {
     game_loading_ = false;
+    ++game_gen_;
     if (!session_active_) return;
 
     const auto* g = (result == RC_OK) ? rc_client_get_game_info(client_) : nullptr;
@@ -2152,6 +2219,7 @@ void RetroAchievementsClient::handle_event(const rc_client_event_t* event) {
                             event->achievement->title ? event->achievement->title : "");
                     break;
                 }
+                ++game_gen_;
                 const std::string title = event->achievement->title ? event->achievement->title : "Achievement Unlocked!";
                 const std::string desc  = event->achievement->description ? event->achievement->description : "";
                 push_toast(RaToastKind::Unlock, title, desc, event->achievement->points, 5000);

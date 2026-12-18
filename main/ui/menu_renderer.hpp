@@ -419,7 +419,7 @@ public:
                             int selected_row);
     void render_ra_achievements(hal::FpgaBus& fpga,
                                 const net::RaGameSummary& summary,
-                                const std::vector<net::RaAchievementEntry>& items,
+                                const std::vector<net::RaAchievementView>& items,
                                 int selected_idx,
                                 int scroll_top);
     void render_theme_picker(hal::FpgaBus& fpga,

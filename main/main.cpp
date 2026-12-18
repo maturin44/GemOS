@@ -90,8 +90,9 @@ static std::atomic<uint32_t>           g_art_done_seq{0};
 static std::atomic<bool>               g_batch_scraping{false};
 static bool                            g_hp_plugged  = false;
 static bool                            g_sleeping          = false;
-static bool                            g_ingame_menu       = false;
-static bool                            g_power_dialog_open = false;
+static bool                            g_ingame_menu            = false;
+static bool                            g_ingame_cheats_page_open = false;
+static bool                            g_power_dialog_open      = false;
 
 static bool                            g_tz_auto          = true;
 static int                             g_tz_offset_min    = 0;
@@ -2203,7 +2204,8 @@ static void ui_task(void*) {
     int  ingame_gbmode_sel        = 1;
     int  ingame_disc_sel          = 0;
     std::vector<std::string> ingame_disc_list;   // Change Disc candidates (multi-disc cores)
-    std::vector<gamebub::net::RaAchievementEntry> ingame_ra_items;
+    std::vector<gamebub::net::RaAchievementView> ingame_ra_items;
+    uint32_t ingame_ra_items_gen  = 0;
     gamebub::net::RaGameSummary ingame_ra_summary{};
     bool pending_gb_cart_dmg      = false;
     std::vector<gamebub::core::CheatCandidate> ingame_src_candidates;
@@ -3294,13 +3296,20 @@ static void ui_task(void*) {
     auto download_rom_opt_candidate = [&](const std::string& cand_name,
                                           gamebub::hal::InputState& cur_in) __attribute__((noinline)) {
         if (!ensure_wifi_ready_for_action(TRW("Download cheats for this game?", 39), false, cur_in)) {
-            cheat_src_candidates.clear();
-            cheat_src_rows.clear();
+            shrink_clear_vec(cheat_src_candidates);
+            shrink_clear_vec(cheat_src_rows);
+            if (rom_opt_cheat_ready && !rom_cheats_engine.has_cheats()) {
+                refresh_rom_options();
+            }
             screen = UiScreen::RomOptions;
             needs_redraw = true;
             return;
         }
         g_scraper.disconnect_and_wait(1500);
+        rom_cheats_engine.clear();
+        shrink_clear_vec(rom_cheat_rows);
+        shrink_clear_vec(window);
+        g_ui.release_strip();
         gamebub::net::ScopedWifiLease wifi_lease(g_wifi);
         g_wifi.set_power_save(false);
         gamebub::core::CheatDownloadResult res{};
@@ -3310,6 +3319,7 @@ static void ui_task(void*) {
                 pc, cand_name,
                 [&](const char* status) {
                     g_ui.render_message(g_fpga, TRW("DOWNLOADING CHEATS...", 40), status ? TR(status) : "");
+                    g_ui.release_strip();
                 },
                 (pc.sys == gamebub::core::SystemType::GBA) ? get_gba_bios_info() : nullptr,
                 cheat_src_catalog_sys,
@@ -3320,6 +3330,7 @@ static void ui_task(void*) {
                 rom_opt_sys, rom_opt_path, cand_name,
                 [&](const char* status) {
                     g_ui.render_message(g_fpga, TRW("DOWNLOADING CHEATS...", 40), status ? TR(status) : "");
+                    g_ui.release_strip();
                 },
                 (eff == gamebub::core::SystemType::GBA) ? get_gba_bios_info() : nullptr,
                 snes_wram_direct_for_rom_opt(),
@@ -3338,8 +3349,8 @@ static void ui_task(void*) {
                                 TR(res.error_msg));
         }
         vTaskDelay(pdMS_TO_TICKS(1500));
-        cheat_src_candidates.clear();
-        cheat_src_rows.clear();
+        shrink_clear_vec(cheat_src_candidates);
+        shrink_clear_vec(cheat_src_rows);
         cheat_last_query.clear();
         refresh_rom_options();
         if (res.ok && rom_opt_actions.size() > 1 && rom_opt_actions[1] == RomOptAction::ManageCheats) {
@@ -3393,6 +3404,7 @@ static void ui_task(void*) {
         shrink_clear_vec(wifi_nets);
         shrink_clear_vec(ingame_disc_list);
         shrink_clear_vec(ingame_ra_items);
+        ingame_ra_items_gen = 0;
         shrink_clear_vec(ingame_src_candidates);
         shrink_clear_vec(ig_rows);
         shrink_clear_vec(ig_actions);
@@ -4361,9 +4373,11 @@ static void ui_task(void*) {
             if (!g_launcher || !g_launcher->is_running()) {
                 shrink_clear(ingame_disc_list);
                 shrink_clear(ingame_ra_items);
+                ingame_ra_items_gen = 0;
                 shrink_clear(ingame_src_candidates);
             } else if (!g_ingame_menu || ingame_page != InGamePage::Achievements) {
                 shrink_clear(ingame_ra_items);
+                ingame_ra_items_gen = 0;
             }
         }
 
@@ -4923,7 +4937,12 @@ static void ui_task(void*) {
         // When a game is running on the FPGA, handle active gameplay and the in-game Home menu overlay
         if (g_launcher && g_launcher->is_running()) {
             poll_battery_if_due(last_batt_us, screen, needs_redraw);
+            g_ingame_cheats_page_open = (g_ingame_menu && ingame_page == InGamePage::Cheats);
             g_ra.poll_responses();
+            if (!ingame_ra_items.empty() && ingame_ra_items_gen != g_ra.game_generation()) {
+                shrink_clear_vec(ingame_ra_items);
+                ingame_ra_items_gen = 0;
+            }
             if (now_us - last_wifi_park_poll_us >= 1'000'000) {
                 last_wifi_park_poll_us = now_us;
                 const bool ra_keepalive = ra_wants_network() && g_ra.needs_live_network();
@@ -5188,12 +5207,23 @@ static void ui_task(void*) {
             if (g_launcher->has_on_demand_files()) {
                 g_launcher->poll_core_requests();
             }
-            if (ingame_page == InGamePage::Achievements && ingame_ra_summary.loading) {
+            if (ingame_page == InGamePage::Achievements &&
+                (ingame_ra_summary.loading || ingame_ra_items_gen != g_ra.game_generation())) {
                 const auto cur_sum = g_ra.game_summary();
-                if (!cur_sum.loading || cur_sum.identified != ingame_ra_summary.identified ||
+                const uint32_t cur_gen = g_ra.game_generation();
+                if (cur_gen != ingame_ra_items_gen || !cur_sum.loading ||
+                    cur_sum.identified != ingame_ra_summary.identified ||
                     cur_sum.status_text != ingame_ra_summary.status_text) {
                     ingame_ra_summary   = cur_sum;
-                    ingame_ra_items     = g_ra.list_achievements();
+                    ingame_ra_items     = g_ra.list_achievements_view();
+                    ingame_ra_items_gen = cur_gen;
+                    const int n_ra      = static_cast<int>(ingame_ra_items.size());
+                    if (n_ra <= 0) {
+                        ingame_ra_sel = ingame_ra_scroll = 0;
+                    } else {
+                        if (ingame_ra_sel >= n_ra) ingame_ra_sel = n_ra - 1;
+                        if (ingame_ra_scroll > ingame_ra_sel) ingame_ra_scroll = ingame_ra_sel;
+                    }
                     ingame_needs_redraw = true;
                 }
             }
@@ -5310,7 +5340,15 @@ static void ui_task(void*) {
                     rows.push_back({TRW("Clock HH:MM", 23),   g_perf_osd.has_metric(perf_metric::CLOCK)   ? TRW("[ ON ]", 10) : TRW("[OFF ]", 10), false, false});
                     rows.push_back({TRW("FPGA Stall %", 23),  g_perf_osd.has_metric(perf_metric::STALL)   ? TRW("[ ON ]", 10) : TRW("[OFF ]", 10), false, false});
                 } else if (ingame_page == InGamePage::Cheats) {
-                    if (g_launcher->has_cheats()) {
+                    if (g_launcher->cheats().is_compacted()) {
+                        g_launcher->ensure_cheats_loaded();
+                    }
+                    if (g_launcher->cheats().is_compacted()) {
+                        rows.push_back({TRW("Cheat file unreadable (SD?)", 34), "", false, false});
+                        if (g_launcher->cheats().enabled_count() > 0) {
+                            rows.push_back({TRW("Press X to disable active cheats", 34), "", false, true});
+                        }
+                    } else if (g_launcher->has_cheats()) {
                         const auto& list = g_launcher->cheats().items();
                         rows.reserve(list.size());
                         for (const auto& c : list) {
@@ -5404,17 +5442,19 @@ static void ui_task(void*) {
                 g_input.sync_dock_hid(g_fpga, g_usb, dock_snap, g_launcher->active_external_core_id(), /*has_focus=*/false);
                 g_launcher->resume_game();
                 g_dac.set_power_down(0, false);
-                g_ingame_menu       = false;
-                ingame_page         = InGamePage::Main;
+                g_ingame_menu             = false;
+                g_ingame_cheats_page_open = false;
+                ingame_page               = InGamePage::Main;
                 shrink_clear_vec(ingame_src_candidates);
                 shrink_clear_vec(ingame_ra_items);
+                ingame_ra_items_gen = 0;
                 shrink_clear_vec(ingame_disc_list);
                 shrink_clear_vec(ig_rows);
                 shrink_clear_vec(ig_actions);
                 ig_rows_dirty       = true;
                 ingame_needs_redraw = false;
                 last_cheat_tick_us  = 0; // Apply any newly enabled live RAM/WRAM cheats on first resumed frame
-                g_launcher->unload_idle_cheats();
+                g_launcher->compact_cheats();
                 sync_perf_hud_state();
                 release_strip_if_ingame_idle();
                 prev            = g_input.poll(g_fpga, &dock_snap);
@@ -5425,8 +5465,11 @@ static void ui_task(void*) {
 
             auto execute_exit_game = [&](bool sync_gb_cart, bool skip_save_read, bool from_bios) __attribute__((noinline)) {
                 g_ui.clear_marquee();
-                g_ra.end_game_session();
+                // Clear zero-copy achievement views BEFORE rc_client_unload_game() frees game->buffer!
                 shrink_clear_vec(ingame_ra_items);
+                ingame_ra_items_gen = 0;
+                g_ingame_cheats_page_open = false;
+                g_ra.end_game_session();
                 shrink_clear_vec(ingame_disc_list);
                 ra_toast_active = false;
                 ra_ind_visible  = false;
@@ -5582,6 +5625,14 @@ static void ui_task(void*) {
                     return;
                 }
                 g_scraper.disconnect_and_wait(1500);
+                // Reclaim menu rows, disabled cheat catalog, RA views, and strip before opening mbedTLS HTTPS
+                shrink_clear_vec(rows);
+                shrink_clear_vec(actions);
+                ig_rows_dirty = true;
+                shrink_clear_vec(ingame_ra_items);
+                ingame_ra_items_gen = 0;
+                g_launcher->compact_cheats();
+                g_ui.release_strip();
                 gamebub::core::CheatSearchResult sr{};
                 {
                     gamebub::net::ScopedWifiLease wifi_lease(g_wifi);
@@ -5591,6 +5642,7 @@ static void ui_task(void*) {
                         prows.push_back({st ? TR(st) : TRW("Working...", 34), "", false, true});
                         g_ui.render_ingame_menu(g_fpga, TRW("SEARCHING CHEATS...", 29), prows, 0,
                                                 "", TRW("Please wait...", 35));
+                        g_ui.release_strip();
                     };
                     const auto eff = g_launcher->is_physical_cart()
                                          ? g_launcher->active_physical_cart().sys
@@ -5634,6 +5686,14 @@ static void ui_task(void*) {
                     return;
                 }
                 g_scraper.disconnect_and_wait(1500);
+                // Reclaim menu rows, disabled cheat catalog, RA views, and strip before opening mbedTLS HTTPS
+                shrink_clear_vec(rows);
+                shrink_clear_vec(actions);
+                ig_rows_dirty = true;
+                shrink_clear_vec(ingame_ra_items);
+                ingame_ra_items_gen = 0;
+                g_launcher->compact_cheats();
+                g_ui.release_strip();
                 gamebub::core::CheatDownloadResult res{};
                 {
                     gamebub::net::ScopedWifiLease wifi_lease(g_wifi);
@@ -5643,6 +5703,7 @@ static void ui_task(void*) {
                         prows.push_back({st ? TR(st) : TRW("Working...", 34), "", false, true});
                         g_ui.render_ingame_menu(g_fpga, TRW("DOWNLOADING CHEATS...", 29), prows, 0,
                                                 "", TRW("Please wait...", 35));
+                        g_ui.release_strip();
                     };
                     if (g_launcher->is_physical_cart()) {
                         const auto& pc = g_launcher->active_physical_cart();
@@ -5667,7 +5728,7 @@ static void ui_task(void*) {
                 } else {
                     g_wifi.set_power_save(true);
                 }
-                ingame_src_candidates.clear();
+                shrink_clear_vec(ingame_src_candidates);
                 ingame_cheat_query.clear();
                 ingame_page = InGamePage::Cheats;
                 if (res.ok) {
@@ -5702,6 +5763,14 @@ static void ui_task(void*) {
                     return;
                 }
                 g_scraper.disconnect_and_wait(1500);
+                // Reclaim menu rows, disabled cheat catalog, RA views, and strip before opening mbedTLS HTTPS
+                shrink_clear_vec(rows);
+                shrink_clear_vec(actions);
+                ig_rows_dirty = true;
+                shrink_clear_vec(ingame_ra_items);
+                ingame_ra_items_gen = 0;
+                g_launcher->compact_cheats();
+                g_ui.release_strip();
                 gamebub::core::CheatSearchResult sr{};
                 {
                     gamebub::net::ScopedWifiLease wifi_lease(g_wifi);
@@ -5711,6 +5780,7 @@ static void ui_task(void*) {
                         prows.push_back({st ? TR(st) : TRW("Working...", 34), "", false, true});
                         g_ui.render_ingame_menu(g_fpga, TRW("FINDING CHEATS...", 29), prows, 0,
                                                 "", TRW("Please wait...", 35));
+                        g_ui.release_strip();
                     };
                     if (g_launcher->is_physical_cart()) {
                         sr = gamebub::core::CheatEngine::search_for_physical_cart(
@@ -5843,7 +5913,7 @@ static void ui_task(void*) {
                     }
                 }
             } else if (ingame_page == InGamePage::CheatSelect && edge(cur.b, prev.b)) {
-                ingame_src_candidates.clear();
+                shrink_clear_vec(ingame_src_candidates);
                 ingame_page = InGamePage::Cheats;
                 if (!ra_wants_network()) g_wifi.park_now();
                 ingame_notice.clear();
@@ -5852,7 +5922,8 @@ static void ui_task(void*) {
             } else if (ingame_page == InGamePage::Achievements) {
                 const int n_ra = static_cast<int>(ingame_ra_items.size());
                 if (edge(cur.b, prev.b)) {
-                    ingame_ra_items.clear();
+                    shrink_clear_vec(ingame_ra_items);
+                    ingame_ra_items_gen = 0;
                     ingame_page = InGamePage::Main;
                     ingame_notice.clear();
                     rebuild_ingame_rows();
@@ -5877,6 +5948,12 @@ static void ui_task(void*) {
                     ingame_needs_redraw = true;
                 }
             } else if (ingame_page != InGamePage::Main && edge(cur.b, prev.b)) {
+                if (ingame_page == InGamePage::Cheats) {
+                    g_launcher->compact_cheats();
+                    shrink_clear_vec(rows);
+                } else if (ingame_page == InGamePage::DiscSelect) {
+                    shrink_clear_vec(ingame_disc_list);
+                }
                 ingame_page = InGamePage::Main;
                 if (!ra_wants_network()) g_wifi.park_now();
                 ingame_notice.clear();
@@ -5935,8 +6012,10 @@ static void ui_task(void*) {
                         std::string msg;
                         const esp_err_t derr = g_launcher->change_disc(chosen, msg);
                         if (derr == ESP_OK) {
+                            shrink_clear_vec(ingame_ra_items);
+                            ingame_ra_items_gen = 0;
                             g_ra.change_disc(chosen);
-                            ingame_disc_list.clear();
+                            shrink_clear_vec(ingame_disc_list);
                             resume_from_menu();
                             show_toast(TR(msg), needs_redraw, 2'400'000);
                             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(16));
@@ -6005,7 +6084,7 @@ static void ui_task(void*) {
                     ingame_needs_redraw = true;
                 } else if (edge(cur.y, prev.y)) {
                     start_ingame_cheat_search(/*force_picker=*/true);
-                } else if (!rows.empty() &&
+                } else if (!rows.empty() && !g_launcher->cheats().is_compacted() &&
                            (edge(cur.a, prev.a) || edge(cur.left, prev.left) || edge(cur.right, prev.right))) {
                     const size_t cidx = static_cast<size_t>(ingame_cheat_sel);
                     if (g_launcher->toggle_cheat(cidx)) {
@@ -6054,18 +6133,21 @@ static void ui_task(void*) {
                     g_usb.get_snapshot(dock_snap);
                     g_input.set_core_runtime_info(g_fpga, g_launcher->framework_version(),
                                                   g_launcher->input_caps(), &dock_snap);
-                    ingame_boot_rtc     = g_launcher->active_has_rtc();
+                    ingame_boot_rtc           = g_launcher->active_has_rtc();
                     g_dac.set_power_down(0, false);
-                    g_ingame_menu       = false;
-                    ingame_page         = InGamePage::Main;
+                    g_ingame_menu             = false;
+                    g_ingame_cheats_page_open = false;
+                    ingame_page               = InGamePage::Main;
                     shrink_clear_vec(ingame_src_candidates);
                     shrink_clear_vec(ingame_ra_items);
+                    ingame_ra_items_gen = 0;
                     shrink_clear_vec(ingame_disc_list);
                     shrink_clear_vec(ig_rows);
                     shrink_clear_vec(ig_actions);
                     ig_rows_dirty       = true;
                     ingame_needs_redraw = false;
                     last_cheat_tick_us  = 0;
+                    g_launcher->compact_cheats();
                     sync_perf_hud_state();
                     release_strip_if_ingame_idle();
                     prev                = g_input.poll(g_fpga, &dock_snap);
@@ -6075,11 +6157,12 @@ static void ui_task(void*) {
                     ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(16));
                     continue;
                 } else if (entry.action == InGameAction::Achievements && edge(cur.a, prev.a)) {
-                    ingame_ra_summary = g_ra.game_summary();
-                    ingame_ra_items   = g_ra.list_achievements();
-                    ingame_ra_sel     = 0;
-                    ingame_ra_scroll  = 0;
-                    ingame_page       = InGamePage::Achievements;
+                    ingame_ra_summary   = g_ra.game_summary();
+                    ingame_ra_items     = g_ra.list_achievements_view();
+                    ingame_ra_items_gen = g_ra.game_generation();
+                    ingame_ra_sel       = 0;
+                    ingame_ra_scroll    = 0;
+                    ingame_page         = InGamePage::Achievements;
                     ingame_notice.clear();
                     ingame_needs_redraw = true;
                 } else if (entry.action == InGameAction::ChangeDisc && edge(cur.a, prev.a)) {
@@ -6281,8 +6364,18 @@ static void ui_task(void*) {
                                             "", TRW("A/L/R:Toggle  B:Back  HOME:Resume", 35));
                 } else if (ingame_page == InGamePage::Achievements) {
                     ingame_ra_summary = g_ra.game_summary();
-                    if (ingame_ra_items.empty() && ingame_ra_summary.identified) {
-                        ingame_ra_items = g_ra.list_achievements();
+                    const uint32_t cur_gen = g_ra.game_generation();
+                    if ((ingame_ra_items.empty() && ingame_ra_summary.identified) ||
+                        ingame_ra_items_gen != cur_gen) {
+                        ingame_ra_items     = g_ra.list_achievements_view();
+                        ingame_ra_items_gen = cur_gen;
+                        const int n_ra      = static_cast<int>(ingame_ra_items.size());
+                        if (n_ra <= 0) {
+                            ingame_ra_sel = ingame_ra_scroll = 0;
+                        } else {
+                            if (ingame_ra_sel >= n_ra) ingame_ra_sel = n_ra - 1;
+                            if (ingame_ra_scroll > ingame_ra_sel) ingame_ra_scroll = ingame_ra_sel;
+                        }
                     }
                     g_ui.render_ra_achievements(g_fpga, ingame_ra_summary, ingame_ra_items,
                                                 ingame_ra_sel, ingame_ra_scroll);
@@ -6399,6 +6492,7 @@ static void ui_task(void*) {
 
         // 3. OS Menus (handheld + docked USB/Bluetooth controllers unified)
         sync_crt_menu_audio();
+        g_ingame_cheats_page_open = false;
         g_ra.poll_responses();
         if (g_ra.auth_state() != ra_last_auth_state) {
             ra_last_auth_state = g_ra.auth_state();
@@ -6752,6 +6846,9 @@ static void ui_task(void*) {
                         continue;
                     }
                 } else if (act == RomOptAction::ManageCheats && edge(cur.a, prev.a)) {
+                    if (rom_opt_cheat_ready && !rom_cheats_engine.has_cheats()) {
+                        refresh_rom_options();
+                    }
                     rom_cheat_sel = 0;
                     rebuild_rom_cheat_rows();
                     screen = UiScreen::RomCheats;
@@ -6761,11 +6858,16 @@ static void ui_task(void*) {
                         needs_redraw = true;
                     } else {
                         g_scraper.disconnect_and_wait(1500);
+                        rom_cheats_engine.clear();
+                        shrink_clear_vec(rom_cheat_rows);
+                        shrink_clear_vec(window);
+                        g_ui.release_strip();
                         gamebub::net::ScopedWifiLease wifi_lease(g_wifi);
                         g_wifi.set_power_save(false);
                         gamebub::core::CheatSearchResult sr{};
                         auto prog = [&](const char* status) {
                             g_ui.render_message(g_fpga, TRW("FINDING CHEATS...", 40), status ? TR(status) : "");
+                            g_ui.release_strip();
                         };
                         if (rom_opt_is_cart) {
                             sr = gamebub::core::CheatEngine::search_for_physical_cart(
@@ -6780,14 +6882,15 @@ static void ui_task(void*) {
                             g_ui.render_message(g_fpga, TRW("CHEAT SEARCH FAILED", 40),
                                                 sr.error_msg.empty() ? std::string(TRW("Catalog fetch failed", 40)) : TR(sr.error_msg));
                             vTaskDelay(pdMS_TO_TICKS(1500));
+                            refresh_rom_options();
                             needs_redraw = true;
                             g_usb.get_snapshot(dock_snap);
                             cur = g_input.poll(g_fpga, &dock_snap);
                         } else if (sr.candidates.empty()) {
                             g_ui.render_message(g_fpga, TRW("NO AUTO MATCH FOUND", 40), TRW("Opening manual search...", 40));
                             vTaskDelay(pdMS_TO_TICKS(900));
-                            cheat_src_candidates.clear();
-                            cheat_src_rows.clear();
+                            shrink_clear_vec(cheat_src_candidates);
+                            shrink_clear_vec(cheat_src_rows);
                             open_rom_cheat_osk(clean_title_for_cheat_search(rom_opt_title));
                             g_usb.get_snapshot(dock_snap);
                             cur = g_input.poll(g_fpga, &dock_snap);
@@ -6914,6 +7017,7 @@ static void ui_task(void*) {
             } else if (edge(cur.start, prev.start)) {
                 sync_rom_opt_cheats_to_session();
                 rom_cheats_engine.clear();
+                shrink_clear_vec(rom_cheat_rows);
                 if (rom_opt_is_cart) {
                     const UiScreen ret = (rom_opt_return_scr == UiScreen::PowerMenu)
                                              ? (g_ui_classic ? UiScreen::Browser : UiScreen::Home)
@@ -6961,8 +7065,11 @@ static void ui_task(void*) {
         else if (screen == UiScreen::CheatSourceSelect) {
             const int total = static_cast<int>(cheat_src_candidates.size());
             if (edge(cur.b, prev.b)) {
-                cheat_src_candidates.clear();
-                cheat_src_rows.clear();
+                shrink_clear_vec(cheat_src_candidates);
+                shrink_clear_vec(cheat_src_rows);
+                if (rom_opt_cheat_ready && !rom_cheats_engine.has_cheats()) {
+                    refresh_rom_options();
+                }
                 screen = UiScreen::RomOptions;
                 needs_redraw = true;
             } else if (edge(cur.x, prev.x)) {
@@ -8567,6 +8674,8 @@ static void ui_task(void*) {
                         osk_text.clear();
                         if (ensure_wifi_ready_for_action(TRW("Sign in to RetroAchievements?", 39), false, cur)) {
                             g_scraper.disconnect_and_wait(1500);
+                            shrink_clear_vec(window);
+                            g_ui.release_strip();
                             g_ra.begin_login_with_password(ra_osk_username, pw,
                                 [&ra_status_override, &needs_redraw](bool ok, const std::string& msg) {
                                     ra_status_override = msg;
@@ -8603,6 +8712,10 @@ static void ui_task(void*) {
                         return;
                     }
                     g_scraper.disconnect_and_wait(1500);
+                    rom_cheats_engine.clear();
+                    shrink_clear_vec(rom_cheat_rows);
+                    shrink_clear_vec(window);
+                    g_ui.release_strip();
                     gamebub::net::ScopedWifiLease wifi_lease(g_wifi);
                     g_wifi.set_power_save(false);
                     const auto eff = rom_opt_is_cart
@@ -8612,6 +8725,7 @@ static void ui_task(void*) {
                         eff, osk_text,
                         [&](const char* status) {
                             g_ui.render_message(g_fpga, TRW("SEARCHING CHEATS...", 40), status ? TR(status) : "");
+                            g_ui.release_strip();
                         },
                         snes_wram_direct_for_rom_opt());
                     g_wifi.set_power_save(true);
@@ -9053,7 +9167,7 @@ extern "C" void app_main(void) {
     });
     g_ra.set_reclaim_ram_callback([]() {
         g_ui.release_strip();
-        if (g_launcher) g_launcher->release_transient_ram();
+        if (g_launcher) g_launcher->release_transient_ram(/*allow_compact_cheats=*/!g_ingame_cheats_page_open);
     });
     g_scraper.start(
         [](const std::string& path, bool ok) {

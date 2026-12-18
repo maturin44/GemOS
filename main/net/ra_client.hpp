@@ -82,6 +82,20 @@ struct RaAchievementEntry {
     bool        win_condition{false};
 };
 
+// Zero-copy view pointing directly into rcheevos's loaded game buffer (0 heap string allocations).
+// Valid strictly while game_generation() is unchanged (invalidated on unload, reload, disc swap, or logout).
+struct RaAchievementView {
+    uint32_t    id{0};
+    uint32_t    points{0};
+    const char* title{""};
+    const char* description{""};
+    const char* measured_progress{""};
+    bool        unlocked{false};
+    bool        missable{false};
+    bool        progression{false};
+    bool        win_condition{false};
+};
+
 struct RaGameSummary {
     bool        active{false};
     bool        loading{false};
@@ -199,6 +213,8 @@ public:
     const RaChallengeState& challenge_state() const { return challenge_state_; }
     RaGameSummary           game_summary() const;
     std::vector<RaAchievementEntry> list_achievements() const;
+    std::vector<RaAchievementView>  list_achievements_view() const;
+    uint32_t                game_generation() const { return game_gen_; }
     std::string             build_user_agent() const;
 
     // Flush any queued offline softcore unlocks when Wi-Fi is available
@@ -266,6 +282,7 @@ private:
     std::string         fallback_rom_hash_;
     std::string         session_status_;
     uint32_t            http_gen_{1};
+    uint32_t            game_gen_{1};
     size_t              pending_queue_count_{0};
     int64_t             last_idle_ms_{0};
     int64_t             last_queue_flush_ms_{0};

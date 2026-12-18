@@ -1177,6 +1177,25 @@ static void test_streamed_large_smw_game_set() {
 
     auto achs = ra.list_achievements();
     CHECK(achs.size() == 96, "list_achievements() returns all 96 streamed achievements");
+    auto views = ra.list_achievements_view();
+    CHECK(views.size() == achs.size(), "list_achievements_view() returns all 96 zero-copy views");
+    bool view_matches = (views.size() == achs.size());
+    for (size_t i = 0; view_matches && i < achs.size(); ++i) {
+        if (views[i].id != achs[i].id ||
+            views[i].points != achs[i].points ||
+            views[i].unlocked != achs[i].unlocked ||
+            views[i].missable != achs[i].missable ||
+            views[i].progression != achs[i].progression ||
+            views[i].win_condition != achs[i].win_condition ||
+            std::strcmp(views[i].title, achs[i].title.c_str()) != 0 ||
+            std::strcmp(views[i].description, achs[i].description.c_str()) != 0 ||
+            std::strcmp(views[i].measured_progress, achs[i].measured_progress.c_str()) != 0) {
+            view_matches = false;
+        }
+    }
+    CHECK(view_matches, "Zero-copy list_achievements_view() matches list_achievements() field-for-field across all 96 items");
+    const uint32_t gen_loaded = ra.game_generation();
+
     bool found_first = false, found_last = false;
     for (const auto& a : achs) {
         if (a.id == 5001 && a.title == "Stage 1: \"Star\" [Exit]" &&
@@ -1218,8 +1237,21 @@ static void test_streamed_large_smw_game_set() {
     }
     CHECK(awarded_1 && awarded_96,
           "Both first (#5001) and last (#5096) streamed triggers evaluate and unlock live on SNES WRAM");
+    CHECK(ra.game_generation() > gen_loaded,
+          "game_generation() advances on achievement unlock so zero-copy UI views refresh");
+    const uint32_t gen_after_unlock = ra.game_generation();
+    auto views_after = ra.list_achievements_view();
+    int unlocked_views = 0;
+    for (const auto& v : views_after) {
+        if (v.unlocked) ++unlocked_views;
+    }
+    CHECK(unlocked_views == 2, "Refreshed zero-copy view reflects both unlocked achievements");
 
+    views.clear();
+    views_after.clear();
     ra.end_game_session();
+    CHECK(ra.game_generation() > gen_after_unlock && ra.list_achievements_view().empty(),
+          "end_game_session() advances game_generation() and clears list_achievements_view()");
     ra.shutdown();
     std::remove(smw_path.c_str());
 }
