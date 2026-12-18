@@ -1159,12 +1159,15 @@ static void test_streamed_large_smw_game_set() {
         }
     });
 
+    int reclaim_calls = 0;
+    ra.set_reclaim_ram_callback([&]() { ++reclaim_calls; });
     ra.set_enabled(true);
     ra.begin_login_with_password("MarioFan", "pw", nullptr);
     ra.poll_responses();
     CHECK(ra.begin_game_session(core::SystemType::SNES, "jeremy.SNES", "", "1.0.0", smw_path, false, bus_read),
           "SMW-scale streamed SNES session starts cleanly");
     for (int i = 0; i < 8; ++i) ra.poll_responses();
+    CHECK(reclaim_calls >= 1, "Reclaim RAM callback fires before streaming large r=achievementsets");
 
     auto sum = ra.game_summary();
     CHECK(sum.identified && sum.game_id == 228 && sum.game_title == "Super Mario World",

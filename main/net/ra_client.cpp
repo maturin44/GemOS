@@ -1252,6 +1252,11 @@ void RetroAchievementsClient::idle() {
 }
 
 void RetroAchievementsClient::poll_responses() {
+#ifndef GEMOS_RA_HOST_TEST
+    if (ram_reclaim_requested_.exchange(false, std::memory_order_acq_rel)) {
+        if (reclaim_ram_cb_) reclaim_ram_cb_();
+    }
+#endif
     auto dispatch_one = [&](CompletedHttpResp& resp) {
         if (in_flight_http_ > 0) --in_flight_http_;
 
@@ -1286,6 +1291,10 @@ void RetroAchievementsClient::poll_responses() {
         size_t      body_len = resp.body.size();
         const bool  spilled  = !resp.tmp_file.empty();
         bool        streamed = false;
+#ifndef GEMOS_RA_HOST_TEST
+        void*       tls_guard    = nullptr;
+        size_t      tls_guard_sz = 0;
+#endif
 
         if (spilled && resp.is_game_sets && resp.http_status == 200) {
             // Stream r=achievementsets directly from SD one achievement at a time inside
@@ -1293,30 +1302,25 @@ void RetroAchievementsClient::poll_responses() {
             // ~90-120 KiB down to ~11-15 KiB (subset->achievements array only).
             struct stat st{};
             if (stat(resp.tmp_file.c_str(), &st) == 0 && st.st_size > 0) {
+                // Always reclaim transient UI/cheat buffers first so rcheevos packs into clean DRAM.
+                if (reclaim_ram_cb_) reclaim_ram_cb_();
 #ifndef GEMOS_RA_HOST_TEST
-                const size_t file_sz = static_cast<size_t>(st.st_size);
-                if (file_sz > 24 * 1024u ||
-                    heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 96 * 1024u ||
-                    heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < 24 * 1024u) {
-                    if (reclaim_ram_cb_) reclaim_ram_cb_();
+                // Keep ra_http (10 KiB stack) ALREADY running before reserving tls_guard so
+                // r=startsession right after load never steals 10 KiB out of the freed TLS island!
+                ensure_http_worker();
+                // Pin a dedicated 24 KiB contiguous island so rcheevos's 2 KiB chunks cannot
+                // fragment the largest free block below mbedTLS's 18 KiB requirement.
+                for (size_t try_sz : {24u * 1024u, 22u * 1024u, 20u * 1024u}) {
+                    tls_guard = heap_caps_malloc(try_sz, MALLOC_CAP_INTERNAL);
+                    if (tls_guard) {
+                        tls_guard_sz = try_sz;
+                        break;
+                    }
                 }
-                if (in_flight_http_ == 0 &&
-                    (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 80 * 1024u ||
-                     heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < 20 * 1024u)) {
-                    stop_http_worker();
-                }
-                if (in_flight_http_ == 0 &&
-                    (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 56 * 1024u ||
-                     heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < 16 * 1024u)) {
-                    RA_LOGI("RA stream load (%u B): SRAM tight (free=%u, largest=%u), parking Wi-Fi temporarily",
-                            static_cast<unsigned>(file_sz),
-                            static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
-                            static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
-                    if (wifi_) wifi_->park_now();
-                }
-                RA_LOGI("RA streaming game set from %s (%ld B; free=%u, largest=%u)",
+                RA_LOGI("RA streaming game set from %s (%ld B; guard=%u B, free=%u, largest=%u)",
                         resp.tmp_file.c_str(),
                         static_cast<long>(st.st_size),
+                        static_cast<unsigned>(tls_guard_sz),
                         static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
                         static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
 #endif
@@ -1400,16 +1404,22 @@ void RetroAchievementsClient::poll_responses() {
         srv.body_length      = body_len;
 
         // Defer any synchronous follow-up HTTP requests (e.g. r=startsession triggered inside
-        // rc_client_fetch_game_sets_callback) until AFTER streaming / parse temps are freed!
+        // rc_client_fetch_game_sets_callback) until AFTER streaming / parse temps and tls_guard are freed!
         if (spilled) defer_http_dispatch_ = true;
 
         auto cb = reinterpret_cast<void (*)(const rc_api_server_response_t*, void*)>(resp.rc_callback);
         cb(&srv, resp.rc_callback_data);
 
-        // Immediately release buffers and delete temp file before waking ra_http / Wi-Fi
+        // Immediately release buffers, tls_guard, and temp file BEFORE dispatching r=startsession
         loaded_buf.reset();
         err_body.clear();
         stream_marker.clear();
+#ifndef GEMOS_RA_HOST_TEST
+        if (tls_guard) {
+            heap_caps_free(tls_guard);
+            tls_guard = nullptr;
+        }
+#endif
         if (spilled) {
             std::remove(resp.tmp_file.c_str());
 #ifndef GEMOS_RA_HOST_TEST
@@ -1623,6 +1633,12 @@ void RetroAchievementsClient::perform_esp_http(const PendingHttpReq& req, Comple
          wait_it < 16 && (free_now < kMinFree || largest_now < kMinLargest) &&
          !stop_worker_.load(std::memory_order_acquire);
          ++wait_it) {
+        if (wait_it == 0 || wait_it == 4) {
+            ram_reclaim_requested_.store(true, std::memory_order_release);
+            if (TaskHandle_t ui = notify_task_.load(std::memory_order_acquire)) {
+                xTaskNotifyGive(ui);
+            }
+        }
         vTaskDelay(pdMS_TO_TICKS(150));
         free_now    = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
         largest_now = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
@@ -1668,7 +1684,7 @@ void RetroAchievementsClient::perform_esp_http(const PendingHttpReq& req, Comple
         cfg.url               = req.url.c_str();
         cfg.method            = req.post_data.empty() ? HTTP_METHOD_GET : HTTP_METHOD_POST;
         cfg.timeout_ms        = 20000;
-        cfg.buffer_size       = 4096;
+        cfg.buffer_size       = req.is_game_sets ? 4096 : 2048;
         cfg.buffer_size_tx    = 1024;
         cfg.crt_bundle_attach = esp_crt_bundle_attach;
         cfg.addr_type         = HTTP_ADDR_TYPE_INET;

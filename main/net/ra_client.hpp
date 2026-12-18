@@ -284,6 +284,7 @@ private:
     QueueHandle_t             resp_queue_{nullptr};
     SemaphoreHandle_t         queue_mtx_{nullptr};
     std::atomic<bool>         stop_worker_{false};
+    std::atomic<bool>         ram_reclaim_requested_{false};
     static void               http_worker_entry(void* arg);
     void                      http_worker_loop();
     void                      perform_esp_http(const PendingHttpReq& req, CompletedHttpResp& out);

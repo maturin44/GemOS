@@ -566,7 +566,7 @@ esp_err_t CoreLauncher::load_boot_menu() {
     active_rom_sdram_base_ = 0x3000'0000;
     vblank_irq_enabled_ = false;
     has_prev_stats_ = false;
-    cheats_.clear();
+    clear_cheats_state();
     running_ = false;
     active_sys_ = SystemType::Unknown;
     gb_unpaused_run_us_      = 0;
@@ -1721,13 +1721,14 @@ esp_err_t CoreLauncher::launch_gb(const std::string& rom_path,
     write_color_correction(0x5000'0000, active_color_profile_);
 
     if (explicit_cht_path != nullptr) {
-        cheats_.clear();
+        clear_cheats_state();
         if (!explicit_cht_path->empty()) {
             cheats_.load_for_rom(active_sys_, rom_path, active_rom_sdram_base_, active_rom_size_,
                                  ram_size, !is_dmg, nullptr, false, *explicit_cht_path);
         }
         apply_pending_cheats_before_start(cheat_key.empty() ? rom_path : cheat_key);
     } else {
+        clear_cheats_state();
         cheats_.load_for_rom(active_sys_, rom_path, active_rom_sdram_base_, active_rom_size_,
                              ram_size, !is_dmg, nullptr);
         apply_pending_cheats_before_start(rom_path);
@@ -1914,6 +1915,7 @@ esp_err_t CoreLauncher::launch_gba(const std::string& rom_path) {
         if (has_gyro)  imu_->enable_gyro(true);
     }
 
+    clear_cheats_state();
     const GbaBiosHookInfo gba_bios_info = CheatEngine::inspect_gba_bios(gba_bios_path);
     cheats_.load_for_rom(SystemType::GBA, rom_path, active_rom_sdram_base_, active_rom_size_, save_size, false, &gba_bios_info);
     apply_pending_cheats_before_start(rom_path);
@@ -2232,7 +2234,7 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core,
     active_ext_core_id_    = core.id;
     active_ext_core_ver_   = core.version;
     active_phys_cart_      = {};
-    cheats_.clear();
+    clear_cheats_state();
 
     const std::string primary_ext = CoreRegistry::extract_ext_lower(primary_rom_path);
     const bool is_md_rom_ext = (primary_ext == ".md" || primary_ext == ".gen" ||
@@ -2488,7 +2490,7 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core,
     }
 
     if (active_rom_size_ == 0) {
-        cheats_.clear();
+        clear_cheats_state();
     }
 
     if ((err = start_core_execution(3000)) != ESP_OK) {
@@ -2789,7 +2791,7 @@ esp_err_t CoreLauncher::launch_physical_cart(
         }
     }
 
-    cheats_.clear();
+    clear_cheats_state();
     if (err == ESP_OK && !is_gb_cart && detected_cart.valid()) {
         // Physical GBA runs directly on cart pins while still supporting native EWRAM/BIOS cheats (no ROM dump)
         const std::string cart_key = CheatEngine::physical_cart_cheat_path(detected_cart);
@@ -2816,6 +2818,7 @@ esp_err_t CoreLauncher::launch_physical_cart(
                     pending_cheat_rom_.clear();
                     pending_cheat_indices_.clear();
                 }
+                unload_idle_cheats();
             }
         } else {
             pending_cheat_rom_.clear();
@@ -3438,7 +3441,7 @@ esp_err_t CoreLauncher::exit_game(bool sync_gb_cart,
     } else {
         running_     = false;
         active_sys_  = SystemType::Unknown;
-        cheats_.clear();
+        clear_cheats_state();
     }
 
     if (was_gb_shadow) {
@@ -4252,6 +4255,7 @@ void CoreLauncher::prepare_stream_rom_cheats(SystemType eff_sys,
                                              bool snes_wram_direct,
                                              std::vector<std::pair<uint32_t, uint8_t>>& out_overrides) {
     out_overrides.clear();
+    clear_cheats_state();
     cheats_.load_for_rom(eff_sys, rom_path, rom_sdram_base, rom_size, sav_size,
                          false, nullptr, snes_wram_direct);
     if (pending_cheat_rom_ == rom_path && !pending_cheat_indices_.empty() && cheats_.has_cheats()) {
@@ -4265,6 +4269,7 @@ void CoreLauncher::prepare_stream_rom_cheats(SystemType eff_sys,
     }
     pending_cheat_rom_.clear();
     pending_cheat_indices_.clear();
+    unload_idle_cheats();
 }
 
 void CoreLauncher::apply_pending_cheats_before_start(const std::string& rom_path) {
@@ -4276,10 +4281,27 @@ void CoreLauncher::apply_pending_cheats_before_start(const std::string& rom_path
     }
     pending_cheat_rom_.clear();
     pending_cheat_indices_.clear();
+    unload_idle_cheats();
+}
+
+void CoreLauncher::unload_idle_cheats() {
+    if (cheats_.enabled_count() == 0 && cheats_.has_cheats()) {
+        cached_cheat_supported_count_ = static_cast<uint16_t>(
+            std::min<size_t>(cheats_.supported_count(), 65535u));
+        cheats_unloaded_idle_ = true;
+        cheats_.clear();
+    }
+}
+
+bool CoreLauncher::ensure_cheats_loaded() {
+    if (!cheats_unloaded_idle_) return cheats_.has_cheats();
+    return reload_cheats_live();
 }
 
 bool CoreLauncher::reload_cheats_live() {
     if (!running_ || !supports_cheats()) return false;
+    cheats_unloaded_idle_         = false;
+    cached_cheat_supported_count_ = 0;
     hal::FpgaBus* fpga_ptr = (active_rom_writes_supported_live() || active_is_physical_cart_) ? &fpga_ : nullptr;
     cheats_.disable_all(fpga_ptr);
 

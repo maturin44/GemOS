@@ -4794,10 +4794,11 @@ void CheatEngine::clear() {
     snes_wram_direct_      = false;
     rom_sdram_base_        = 0x3000'0000u;
     cht_path_.clear();
+    cht_path_.shrink_to_fit();
     last_error_.clear();
-    cheats_.clear();
-    snes_words_buf_.clear();
-    snes_words_buf_.shrink_to_fit();
+    last_error_.shrink_to_fit();
+    std::vector<CheatItem>().swap(cheats_);
+    std::vector<SnesWordPatch>().swap(snes_words_buf_);
     raw_parsed_count_      = 0;
     active_live_count_     = 0;
     active_live_keypad_    = false;

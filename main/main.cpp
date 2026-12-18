@@ -3363,7 +3363,7 @@ static void ui_task(void*) {
 
     auto release_strip_if_ingame_idle = [&]() {
         if (g_launcher && g_launcher->is_running() &&
-            !g_ingame_menu && !g_power_dialog_open && !g_perf_osd.enabled &&
+            !g_ingame_menu && !g_power_dialog_open &&
             !g_osd_visible && !g_toast_visible && !ra_toast_active && !ra_ind_visible) {
             g_ui.release_strip();
         }
@@ -3371,6 +3371,7 @@ static void ui_task(void*) {
 
     auto reclaim_menu_ram_for_gameplay = [&](UiScreen ret_scr) __attribute__((noinline)) {
         // Free transient menu lists that otherwise stay allocated while `screen` is unchanged during gameplay.
+        shrink_clear_vec(window);
         shrink_clear_vec(fm_entries);
         shrink_clear_vec(fm_actions);
         shrink_clear_vec(fm_action_labels);
@@ -5001,11 +5002,11 @@ static void ui_task(void*) {
                         g_ui.clear_ra_toast_ingame(g_fpga);
                         ra_toast_active = false;
                         if (g_perf_osd.enabled) hud_force_redraw = true;
-                        else release_strip_if_ingame_idle();
+                        g_ui.release_strip();
                     }
                     if (!ra_toast_active && g_ra.pop_toast(ra_active_toast)) {
                         g_ui.render_ra_toast_ingame(g_fpga, ra_active_toast, g_ra.config().toast_pos);
-                        if (!g_perf_osd.enabled) g_ui.release_strip();
+                        g_ui.release_strip();
                         ra_toast_active   = true;
                         ra_toast_until_us = now_us + static_cast<int64_t>(ra_active_toast.duration_ms) * 1000LL;
                     }
@@ -5020,7 +5021,7 @@ static void ui_task(void*) {
                         const std::string& ptxt = rp.visible ? rp.progress_text : rc.title;
                         if (!ra_ind_visible || ra_ind_ach_id != ach_id || ra_ind_is_chal != is_chal || ra_ind_prog_str != ptxt) {
                             g_ui.render_ra_indicator_ingame(g_fpga, rp, rc, g_ra.config().toast_pos);
-                            if (!g_perf_osd.enabled) g_ui.release_strip();
+                            g_ui.release_strip();
                             ra_ind_visible  = true;
                             ra_ind_ach_id   = ach_id;
                             ra_ind_is_chal  = is_chal;
@@ -5032,7 +5033,7 @@ static void ui_task(void*) {
                         ra_ind_ach_id  = 0;
                         ra_ind_prog_str.clear();
                         if (g_perf_osd.enabled) hud_force_redraw = true;
-                        else release_strip_if_ingame_idle();
+                        g_ui.release_strip();
                     }
                 }
 
@@ -5093,6 +5094,7 @@ static void ui_task(void*) {
                         std::snprintf(snap.clock_str, sizeof(snap.clock_str), "%s", clk.c_str());
 
                         g_ui.render_perf_osd_ingame(g_fpga, g_perf_osd, snap);
+                        g_ui.release_strip();
                     }
                 }
 
@@ -5234,10 +5236,10 @@ static void ui_task(void*) {
 
                     if (g_launcher->supports_cheats()) {
                         std::string cval;
-                        if (g_launcher->has_cheats()) {
+                        if (g_launcher->has_cheats_available()) {
                             cval = TRF("%u/%u On >",
                                        static_cast<unsigned>(g_launcher->cheats().enabled_count()),
-                                       static_cast<unsigned>(g_launcher->cheats().supported_count()));
+                                       static_cast<unsigned>(g_launcher->cheats_supported_count()));
                         } else {
                             cval = TRW("Download >", 14);
                         }
@@ -5412,6 +5414,7 @@ static void ui_task(void*) {
                 ig_rows_dirty       = true;
                 ingame_needs_redraw = false;
                 last_cheat_tick_us  = 0; // Apply any newly enabled live RAM/WRAM cheats on first resumed frame
+                g_launcher->unload_idle_cheats();
                 sync_perf_hud_state();
                 release_strip_if_ingame_idle();
                 prev            = g_input.poll(g_fpga, &dock_snap);
@@ -6098,6 +6101,7 @@ static void ui_task(void*) {
                     rebuild_ingame_rows();
                     ingame_needs_redraw = true;
                 } else if (entry.action == InGameAction::CheatsMenu && edge(cur.a, prev.a)) {
+                    g_launcher->ensure_cheats_loaded();
                     ingame_page = InGamePage::Cheats;
                     ingame_cheat_sel = 0;
                     if (!g_launcher->has_cheats() && g_launcher->is_physical_cart()) {

@@ -180,9 +180,18 @@ public:
     bool                    active_snes_wram_direct() const;
     bool                    active_rom_writes_supported_live() const;
     bool                    has_cheats() const { return cheats_.has_cheats(); }
+    bool                    has_cheats_available() const {
+        return cheats_.has_cheats() || (cheats_unloaded_idle_ && cached_cheat_supported_count_ > 0);
+    }
+    size_t                  cheats_supported_count() const {
+        return cheats_.has_cheats() ? cheats_.supported_count()
+                                    : (cheats_unloaded_idle_ ? static_cast<size_t>(cached_cheat_supported_count_) : 0u);
+    }
     const CheatEngine&      cheats() const { return cheats_; }
     const PhysicalCartInfo& active_physical_cart() const { return active_phys_cart_; }
     bool                    reload_cheats_live();
+    bool                    ensure_cheats_loaded();
+    void                    unload_idle_cheats();
     bool                    toggle_cheat(size_t idx);
     void                    disable_all_cheats();
     void                    tick_live_cheats(int32_t merged_gba_keyinput = -1);
@@ -194,8 +203,8 @@ public:
     bool has_save_file() const {
         if (active_sav_size_ > 0 && !active_sav_path_.empty()) return true;
         if (!active_ext_writable_slots_.empty()) return true;
-        for (const auto& e : on_demand_files_) {
-            if (!e.read_only) return true;
+        for (const auto& f : on_demand_files_) {
+            if (!f.read_only) return true;
         }
         return false;
     }
@@ -226,9 +235,12 @@ public:
     const std::string& active_rom_path() const { return active_rom_path_; }
     const std::string& active_rom_title() const { return active_rom_title_; }
     static void cleanup_ephemeral_cart_shadow();
-    // Release transient DMA buffers (e.g. on-demand CD/ROM transfer buffer) when another
-    // subsystem needs contiguous SRAM; reallocated lazily on next core request.
-    void release_transient_ram() { free_od_dma_buf(); }
+    // Release transient DMA buffers and unloaded-idle cheat catalogs when another
+    // subsystem needs contiguous SRAM; both reload lazily on demand.
+    void release_transient_ram() {
+        free_od_dma_buf();
+        unload_idle_cheats();
+    }
 
 private:
     struct OnDemandEntry {
@@ -305,6 +317,13 @@ private:
     uint32_t      prev_stat_cycles_{0};
     bool          has_prev_stats_{false};
     CheatEngine           cheats_;
+    bool                  cheats_unloaded_idle_{false};
+    uint16_t              cached_cheat_supported_count_{0};
+    void                  clear_cheats_state() {
+        cheats_.clear();
+        cheats_unloaded_idle_         = false;
+        cached_cheat_supported_count_ = 0;
+    }
     std::string           pending_cheat_rom_;
     std::vector<uint16_t> pending_cheat_indices_;
     void                  apply_pending_cheats_before_start(const std::string& rom_path);
