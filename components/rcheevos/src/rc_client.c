@@ -20,6 +20,10 @@
  #include <time.h>
 #endif
 
+#ifdef ESP_PLATFORM
+ #include <esp_heap_caps.h>
+#endif
+
 #define RC_CLIENT_UNKNOWN_GAME_ID (uint32_t)-1
 #define RC_CLIENT_RECENT_UNLOCK_DELAY_SECONDS (10 * 60) /* ten minutes */
 #define RC_CLIENT_ACHIEVEMENT_WARNING_ID 101000001
@@ -237,7 +241,11 @@ void rc_client_log_message(const rc_client_t* client, const char* message)
 static void rc_client_log_message_va(const rc_client_t* client, const char* format, va_list args)
 {
   if (client->callbacks.log_call) {
+#ifdef ESP_PLATFORM
+    char buffer[256];
+#else
     char buffer[2048];
+#endif
 
 #ifdef __STDC_SECURE_LIB__
     vsnprintf_s(buffer, sizeof(buffer), _TRUNCATE, format, args);
@@ -1352,7 +1360,11 @@ static void rc_client_validate_addresses(rc_client_game_info_t* game, rc_client_
   uint32_t total_count = 0;
   uint32_t invalid_count = 0;
 
-  rc_memref_list_t* memref_list = &game->runtime.memrefs->memrefs;
+  rc_memref_list_t* memref_list;
+  if (!game->runtime.memrefs)
+    return;
+
+  memref_list = &game->runtime.memrefs->memrefs;
   for (; memref_list; memref_list = memref_list->next) {
     rc_memref_t* memref = memref_list->items;
     const rc_memref_t* memref_end = memref + memref_list->count;
@@ -1459,6 +1471,11 @@ static uint32_t rc_client_subset_toggle_hardcore_achievements(rc_client_subset_i
       switch (achievement->public_.state) {
         case RC_CLIENT_ACHIEVEMENT_STATE_UNLOCKED:
         case RC_CLIENT_ACHIEVEMENT_STATE_INACTIVE:
+          if (!achievement->trigger) {
+            achievement->public_.state = RC_CLIENT_ACHIEVEMENT_STATE_DISABLED;
+            achievement->public_.bucket = RC_CLIENT_ACHIEVEMENT_BUCKET_UNSUPPORTED;
+            break;
+          }
           rc_reset_trigger(achievement->trigger);
           achievement->public_.state = RC_CLIENT_ACHIEVEMENT_STATE_ACTIVE;
           ++active_count;
@@ -1893,11 +1910,13 @@ static void rc_client_activate_game(rc_client_load_state_t* load_state, rc_api_s
           rc_client_scheduled_callback_data_t* callback_data = (rc_client_scheduled_callback_data_t*)
             rc_buffer_alloc(&load_state->game->buffer, sizeof(rc_client_scheduled_callback_data_t));
 
-          memset(callback_data, 0, sizeof(*callback_data));
-          callback_data->callback = rc_client_ping;
-          callback_data->related_id = load_state->game->public_.id;
-          callback_data->when = client->callbacks.get_time_millisecs(client) + 30 * 1000;
-          rc_client_schedule_callback(client, callback_data);
+          if (callback_data) {
+            memset(callback_data, 0, sizeof(*callback_data));
+            callback_data->callback = rc_client_ping;
+            callback_data->related_id = load_state->game->public_.id;
+            callback_data->when = client->callbacks.get_time_millisecs(client) + 30 * 1000;
+            rc_client_schedule_callback(client, callback_data);
+          }
         }
 
         RC_CLIENT_LOG_INFO_FORMATTED(client, "Game %u loaded, hardcore %s%s", load_state->game->public_.id,
@@ -2074,31 +2093,75 @@ static void rc_client_copy_single_achievement(rc_client_load_state_t* load_state
   rc_init_preparse_state(&preparse);
   preparse.parse.existing_memrefs = load_state->game->runtime.memrefs;
   trigger = RC_ALLOC(rc_trigger_t, &preparse.parse);
-  rc_parse_trigger_internal(trigger, &memaddr, &preparse.parse);
+  if (trigger && preparse.parse.offset >= 0) {
+    rc_parse_trigger_internal(trigger, &memaddr, &preparse.parse);
+  }
+  else if (preparse.parse.offset >= 0) {
+    preparse.parse.offset = RC_OUT_OF_MEMORY;
+  }
 
   trigger_size = preparse.parse.offset;
   if (trigger_size < 0) {
     RC_CLIENT_LOG_WARN_FORMATTED(load_state->client, "Parse error %d processing achievement %u", trigger_size, read->id);
+    achievement->trigger = NULL;
     achievement->public_.state = RC_CLIENT_ACHIEVEMENT_STATE_DISABLED;
     achievement->public_.bucket = RC_CLIENT_ACHIEVEMENT_BUCKET_UNSUPPORTED;
   }
   else {
-    /* populate the item, using the communal memrefs pool */
-    uint8_t* trig_buf = rc_buffer_reserve(buffer, trigger_size);
+    const uint32_t num_memrefs = rc_memrefs_count_memrefs(&preparse.memrefs);
+    const uint32_t num_modified_memrefs = rc_memrefs_count_modified_memrefs(&preparse.memrefs);
+    uint8_t* trig_buf = NULL;
+    int sram_floor_hit = 0;
+
+    /* Release preparse scratch chunks BEFORE reserving the compiled trigger buffer so large
+     * triggers (16-25 KiB) do not compete with temporary preparse scratch allocations. */
+    rc_buffer_destroy(&preparse.parse.scratch.buffer);
+    rc_buffer_init(&preparse.parse.scratch.buffer);
+    memset(&preparse.parse.scratch.objs, 0, sizeof(preparse.parse.scratch.objs));
+
+#ifdef ESP_PLATFORM
+    /* Preserve at least 24 KiB free alongside the 24 KiB tls_guard (48 KiB post-load total)
+     * so mbedTLS (startsession / awardachievement / cheat downloads) and in-game menus never
+     * starve on sets containing 20-25 KiB mega-triggers. */
+    if (!rc_buffer_has_space(buffer, (size_t)trigger_size)) {
+      size_t chunk_alloc = (sizeof(rc_buffer_chunk_t) + (size_t)trigger_size + 0xFFu) & ~0xFFu;
+      if (chunk_alloc < 2048u)
+        chunk_alloc = 2048u;
+      if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < chunk_alloc + (24u * 1024u)) {
+        sram_floor_hit = 1;
+      }
+    }
+#endif
+
+    if (!sram_floor_hit) {
+      /* populate the item, using the communal memrefs pool */
+      trig_buf = rc_buffer_reserve(buffer, trigger_size);
+    }
+
     if (!trig_buf) {
-      RC_CLIENT_LOG_WARN_FORMATTED(load_state->client, "Out of memory processing achievement %u", read->id);
+      if (sram_floor_hit) {
+        RC_CLIENT_LOG_WARN_FORMATTED(load_state->client, "Skipped achievement %u (%d B trigger) to preserve SRAM headroom", read->id, trigger_size);
+      }
+      else {
+        RC_CLIENT_LOG_WARN_FORMATTED(load_state->client, "Out of memory processing achievement %u (%d B trigger)", read->id, trigger_size);
+      }
+      achievement->trigger = NULL;
       achievement->public_.state = RC_CLIENT_ACHIEVEMENT_STATE_DISABLED;
       achievement->public_.bucket = RC_CLIENT_ACHIEVEMENT_BUCKET_UNSUPPORTED;
     }
     else {
       rc_reset_parse_state(&preparse.parse, trig_buf);
-      rc_preparse_reserve_memrefs(&preparse, load_state->game->runtime.memrefs);
-      achievement->trigger = RC_ALLOC(rc_trigger_t, &preparse.parse);
-      memaddr = read->definition ? read->definition : "";
-      rc_parse_trigger_internal(achievement->trigger, &memaddr, &preparse.parse);
+      rc_preparse_reserve_memrefs_counts(&preparse.parse, load_state->game->runtime.memrefs,
+                                         num_memrefs, num_modified_memrefs);
+      if (preparse.parse.offset >= 0) {
+        achievement->trigger = RC_ALLOC(rc_trigger_t, &preparse.parse);
+        memaddr = read->definition ? read->definition : "";
+        rc_parse_trigger_internal(achievement->trigger, &memaddr, &preparse.parse);
+      }
 
       if (preparse.parse.offset < 0) {
         RC_CLIENT_LOG_WARN_FORMATTED(load_state->client, "Parse error %d processing achievement %u", preparse.parse.offset, read->id);
+        achievement->trigger = NULL;
         achievement->public_.state = RC_CLIENT_ACHIEVEMENT_STATE_DISABLED;
         achievement->public_.bucket = RC_CLIENT_ACHIEVEMENT_BUCKET_UNSUPPORTED;
       }
@@ -2303,7 +2366,12 @@ static void rc_client_copy_leaderboards(rc_client_load_state_t* load_state,
     rc_init_preparse_state(&preparse);
     preparse.parse.existing_memrefs = load_state->game->runtime.memrefs;
     lboard = RC_ALLOC(rc_lboard_t, &preparse.parse);
-    rc_parse_lboard_internal(lboard, memaddr, &preparse.parse);
+    if (lboard && preparse.parse.offset >= 0) {
+      rc_parse_lboard_internal(lboard, memaddr, &preparse.parse);
+    }
+    else if (preparse.parse.offset >= 0) {
+      preparse.parse.offset = RC_OUT_OF_MEMORY;
+    }
 
     lboard_size = preparse.parse.offset;
     if (lboard_size < 0) {
@@ -2312,21 +2380,32 @@ static void rc_client_copy_leaderboards(rc_client_load_state_t* load_state,
     }
     else {
       /* populate the item, using the communal memrefs pool */
-      rc_reset_parse_state(&preparse.parse, rc_buffer_reserve(buffer, lboard_size));
-      rc_preparse_reserve_memrefs(&preparse, load_state->game->runtime.memrefs);
-      leaderboard->lboard = RC_ALLOC(rc_lboard_t, &preparse.parse);
-      rc_parse_lboard_internal(leaderboard->lboard, memaddr, &preparse.parse);
-
-      if (preparse.parse.offset < 0) {
-        RC_CLIENT_LOG_WARN_FORMATTED(load_state->client, "Parse error %d processing leaderboard %u", preparse.parse.offset, read->id);
+      uint8_t* lboard_buf = rc_buffer_reserve(buffer, lboard_size);
+      if (!lboard_buf) {
+        RC_CLIENT_LOG_WARN_FORMATTED(load_state->client, "Out of memory processing leaderboard %u", read->id);
+        leaderboard->lboard = NULL;
         leaderboard->public_.state = RC_CLIENT_LEADERBOARD_STATE_DISABLED;
       }
       else {
-        rc_buffer_consume(buffer, (const uint8_t*)preparse.parse.buffer, (uint8_t*)preparse.parse.buffer + preparse.parse.offset);
-      }
+        rc_reset_parse_state(&preparse.parse, lboard_buf);
+        rc_preparse_reserve_memrefs(&preparse, load_state->game->runtime.memrefs);
+        if (preparse.parse.offset >= 0) {
+          leaderboard->lboard = RC_ALLOC(rc_lboard_t, &preparse.parse);
+          rc_parse_lboard_internal(leaderboard->lboard, memaddr, &preparse.parse);
+        }
 
-      rc_destroy_preparse_state(&preparse);
+        if (preparse.parse.offset < 0) {
+          RC_CLIENT_LOG_WARN_FORMATTED(load_state->client, "Parse error %d processing leaderboard %u", preparse.parse.offset, read->id);
+          leaderboard->lboard = NULL;
+          leaderboard->public_.state = RC_CLIENT_LEADERBOARD_STATE_DISABLED;
+        }
+        else {
+          rc_buffer_consume(buffer, (const uint8_t*)preparse.parse.buffer, (uint8_t*)preparse.parse.buffer + preparse.parse.offset);
+        }
+      }
     }
+
+    rc_destroy_preparse_state(&preparse);
 
     ++leaderboard;
     ++read;
@@ -2639,6 +2718,15 @@ static int rc_client_stream_copy_subset_achievements(rc_client_load_state_t* loa
     memset(&one_resp, 0, sizeof(one_resp));
     rc_buffer_init(&one_resp.buffer);
     pres = rc_api_process_single_achievement_json(&one_resp, &one_ach, obj_buf.data, obj_buf.len);
+    /* rc_api_process_single_achievement_json copies all strings into one_resp.buffer.
+     * Release any oversized JSON scratch buffer (>2 KiB) BEFORE compiling the trigger so
+     * 16-32 KiB of temporary JSON memory does not fragment/compete with large triggers. */
+    if (obj_buf.cap > 2048) {
+      free(obj_buf.data);
+      obj_buf.data = NULL;
+      obj_buf.cap = 0;
+      obj_buf.len = 0;
+    }
     if (pres == RC_OK) {
       if (one_ach.category == RC_ACHIEVEMENT_CATEGORY_CORE || load_state->client->state.unofficial_enabled) {
         rc_client_copy_single_achievement(load_state, buffer, achievements, &achievements[kept], &one_ach);
@@ -2700,9 +2788,9 @@ static void rc_client_fetch_game_sets_callback(const rc_api_server_response_t* s
       error_message = "Failed to open RA set file";
     }
     else {
-      stream_io_buf = (char*)malloc(2048);
+      stream_io_buf = (char*)malloc(512);
       if (stream_io_buf)
-        setvbuf(stream_fp, stream_io_buf, _IOFBF, 2048);
+        setvbuf(stream_fp, stream_io_buf, _IOFBF, 512);
 
       if (!rc_client_stream_build_skeleton(stream_fp, &skel, stream_subsets, &stream_num_subsets)) {
         result = RC_OUT_OF_MEMORY;
@@ -2964,15 +3052,19 @@ static void rc_client_initialize_unknown_game(rc_client_game_info_t* game)
   char buffer[64];
 
   subset = (rc_client_subset_info_t*)rc_buffer_alloc(&game->buffer, sizeof(rc_client_subset_info_t));
-  memset(subset, 0, sizeof(*subset));
-  subset->public_.title = "";
-  game->subsets = subset;
+  if (subset) {
+    memset(subset, 0, sizeof(*subset));
+    subset->public_.title = "";
+    game->subsets = subset;
+  }
 
   game->public_.title = "Unknown Game";
   game->public_.badge_name = "";
 
   rc_client_get_image_url(buffer, sizeof(buffer), RC_IMAGE_TYPE_GAME, "000001");
   game->public_.badge_url = rc_buffer_strcpy(&game->buffer, buffer);
+  if (!game->public_.badge_url)
+    game->public_.badge_url = "";
 }
 
 static void rc_client_process_resolved_hash(rc_client_load_state_t* load_state)
@@ -3006,14 +3098,19 @@ static void rc_client_process_resolved_hash(rc_client_load_state_t* load_state)
       }
 
       ptr = (char*)rc_buffer_alloc(&load_state->game->buffer, size);
-      load_state->game->public_.hash = ptr;
-      for (i = 0; i < count; i++) {
-        const size_t hash_len = strlen(load_state->tried_hashes[i]->hash);
-        memcpy(ptr, load_state->tried_hashes[i]->hash, hash_len);
-        ptr += hash_len;
-        *ptr++ = ',';
+      if (ptr) {
+        load_state->game->public_.hash = ptr;
+        for (i = 0; i < count; i++) {
+          const size_t hash_len = strlen(load_state->tried_hashes[i]->hash);
+          memcpy(ptr, load_state->tried_hashes[i]->hash, hash_len);
+          ptr += hash_len;
+          *ptr++ = ',';
+        }
+        *(ptr - 1) = '\0';
       }
-      *(ptr - 1) = '\0';
+      else {
+        load_state->game->public_.hash = load_state->hash->hash;
+      }
 
       load_state->game->public_.console_id = RC_CONSOLE_UNKNOWN;
     } else {
@@ -3229,11 +3326,13 @@ rc_client_game_hash_t* rc_client_find_game_hash(rc_client_t* client, const char*
 
   if (!game_hash) {
     game_hash = (rc_client_game_hash_t*)rc_buffer_alloc(&client->state.buffer, sizeof(rc_client_game_hash_t));
-    memset(game_hash, 0, sizeof(*game_hash));
-    snprintf(game_hash->hash, sizeof(game_hash->hash), "%s", hash);
-    game_hash->game_id = RC_CLIENT_UNKNOWN_GAME_ID;
-    game_hash->next = client->hashes;
-    client->hashes = game_hash;
+    if (game_hash) {
+      memset(game_hash, 0, sizeof(*game_hash));
+      snprintf(game_hash->hash, sizeof(game_hash->hash), "%s", hash);
+      game_hash->game_id = RC_CLIENT_UNKNOWN_GAME_ID;
+      game_hash->next = client->hashes;
+      client->hashes = game_hash;
+    }
   }
   rc_mutex_unlock(&client->state.mutex);
 
@@ -3244,7 +3343,8 @@ void rc_client_add_game_hash(rc_client_t* client, const char* hash, uint32_t gam
 {
   /* store locally, even if passing to external client */
   rc_client_game_hash_t* game_hash = rc_client_find_game_hash(client, hash);
-  game_hash->game_id = game_id;
+  if (game_hash)
+    game_hash->game_id = game_id;
 
 #ifdef RC_CLIENT_SUPPORTS_EXTERNAL
   if (client->state.external_client && client->state.external_client->add_game_hash)
@@ -3268,6 +3368,10 @@ static rc_client_async_handle_t* rc_client_load_game(rc_client_load_state_t* loa
 
   old_hash = load_state->hash;
   load_state->hash = rc_client_find_game_hash(client, hash);
+  if (!load_state->hash) {
+    rc_client_load_error(load_state, RC_OUT_OF_MEMORY, rc_error_str(RC_OUT_OF_MEMORY));
+    return NULL;
+  }
 
 #ifdef RC_CLIENT_SUPPORTS_HASH
   i = 0;
@@ -3290,10 +3394,12 @@ static rc_client_async_handle_t* rc_client_load_game(rc_client_load_state_t* loa
   if (file_path) {
     rc_client_media_hash_t* media_hash =
         (rc_client_media_hash_t*)rc_buffer_alloc(&load_state->game->buffer, sizeof(*media_hash));
-    media_hash->game_hash = load_state->hash;
-    media_hash->path_djb2 = rc_djb2(file_path);
-    media_hash->next = load_state->game->media_hash;
-    load_state->game->media_hash = media_hash;
+    if (media_hash) {
+      media_hash->game_hash = load_state->hash;
+      media_hash->path_djb2 = rc_djb2(file_path);
+      media_hash->next = load_state->game->media_hash;
+      load_state->game->media_hash = media_hash;
+    }
   }
   else if (load_state->game->media_hash && load_state->game->media_hash->game_hash == old_hash) {
     load_state->game->media_hash->game_hash = load_state->hash;
@@ -3890,15 +3996,22 @@ rc_client_async_handle_t* rc_client_begin_identify_and_change_media(rc_client_t*
     }
 
     game_hash = rc_client_find_game_hash(client, hash);
+    if (!game_hash) {
+      if (callback)
+        callback(RC_OUT_OF_MEMORY, rc_error_str(RC_OUT_OF_MEMORY), client, callback_userdata);
+      return NULL;
+    }
 
     media_hash = (rc_client_media_hash_t*)rc_buffer_alloc(&game->buffer, sizeof(*media_hash));
-    media_hash->game_hash = game_hash;
-    media_hash->path_djb2 = path_djb2;
+    if (media_hash) {
+      media_hash->game_hash = game_hash;
+      media_hash->path_djb2 = path_djb2;
 
-    rc_mutex_lock(&client->state.mutex);
-    media_hash->next = game->media_hash;
-    game->media_hash = media_hash;
-    rc_mutex_unlock(&client->state.mutex);
+      rc_mutex_lock(&client->state.mutex);
+      media_hash->next = game->media_hash;
+      game->media_hash = media_hash;
+      rc_mutex_unlock(&client->state.mutex);
+    }
 
     if (!result) {
 #ifdef RC_CLIENT_SUPPORTS_EXTERNAL
@@ -4634,6 +4747,8 @@ static const char* rc_client_get_subset_achievement_bucket_label(uint8_t bucket_
   label = rc_client_get_achievement_bucket_label(bucket_type);
   new_label_len = strlen(subset->public_.title) + strlen(label) + 4;
   new_label = (char*)rc_buffer_alloc(&game->buffer, new_label_len);
+  if (!new_label)
+    return label;
   snprintf(new_label, new_label_len, "%s - %s", subset->public_.title, label);
 
   *ptr = new_label;
@@ -5394,6 +5509,8 @@ static const char* rc_client_get_subset_leaderboard_bucket_label(uint8_t bucket_
   label = rc_client_get_leaderboard_bucket_label(bucket_type);
   new_label_len = strlen(subset->public_.title) + strlen(label) + 4;
   new_label = (char*)rc_buffer_alloc(&game->buffer, new_label_len);
+  if (!new_label)
+    return label;
   snprintf(new_label, new_label_len, "%s - %s", subset->public_.title, label);
 
   *ptr = new_label;
@@ -5680,6 +5797,8 @@ void rc_client_allocate_leaderboard_tracker(rc_client_game_info_t* game, rc_clie
     rc_client_leaderboard_tracker_info_t** next = &game->leaderboard_trackers;
 
     available_tracker = (rc_client_leaderboard_tracker_info_t*)rc_buffer_alloc(&game->buffer, sizeof(*available_tracker));
+    if (!available_tracker)
+      return;
     memset(available_tracker, 0, sizeof(*available_tracker));
     available_tracker->public_.id = 1;
 
@@ -6574,6 +6693,8 @@ static void rc_client_do_frame_update_progress_tracker(rc_client_t* client, rc_c
   if (!game->progress_tracker.hide_callback) {
     game->progress_tracker.hide_callback = (rc_client_scheduled_callback_data_t*)
       rc_buffer_alloc(&game->buffer, sizeof(rc_client_scheduled_callback_data_t));
+    if (!game->progress_tracker.hide_callback)
+      return;
     memset(game->progress_tracker.hide_callback, 0, sizeof(rc_client_scheduled_callback_data_t));
     game->progress_tracker.hide_callback->callback = rc_client_progress_tracker_timer_elapsed;
   }

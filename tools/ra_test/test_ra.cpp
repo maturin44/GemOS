@@ -1256,6 +1256,131 @@ static void test_streamed_large_smw_game_set() {
     std::remove(smw_path.c_str());
 }
 
+static void test_streamed_mega_triggers_and_disabled_safety() {
+    std::cout << "[11/11] Testing mega-trigger streaming (obj_buf shrink + preparse scratch release) & disabled achievement safety...\n";
+
+    // Build a giant ~650-condition MemAddr (> 8 KiB JSON, > 20 KiB compiled rc_trigger_t)
+    // to exercise obj_buf > 2 KiB freeing/reallocation and preparse scratch destruction.
+    auto make_mega_memaddr = [](uint32_t base_off, uint8_t target_val) {
+        std::string m;
+        m.reserve(10000);
+        for (uint32_t i = 0; i < 650; ++i) {
+            if (i > 0) m.push_back('_');
+            char cond[32];
+            std::snprintf(cond, sizeof(cond), "0xH%06X=%u",
+                          static_cast<unsigned>(base_off + (i & 0xFFu)),
+                          static_cast<unsigned>(target_val));
+            m += cond;
+        }
+        return m;
+    };
+
+    std::string json = R"({"Success":true,"GameId":229,"Title":"Super Mario All-Stars + SMW","ConsoleId":3,"ImageIconUrl":"https://media.retroachievements.org/Images/000229.png","RichPresencePatch":"","Sets":[{"AchievementSetId":229,"GameId":229,"Title":"","Type":"core","ImageIconUrl":"https://media.retroachievements.org/Images/000229.png","Achievements":[)";
+
+    // #1: Normal small achievement
+    json += R"({"ID":524920,"MemAddr":"0xH000010=1","Title":"Small First","Description":"First normal achievement","Points":5,"Author":"Dev","Modified":1700000000,"Created":1700000000,"BadgeName":"00001","Flags":3},)";
+    // #2: Giant 650-condition achievement (> 8 KiB JSON, > 20 KiB compiled trigger)
+    json += R"({"ID":524923,"MemAddr":")" + make_mega_memaddr(0x0200u, 3u) +
+            R"(","Title":"Mega Achievement 1","Description":"650 conditions","Points":25,"Author":"Dev","Modified":1700000000,"Created":1700000000,"BadgeName":"00002","Flags":3},)";
+    // #3: Second giant 650-condition achievement (verifies obj_buf realloc after free)
+    json += R"({"ID":524924,"MemAddr":")" + make_mega_memaddr(0x0400u, 4u) +
+            R"(","Title":"Mega Achievement 2","Description":"650 more conditions","Points":25,"Author":"Dev","Modified":1700000000,"Created":1700000000,"BadgeName":"00003","Flags":3},)";
+    // #4: Disabled/unsupported achievement (invalid syntax -> trigger == NULL, state == DISABLED, locked)
+    json += R"({"ID":524925,"MemAddr":"INVALID_TRIGGER_SYNTAX","Title":"Unsupported Locked","Description":"Trigger disabled","Points":10,"Author":"Dev","Modified":1700000000,"Created":1700000000,"BadgeName":"00004","Flags":3},)";
+    // #5: Disabled/unsupported achievement that user ALREADY unlocked on RA (trigger == NULL, unlocked)
+    json += R"({"ID":524926,"MemAddr":"INVALID_TRIGGER_SYNTAX","Title":"Unsupported Unlocked","Description":"Already earned","Points":10,"Author":"Dev","Modified":1700000000,"Created":1700000000,"BadgeName":"00005","Flags":3},)";
+    // #6: Normal trailing achievement after oversized + disabled entries
+    json += R"({"ID":524929,"MemAddr":"0xH000011=9","Title":"Small Last","Description":"Trailing normal achievement","Points":5,"Author":"Dev","Modified":1700000000,"Created":1700000000,"BadgeName":"00006","Flags":3})";
+    json += R"(],"Leaderboards":[]}]})";
+
+    std::vector<uint8_t> rom(64u * 1024u, 0xEA);
+    rom[0] = 0x78; rom[1] = 0x18;
+    const std::string rom_path = write_temp_file("/tmp/gemos_ra_mega_test.sfc", rom);
+
+    std::vector<uint8_t> wram(128u * 1024u, 0);
+    auto bus_read = [&](uint32_t addr, uint8_t* out, size_t len) -> bool {
+        if (addr >= 0x40040000u && addr + len <= 0x40040000u + wram.size()) {
+            std::memcpy(out, wram.data() + (addr - 0x40040000u), len);
+            return true;
+        }
+        std::memset(out, 0, len);
+        return true;
+    };
+
+    std::vector<uint32_t> awarded;
+    RetroAchievementsClient ra;
+    ra.init_host([&](const std::string& url, const std::string& post,
+                     const std::string&, const std::string&,
+                     std::function<void(int, std::string)> done) {
+        const std::string req = url + "&" + post;
+        if (req.find("r=login2") != std::string::npos) {
+            done(200, R"({"Success":true,"User":"MegaTester","Token":"TOKMEGA","Score":0,"SoftcoreScore":10,"Messages":0})");
+        } else if (req.find("r=gameid") != std::string::npos) {
+            done(200, R"({"Success":true,"GameID":229})");
+        } else if (req.find("r=achievementsets") != std::string::npos) {
+            done(200, json);
+        } else if (req.find("r=startsession") != std::string::npos) {
+            // Mark #524926 (disabled trigger) as already unlocked in softcore
+            done(200, R"({"Success":true,"HardcoreUnlocks":[],"Unlocks":[{"ID":524926,"When":1700000050}],"ServerNow":1700000100})");
+        } else if (req.find("r=awardachievement") != std::string::npos) {
+            auto p = req.find("a=");
+            if (p != std::string::npos) awarded.push_back(static_cast<uint32_t>(std::strtoul(req.c_str() + p + 2, nullptr, 10)));
+            done(200, R"({"Success":true,"Score":0,"SoftcoreScore":35,"AchievementID":524923,"AchievementsRemaining":3})");
+        } else {
+            done(200, R"({"Success":true})");
+        }
+    });
+
+    ra.set_enabled(true);
+    ra.begin_login_with_password("MegaTester", "pw", nullptr);
+    ra.poll_responses();
+    CHECK(ra.begin_game_session(core::SystemType::SNES, "jeremy.SNES", "", "1.0.0", rom_path, false, bus_read),
+          "Mega-trigger streamed SNES session starts cleanly");
+    for (int i = 0; i < 8; ++i) ra.poll_responses();
+    CHECK(ra.game_summary().identified && ra.game_summary().game_id == 229,
+          "Mega-trigger set identifies GameId 229 cleanly");
+
+    auto views = ra.list_achievements_view();
+    CHECK(views.size() == 6, "All 6 achievements (mega + disabled + small) present in zero-copy view");
+    bool saw_unsup_locked = false, saw_unsup_unlocked = false, saw_mega1 = false, saw_last = false;
+    for (const auto& v : views) {
+        if (v.id == 524923 && !v.unsupported && !v.unlocked) saw_mega1 = true;
+        if (v.id == 524925 && v.unsupported && !v.unlocked)  saw_unsup_locked = true;
+        if (v.id == 524926 && !v.unsupported && v.unlocked)  saw_unsup_unlocked = true;
+        if (v.id == 524929 && !v.unsupported && !v.unlocked) saw_last = true;
+    }
+    CHECK(saw_mega1 && saw_last, "Both 650-condition mega-trigger and trailing small trigger compiled cleanly");
+    CHECK(saw_unsup_locked, "Locked disabled achievement (trigger==NULL) sets RaAchievementView::unsupported=true");
+    CHECK(saw_unsup_unlocked, "Already-unlocked disabled achievement keeps unlocked=true and unsupported=false");
+
+    // Step frames with idle WRAM, reset_game(), then satisfy the 650-condition mega-trigger + trailing small trigger
+    ra.do_frame();
+    ra.poll_responses();
+    ra.reset_game();
+    ra.do_frame();
+    ra.poll_responses();
+    CHECK(awarded.empty(), "No spurious unlocks before WRAM matches mega-trigger");
+
+    std::memset(wram.data() + 0x0200u, 3, 256);
+    wram[0x0011] = 9;
+    ra.do_frame();
+    ra.poll_responses();
+    ra.poll_responses();
+
+    bool got_mega1 = false, got_last = false;
+    for (uint32_t id : awarded) {
+        if (id == 524923) got_mega1 = true;
+        if (id == 524929) got_last = true;
+    }
+    CHECK(got_mega1 && got_last,
+          "650-condition mega-trigger (#524923) and trailing trigger (#524929) both evaluate and unlock cleanly");
+
+    views.clear();
+    ra.end_game_session();
+    ra.shutdown();
+    std::remove(rom_path.c_str());
+}
+
 int main() {
     test_profiles_and_frame_reader();
     test_patch_compactor();
@@ -1267,6 +1392,7 @@ int main() {
     test_suppress_unknown_emulator_warning();
     test_streaming_rom_hashers();
     test_streamed_large_smw_game_set();
+    test_streamed_mega_triggers_and_disabled_safety();
 
     std::cout << "\nSummary: " << g_pass << " passed, " << g_fail << " failed.\n";
     return (g_fail == 0) ? 0 : 1;

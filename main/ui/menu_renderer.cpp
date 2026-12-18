@@ -5560,7 +5560,9 @@ void MenuRenderer::render_ra_achievements(hal::FpgaBus& fpga,
         const auto& it = items[static_cast<size_t>(idx)];
         const bool has_prog = (it.measured_progress && it.measured_progress[0] != '\0');
         char mbuf[32]{};
-        if (!it.unlocked && has_prog) {
+        if (!it.unlocked && it.unsupported) {
+            std::snprintf(mbuf, sizeof(mbuf), "[N/A] %lup", static_cast<unsigned long>(it.points));
+        } else if (!it.unlocked && has_prog) {
             std::snprintf(mbuf, sizeof(mbuf), "%s %lup",
                           it.measured_progress, static_cast<unsigned long>(it.points));
         } else if (it.missable) {
@@ -5641,7 +5643,7 @@ void MenuRenderer::render_ra_achievements(hal::FpgaBus& fpga,
                                         : (it.unlocked ? osd_theme::WHITE : osd_theme::GRAY);
                 const bool has_prog = (it.measured_progress && it.measured_progress[0] != '\0');
                 const char* box = it.unlocked ? "[X]"
-                                : (has_prog ? "[%]" : "[ ]");
+                                : (it.unsupported ? "[-]" : (has_prog ? "[%]" : "[ ]"));
                 draw_text_in_strip(sy, CARD_X + 10, ry + 1, box, fg, 3);
                 if (sel) {
                     draw_text_clipped_in_strip(sy, CARD_X + 38, row_title_px[vi],

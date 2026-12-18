@@ -273,6 +273,8 @@ void rc_destroy_parse_state(rc_parse_state_t* parse);
 void rc_init_preparse_state(rc_preparse_state_t* preparse);
 void rc_preparse_alloc_memrefs(rc_memrefs_t* memrefs, rc_preparse_state_t* preparse);
 void rc_preparse_reserve_memrefs(rc_preparse_state_t* preparse, rc_memrefs_t* memrefs);
+void rc_preparse_reserve_memrefs_counts(rc_parse_state_t* parse, rc_memrefs_t* memrefs,
+                                        uint32_t num_memrefs, uint32_t num_modified_memrefs);
 void rc_preparse_copy_memrefs(rc_parse_state_t* parse, rc_memrefs_t* memrefs);
 void rc_destroy_preparse_state(rc_preparse_state_t *preparse);
 

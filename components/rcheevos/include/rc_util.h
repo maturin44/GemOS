@@ -37,6 +37,7 @@ rc_buffer_t;
 void rc_buffer_init(rc_buffer_t* buffer);
 void rc_buffer_destroy(rc_buffer_t* buffer);
 uint8_t* rc_buffer_reserve(rc_buffer_t* buffer, size_t amount);
+int rc_buffer_has_space(const rc_buffer_t* buffer, size_t amount);
 void rc_buffer_consume(rc_buffer_t* buffer, const uint8_t* start, uint8_t* end);
 void* rc_buffer_alloc(rc_buffer_t* buffer, size_t amount);
 char* rc_buffer_strcpy(rc_buffer_t* buffer, const char* src);

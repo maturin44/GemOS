@@ -409,6 +409,11 @@ void rc_condition_update_parse_state(rc_condition_t* condition, rc_parse_state_t
             rc_operand_set_const(&zero, 0);
 
           negate = rc_alloc_modified_memref(parse, new_size, &parse->addsource_parent, RC_OPERATOR_SUB_PARENT, &zero);
+          if (!negate) {
+            if (parse->offset >= 0)
+              parse->offset = RC_OUT_OF_MEMORY;
+            return;
+          }
           parse->addsource_parent.value.memref = (rc_memref_t*)negate;
           parse->addsource_parent.size = zero.size;
 

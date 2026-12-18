@@ -94,6 +94,7 @@ struct RaAchievementView {
     bool        missable{false};
     bool        progression{false};
     bool        win_condition{false};
+    bool        unsupported{false};
 };
 
 struct RaGameSummary {

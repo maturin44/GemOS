@@ -53,11 +53,26 @@ rc_memref_t* rc_alloc_memref(rc_parse_state_t* parse, uint32_t address, uint8_t 
     const int32_t old_offset = parse->offset;
 
     if (memref_list->capacity != 0) {
-      memref_list = memref_list->next = RC_ALLOC_SCRATCH(rc_memref_list_t, parse);
-      memref_list->next = NULL;
+      rc_memref_list_t* next_list = RC_ALLOC_SCRATCH(rc_memref_list_t, parse);
+      if (!next_list) {
+        if (parse->offset >= 0)
+          parse->offset = RC_OUT_OF_MEMORY;
+        return NULL;
+      }
+      next_list->next = NULL;
+      next_list->items = NULL;
+      next_list->count = 0;
+      next_list->capacity = 0;
+      next_list->allocated = 0;
+      memref_list = memref_list->next = next_list;
     }
 
     memref_list->items = RC_ALLOC_ARRAY_SCRATCH(rc_memref_t, 8, parse);
+    if (!memref_list->items) {
+      if (parse->offset >= 0)
+        parse->offset = RC_OUT_OF_MEMORY;
+      return NULL;
+    }
     memref_list->count = 1;
     memref_list->capacity = 8;
     memref_list->allocated = 0;
@@ -84,6 +99,13 @@ rc_modified_memref_t* rc_alloc_modified_memref(rc_parse_state_t* parse, uint8_t 
   rc_modified_memref_list_t* modified_memref_list = NULL;
   rc_modified_memref_t* modified_memref = NULL;
   int i = 0;
+
+  if ((rc_operand_is_memref(parent) && !parent->value.memref) ||
+      (rc_operand_is_memref(modifier) && !modifier->value.memref)) {
+    if (parse->offset >= 0)
+      parse->offset = RC_OUT_OF_MEMORY;
+    return NULL;
+  }
 
   for (i = 0; i < 2; i++) {
     if (i == 0) {
@@ -130,11 +152,26 @@ rc_modified_memref_t* rc_alloc_modified_memref(rc_parse_state_t* parse, uint8_t 
     const int32_t old_offset = parse->offset;
 
     if (modified_memref_list->capacity != 0) {
-      modified_memref_list = modified_memref_list->next = RC_ALLOC_SCRATCH(rc_modified_memref_list_t, parse);
-      modified_memref_list->next = NULL;
+      rc_modified_memref_list_t* next_list = RC_ALLOC_SCRATCH(rc_modified_memref_list_t, parse);
+      if (!next_list) {
+        if (parse->offset >= 0)
+          parse->offset = RC_OUT_OF_MEMORY;
+        return NULL;
+      }
+      next_list->next = NULL;
+      next_list->items = NULL;
+      next_list->count = 0;
+      next_list->capacity = 0;
+      next_list->allocated = 0;
+      modified_memref_list = modified_memref_list->next = next_list;
     }
 
     modified_memref_list->items = RC_ALLOC_ARRAY_SCRATCH(rc_modified_memref_t, 8, parse);
+    if (!modified_memref_list->items) {
+      if (parse->offset >= 0)
+        parse->offset = RC_OUT_OF_MEMORY;
+      return NULL;
+    }
     modified_memref_list->count = 1;
     modified_memref_list->capacity = 8;
     modified_memref_list->allocated = 0;
@@ -169,15 +206,17 @@ void rc_memrefs_init(rc_memrefs_t* memrefs)
 {
   memset(memrefs, 0, sizeof(*memrefs));
 
-  memrefs->memrefs.capacity = 32;
-  memrefs->memrefs.items =
-    (rc_memref_t*)malloc(memrefs->memrefs.capacity * sizeof(rc_memref_t));
-  memrefs->memrefs.allocated = 1;
+  memrefs->memrefs.items = (rc_memref_t*)malloc(32 * sizeof(rc_memref_t));
+  if (memrefs->memrefs.items) {
+    memrefs->memrefs.capacity = 32;
+    memrefs->memrefs.allocated = 1;
+  }
 
-  memrefs->modified_memrefs.capacity = 16;
-  memrefs->modified_memrefs.items =
-    (rc_modified_memref_t*)malloc(memrefs->modified_memrefs.capacity * sizeof(rc_modified_memref_t));
-  memrefs->modified_memrefs.allocated = 1;
+  memrefs->modified_memrefs.items = (rc_modified_memref_t*)malloc(16 * sizeof(rc_modified_memref_t));
+  if (memrefs->modified_memrefs.items) {
+    memrefs->modified_memrefs.capacity = 16;
+    memrefs->modified_memrefs.allocated = 1;
+  }
 }
 
 void rc_memrefs_destroy(rc_memrefs_t* memrefs)

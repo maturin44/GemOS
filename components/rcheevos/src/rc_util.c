@@ -52,6 +52,22 @@ void rc_buffer_destroy(rc_buffer_t* buffer)
 #endif
 }
 
+int rc_buffer_has_space(const rc_buffer_t* buffer, size_t amount)
+{
+  const rc_buffer_chunk_t* chunk = &buffer->chunk;
+  if (amount >= 0x40000000)
+    return 0;
+
+  while (chunk)
+  {
+    if ((size_t)(chunk->end - chunk->write) >= amount)
+      return 1;
+    chunk = chunk->next;
+  }
+
+  return 0;
+}
+
 uint8_t* rc_buffer_reserve(rc_buffer_t* buffer, size_t amount)
 {
   rc_buffer_chunk_t* chunk = &buffer->chunk;

@@ -2057,6 +2057,7 @@ std::vector<RaAchievementView> RetroAchievementsClient::list_achievements_view()
             v.missable          = (ach->type == RC_CLIENT_ACHIEVEMENT_TYPE_MISSABLE);
             v.progression       = (ach->type == RC_CLIENT_ACHIEVEMENT_TYPE_PROGRESSION);
             v.win_condition     = (ach->type == RC_CLIENT_ACHIEVEMENT_TYPE_WIN);
+            v.unsupported       = (!v.unlocked && ach->state == RC_CLIENT_ACHIEVEMENT_STATE_DISABLED);
             out.push_back(v);
         }
     }
