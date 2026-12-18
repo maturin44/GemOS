@@ -1203,23 +1203,30 @@ void RetroAchievementsClient::poll_responses() {
                 long sz = std::ftell(f);
                 std::rewind(f);
 #ifndef GEMOS_RA_HOST_TEST
-                // On ESP32-S3 (no PSRAM), Wi-Fi STA + LWIP + ra_http stack hold ~80-100 KiB and
-                // cap largest_free_block around ~31 KiB. Temporarily stop ra_http and park Wi-Fi
-                // while loading & parsing a spilled achievement set so >100 KiB contiguous SRAM
-                // is free for the JSON + rcheevos parse/compile peak!
+                // On ESP32-S3 (no PSRAM), first reclaim non-network transient RAM (UI strip,
+                // transient DMA, and the 10 KiB ra_http stack) while keeping Wi-Fi associated
+                // so r=startsession and unlocks send immediately without a cold Wi-Fi reconnect.
+                // Only park Wi-Fi as a last resort for truly massive sets that still don't fit.
                 if (sz > 0 && static_cast<size_t>(sz) <= RA_MAX_LOAD_MEM_B && in_flight_http_ == 0) {
                     const size_t need_largest = static_cast<size_t>(sz) + 16 * 1024u;
                     const size_t need_free    = static_cast<size_t>(sz) + 48 * 1024u;
                     if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < need_largest ||
                         heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < need_free) {
-                        RA_LOGI("RA set parse (%ld B): parking Wi-Fi/worker to reclaim SRAM (before: free=%u, largest=%u)",
+                        RA_LOGI("RA set parse (%ld B): reclaiming idle RAM (before: free=%u, largest=%u)",
                                 sz,
                                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
                                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
-                        stop_http_worker();
-                        if (wifi_) wifi_->park_now();
                         if (reclaim_ram_cb_) reclaim_ram_cb_();
-                        RA_LOGI("RA set parse: SRAM after park (free=%u, largest=%u)",
+                        stop_http_worker();
+                        if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < need_largest ||
+                            heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < need_free) {
+                            RA_LOGI("RA set parse (%ld B): still tight (free=%u, largest=%u), parking Wi-Fi temporarily",
+                                    sz,
+                                    static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                                    static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+                            if (wifi_) wifi_->park_now();
+                        }
+                        RA_LOGI("RA set parse: SRAM ready (free=%u, largest=%u)",
                                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
                                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
                     }
@@ -1444,14 +1451,19 @@ void RetroAchievementsClient::perform_esp_http(const PendingHttpReq& req, Comple
         return;
     }
 
-    // Auto-wake parked Wi-Fi radio cleanly and hold a lease only for this transaction
+    // Hold a network lease BEFORE waking so poll_idle_park() can never race with connecting
+    ScopedWifiLease lease(*wifi_);
     if (!wifi_->is_connected()) {
         if (!wifi_->wake_and_wait(12000, [&]() { return stop_worker_.load(std::memory_order_acquire); })) {
-            set_client_err(RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR, "Wi-Fi connect timeout");
+            const esp_err_t werr = wifi_->last_wake_error();
+            if (werr == ESP_ERR_NO_MEM) {
+                set_client_err(RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR, "Wi-Fi wake failed (low RAM)");
+            } else {
+                set_client_err(RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR, "Wi-Fi connect timeout");
+            }
             return;
         }
     }
-    ScopedWifiLease lease(*wifi_);
 
     // Match scraper.cpp's hardware-verified mbedTLS thresholds (CONFIG_MBEDTLS_DYNAMIC_BUFFER=y
     // needs a 16 KiB single contiguous block for TLS RX record, NOT 30 KiB) and wait briefly

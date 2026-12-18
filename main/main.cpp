@@ -3486,7 +3486,12 @@ static void ui_task(void*) {
                                          ? preprobed->cart.title
                                          : (is_gb ? TRW("Detected: GB / GBC Slot", 40) : TRW("Detected: GBA Slot", 40));
         g_scraper.disconnect_and_wait(1500);
-        g_wifi.park_now();
+        if (!ra_wants_network()) {
+            g_wifi.park_now();
+        } else if (g_wifi.is_enabled() && g_wifi.has_credentials() && !g_wifi.is_connected()) {
+            g_wifi.clear_auto_wake_cooldown();
+            g_wifi.wake_async();
+        }
         g_ui.render_message(g_fpga,
                             gb_cheat_mode
                                 ? TRW("LOADING CHEAT MODE...", 40)
@@ -3719,7 +3724,12 @@ static void ui_task(void*) {
         const std::string show_title = title.empty() ? core->name : title;
         g_ui.render_message(g_fpga, TRW("LOADING CORE...", 40), show_title);
         g_scraper.disconnect_and_wait(1500);
-        g_wifi.park_now();
+        if (!ra_wants_network()) {
+            g_wifi.park_now();
+        } else if (g_wifi.is_enabled() && g_wifi.has_credentials() && !g_wifi.is_connected()) {
+            g_wifi.clear_auto_wake_cooldown();
+            g_wifi.wake_async();
+        }
 
         // Stage pre-enabled cheats for primary ROM slot (slot id 0) if present
         std::string cheat_key;
@@ -3755,7 +3765,12 @@ static void ui_task(void*) {
             sys == gamebub::core::SystemType::GBA) {
             g_ui.render_message(g_fpga, TRW("LOADING GAME...", 40), rom_title);
             g_scraper.disconnect_and_wait(1500);
-            g_wifi.park_now();
+            if (!ra_wants_network()) {
+                g_wifi.park_now();
+            } else if (g_wifi.is_enabled() && g_wifi.has_credentials() && !g_wifi.is_connected()) {
+                g_wifi.clear_auto_wake_cooldown();
+                g_wifi.wake_async();
+            }
             stage_pending_cheats(full_path);
             g_launcher->set_progress_callback([rom_title](uint8_t pct, bool bar_only) {
                 g_ui.render_loading_progress(g_fpga, TRW("LOADING GAME...", 40), rom_title, pct, bar_only);
@@ -3883,7 +3898,7 @@ static void ui_task(void*) {
                             browser_sel_art_retry_at_us = 0;
                             browser_sel_art_retries     = 0;
                         }
-                        const bool art_cached = file_exists(art.c_str());
+                        const bool art_cached = g_scraper.is_cached(sys, stem.c_str());
                         if (!art_cached) {
                             if (allow_scrape_enqueue) {
                                 if (wifi_active) {
@@ -4910,17 +4925,22 @@ static void ui_task(void*) {
             g_ra.poll_responses();
             if (now_us - last_wifi_park_poll_us >= 1'000'000) {
                 last_wifi_park_poll_us = now_us;
+                const bool ra_keepalive = ra_wants_network() && g_ra.needs_live_network();
                 if (!g_ingame_menu) {
-                    if (ra_wants_network() && g_ra.is_session_active()) {
-                        // Auto-park Wi-Fi between RA requests/pings for low power during gameplay
-                        g_wifi.poll_idle_park();
+                    if (ra_keepalive) {
+                        // Keep Wi-Fi associated in low-power WIFI_PS_MAX_MODEM during active RA
+                        // sessions so achievement unlocks & pings sync immediately without cold-start timeouts.
+                        g_wifi.poll_idle_park(/*allow_park=*/false);
+                    } else if (ra_wants_network() && g_ra.is_session_active()) {
+                        // Unrecognized game / offline session: park normally to save battery
+                        g_wifi.poll_idle_park(/*allow_park=*/true);
                     } else if (g_wifi.is_radio_awake()) {
                         // Guarantee Wi-Fi stays parked (0 mA) when RA is disabled/signed out
                         g_wifi.park_now();
                     }
                 } else {
-                    // Auto-park after 20s idle if user leaves an in-game cheat picker/OSK open
-                    g_wifi.poll_idle_park();
+                    // Auto-park after 20s idle if user leaves an in-game cheat picker/OSK open (unless RA is active)
+                    g_wifi.poll_idle_park(/*allow_park=*/!ra_keepalive);
                 }
             }
 
@@ -5638,8 +5658,12 @@ static void ui_task(void*) {
                             ingame_src_catalog_sys);
                     }
                 }
-                // Connection work is finished: return Wi-Fi immediately to 0 mA sleep (NET-IDLE)
-                g_wifi.park_now();
+                // Connection work is finished: return Wi-Fi to 0 mA sleep unless RA is active
+                if (!ra_wants_network()) {
+                    g_wifi.park_now();
+                } else {
+                    g_wifi.set_power_save(true);
+                }
                 ingame_src_candidates.clear();
                 ingame_cheat_query.clear();
                 ingame_page = InGamePage::Cheats;
@@ -5696,7 +5720,11 @@ static void ui_task(void*) {
                 }
 
                 if (!sr.ok) {
-                    g_wifi.park_now();
+                    if (!ra_wants_network()) {
+                        g_wifi.park_now();
+                    } else {
+                        g_wifi.set_power_save(true);
+                    }
                     ingame_notice = sr.error_msg.empty() ? std::string(TRW("Cheat search failed", 35)) : TR(sr.error_msg);
                     rebuild_ingame_rows();
                     ingame_needs_redraw = true;
@@ -5776,7 +5804,7 @@ static void ui_task(void*) {
                     ingame_needs_redraw = true;
                 } else if (edge(cur.y, prev.y)) {
                     ingame_page = ingame_src_candidates.empty() ? InGamePage::Cheats : InGamePage::CheatSelect;
-                    if (ingame_page == InGamePage::Cheats) g_wifi.park_now();
+                    if (ingame_page == InGamePage::Cheats && !ra_wants_network()) g_wifi.park_now();
                     rebuild_ingame_rows();
                     ingame_needs_redraw = true;
                 } else if (edge(cur.b, prev.b)) {
@@ -5785,7 +5813,7 @@ static void ui_task(void*) {
                         ingame_needs_redraw = true;
                     } else {
                         ingame_page = ingame_src_candidates.empty() ? InGamePage::Cheats : InGamePage::CheatSelect;
-                        if (ingame_page == InGamePage::Cheats) g_wifi.park_now();
+                        if (ingame_page == InGamePage::Cheats && !ra_wants_network()) g_wifi.park_now();
                         rebuild_ingame_rows();
                         ingame_needs_redraw = true;
                     }

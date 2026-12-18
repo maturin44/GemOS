@@ -971,10 +971,14 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
 
         if (!used_async) {
             size_t chunk_sz = (expected_total >= 32 * 1024) ? (32 * 1024) : (16 * 1024);
-            auto* buf = static_cast<uint8_t*>(heap_caps_malloc(chunk_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
-            if (!buf && chunk_sz > 16 * 1024) {
-                chunk_sz = 16 * 1024;
-                buf = static_cast<uint8_t*>(heap_caps_malloc(chunk_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+            uint8_t* buf = nullptr;
+            for (size_t try_sz : {chunk_sz, size_t{16 * 1024}, size_t{8 * 1024}}) {
+                if (try_sz > chunk_sz) continue;
+                buf = static_cast<uint8_t*>(heap_caps_malloc(try_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+                if (buf) {
+                    chunk_sz = try_sz;
+                    break;
+                }
             }
             if (!buf) return ESP_ERR_NO_MEM;
 

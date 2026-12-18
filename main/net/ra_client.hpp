@@ -206,6 +206,10 @@ public:
 
     // Direct access for unit testing / diagnostics
     bool is_session_active() const { return session_active_; }
+    bool needs_live_network() const {
+        return (session_active_ && (game_loading_ || game_identified_)) ||
+               in_flight_http_ > 0 || pending_queue_count_ > 0;
+    }
     bool active_profile_has_ra_tap() const { return session_active_ && active_profile_.probe_magic != 0; }
     uint32_t last_frame_bus_reads() const { return reader_.last_frame_bus_reads(); }
 
