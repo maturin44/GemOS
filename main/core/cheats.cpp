@@ -2806,7 +2806,11 @@ std::vector<ParsedChtEntry> parse_cht_file(const std::string& path, size_t max_e
         char* end_idx = nullptr;
         unsigned long idx = std::strtoul(p + 5, &end_idx, 10);
         if (!end_idx || idx >= max_entries) return;
-        if (idx >= out.size() && heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 16 * 1024u) return;
+        if (idx >= out.size() &&
+            (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 28 * 1024u ||
+             heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < 14 * 1024u)) {
+            return;
+        }
 
         bool is_desc = (std::strncmp(end_idx, "_desc", 5) == 0);
         bool is_code = (std::strncmp(end_idx, "_code", 5) == 0);
@@ -4845,11 +4849,13 @@ bool CheatEngine::load_for_rom(SystemType sys,
     auto process_raw_entry = [&](size_t idx, std::string desc, const std::string& code) {
         ++raw_parsed_count_;
         if (cheats_.size() >= MAX_CHEATS || sram_capped) return;
-        if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 16 * 1024u) {
+        if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 28 * 1024u ||
+            heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < 14 * 1024u) {
             sram_capped = true;
-            ESP_LOGW(TAG, "Capped cheat catalog at %u items to preserve SRAM headroom (%u B free)",
+            ESP_LOGW(TAG, "Capped cheat catalog at %u items to preserve SRAM headroom (%u/%u B)",
                      static_cast<unsigned>(cheats_.size()),
-                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                     static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
             return;
         }
 
@@ -4914,6 +4920,7 @@ bool CheatEngine::load_for_rom(SystemType sys,
         return false;
     }
 
+    cheats_.shrink_to_fit();
     for (size_t i = 0; i < cheats_.size(); ++i) {
         cheats_[i].catalog_index = static_cast<uint16_t>(i);
     }

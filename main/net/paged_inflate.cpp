@@ -6,6 +6,7 @@
 #include <cstring>
 #include <memory>
 #include <new>
+#include <unistd.h>
 
 #if defined(ESP_PLATFORM)
 #include "hal/board_rev4.hpp"
@@ -1099,6 +1100,11 @@ bool decode_png_to_raw_paged(const char* src_png, const char* dst_tmp_raw,
         }
     }
 
+    if (out_fp && !out_oom && !decode_err && write_ok && idats_started &&
+        cur_sy == src_h && next_dst_y == dst_h) {
+        std::fflush(out_fp.get());
+        fsync(fileno(out_fp.get()));
+    }
     out_fp = LocalScopedFile();
     inflater.reset();
 

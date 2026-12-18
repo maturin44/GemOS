@@ -1207,19 +1207,27 @@ void RetroAchievementsClient::end_game_session() {
     pending_fallback_load_  = false;
     defer_http_dispatch_    = false;
     for (PendingHttpReq* r : deferred_reqs_) delete r;
-    deferred_reqs_.clear();
+    std::vector<PendingHttpReq*>().swap(deferred_reqs_);
     pending_game_hash_.clear();
-    if (client_ && rc_client_is_game_loaded(client_)) {
+    pending_game_hash_.shrink_to_fit();
+    // Always call rc_client_unload_game() even while game_loading_==true so any in-flight
+    // client->state.load is marked ABORTED and freed cleanly instead of allocating ~84 KiB
+    // in the main menu when a delayed r=achievementsets response arrives!
+    if (client_) {
         rc_client_unload_game(client_);
     }
     reader_.reset();
     active_profile_  = {};
     active_rom_hash_.clear();
+    active_rom_hash_.shrink_to_fit();
     fallback_rom_hash_.clear();
+    fallback_rom_hash_.shrink_to_fit();
     session_active_  = false;
     game_loading_    = false;
     game_identified_ = false;
     session_status_.clear();
+    session_status_.shrink_to_fit();
+    toast_queue_.clear();
     progress_state_  = {};
     challenge_state_ = {};
     if (in_flight_http_ == 0 && auth_state_ != RaAuthState::SigningIn) {
@@ -1300,7 +1308,13 @@ void RetroAchievementsClient::poll_responses() {
         size_t      tls_guard_sz = 0;
 #endif
 
-        if (spilled && resp.is_game_sets && resp.http_status == 200) {
+        if (spilled && resp.is_game_sets && (!session_active_ || resp.generation != http_gen_)) {
+            // Session already ended while r=achievementsets was in flight: pass an empty aborted
+            // response so rcheevos frees load_state immediately with zero SD/heap allocations.
+            resp.http_status = RC_API_SERVER_RESPONSE_CLIENT_ERROR;
+            body_ptr         = "";
+            body_len         = 0;
+        } else if (spilled && resp.is_game_sets && resp.http_status == 200) {
             // Stream r=achievementsets directly from SD one achievement at a time inside
             // rcheevos (0 B monolithic JSON buffer!). Peak contiguous allocation drops from
             // ~90-120 KiB down to ~11-15 KiB (subset->achievements array only).
@@ -1842,9 +1856,12 @@ void RetroAchievementsClient::append_offline_unlock(const std::string& url,
     const std::string esc_post = q_escape(post_data);
     // Deduplicate against existing queued entries (rcheevos performs its own retry on failure)
     if (FILE* rf = std::fopen(RA_OFFLINE_Q_PATH, "rb")) {
-        char line[1024];
+        std::unique_ptr<char[]> heap_line(new (std::nothrow) char[1024]);
+        char stack_line[256];
+        char*  line     = heap_line ? heap_line.get() : stack_line;
+        size_t line_cap = heap_line ? 1024u           : sizeof(stack_line);
         bool dup = false;
-        while (std::fgets(line, sizeof(line), rf)) {
+        while (std::fgets(line, static_cast<int>(line_cap), rf)) {
             std::string s = trim_line(line);
             size_t t1 = s.find('\t');
             size_t t2 = (t1 != std::string::npos) ? s.find('\t', t1 + 1) : std::string::npos;
@@ -1874,9 +1891,13 @@ void RetroAchievementsClient::refresh_offline_queue_count() {
     pending_queue_count_ = 0;
     FILE* f = std::fopen(RA_OFFLINE_Q_PATH, "rb");
     if (!f) return;
-    char line[512];
+    char line[256];
     while (std::fgets(line, sizeof(line), f)) {
-        if (line[0] != '\0' && line[0] != '\n' && line[0] != '\r') ++pending_queue_count_;
+        if (line[0] != '\0' && line[0] != '\n' && line[0] != '\r') {
+            ++pending_queue_count_;
+            // Skip remainder of long line without counting twice
+            while (std::strchr(line, '\n') == nullptr && std::fgets(line, sizeof(line), f)) {}
+        }
     }
     std::fclose(f);
 }
@@ -1888,8 +1909,11 @@ void RetroAchievementsClient::flush_offline_queue() {
         return;
     }
     std::vector<PendingHttpReq> items;
-    char line[1024];
-    while (std::fgets(line, sizeof(line), f)) {
+    std::unique_ptr<char[]> heap_line(new (std::nothrow) char[1024]);
+    char stack_line[256];
+    char*  line     = heap_line ? heap_line.get() : stack_line;
+    size_t line_cap = heap_line ? 1024u           : sizeof(stack_line);
+    while (std::fgets(line, static_cast<int>(line_cap), f)) {
         std::string s = trim_line(line);
         if (s.empty()) continue;
         size_t t1 = s.find('\t');

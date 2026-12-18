@@ -14,6 +14,7 @@
 #include <new>
 #include <vector>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <esp_crt_bundle.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
@@ -447,6 +448,10 @@ bool decode_jpeg_to_raw_c(const char* src_jpg, const char* dst_tmp_raw,
         ++ctx->next_dst_y;
     }
 
+    if (ok && out_fp) {
+        std::fflush(out_fp.get());
+        fsync(fileno(out_fp.get()));
+    }
     out_fp = core::ScopedFile();
     if (!ok) {
         std::remove(dst_tmp_raw);
@@ -1129,7 +1134,7 @@ bool BoxArtScraper::ensure_http_client(const std::string& url) {
     cfg.crt_bundle_attach     = esp_crt_bundle_attach;
     cfg.addr_type             = HTTP_ADDR_TYPE_INET;
     cfg.timeout_ms            = 15000;
-    cfg.buffer_size           = 4096;
+    cfg.buffer_size           = 2048;
     cfg.buffer_size_tx        = 1024;
     cfg.disable_auto_redirect = false;
     cfg.max_redirection_count = 4;
@@ -1346,7 +1351,7 @@ BoxArtScraper::IndexStatus BoxArtScraper::ensure_system_index(core::SystemType s
         cfg.crt_bundle_attach     = esp_crt_bundle_attach;
         cfg.addr_type             = HTTP_ADDR_TYPE_INET;
         cfg.timeout_ms            = 25000;
-        cfg.buffer_size           = 4096;
+        cfg.buffer_size           = 2048;
         cfg.buffer_size_tx        = 1024;
         cfg.disable_auto_redirect = false;
         cfg.max_redirection_count = 4;
@@ -1742,7 +1747,7 @@ BoxArtScraper::IndexStatus BoxArtScraper::ensure_launchbox_index(core::SystemTyp
         cfg.crt_bundle_attach     = esp_crt_bundle_attach;
         cfg.addr_type             = HTTP_ADDR_TYPE_INET;
         cfg.timeout_ms            = 25000;
-        cfg.buffer_size           = 4096;
+        cfg.buffer_size           = 2048;
         cfg.buffer_size_tx        = 1024;
         cfg.disable_auto_redirect = false;
         cfg.max_redirection_count = 4;
@@ -2013,6 +2018,7 @@ BoxArtScraper::DecodeStatus BoxArtScraper::stream_decode_resize_save(const char*
         log_sram_regions("pre_decode");
     }
 
+    mkdir("/sdcard/art", 0755);
     size_t slash = out_path.find_last_of('/');
     if (slash != std::string::npos) mkdir(out_path.substr(0, slash).c_str(), 0755);
 

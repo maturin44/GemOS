@@ -1843,7 +1843,8 @@ static void __attribute__((noinline)) run_boot_splash() {
         // Park rolling scanline during rapid partial-band teletype so each key-clack renders in ~2.5 ms
         g_ui.set_crt_scanline_y(-1);
 
-        auto boot_snap_ptr = std::make_unique<gamebub::hal::DockSnapshot>();
+        std::unique_ptr<gamebub::hal::DockSnapshot> boot_snap_ptr(new (std::nothrow) gamebub::hal::DockSnapshot());
+        if (!boot_snap_ptr) return;
         auto& boot_snap    = *boot_snap_ptr;
         g_usb.get_snapshot(boot_snap);
         auto boot_prev = g_input.poll(g_fpga, &boot_snap);
@@ -2911,8 +2912,9 @@ static void ui_task(void*) {
             return;
         }
 
-        auto prev_probe = std::make_unique<gamebub::core::PhysicalCartProbeResult>(cached_cart_probe);
-        const uint32_t prev_crc = prev_probe->cart.has_crc32 ? prev_probe->cart.crc32 : 0u;
+        std::unique_ptr<gamebub::core::PhysicalCartProbeResult> prev_probe(
+            new (std::nothrow) gamebub::core::PhysicalCartProbeResult(cached_cart_probe));
+        const uint32_t prev_crc = (prev_probe && prev_probe->cart.has_crc32) ? prev_probe->cart.crc32 : 0u;
 
         g_scraper.disconnect_and_wait(1500);
         g_ui.render_message(g_fpga, TRW("READING CARTRIDGE...", 40), TRW("Using FlashGBX cartridge driver", 40));
@@ -2928,7 +2930,9 @@ static void ui_task(void*) {
                                         : TR(cached_cart_probe.shadow_error);
             g_ui.render_message(g_fpga, TRW("CHEAT MODE UNAVAILABLE", 40), err);
             vTaskDelay(pdMS_TO_TICKS(2000));
-            cached_cart_probe = std::move(*prev_probe);
+            if (prev_probe) {
+                cached_cart_probe = std::move(*prev_probe);
+            }
             cached_cart_probe.shadow_ready = false;
             refresh_rom_options();
             needs_redraw = true;
@@ -5393,6 +5397,8 @@ static void ui_task(void*) {
                     rows.push_back({TRW("Clock HH:MM", 23),   g_perf_osd.has_metric(perf_metric::CLOCK)   ? TRW("[ ON ]", 10) : TRW("[OFF ]", 10), false, false});
                     rows.push_back({TRW("FPGA Stall %", 23),  g_perf_osd.has_metric(perf_metric::STALL)   ? TRW("[ ON ]", 10) : TRW("[OFF ]", 10), false, false});
                 } else if (ingame_page == InGamePage::Cheats) {
+                    shrink_clear_vec(ingame_ra_items);
+                    ingame_ra_items_gen = 0;
                     if (g_launcher->cheats().is_compacted()) {
                         g_launcher->ensure_cheats_loaded();
                     }
@@ -5403,8 +5409,11 @@ static void ui_task(void*) {
                         }
                     } else if (g_launcher->has_cheats()) {
                         const auto& list = g_launcher->cheats().items();
-                        rows.reserve(list.size());
                         for (const auto& c : list) {
+                            if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 18 * 1024u ||
+                                heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < 12 * 1024u) {
+                                break;
+                            }
                             std::string val = c.enabled ? TRW("[ ON ]", 10) : (c.is_master ? TRW("[AUTO]", 10) : TRW("[OFF ]", 10));
                             rows.push_back({c.desc, std::move(val), false, c.enabled});
                         }
@@ -6230,6 +6239,7 @@ static void ui_task(void*) {
                     continue;
                 } else if (entry.action == InGameAction::Achievements && edge(cur.a, prev.a)) {
                     set_crash_crumb("ra_open_ach");
+                    g_launcher->compact_cheats();
                     ingame_ra_summary   = g_ra.game_summary();
                     ingame_ra_items     = g_ra.list_achievements_view();
                     ingame_ra_items_gen = g_ra.game_generation();

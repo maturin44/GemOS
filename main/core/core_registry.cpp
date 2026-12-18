@@ -962,9 +962,14 @@ void CoreRegistry::scan(const std::string& cores_root) {
         }
     }
 
-    std::sort(cores_.begin(), cores_.end(), [](const ExternalCoreInfo& a, const ExternalCoreInfo& b) {
-        return a.name < b.name;
-    });
+    // Zero-recursion insertion sort avoids std::sort stack frames on heavy ExternalCoreInfo structs
+    for (size_t i = 1; i < cores_.size(); ++i) {
+        size_t j = i;
+        while (j > 0 && cores_[j].name < cores_[j - 1].name) {
+            std::swap(cores_[j], cores_[j - 1]);
+            --j;
+        }
+    }
     std::string summary;
     for (size_t i = 0; i < cores_.size(); ++i) {
         if (i > 0) summary += ", ";

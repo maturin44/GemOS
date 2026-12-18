@@ -1381,6 +1381,55 @@ static void test_streamed_mega_triggers_and_disabled_safety() {
     std::remove(rom_path.c_str());
 }
 
+static void test_mid_load_exit_abort_no_leak() {
+    std::cout << "[12/12] Testing mid-load end_game_session() abort (no background set allocation or leak)...\n";
+
+    std::vector<uint8_t> rom(64u * 1024u, 0xEA);
+    rom[0] = 0x78; rom[1] = 0x18;
+    const std::string rom_path = write_temp_file("/tmp/gemos_ra_abort_test.sfc", rom);
+
+    std::function<void(int, std::string)> deferred_sets_cb;
+    RetroAchievementsClient ra;
+    ra.init_host([&](const std::string& url, const std::string& post,
+                     const std::string&, const std::string&,
+                     std::function<void(int, std::string)> done) {
+        const std::string req = url + "&" + post;
+        if (req.find("r=login2") != std::string::npos) {
+            done(200, R"({"Success":true,"User":"AbortTester","Token":"TOKABT","Score":0,"SoftcoreScore":0,"Messages":0})");
+        } else if (req.find("r=gameid") != std::string::npos) {
+            done(200, R"({"Success":true,"GameID":230})");
+        } else if (req.find("r=achievementsets") != std::string::npos) {
+            // Hold r=achievementsets in flight until AFTER user exits the game!
+            deferred_sets_cb = std::move(done);
+        } else {
+            done(200, R"({"Success":true})");
+        }
+    });
+
+    ra.set_enabled(true);
+    ra.begin_login_with_password("AbortTester", "pw", nullptr);
+    ra.poll_responses();
+    auto dummy_bus = [](uint32_t, uint8_t* out, size_t len) { std::memset(out, 0, len); return true; };
+    CHECK(ra.begin_game_session(core::SystemType::SNES, "jeremy.SNES", "", "1.0.0", rom_path, false, dummy_bus),
+          "Mid-load abort test session starts cleanly");
+    ra.poll_responses();
+    CHECK(static_cast<bool>(deferred_sets_cb), "r=achievementsets request is in flight");
+
+    // User exits game back to launcher BEFORE r=achievementsets responds
+    ra.end_game_session();
+
+    // Now the delayed response finally arrives over Wi-Fi
+    deferred_sets_cb(200, R"JSON({"Success":true,"GameId":230,"Title":"Delayed Game","ConsoleId":3,"ImageIconUrl":"https://media.retroachievements.org/Images/000230.png","RichPresencePatch":"","Sets":[{"AchievementSetId":230,"GameId":230,"Title":"","Type":"core","ImageIconUrl":"https://media.retroachievements.org/Images/000230.png","Achievements":[{"ID":9001,"MemAddr":"0xH000010=1","Title":"Should Abort","Description":"Must not stay loaded","Points":5,"Author":"Dev","Modified":1700000000,"Created":1700000000,"BadgeName":"00001","Flags":3}],"Leaderboards":[]}]})JSON");
+    ra.poll_responses();
+    ra.idle();
+
+    CHECK(!ra.game_summary().identified && !ra.game_summary().active && ra.list_achievements_view().empty(),
+          "Delayed r=achievementsets after end_game_session() is cleanly aborted with zero residual loaded game");
+
+    ra.shutdown();
+    std::remove(rom_path.c_str());
+}
+
 int main() {
     test_profiles_and_frame_reader();
     test_patch_compactor();
@@ -1393,6 +1442,7 @@ int main() {
     test_streaming_rom_hashers();
     test_streamed_large_smw_game_set();
     test_streamed_mega_triggers_and_disabled_safety();
+    test_mid_load_exit_abort_no_leak();
 
     std::cout << "\nSummary: " << g_pass << " passed, " << g_fail << " failed.\n";
     return (g_fail == 0) ? 0 : 1;
