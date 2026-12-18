@@ -772,6 +772,136 @@ static void test_large_nes_multiset_and_client_error() {
     std::remove(nes_path.c_str());
 }
 
+static void test_suppress_unknown_emulator_warning() {
+    std::cout << "[8/8] Testing suppression of synthetic Warning: Unknown Emulator (ID 101000001)...\n";
+    std::vector<uint8_t> nes_rom(16 + 16384, 0xEA);
+    nes_rom[0] = 'N'; nes_rom[1] = 'E'; nes_rom[2] = 'S'; nes_rom[3] = 0x1A;
+    nes_rom[4] = 1; nes_rom[5] = 0;
+    const std::string nes_path = write_temp_file("/tmp/gemos_ra_warn_test.nes", nes_rom);
+
+    const std::string patch_with_warning = R"JSON({
+        "Success": true,
+        "GameId": 1446,
+        "Title": "Super Mario Bros.",
+        "ConsoleId": 7,
+        "ImageIconUrl": "https://media.retroachievements.org/Images/097827.png",
+        "RichPresencePatch": "",
+        "Sets": [{
+            "AchievementSetId": 1446,
+            "GameId": 1446,
+            "Title": "",
+            "Type": "core",
+            "ImageIconUrl": "https://media.retroachievements.org/Images/097827.png",
+            "Achievements": [
+                {
+                    "ID": 101000001,
+                    "MemAddr": "1=1",
+                    "Title": "Warning: Unknown Emulator",
+                    "Description": "Hardcore unlocks cannot be earned using this emulator.",
+                    "Points": 0,
+                    "Author": "RetroAchievements",
+                    "Modified": 1700000000,
+                    "Created": 1600000000,
+                    "BadgeName": "00000",
+                    "Flags": 3,
+                    "Type": ""
+                },
+                {
+                    "ID": 2001,
+                    "MemAddr": "0xH0010=7",
+                    "Title": "First Coin",
+                    "Description": "Collect your first coin",
+                    "Points": 5,
+                    "Author": "DevSMB",
+                    "Modified": 1700000000,
+                    "Created": 1600000000,
+                    "BadgeName": "02001",
+                    "Flags": 3,
+                    "Type": "progression"
+                }
+            ],
+            "Leaderboards": []
+        }]
+    })JSON";
+
+    int haptic_count = 0;
+    RetroAchievementsClient ra;
+    ra.init_host([&](const std::string& url, const std::string& post,
+                     const std::string&, const std::string&,
+                     std::function<void(int, std::string)> done) {
+        const std::string req = url + "&" + post;
+        if (req.find("r=login2") != std::string::npos) {
+            done(200, R"({"Success":true,"User":"WarnTester","Token":"TOKW","Score":0,"SoftcoreScore":10,"Messages":0})");
+        } else if (req.find("r=achievementsets") != std::string::npos) {
+            done(200, patch_with_warning);
+        } else if (req.find("r=startsession") != std::string::npos) {
+            done(200, R"({"Success":true,"HardcoreUnlocks":[],"Unlocks":[],"ServerNow":1700000100})");
+        } else if (req.find("r=awardachievement") != std::string::npos) {
+            done(200, R"({"Success":true,"Score":0,"SoftcoreScore":15,"AchievementID":2001,"AchievementsRemaining":0})");
+        } else {
+            done(200, R"({"Success":true})");
+        }
+    });
+    ra.set_enabled(true);
+    ra.set_unlock_haptic(true);
+    ra.set_haptic_callback([&]() { ++haptic_count; });
+
+    bool logged = false;
+    ra.begin_login_with_password("WarnTester", "pw", [&](bool ok, const std::string&) { logged = ok; });
+    ra.poll_responses();
+    CHECK(logged, "Warning-suppression test signed in");
+
+    std::vector<uint8_t> ram(0x800, 0);
+    auto nes_bus = [&](uint32_t addr, uint8_t* out, size_t len) -> bool {
+        if (addr >= 0x30380000u && addr + len <= 0x30380800u) {
+            std::memcpy(out, ram.data() + (addr - 0x30380000u), len);
+            return true;
+        }
+        std::memset(out, 0, len);
+        return true;
+    };
+
+    CHECK(ra.begin_game_session(core::SystemType::NES, "jeremy.NES", "", "0.5.0", nes_path, false, nes_bus),
+          "Warning-suppression NES session started");
+    for (int i = 0; i < 6; ++i) ra.poll_responses();
+
+    // Drain the normal game-loaded Info toast
+    RaToast t{};
+    bool saw_load_info = false;
+    while (ra.pop_toast(t)) {
+        if (t.kind == RaToastKind::Info && t.title == "Super Mario Bros.") saw_load_info = true;
+    }
+    CHECK(saw_load_info, "Normal game-loaded Softcore info toast still displayed");
+
+    // Step several frames: ID 101000001 ("1=1") triggers immediately inside rcheevos
+    for (int i = 0; i < 5; ++i) {
+        ra.do_frame();
+        ra.poll_responses();
+    }
+    CHECK(!ra.pop_toast(t), "Warning achievement 101000001 does NOT pop any toast");
+    CHECK(haptic_count == 0, "Warning achievement 101000001 does NOT trigger haptics");
+    auto listed = ra.list_achievements();
+    CHECK(listed.size() == 1 && listed[0].id == 2001,
+          "Warning achievement 101000001 excluded from list_achievements()");
+
+    // Verify real achievement 2001 still unlocks cleanly with toast + haptics
+    ram[0x10] = 7;
+    ra.do_frame();
+    ra.poll_responses();
+    bool saw_real_unlock = false;
+    while (ra.pop_toast(t)) {
+        if (t.kind == RaToastKind::Unlock && t.title == "First Coin" && t.points == 5) {
+            saw_real_unlock = true;
+        }
+    }
+    CHECK(saw_real_unlock && haptic_count == 1,
+          "Real achievement still unlocks with toast and haptics after suppressing 101000001");
+
+    ra.end_game_session();
+    ra.shutdown();
+    std::remove(nes_path.c_str());
+}
+
 int main() {
     test_profiles_and_frame_reader();
     test_patch_compactor();
@@ -780,6 +910,7 @@ int main() {
     test_megadrive_ra_map_json_file();
     test_physical_cart_maps_and_fallback_hash();
     test_large_nes_multiset_and_client_error();
+    test_suppress_unknown_emulator_warning();
 
     std::cout << "\nSummary: " << g_pass << " passed, " << g_fail << " failed.\n";
     return (g_fail == 0) ? 0 : 1;

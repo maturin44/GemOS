@@ -1763,6 +1763,12 @@ RaGameSummary RetroAchievementsClient::game_summary() const {
     return s;
 }
 
+// RetroAchievements servers inject synthetic warning achievements (e.g. 101000001 "Warning:
+// Unknown Emulator") for unregistered softcore-only clients. rcheevos already excludes IDs >=
+// RC_CLIENT_ACHIEVEMENT_WARNING_ID (101000001) from game summaries and server award submissions;
+// filter them out of the UI list and unlock popups too so casual play stays clean.
+static constexpr uint32_t kRaWarningAchievementId = 101000001u;
+
 std::vector<RaAchievementEntry> RetroAchievementsClient::list_achievements() const {
     std::vector<RaAchievementEntry> out;
     if (!client_ || !game_identified_) return out;
@@ -1775,7 +1781,7 @@ std::vector<RaAchievementEntry> RetroAchievementsClient::list_achievements() con
         const auto& bucket = list->buckets[b];
         for (uint32_t a = 0; a < bucket.num_achievements; ++a) {
             const rc_client_achievement_t* ach = bucket.achievements[a];
-            if (!ach) continue;
+            if (!ach || ach->id >= kRaWarningAchievementId) continue;
             RaAchievementEntry e{};
             e.id                = ach->id;
             e.points            = ach->points;
@@ -1963,6 +1969,12 @@ void RetroAchievementsClient::handle_event(const rc_client_event_t* event) {
     switch (event->type) {
         case RC_CLIENT_EVENT_ACHIEVEMENT_TRIGGERED:
             if (event->achievement) {
+                if (event->achievement->id >= kRaWarningAchievementId) {
+                    RA_LOGI("RA suppressed server warning achievement %u: %s",
+                            static_cast<unsigned>(event->achievement->id),
+                            event->achievement->title ? event->achievement->title : "");
+                    break;
+                }
                 const std::string title = event->achievement->title ? event->achievement->title : "Achievement Unlocked!";
                 const std::string desc  = event->achievement->description ? event->achievement->description : "";
                 push_toast(RaToastKind::Unlock, title, desc, event->achievement->points, 5000);
@@ -1984,7 +1996,8 @@ void RetroAchievementsClient::handle_event(const rc_client_event_t* event) {
 
         case RC_CLIENT_EVENT_ACHIEVEMENT_PROGRESS_INDICATOR_SHOW:
         case RC_CLIENT_EVENT_ACHIEVEMENT_PROGRESS_INDICATOR_UPDATE:
-            if (cfg_.progress_hud && event->achievement) {
+            if (cfg_.progress_hud && event->achievement &&
+                event->achievement->id < kRaWarningAchievementId) {
                 progress_state_.visible        = true;
                 progress_state_.achievement_id = event->achievement->id;
                 progress_state_.title          = event->achievement->title ? event->achievement->title : "";
@@ -1998,7 +2011,8 @@ void RetroAchievementsClient::handle_event(const rc_client_event_t* event) {
             break;
 
         case RC_CLIENT_EVENT_ACHIEVEMENT_CHALLENGE_INDICATOR_SHOW:
-            if (cfg_.progress_hud && event->achievement) {
+            if (cfg_.progress_hud && event->achievement &&
+                event->achievement->id < kRaWarningAchievementId) {
                 challenge_state_.visible        = true;
                 challenge_state_.achievement_id = event->achievement->id;
                 challenge_state_.title          = event->achievement->title ? event->achievement->title : "";
