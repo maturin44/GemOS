@@ -35,9 +35,11 @@ namespace {
 
 using namespace title_match;
 
-constexpr uint8_t kChtFlagMaster   = 0x01u;
-constexpr uint8_t kChtFlagHasRom   = 0x02u;
-constexpr uint8_t kChtFlagHasLive  = 0x04u;
+constexpr uint8_t  kChtFlagMaster   = 0x01u;
+constexpr uint8_t  kChtFlagHasRom   = 0x02u;
+constexpr uint8_t  kChtFlagHasLive  = 0x04u;
+constexpr uint32_t kCheatCacheMagic = 0x31584347u; // "GCX1"
+constexpr uint16_t kCheatCacheVer   = 1u;
 
 struct CheatCatalogRecord {
     uint32_t code_off{0};
@@ -50,7 +52,81 @@ struct CheatCatalogRecord {
 };
 static_assert(sizeof(CheatCatalogRecord) == 160, "Fixed-size SD cheat catalog record");
 
-std::atomic<uint32_t> s_next_cheat_slot{1u};
+struct CheatCacheHeader {
+    uint32_t magic{kCheatCacheMagic};
+    uint16_t version{kCheatCacheVer};
+    uint16_t record_size{sizeof(CheatCatalogRecord)};
+    int64_t  cht_mtime{0};
+    uint32_t cht_size{0};
+    uint32_t rom_size{0};
+    uint32_t flags_sig{0};
+    uint32_t catalog_count{0};
+    uint32_t raw_parsed_count{0};
+    uint32_t dat_size{0};
+    uint32_t rom_path_hash{0};
+    uint32_t reserved{0};
+};
+static_assert(sizeof(CheatCacheHeader) == 48, "Fixed-size persistent cheat cache header");
+
+uint32_t fnv1a_32_str(const std::string& s) {
+    uint32_t h = 2166136261u;
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+uint64_t fnv1a_64_str(const std::string& s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+const char* cheat_cache_dir() {
+#ifdef ESP_PLATFORM
+    return "/sdcard/system/cht_cache";
+#else
+    return "/tmp/gemos_cht_cache";
+#endif
+}
+
+void ensure_cheat_cache_dir() {
+#ifdef ESP_PLATFORM
+    mkdir("/sdcard/system", 0775);
+#endif
+    mkdir(cheat_cache_dir(), 0775);
+}
+
+void cheat_cache_paths(const std::string& cht_path, std::string& out_idx, std::string& out_dat) {
+    if (cht_path.empty()) {
+        out_idx.clear();
+        out_dat.clear();
+        return;
+    }
+    const uint64_t h = fnv1a_64_str(cht_path);
+    char buf[96]{};
+    std::snprintf(buf, sizeof(buf), "%s/%016llx.idx", cheat_cache_dir(), static_cast<unsigned long long>(h));
+    out_idx = buf;
+    std::snprintf(buf, sizeof(buf), "%s/%016llx.dat", cheat_cache_dir(), static_cast<unsigned long long>(h));
+    out_dat = buf;
+}
+
+void invalidate_cheat_cache_paths(const std::string& cht_path) {
+    std::string idx, dat;
+    cheat_cache_paths(cht_path, idx, dat);
+    if (!idx.empty()) {
+        std::remove(idx.c_str());
+        std::remove((idx + ".tmp").c_str());
+    }
+    if (!dat.empty()) {
+        std::remove(dat.c_str());
+        std::remove((dat + ".tmp").c_str());
+    }
+}
 
 void copy_utf8_trunc(char* dst, size_t dst_sz, const std::string& src) {
     if (dst_sz == 0) return;
@@ -3886,8 +3962,9 @@ std::string CheatEngine::resolve_physical_cart_cheat_path(const PhysicalCartInfo
 bool CheatEngine::delete_physical_cart_cheat_file(const PhysicalCartInfo& cart) {
     bool removed = false;
     const std::string primary = physical_cart_cheat_path(cart);
-    if (!primary.empty() && file_exists_reg(primary)) {
-        if (std::remove(primary.c_str()) == 0) removed = true;
+    if (!primary.empty()) {
+        invalidate_cheat_cache_paths(primary);
+        if (file_exists_reg(primary) && std::remove(primary.c_str()) == 0) removed = true;
     }
     if (cart.has_crc32 && cart.has_crc32_fallback) {
         const char* sdir = short_sys_dir(cart.sys);
@@ -3895,12 +3972,14 @@ bool CheatEngine::delete_physical_cart_cheat_file(const PhysicalCartInfo& cart) 
             char buf[64];
             std::snprintf(buf, sizeof(buf), "/sdcard/cheats/%s/_cart_%08lX.cht",
                           sdir, static_cast<unsigned long>(cart.crc32_fallback));
+            invalidate_cheat_cache_paths(buf);
             if (file_exists_reg(buf) && std::remove(buf) == 0) removed = true;
         }
     }
     const std::string legacy = physical_cart_legacy_cheat_path(cart);
-    if (!legacy.empty() && legacy != primary && file_exists_reg(legacy)) {
-        if (std::remove(legacy.c_str()) == 0) removed = true;
+    if (!legacy.empty() && legacy != primary) {
+        invalidate_cheat_cache_paths(legacy);
+        if (file_exists_reg(legacy) && std::remove(legacy.c_str()) == 0) removed = true;
     }
     return removed;
 }
@@ -3922,14 +4001,14 @@ bool CheatEngine::has_cheat_file(SystemType sys, const std::string& rom_path) {
 bool CheatEngine::delete_cheat_file(SystemType sys, const std::string& rom_path) {
     bool removed = false;
     const std::string primary = canonical_cheat_path(sys, rom_path);
-    if (!primary.empty() && file_exists_reg(primary)) {
-        if (std::remove(primary.c_str()) == 0) removed = true;
+    if (!primary.empty()) {
+        invalidate_cheat_cache_paths(primary);
+        if (file_exists_reg(primary) && std::remove(primary.c_str()) == 0) removed = true;
     }
     if (!rom_path.empty()) {
         const std::string sidecar = sidecar_cheat_path(rom_path);
-        if (file_exists_reg(sidecar)) {
-            if (std::remove(sidecar.c_str()) == 0) removed = true;
-        }
+        invalidate_cheat_cache_paths(sidecar);
+        if (file_exists_reg(sidecar) && std::remove(sidecar.c_str()) == 0) removed = true;
     }
     return removed;
 }
@@ -4025,6 +4104,7 @@ bool fetch_cht_file_to_path(const char* sdir, const char* ldir,
         out_err = TRW("Failed to save .cht file", 34);
         return false;
     }
+    invalidate_cheat_cache_paths(final_path);
     return true;
 }
 
@@ -4470,24 +4550,27 @@ CheatDownloadResult CheatEngine::download_candidate_for_physical_cart(
     return res;
 }
 
-CheatEngine::CheatEngine()
-    : slot_id_(s_next_cheat_slot.fetch_add(1u, std::memory_order_relaxed)) {}
+CheatEngine::CheatEngine() = default;
 
 CheatEngine::~CheatEngine() {
-    remove_index_files();
+    detach_cache_paths();
 }
 
-void CheatEngine::remove_index_files() {
-    if (!idx_path_.empty()) {
-        std::remove(idx_path_.c_str());
-        idx_path_.clear();
-        idx_path_.shrink_to_fit();
-    }
-    if (!dat_path_.empty()) {
-        std::remove(dat_path_.c_str());
-        dat_path_.clear();
-        dat_path_.shrink_to_fit();
-    }
+std::string CheatEngine::cache_index_path_for(const std::string& cht_path) {
+    std::string idx, dat;
+    cheat_cache_paths(cht_path, idx, dat);
+    return idx;
+}
+
+void CheatEngine::invalidate_cache_for_file(const std::string& cht_path) {
+    invalidate_cheat_cache_paths(cht_path);
+}
+
+void CheatEngine::detach_cache_paths() {
+    idx_path_.clear();
+    idx_path_.shrink_to_fit();
+    dat_path_.clear();
+    dat_path_.shrink_to_fit();
 }
 
 bool CheatEngine::load_for_rom(SystemType sys,
@@ -4900,26 +4983,110 @@ bool CheatEngine::load_for_rom(SystemType sys,
     }
     md_is_smd_ = md_is_smd;
 
-    // Build flat SD-backed catalog index (.idx = fixed 160 B rows, .dat = raw code strings)
-    // so ONLY enabled cheats live in internal SRAM (0 B for disabled cheats!).
-#ifdef ESP_PLATFORM
-    static constexpr const char* kChtIdxDir = "/sdcard/system";
-    mkdir(kChtIdxDir, 0775);
-#else
-    static constexpr const char* kChtIdxDir = "/tmp";
-#endif
-    char pbuf[64]{};
-    std::snprintf(pbuf, sizeof(pbuf), "%s/.cht_%lu.idx", kChtIdxDir, static_cast<unsigned long>(slot_id_));
-    idx_path_ = pbuf;
-    std::snprintf(pbuf, sizeof(pbuf), "%s/.cht_%lu.dat", kChtIdxDir, static_cast<unsigned long>(slot_id_));
-    dat_path_ = pbuf;
+    // Persistent validated SD catalog cache (.idx = 48 B header + fixed 160 B rows, .dat = raw codes)
+    // so ONLY enabled cheats live in internal SRAM (0 B for disabled cheats) AND repeat launches /
+    // ROM Options opens perform ZERO SD writes!
+    struct stat cht_st{};
+    if (stat(cht_path_.c_str(), &cht_st) != 0 || cht_st.st_size <= 0) {
+        cht_path_.clear();
+        return false;
+    }
 
-    ScopedFile idx_fp(std::fopen(idx_path_.c_str(), "wb"));
-    ScopedFile dat_fp(std::fopen(dat_path_.c_str(), "wb"));
-    if (!idx_fp || !dat_fp) {
-        idx_fp.reset();
-        dat_fp.reset();
-        remove_index_files();
+    const bool sram_relevant = (sys_ == SystemType::GB || sys_ == SystemType::GBC || sys_ == SystemType::GBA);
+    const uint32_t flags_sig =
+        (static_cast<uint32_t>(sys_) & 0xFFu) |
+        (is_cgb_mode_         ? (1u << 8)  : 0u) |
+        (snes_wram_direct_    ? (1u << 9)  : 0u) |
+        (gba_bios_.available  ? (1u << 10) : 0u) |
+        (gb_hook_avail_       ? (1u << 11) : 0u) |
+        (md_hook_avail_       ? (1u << 12) : 0u) |
+        (md_is_smd_           ? (1u << 13) : 0u) |
+        ((sram_relevant && cart_sram_size_ > 0) ? (1u << 14) : 0u);
+    const uint32_t rom_hash = fnv1a_32_str(rom_path_);
+
+    cheat_cache_paths(cht_path_, idx_path_, dat_path_);
+
+    // Fast path: check persistent SD cache (strictly read-only, 0 bytes written to SD!)
+    {
+        struct stat ist{};
+        struct stat dst{};
+        if (stat(idx_path_.c_str(), &ist) == 0 && stat(dat_path_.c_str(), &dst) == 0 &&
+            ist.st_size >= static_cast<off_t>(sizeof(CheatCacheHeader))) {
+            ScopedFile idx_in(std::fopen(idx_path_.c_str(), "rb"));
+            CheatCacheHeader hdr{};
+            if (idx_in && std::fread(&hdr, sizeof(hdr), 1, idx_in.get()) == 1 &&
+                hdr.magic == kCheatCacheMagic &&
+                hdr.version == kCheatCacheVer &&
+                hdr.record_size == sizeof(CheatCatalogRecord) &&
+                hdr.cht_size == static_cast<uint32_t>(cht_st.st_size) &&
+                hdr.cht_mtime == static_cast<int64_t>(cht_st.st_mtime) &&
+                hdr.rom_size == rom_size_ &&
+                hdr.flags_sig == flags_sig &&
+                hdr.rom_path_hash == rom_hash &&
+                hdr.catalog_count > 0 &&
+                hdr.catalog_count <= MAX_CHEATS &&
+                static_cast<uint64_t>(ist.st_size) ==
+                    sizeof(CheatCacheHeader) + static_cast<uint64_t>(hdr.catalog_count) * sizeof(CheatCatalogRecord) &&
+                static_cast<uint64_t>(dst.st_size) == static_cast<uint64_t>(hdr.dat_size)) {
+                bool scan_ok = true;
+                master_indices_.clear();
+                for (uint32_t i = 0; i < hdr.catalog_count; ++i) {
+                    CheatCatalogRecord rec{};
+                    if (std::fread(&rec, sizeof(rec), 1, idx_in.get()) != 1) {
+                        scan_ok = false;
+                        break;
+                    }
+                    if (rec.flags & kChtFlagMaster) {
+                        master_indices_.push_back(rec.catalog_index);
+                    }
+                }
+                if (scan_ok) {
+                    catalog_count_     = hdr.catalog_count;
+                    raw_parsed_count_  = hdr.raw_parsed_count;
+                    loaded_from_cache_ = true;
+                    master_indices_.shrink_to_fit();
+                    ESP_LOGD(TAG, "Cheat cache hit: %u working cheats (0 SD writes) for %s",
+                             static_cast<unsigned>(catalog_count_), cht_path_.c_str());
+                    return true;
+                }
+                master_indices_.clear();
+            }
+        }
+    }
+
+    // Cold path: build persistent cache ONCE into buffered temp files, then atomically rename.
+    ensure_cheat_cache_dir();
+    const std::string idx_tmp = idx_path_ + ".tmp";
+    const std::string dat_tmp = dat_path_ + ".tmp";
+
+    std::unique_ptr<char[]> idx_vbuf(new (std::nothrow) char[2048]);
+    std::unique_ptr<char[]> dat_vbuf(new (std::nothrow) char[2048]);
+
+    auto open_tmp_pair = [&](ScopedFile& ifp, ScopedFile& dfp) -> bool {
+        ifp.reset(std::fopen(idx_tmp.c_str(), "wb"));
+        dfp.reset(std::fopen(dat_tmp.c_str(), "wb"));
+        if (!ifp || !dfp) {
+            ifp.reset();
+            dfp.reset();
+            return false;
+        }
+        if (idx_vbuf) std::setvbuf(ifp.get(), idx_vbuf.get(), _IOFBF, 2048);
+        if (dat_vbuf) std::setvbuf(dfp.get(), dat_vbuf.get(), _IOFBF, 2048);
+        CheatCacheHeader placeholder{};
+        if (std::fwrite(&placeholder, sizeof(placeholder), 1, ifp.get()) != 1) {
+            ifp.reset();
+            dfp.reset();
+            return false;
+        }
+        return true;
+    };
+
+    ScopedFile idx_fp;
+    ScopedFile dat_fp;
+    if (!open_tmp_pair(idx_fp, dat_fp)) {
+        std::remove(idx_tmp.c_str());
+        std::remove(dat_tmp.c_str());
+        detach_cache_paths();
         cht_path_.clear();
         return false;
     }
@@ -5004,16 +5171,14 @@ bool CheatEngine::load_for_rom(SystemType sys,
         // Fallback for non-sequential .cht files where cheatN_desc and cheatN_code are separated
         idx_fp.reset();
         dat_fp.reset();
-        idx_fp.reset(std::fopen(idx_path_.c_str(), "wb"));
-        dat_fp.reset(std::fopen(dat_path_.c_str(), "wb"));
         catalog_count_    = 0;
         raw_parsed_count_ = 0;
         dat_pos           = 0;
         master_indices_.clear();
-        if (!idx_fp || !dat_fp) {
-            idx_fp.reset();
-            dat_fp.reset();
-            remove_index_files();
+        if (!open_tmp_pair(idx_fp, dat_fp)) {
+            std::remove(idx_tmp.c_str());
+            std::remove(dat_tmp.c_str());
+            detach_cache_paths();
             cht_path_.clear();
             return false;
         }
@@ -5021,7 +5186,9 @@ bool CheatEngine::load_for_rom(SystemType sys,
         if (parsed.empty()) {
             idx_fp.reset();
             dat_fp.reset();
-            remove_index_files();
+            std::remove(idx_tmp.c_str());
+            std::remove(dat_tmp.c_str());
+            detach_cache_paths();
             cht_path_.clear();
             return false;
         }
@@ -5030,12 +5197,35 @@ bool CheatEngine::load_for_rom(SystemType sys,
         }
     }
 
+    if (!io_failed && raw_parsed_count_ > 0 && catalog_count_ > 0) {
+        CheatCacheHeader hdr{};
+        hdr.magic            = kCheatCacheMagic;
+        hdr.version          = kCheatCacheVer;
+        hdr.record_size      = sizeof(CheatCatalogRecord);
+        hdr.cht_mtime        = static_cast<int64_t>(cht_st.st_mtime);
+        hdr.cht_size         = static_cast<uint32_t>(cht_st.st_size);
+        hdr.rom_size         = rom_size_;
+        hdr.flags_sig        = flags_sig;
+        hdr.catalog_count    = static_cast<uint32_t>(catalog_count_);
+        hdr.raw_parsed_count = static_cast<uint32_t>(raw_parsed_count_);
+        hdr.dat_size         = dat_pos;
+        hdr.rom_path_hash    = rom_hash;
+        hdr.reserved         = 0;
+        if (std::fseek(idx_fp.get(), 0, SEEK_SET) != 0 ||
+            std::fwrite(&hdr, sizeof(hdr), 1, idx_fp.get()) != 1) {
+            io_failed = true;
+        }
+    }
+
     idx_fp.reset();
     dat_fp.reset();
     master_indices_.shrink_to_fit();
 
     if (io_failed || raw_parsed_count_ == 0 || catalog_count_ == 0) {
-        remove_index_files();
+        std::remove(idx_tmp.c_str());
+        std::remove(dat_tmp.c_str());
+        invalidate_cheat_cache_paths(cht_path_);
+        detach_cache_paths();
         catalog_count_ = 0;
         master_indices_.clear();
         master_indices_.shrink_to_fit();
@@ -5043,7 +5233,23 @@ bool CheatEngine::load_for_rom(SystemType sys,
         return false;
     }
 
-    ESP_LOGD(TAG, "Indexed %u working cheats on SD (filtered from %u raw, snes_wram=%d, gba_bios_words=%lu, gb_cave=%uB/%u, md_cave=%uB) from %s",
+    std::remove(idx_path_.c_str());
+    std::remove(dat_path_.c_str());
+    if (std::rename(idx_tmp.c_str(), idx_path_.c_str()) != 0 ||
+        std::rename(dat_tmp.c_str(), dat_path_.c_str()) != 0) {
+        std::remove(idx_tmp.c_str());
+        std::remove(dat_tmp.c_str());
+        invalidate_cheat_cache_paths(cht_path_);
+        detach_cache_paths();
+        catalog_count_ = 0;
+        master_indices_.clear();
+        master_indices_.shrink_to_fit();
+        cht_path_.clear();
+        return false;
+    }
+
+    loaded_from_cache_ = false;
+    ESP_LOGD(TAG, "Cached %u working cheats on SD (filtered from %u raw, snes_wram=%d, gba_bios_words=%lu, gb_cave=%uB/%u, md_cave=%uB) from %s",
              static_cast<unsigned>(catalog_count_),
              static_cast<unsigned>(raw_parsed_count_),
              snes_wram_direct_ ? 1 : 0,
@@ -5056,7 +5262,8 @@ bool CheatEngine::load_for_rom(SystemType sys,
 }
 
 void CheatEngine::clear() {
-    remove_index_files();
+    detach_cache_paths();
+    loaded_from_cache_     = false;
     sys_                   = SystemType::Unknown;
     is_cgb_mode_           = false;
     snes_wram_direct_      = false;
@@ -5088,7 +5295,7 @@ void CheatEngine::clear() {
     gb_hook_cave_start_    = 0;
     gb_hook_cave_size_     = 0;
     gb_hook_fill_          = 0xFF;
-    std::memset(gb_hook_chunks_, 0, sizeof(gb_hook_chunks_));
+    for (auto& ch : gb_hook_chunks_) ch = {};
     gb_hook_chunk_count_   = 0;
     gb_hook_active_        = false;
     gb_hook_slot_          = 0;
@@ -5154,7 +5361,8 @@ size_t CheatEngine::read_catalog_window(size_t start, size_t max_count, std::vec
 
     ScopedFile f(std::fopen(idx_path_.c_str(), "rb"));
     if (!f) return 0;
-    if (std::fseek(f.get(), static_cast<long>(start * sizeof(CheatCatalogRecord)), SEEK_SET) != 0) {
+    const long off = static_cast<long>(sizeof(CheatCacheHeader) + start * sizeof(CheatCatalogRecord));
+    if (std::fseek(f.get(), off, SEEK_SET) != 0) {
         return 0;
     }
 
@@ -5186,7 +5394,8 @@ bool CheatEngine::get_catalog_entry(size_t catalog_idx, CheatMenuEntry& out) con
 
     ScopedFile f(std::fopen(idx_path_.c_str(), "rb"));
     if (!f) return false;
-    if (std::fseek(f.get(), static_cast<long>(catalog_idx * sizeof(CheatCatalogRecord)), SEEK_SET) != 0) {
+    const long off = static_cast<long>(sizeof(CheatCacheHeader) + catalog_idx * sizeof(CheatCatalogRecord));
+    if (std::fseek(f.get(), off, SEEK_SET) != 0) {
         return false;
     }
     CheatCatalogRecord rec{};
@@ -5213,7 +5422,8 @@ bool CheatEngine::materialize_cheat(size_t catalog_idx, CheatItem& out, FILE* ro
     {
         ScopedFile idx_fp(std::fopen(idx_path_.c_str(), "rb"));
         if (!idx_fp) return false;
-        if (std::fseek(idx_fp.get(), static_cast<long>(catalog_idx * sizeof(CheatCatalogRecord)), SEEK_SET) != 0 ||
+        const long off = static_cast<long>(sizeof(CheatCacheHeader) + catalog_idx * sizeof(CheatCatalogRecord));
+        if (std::fseek(idx_fp.get(), off, SEEK_SET) != 0 ||
             std::fread(&rec, sizeof(rec), 1, idx_fp.get()) != 1) {
             return false;
         }

@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <sys/stat.h>
 #include <vector>
 
 namespace {
@@ -28,16 +29,32 @@ void check(bool cond, const char* msg) {
 } // namespace
 
 int main() {
-    std::cout << "=== GemOS Option 1 SD-Paged CheatEngine Unit Test ===\n";
+    std::cout << "=== GemOS Option 1 SD-Paged Persistent CheatEngine Unit Test ===\n";
 
     // Create a synthetic 64 KiB SNES ROM + 200-cheat .cht file (plus 10 invalid lines)
     const std::string rom_path = "/tmp/gemos_cheat_test.sfc";
     const std::string cht_path = "/tmp/gemos_cheat_test.cht";
+    const std::string missing_cht = "/tmp/gemos_cheat_test_missing.cht";
+    std::remove(missing_cht.c_str());
+    gamebub::core::CheatEngine::invalidate_cache_for_file(cht_path);
     {
         std::vector<uint8_t> rom(64 * 1024, 0xEA);
         std::ofstream ofs(rom_path, std::ios::binary);
         ofs.write(reinterpret_cast<const char*>(rom.data()), static_cast<std::streamsize>(rom.size()));
     }
+
+    // Verify missing .cht allocates 0 items and writes 0 cache files
+    {
+        gamebub::core::CheatEngine missing_eng;
+        bool ok = missing_eng.load_for_rom(gamebub::core::SystemType::SNES,
+                                           rom_path, 0x01000000u, 64u * 1024u, 0, false, nullptr, true, missing_cht);
+        check(!ok && !missing_eng.has_cheats() && missing_eng.active_items().empty(),
+              "Missing .cht returns false with 0 RAM & hides in-game Cheats");
+        struct stat mst{};
+        const std::string midx = gamebub::core::CheatEngine::cache_index_path_for(missing_cht);
+        check(stat(midx.c_str(), &mst) != 0, "Missing .cht creates 0 SD cache files");
+    }
+
     {
         std::ofstream ofs(cht_path);
         ofs << "cheats = 210\n";
@@ -67,22 +84,46 @@ int main() {
         }
     }
 
+    // 1st load (simulates ROM Options opening .cht for the first time): cold cache build ONCE
     gamebub::core::CheatEngine eng;
     bool loaded = eng.load_for_rom(gamebub::core::SystemType::SNES,
                                    rom_path,
-                                   /*rom_sdram_base=*/0x01000000u,
+                                   /*rom_sdram_base=*/0x30000000u,
                                    /*rom_size=*/64u * 1024u,
-                                   /*cart_sram_size=*/0,
+                                   /*cart_sram_size=*/32u * 1024u,
                                    /*is_cgb_mode=*/false,
                                    /*gba_bios=*/nullptr,
                                    /*snes_wram_direct=*/true,
                                    /*explicit_cht_path=*/cht_path);
-    check(loaded, "load_for_rom() succeeded on 210-entry SNES .cht");
+    check(loaded, "1st load_for_rom() succeeded on 210-entry SNES .cht");
+    check(!eng.loaded_from_cache(), "1st load built persistent SD cache once");
     check(eng.count() == 200, "All 200 working cheats indexed on SD (10 broken filtered out)");
     check(!eng.is_compacted(), "is_compacted() is always false under SD paging");
     check(eng.enabled_count() == 0, "Initially 0 cheats enabled");
     check(eng.active_items().empty(), "0 enabled cheats => 0 items in active_items() (0 B RAM!)");
     check(!eng.has_active_live_ram(), "has_active_live_ram() false when 0 enabled");
+
+    const std::string cache_idx = gamebub::core::CheatEngine::cache_index_path_for(cht_path);
+    struct stat st1{};
+    check(stat(cache_idx.c_str(), &st1) == 0 && st1.st_size > 0, "Persistent .idx cache created on disk");
+
+    // 2nd load (simulates CoreLauncher launching ROM with different rom_sdram_base & sav_size=0):
+    // MUST hit persistent cache with ZERO SD writes (same inode + mtime)!
+    eng.clear();
+    bool loaded2 = eng.load_for_rom(gamebub::core::SystemType::SNES,
+                                    rom_path,
+                                    /*rom_sdram_base=*/0x01000000u,
+                                    /*rom_size=*/64u * 1024u,
+                                    /*cart_sram_size=*/0,
+                                    /*is_cgb_mode=*/false,
+                                    /*gba_bios=*/nullptr,
+                                    /*snes_wram_direct=*/true,
+                                    /*explicit_cht_path=*/cht_path);
+    struct stat st2{};
+    check(loaded2 && eng.loaded_from_cache(), "2nd load (CoreLauncher) hit persistent cache (0 SD writes!)");
+    check(stat(cache_idx.c_str(), &st2) == 0 && st2.st_ino == st1.st_ino && st2.st_mtime == st1.st_mtime,
+          "Cache .idx inode & mtime untouched on cache hit (verified 0 writes!)");
+    check(eng.count() == 200, "Cache hit preserved exact 200-cheat catalog count");
 
     // Test paged catalog window reads (start, middle, tail)
     std::vector<gamebub::core::CheatMenuEntry> w0;
@@ -130,9 +171,27 @@ int main() {
     eng.disable_all(nullptr);
     check(eng.enabled_count() == 0 && eng.active_items().empty(), "disable_all() cleared all active cheats");
 
-    // Verify clear() cleans up temp index files
+    // Modifying .cht must auto-invalidate cache and rebuild cleanly with 201 cheats!
+    {
+        std::ofstream ofs(cht_path, std::ios::app);
+        ofs << "cheat210_desc = \"Bonus Extra Cheat\"\n"
+               "cheat210_code = \"7E01FF99\"\n"
+               "cheat210_enable = false\n";
+    }
+    bool loaded3 = eng.load_for_rom(gamebub::core::SystemType::SNES,
+                                    rom_path, 0x01000000u, 64u * 1024u, 0, false, nullptr, true, cht_path);
+    check(loaded3 && !eng.loaded_from_cache() && eng.count() == 201,
+          "Modified .cht auto-invalidated cache & indexed 201 cheats");
+
+    // Verify clear() preserves persistent cache while resetting RAM state
     eng.clear();
     check(eng.count() == 0, "clear() reset catalog_count to 0");
+    struct stat st3{};
+    check(stat(cache_idx.c_str(), &st3) == 0, "clear() preserves persistent SD cache across launches");
+
+    // Verify invalidate_cache_for_file() removes cache cleanly (as done on cheat delete)
+    gamebub::core::CheatEngine::invalidate_cache_for_file(cht_path);
+    check(stat(cache_idx.c_str(), &st3) != 0, "invalidate_cache_for_file() removed cached .idx cleanly");
 
     std::remove(rom_path.c_str());
     std::remove(cht_path.c_str());

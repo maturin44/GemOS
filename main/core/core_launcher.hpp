@@ -184,7 +184,6 @@ public:
     size_t                  cheats_supported_count() const { return cheats_.supported_count(); }
     const CheatEngine&      cheats() const { return cheats_; }
     const PhysicalCartInfo& active_physical_cart() const { return active_phys_cart_; }
-    bool                    reload_cheats_live();
     bool                    ensure_cheats_loaded();
     void                    compact_cheats();
     bool                    toggle_cheat(size_t idx);

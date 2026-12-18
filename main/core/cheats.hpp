@@ -251,6 +251,9 @@ public:
                           bool snes_wram_direct = false,
                           const std::string& explicit_cht_path = {});
     bool is_compacted() const { return false; }
+    bool loaded_from_cache() const { return loaded_from_cache_; }
+    static std::string cache_index_path_for(const std::string& cht_path);
+    static void        invalidate_cache_for_file(const std::string& cht_path);
 
     SystemType system() const { return sys_; }
     bool   snes_wram_direct() const { return snes_wram_direct_; }
@@ -264,8 +267,8 @@ public:
     bool   needs_live_keypad() const { return active_live_keypad_; }
     const std::string& last_error() const { return last_error_; }
 
-    // Stream ONLY the requested visible slice [start, start + max_count) directly from the flat
-    // SD catalog index (O(1) fseek, ~1.5 KiB transient RAM regardless of total catalog size).
+    // Stream ONLY the requested visible slice [start, start + max_count) directly from the persistent
+    // SD catalog cache (O(1) fseek, ~1.5 KiB transient RAM, 0 SD writes on cache hit).
     size_t read_catalog_window(size_t start, size_t max_count, std::vector<CheatMenuEntry>& out) const;
     bool   get_catalog_entry(size_t catalog_idx, CheatMenuEntry& out) const;
 
@@ -295,7 +298,7 @@ public:
                        const std::function<void(bool)>& pause_core_cb = {});
 
 private:
-    uint32_t               slot_id_{0};
+    bool                   loaded_from_cache_{false};
     SystemType             sys_{SystemType::Unknown};
     bool                   is_cgb_mode_{false};
     bool                   snes_wram_direct_{false};
@@ -390,7 +393,7 @@ private:
     void flush_md_checksum(hal::FpgaBus& fpga);
 
     bool        materialize_cheat(size_t catalog_idx, CheatItem& out, FILE* rom_fp_override = nullptr) const;
-    void        remove_index_files();
+    void        detach_cache_paths();
 
     void sync_master_cheats(hal::FpgaBus* fpga);
     void recompute_active_live_count();

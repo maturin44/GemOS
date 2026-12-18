@@ -1364,7 +1364,14 @@ void RetroAchievementsClient::idle() {
         last_idle_ms_ = now;
         rc_client_idle(client_);
     }
-    if (pending_queue_count_ > 0 && auth_state_ == RaAuthState::SignedIn &&
+#ifndef GEMOS_RA_HOST_TEST
+    // Never wake parked Wi-Fi on a background timer during gameplay — only an achievement
+    // unlock (or clean Exit / Sleep / Power-Off sync) should wake the radio mid-game.
+    const bool allow_bg_queue_flush = !session_active_ || (wifi_ && wifi_->is_connected());
+#else
+    const bool allow_bg_queue_flush = true;
+#endif
+    if (allow_bg_queue_flush && pending_queue_count_ > 0 && auth_state_ == RaAuthState::SignedIn &&
         (now - last_queue_flush_ms_) >= 120'000LL && in_flight_http_ == 0) {
         last_queue_flush_ms_ = now;
         flush_offline_queue();

@@ -4319,38 +4319,6 @@ bool CoreLauncher::ensure_cheats_loaded() {
                                     active_snes_wram_direct());
 }
 
-bool CoreLauncher::reload_cheats_live() {
-    if (!running_ || !supports_cheats()) return false;
-    hal::FpgaBus* fpga_ptr = (active_rom_writes_supported_live() || active_is_physical_cart_) ? &fpga_ : nullptr;
-    cheats_.disable_all(fpga_ptr);
-
-    if (active_is_physical_cart_) {
-        if (!active_phys_cart_.valid()) return false;
-        const std::string cart_cht = CheatEngine::resolve_physical_cart_cheat_path(active_phys_cart_);
-        if (cart_cht.empty()) return false;
-        if (active_gb_cart_shadow_) {
-            const bool is_cgb = (active_sys_ == SystemType::GBC);
-            return cheats_.load_for_rom(active_sys_, active_rom_path_, active_rom_sdram_base_, active_rom_size_,
-                                        active_sav_size_, is_cgb, nullptr, false, cart_cht);
-        }
-        if (active_sys_ != SystemType::GBA) return false;
-        const GbaBiosHookInfo gba_bios_info = CheatEngine::inspect_gba_bios(resolve_system_file("gba.bios.bin"));
-        return cheats_.load_for_rom(SystemType::GBA, "", 0x3000'0000u, 0, 0, false,
-                                    &gba_bios_info, false, cart_cht);
-    }
-
-    const SystemType eff = CheatEngine::infer_system(active_sys_, active_rom_path_);
-    GbaBiosHookInfo gba_bios_info{};
-    if (eff == SystemType::GBA) {
-        gba_bios_info = CheatEngine::inspect_gba_bios(resolve_system_file("gba.bios.bin"));
-    }
-    const bool is_cgb = (active_sys_ == SystemType::GBC);
-    return cheats_.load_for_rom(eff, active_rom_path_, active_rom_sdram_base_, active_rom_size_,
-                                active_sav_size_, is_cgb,
-                                (eff == SystemType::GBA) ? &gba_bios_info : nullptr,
-                                active_snes_wram_direct());
-}
-
 bool CoreLauncher::toggle_cheat(size_t idx) {
     if (!running_) return false;
     if (cheats_.is_compacted() && !ensure_cheats_loaded()) return false;
