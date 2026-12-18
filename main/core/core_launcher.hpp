@@ -280,6 +280,8 @@ private:
     uint32_t      active_sav_addr_{0x4000'0000};
     hal::WordSize active_sav_word_size_{hal::WordSize::Bits16};
     uint32_t      active_sav_max_hz_{10'000'000};
+    uint32_t      ra_read_hz_{10'000'000};
+    bool          ra_underflow_cleared_{false};
     uint32_t      active_cart_cfg_base_{0};
     bool          active_has_rumble_{false};
     bool          active_default_rtc_{false};

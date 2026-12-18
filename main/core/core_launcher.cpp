@@ -692,8 +692,11 @@ esp_err_t CoreLauncher::start_core_execution(uint32_t setup_timeout_ms, bool alr
     // Clear stale IRQ latches and enable core IRQs before completing setup
     const uint32_t irq_mask = reg::irq::BUTTON | reg::irq::CORE_REQUEST
                             | (vblank_irq_enabled_ ? reg::irq::CORE_VBLANK : 0u);
-    fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::BUTTON | reg::irq::CORE_REQUEST | reg::irq::CORE_VBLANK);
+    fpga_.write_u32(reg::CTRL_IRQ_PENDING,
+                    reg::irq::BUTTON | reg::irq::CORE_REQUEST | reg::irq::CORE_VBLANK | reg::irq::SPI_RESP_UNDERFLOW);
     fpga_.write_u32(reg::CTRL_IRQ_ENABLE, irq_mask);
+    ra_read_hz_           = (fpga_.system_clock_hz() <= 10'000'000u) ? 4'000'000u : 10'000'000u;
+    ra_underflow_cleared_ = true;
     has_prev_stats_ = false;
 
     esp_err_t err = ESP_OK;
@@ -1121,6 +1124,8 @@ void CoreLauncher::sync_hw_sysclk_and_runtime_info() {
         hw_clk >= 1'000'000u && hw_clk <= 100'000'000u) {
         fpga_.set_system_clock_hz(hw_clk);
     }
+    ra_read_hz_           = (fpga_.system_clock_hz() <= 10'000'000u) ? 4'000'000u : 10'000'000u;
+    ra_underflow_cleared_ = false;
     uint32_t fw = 0, caps = 0;
     if (fpga_.read_u32(reg::INFO_FRAMEWORK_VER, fw) == ESP_OK) {
         framework_ver_ = fw;
@@ -4920,22 +4925,75 @@ std::string CoreLauncher::active_ra_rom_hash_fallback() const {
 
 bool CoreLauncher::ra_read_bus(uint32_t addr, uint8_t* out, size_t len) {
     if (!running_ || !out || len == 0) return false;
-    if ((addr & 3u) == 0 && len == 4) {
-        uint32_t w = 0;
-        if (fpga_.read_u32(addr, w) != ESP_OK) return false;
-        std::memcpy(out, &w, 4);
-        return true;
-    }
-    if ((addr & 3u) == 0 && (len & 3u) == 0) {
-        return fpga_.read_block(10'000'000, hal::WordSize::Bits32, addr, {out, len}) == ESP_OK;
+
+    // Built-in GB/GBC/GBA cores expose external SRAM (0x4000_0000..0x4007_FFFF: GB Cart RAM,
+    // GBA Save RAM, and GBA 256 KiB EWRAM) over a 16-bit sramHost interface (Bits16 @ <= 4 MHz).
+    const bool use_sram16 =
+        (active_sys_ == SystemType::GB ||
+         active_sys_ == SystemType::GBC ||
+         active_sys_ == SystemType::GBA) &&
+        (addr >= 0x4000'0000u && addr < 0x4008'0000u);
+    const hal::WordSize ws = use_sram16 ? hal::WordSize::Bits16 : hal::WordSize::Bits32;
+
+    // Hardware-verified QSPI read with live SPI_RESP_UNDERFLOW checking and automatic clock
+    // step-down (10 MHz -> 4 MHz -> 2 MHz). Slow cores like GB (8.39 MHz sysclk, 6-cycle RA
+    // BRAM tap = 715 ns/word) start at 4 MHz so the 16-clock dummy window has >2.3x margin;
+    // checking the sticky underflow latch guarantees 0xFFFFFFFF / word-shifted data can never
+    // reach rcheevos on any core.
+    auto do_checked_read = [&](uint32_t raddr, uint8_t* rdst, size_t rlen) -> bool {
+        if (!ra_underflow_cleared_) {
+            fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_RESP_UNDERFLOW);
+            ra_underflow_cleared_ = true;
+        }
+        const uint32_t cap_hz = use_sram16 ? 4'000'000u : 10'000'000u;
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            const uint32_t hz = std::min(ra_read_hz_, cap_hz);
+            if (fpga_.read_block(hz, ws, raddr, {rdst, rlen}) != ESP_OK) {
+                continue;
+            }
+            alignas(4) uint8_t irq_buf[4]{};
+            if (fpga_.read_block(hz, hal::WordSize::Bits32, reg::CTRL_IRQ_PENDING, {irq_buf, 4}) != ESP_OK) {
+                continue;
+            }
+            uint32_t irq_p = 0;
+            std::memcpy(&irq_p, irq_buf, 4);
+            if (irq_p & reg::irq::SPI_RESP_UNDERFLOW) {
+                fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_RESP_UNDERFLOW);
+                const uint32_t next_hz = (hz > 4'000'000u) ? 4'000'000u : 2'000'000u;
+                if (next_hz < ra_read_hz_) {
+                    ESP_LOGW(TAG,
+                             "RA bus read SPI_RESP_UNDERFLOW @ %lu Hz (addr=0x%08lX len=%u); stepping down to %lu Hz",
+                             static_cast<unsigned long>(hz),
+                             static_cast<unsigned long>(raddr),
+                             static_cast<unsigned>(rlen),
+                             static_cast<unsigned long>(next_hz));
+                    ra_read_hz_ = next_hz;
+                } else {
+                    ESP_LOGW(TAG,
+                             "RA bus read SPI_RESP_UNDERFLOW @ %lu Hz (addr=0x%08lX len=%u, retry %d)",
+                             static_cast<unsigned long>(hz),
+                             static_cast<unsigned long>(raddr),
+                             static_cast<unsigned>(rlen),
+                             attempt + 1);
+                }
+                continue;
+            }
+            return true;
+        }
+        return false;
+    };
+
+    const uint32_t align_mask = use_sram16 ? 1u : 3u;
+    if ((addr & align_mask) == 0 && (len & align_mask) == 0) {
+        return do_checked_read(addr, out, len);
     }
     // Fallback for unaligned small reads
-    const uint32_t aligned_addr = addr & ~3u;
+    const uint32_t aligned_addr = addr & ~align_mask;
     const uint32_t lead         = addr - aligned_addr;
-    const size_t   aligned_len  = (lead + len + 3u) & ~size_t(3u);
+    const size_t   aligned_len  = (lead + len + align_mask) & ~static_cast<size_t>(align_mask);
     if (aligned_len <= 64) {
-        uint8_t tmp[64]{};
-        if (fpga_.read_block(10'000'000, hal::WordSize::Bits32, aligned_addr, {tmp, aligned_len}) != ESP_OK) {
+        alignas(4) uint8_t tmp[64]{};
+        if (!do_checked_read(aligned_addr, tmp, aligned_len)) {
             return false;
         }
         std::memcpy(out, tmp + lead, len);

@@ -594,6 +594,7 @@ const uint8_t* RaFrameReader::fetch_line(uint32_t fpga_line_addr) {
         yield_fn_();
     }
     if (!bus_read_(fpga_line_addr, line.data, LINE_SIZE)) {
+        line.valid = 0;
         return nullptr;
     }
     line.fpga_tag = fpga_line_addr;
