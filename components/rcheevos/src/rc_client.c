@@ -2069,6 +2069,7 @@ static void rc_client_copy_achievements(rc_client_load_state_t* load_state,
       return;
   }
 
+#ifndef ESP_PLATFORM
   /* preallocate space for achievements */
   size = 24 /* assume average title length of 24 */
       + 48 /* assume average description length of 48 */
@@ -2077,10 +2078,17 @@ static void rc_client_copy_achievements(rc_client_load_state_t* load_state,
       + sizeof(rc_client_achievement_info_t);
   buffer = &load_state->game->buffer;
   rc_buffer_reserve(buffer, size * num_achievements);
+#else
+  buffer = &load_state->game->buffer;
+#endif
 
   /* allocate the achievement array */
   size = sizeof(rc_client_achievement_info_t) * num_achievements;
   achievement = achievements = (rc_client_achievement_info_t*)rc_buffer_alloc(buffer, size);
+  if (!achievements) {
+    subset->public_.num_achievements = 0;
+    return;
+  }
   memset(achievements, 0, size);
 
   /* copy the achievement data */
@@ -2098,8 +2106,13 @@ static void rc_client_copy_achievements(rc_client_load_state_t* load_state,
     achievement->public_.rarity = read->rarity;
     achievement->public_.rarity_hardcore = read->rarity_hardcore;
     achievement->public_.type = read->type; /* assert: mapping is 1:1 */
+#ifndef ESP_PLATFORM
     achievement->public_.badge_url = rc_buffer_strcpy(buffer, read->badge_url);
     achievement->public_.badge_locked_url = rc_buffer_strcpy(buffer, read->badge_locked_url);
+#else
+    achievement->public_.badge_url = "";
+    achievement->public_.badge_locked_url = "";
+#endif
 
     memaddr = read->definition;
     rc_runtime_checksum(memaddr, achievement->md5);
@@ -2117,19 +2130,27 @@ static void rc_client_copy_achievements(rc_client_load_state_t* load_state,
     }
     else {
       /* populate the item, using the communal memrefs pool */
-      rc_reset_parse_state(&preparse.parse, rc_buffer_reserve(buffer, trigger_size));
-      rc_preparse_reserve_memrefs(&preparse, load_state->game->runtime.memrefs);
-      achievement->trigger = RC_ALLOC(rc_trigger_t, &preparse.parse);
-      memaddr = read->definition;
-      rc_parse_trigger_internal(achievement->trigger, &memaddr, &preparse.parse);
-
-      if (preparse.parse.offset < 0) {
-        RC_CLIENT_LOG_WARN_FORMATTED(load_state->client, "Parse error %d processing achievement %u", preparse.parse.offset, read->id);
+      uint8_t* trig_buf = rc_buffer_reserve(buffer, trigger_size);
+      if (!trig_buf) {
+        RC_CLIENT_LOG_WARN_FORMATTED(load_state->client, "Out of memory processing achievement %u", read->id);
         achievement->public_.state = RC_CLIENT_ACHIEVEMENT_STATE_DISABLED;
         achievement->public_.bucket = RC_CLIENT_ACHIEVEMENT_BUCKET_UNSUPPORTED;
       }
       else {
-        rc_buffer_consume(buffer, (const uint8_t*)preparse.parse.buffer, (uint8_t*)preparse.parse.buffer + preparse.parse.offset);
+        rc_reset_parse_state(&preparse.parse, trig_buf);
+        rc_preparse_reserve_memrefs(&preparse, load_state->game->runtime.memrefs);
+        achievement->trigger = RC_ALLOC(rc_trigger_t, &preparse.parse);
+        memaddr = read->definition;
+        rc_parse_trigger_internal(achievement->trigger, &memaddr, &preparse.parse);
+
+        if (preparse.parse.offset < 0) {
+          RC_CLIENT_LOG_WARN_FORMATTED(load_state->client, "Parse error %d processing achievement %u", preparse.parse.offset, read->id);
+          achievement->public_.state = RC_CLIENT_ACHIEVEMENT_STATE_DISABLED;
+          achievement->public_.bucket = RC_CLIENT_ACHIEVEMENT_BUCKET_UNSUPPORTED;
+        }
+        else {
+          rc_buffer_consume(buffer, (const uint8_t*)preparse.parse.buffer, (uint8_t*)preparse.parse.buffer + preparse.parse.offset);
+        }
       }
     }
 
@@ -2209,6 +2230,7 @@ static void rc_client_copy_leaderboards(rc_client_load_state_t* load_state,
   if (num_leaderboards == 0)
     return;
 
+#ifndef ESP_PLATFORM
   /* preallocate space for achievements */
   size = 24 /* assume average title length of 24 */
       + 48 /* assume average description length of 48 */
@@ -2218,11 +2240,16 @@ static void rc_client_copy_leaderboards(rc_client_load_state_t* load_state,
       + sizeof(rc_condition_t) * 4 * 4 /* assume average of 4 conditions in each start/submit/cancel/value */
       + sizeof(rc_client_leaderboard_info_t);
   rc_buffer_reserve(&load_state->game->buffer, size * num_leaderboards);
+#endif
 
   /* allocate the achievement array */
   size = sizeof(rc_client_leaderboard_info_t) * num_leaderboards;
   buffer = &load_state->game->buffer;
   leaderboard = leaderboards = (rc_client_leaderboard_info_t*)rc_buffer_alloc(buffer, size);
+  if (!leaderboards) {
+    subset->public_.num_leaderboards = 0;
+    return;
+  }
   memset(leaderboards, 0, size);
 
   /* copy the achievement data */

@@ -621,6 +621,157 @@ static void test_physical_cart_maps_and_fallback_hash() {
     ra.shutdown();
 }
 
+static void test_large_nes_multiset_and_client_error() {
+    std::cout << "[7/7] Testing 80-achievement NES multiset streaming compactor & explicit client error propagation...\n";
+
+    // Build a realistic >80 KiB r=achievementsets payload like Super Mario Bros. (NES):
+    // - 80 official (Flags=3) core achievements + 2 unofficial (Flags=5)
+    // - 10 leaderboards
+    // - A 6 KiB RichPresencePatch
+    // - A second "bonus" subset with 20 achievements that must be dropped to save SRAM
+    std::string raw;
+    raw.reserve(100000);
+    raw += R"JSON({"Success":true,"GameId":1446,"Title":"Super Mario Bros.","ConsoleId":7,)JSON";
+    raw += R"JSON("ImageIconUrl":"https://media.retroachievements.org/Images/097827.png","RichPresenceGameId":1446,)JSON";
+    raw += "\"RichPresencePatch\":\"";
+    for (int i = 0; i < 200; ++i) raw += "Lookup:Area\\n0x00=World 1-1\\n";
+    raw += "\",\"Sets\":[";
+    // Core subset
+    raw += R"JSON({"AchievementSetId":1446,"GameId":1446,"Title":"","Type":"core","ImageIconUrl":"https://media.retroachievements.org/Images/097827.png","Achievements":[)JSON";
+    for (int i = 0; i < 82; ++i) {
+        if (i > 0) raw += ",";
+        const int flags = (i < 80) ? 3 : 5;
+        char buf[640];
+        std::snprintf(buf, sizeof(buf),
+            "{\"ID\":%d,\"MemAddr\":\"0xH075F=%d_0xH075C=%d\",\"Title\":\"SMB Core Ach %d\","
+            "\"Description\":\"Complete challenge %d in Super Mario Bros. without taking damage\","
+            "\"Points\":5,\"Author\":\"DevSMB\",\"AuthorULID\":\"01ABCDEF\",\"Modified\":1700000000,"
+            "\"Created\":1600000000,\"BadgeName\":\"%05d\","
+            "\"BadgeURL\":\"https://media.retroachievements.org/Badge/%05d.png\","
+            "\"BadgeLockedURL\":\"https://media.retroachievements.org/Badge/%05d_lock.png\","
+            "\"Rarity\":25.5,\"RarityHardcore\":10.1,\"TrueRatio\":15,\"DisplayOrder\":%d,"
+            "\"Flags\":%d,\"Type\":\"progression\"}",
+            1000 + i, i & 7, (i >> 3) & 7, i + 1, i + 1, 1000 + i, 1000 + i, 1000 + i, i, flags);
+        raw += buf;
+    }
+    raw += "],\"Leaderboards\":[";
+    for (int i = 0; i < 10; ++i) {
+        if (i > 0) raw += ",";
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+            "{\"ID\":%d,\"Mem\":\"STA:0xH075F=0::CAN:0xH0770=0::SUB:0xH075F=7::VAL:0xH07F8\","
+            "\"Title\":\"LB %d\",\"Description\":\"Fastest run %d\",\"Format\":\"TIME\",\"LowerIsBetter\":true}",
+            5000 + i, i, i);
+        raw += buf;
+    }
+    raw += "]},";
+    // Bonus subset (should be stripped!)
+    raw += R"JSON({"AchievementSetId":9999,"GameId":28491,"Title":"Super Mario Bros. [Subset - Bonus]","Type":"bonus","ImageIconUrl":"https://media.retroachievements.org/Images/097827.png","Achievements":[)JSON";
+    for (int i = 0; i < 20; ++i) {
+        if (i > 0) raw += ",";
+        char buf[384];
+        std::snprintf(buf, sizeof(buf),
+            "{\"ID\":%d,\"MemAddr\":\"0xH0000=%d\",\"Title\":\"Bonus Ach %d\","
+            "\"Description\":\"Bonus subset achievement %d\",\"Points\":10,\"Author\":\"SubDev\","
+            "\"Modified\":1700000000,\"Created\":1600000000,\"BadgeName\":\"99000\",\"Flags\":3,\"Type\":\"\"}",
+            9000 + i, i, i, i);
+        raw += buf;
+    }
+    raw += "],\"Leaderboards\":[]}]}";
+
+    const std::string raw_path  = "/tmp/gemos_ra_smb_raw.json";
+    const std::string comp_path = "/tmp/gemos_ra_smb_comp.json";
+    {
+        std::ofstream f(raw_path, std::ios::binary | std::ios::trunc);
+        f.write(raw.data(), static_cast<std::streamsize>(raw.size()));
+    }
+
+    CHECK(compact_ra_patch_file(raw_path, comp_path), "compact_ra_patch_file succeeds on >60 KiB multiset JSON");
+    std::string comp;
+    {
+        std::ifstream f(comp_path, std::ios::binary);
+        comp.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    }
+    std::remove(raw_path.c_str());
+    std::remove(comp_path.c_str());
+
+    CHECK(!comp.empty() && comp.size() < raw.size() / 2,
+          "Streaming compactor shrinks 80-ach multiset + LBs + RP by >50%");
+    CHECK(comp.find("Bonus Ach 0") == std::string::npos && comp.find("Subset - Bonus") == std::string::npos,
+          "Non-core bonus subset stripped cleanly");
+    CHECK(comp.find("SMB Core Ach 81") == std::string::npos,
+          "Unofficial (Flags=5) core achievements stripped");
+    CHECK(comp.find("Fastest run") == std::string::npos,
+          "Leaderboards stripped");
+    CHECK(comp.find("\"RichPresencePatch\":\"\"") != std::string::npos,
+          "Large (>24 KiB) set automatically strips RichPresencePatch");
+
+    // Feed compacted JSON into real rcheevos rc_client!
+    std::vector<uint8_t> nes_rom(16 + 16384, 0xEA);
+    nes_rom[0] = 'N'; nes_rom[1] = 'E'; nes_rom[2] = 'S'; nes_rom[3] = 0x1A;
+    nes_rom[4] = 1; nes_rom[5] = 0;
+    const std::string nes_path = write_temp_file("/tmp/gemos_ra_smb_test.nes", nes_rom);
+
+    RetroAchievementsClient ra;
+    bool inject_client_err = false;
+    ra.init_host([&](const std::string& url, const std::string& post,
+                     const std::string&, const std::string&,
+                     std::function<void(int, std::string)> done) {
+        const std::string req = url + "&" + post;
+        if (req.find("r=login2") != std::string::npos) {
+            done(200, R"({"Success":true,"User":"SmbTester","Token":"TOKS","Score":0,"SoftcoreScore":0,"Messages":0})");
+        } else if (req.find("r=achievementsets") != std::string::npos) {
+            if (inject_client_err) {
+                done(-1, "Low RAM (32/16KB)"); // RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR = -1
+            } else {
+                done(200, comp);
+            }
+        } else if (req.find("r=startsession") != std::string::npos) {
+            done(200, R"({"Success":true,"HardcoreUnlocks":[],"Unlocks":[],"ServerNow":1700000100})");
+        } else {
+            done(200, R"({"Success":true})");
+        }
+    });
+    ra.set_enabled(true);
+    bool logged = false;
+    ra.begin_login_with_password("SmbTester", "pw", [&](bool ok, const std::string&) { logged = ok; });
+    ra.poll_responses();
+    CHECK(logged, "SMB multiset test signed in");
+
+    std::vector<uint8_t> ram(0x800, 0);
+    auto nes_bus = [&](uint32_t addr, uint8_t* out, size_t len) -> bool {
+        if (addr >= 0x30380000u && addr + len <= 0x30380800u) {
+            std::memcpy(out, ram.data() + (addr - 0x30380000u), len);
+            return true;
+        }
+        std::memset(out, 0, len);
+        return true;
+    };
+
+    // 1. Verify compacted 80-achievement multiset loads cleanly in real rcheevos
+    CHECK(ra.begin_game_session(core::SystemType::NES, "jeremy.NES", "", "0.5.0", nes_path, false, nes_bus),
+          "NES SMB session starts");
+    for (int i = 0; i < 6; ++i) ra.poll_responses();
+    auto sum = ra.game_summary();
+    CHECK(sum.identified && sum.game_id == 1446 && sum.num_core == 80,
+          "Real rcheevos parsed compacted 80-achievement NES set cleanly");
+    CHECK(ra.list_achievements().size() == 80, "All 80 core achievements listed");
+    ra.end_game_session();
+
+    // 2. Verify explicit client error message propagates instead of generic "Failed to load RA set"
+    inject_client_err = true;
+    CHECK(ra.begin_game_session(core::SystemType::NES, "jeremy.NES", "", "0.5.0", nes_path, false, nes_bus),
+          "NES session starts for client-error propagation check");
+    for (int i = 0; i < 6; ++i) ra.poll_responses();
+    auto err_sum = ra.game_summary();
+    CHECK(!err_sum.identified && err_sum.status_text == "Low RAM (32/16KB)",
+          "Explicit client error body propagates to session_status_ instead of generic fallback");
+
+    ra.end_game_session();
+    ra.shutdown();
+    std::remove(nes_path.c_str());
+}
+
 int main() {
     test_profiles_and_frame_reader();
     test_patch_compactor();
@@ -628,6 +779,7 @@ int main() {
     test_end_to_end_softcore_unlock_and_offline_queue();
     test_megadrive_ra_map_json_file();
     test_physical_cart_maps_and_fallback_hash();
+    test_large_nes_multiset_and_client_error();
 
     std::cout << "\nSummary: " << g_pass << " passed, " << g_fail << " failed.\n";
     return (g_fail == 0) ? 0 : 1;

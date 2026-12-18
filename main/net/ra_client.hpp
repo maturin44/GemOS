@@ -251,6 +251,7 @@ private:
     bool                game_identified_{false};
     bool                waiting_login_for_game_{false};
     bool                pending_fallback_load_{false};
+    bool                defer_http_dispatch_{false};
     std::string         pending_game_hash_;
     std::string         active_rom_hash_;
     std::string         fallback_rom_hash_;
@@ -260,6 +261,7 @@ private:
     int64_t             last_idle_ms_{0};
     int64_t             last_queue_flush_ms_{0};
     uint32_t            in_flight_http_{0};
+    std::vector<PendingHttpReq*> deferred_reqs_;
 
     std::deque<RaToast> toast_queue_;
     RaProgressState     progress_state_{};

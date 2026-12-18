@@ -4273,6 +4273,8 @@ static void ui_task(void*) {
                 shrink_clear(ingame_disc_list);
                 shrink_clear(ingame_ra_items);
                 shrink_clear(ingame_src_candidates);
+            } else if (!g_ingame_menu || ingame_page != InGamePage::Achievements) {
+                shrink_clear(ingame_ra_items);
             }
         }
 

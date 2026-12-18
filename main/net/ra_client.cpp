@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <sys/stat.h>
 
 #ifndef GEMOS_RA_HOST_TEST
@@ -45,9 +46,9 @@ static constexpr const char* RA_OFFLINE_Q_PATH  = "/tmp/gemos_ra_queue_test.dat"
 #endif
 
 static constexpr const char* NVS_RA_NS          = "ra_cfg";
-static constexpr size_t      RA_INLINE_MAX_B    = 16 * 1024;
-static constexpr size_t      RA_COMPACT_THRESH  = 36 * 1024;
-static constexpr size_t      RA_MAX_LOAD_MEM_B  = 96 * 1024;
+static constexpr size_t      RA_INLINE_MAX_B    = 8 * 1024;
+static constexpr size_t      RA_RP_STRIP_THRESH = 24 * 1024;
+static constexpr size_t      RA_MAX_LOAD_MEM_B  = 120 * 1024;
 
 int64_t now_millis() {
 #ifndef GEMOS_RA_HOST_TEST
@@ -239,19 +240,52 @@ void compact_patch_object(const std::string& s, size_t start, size_t end, std::s
             if (s[vs] == '{') {
                 compact_patch_object(s, vs, ve, out);
             } else if (s[vs] == '[') {
-                // Multiset array: compact each subset object recursively
-                out.push_back('[');
+                // Multiset array: keep only "core" subset(s) when present to conserve SRAM on ESP32-S3
+                struct SubSpan { size_t start; size_t end; bool is_core; };
+                std::vector<SubSpan> spans;
                 size_t j = vs + 1;
-                bool fsub = true;
                 while (j < ve) {
                     skip_json_ws(s, j);
                     if (j >= ve || s[j] == ']') break;
                     if (s[j] == ',') { ++j; continue; }
                     size_t ss = j;
                     if (!skip_json_value(s, j) || j > ve) break;
+                    // Inspect direct top-level "Type" inside this subset object
+                    bool is_core = false;
+                    size_t k = ss;
+                    if (skip_json_ws(s, k) && k < j && s[k] == '{') {
+                        ++k;
+                        while (k < j) {
+                            skip_json_ws(s, k);
+                            if (k >= j || s[k] == '}') break;
+                            if (s[k] == ',') { ++k; continue; }
+                            size_t sks = k;
+                            if (!skip_json_string(s, k) || k > j) break;
+                            std::string skey = s.substr(sks + 1, k - sks - 2);
+                            skip_json_ws(s, k);
+                            if (k >= j || s[k] != ':') break;
+                            ++k;
+                            skip_json_ws(s, k);
+                            size_t svs = k;
+                            if (!skip_json_value(s, k) || k > j) break;
+                            if (skey == "Type" && svs + 2 <= k && s[svs] == '"') {
+                                if (s.compare(svs + 1, k - svs - 2, "core") == 0) is_core = true;
+                            }
+                        }
+                    }
+                    spans.push_back({ss, j, is_core});
+                }
+                bool any_core = false;
+                for (const auto& sp : spans) {
+                    if (sp.is_core) { any_core = true; break; }
+                }
+                out.push_back('[');
+                bool fsub = true;
+                for (const auto& sp : spans) {
+                    if (any_core && !sp.is_core) continue;
                     if (!fsub) out.push_back(',');
                     fsub = false;
-                    compact_patch_object(s, ss, j, out);
+                    compact_patch_object(s, sp.start, sp.end, out);
                 }
                 out.push_back(']');
             } else {
@@ -302,61 +336,35 @@ std::string trim_line(std::string s) {
     return st > 0 ? s.substr(st) : s;
 }
 
-} // namespace
-
-bool compact_ra_patch_json(const std::string& input_json, std::string& output_json) {
-    output_json.clear();
-    if (input_json.empty()) return false;
-    output_json.reserve(input_json.size() / 2 + 256);
-    compact_patch_object(input_json, 0, input_json.size(), output_json);
-    return !output_json.empty() && output_json.front() == '{';
-}
-
-// Streaming file-to-file compactor: reads only small chunks/objects at a time so even a 250 KiB
-// patch JSON never has to be loaded in full into ESP32-S3's 512 KiB internal SRAM!
-bool compact_ra_patch_file(const std::string& in_path, const std::string& out_path) {
+bool compact_ra_patch_file_impl(const std::string& in_path,
+                                const std::string& out_path,
+                                bool strip_rich_presence,
+                                size_t& out_bytes) {
+    out_bytes = 0;
     FILE* in = std::fopen(in_path.c_str(), "rb");
     if (!in) return false;
-    if (std::fseek(in, 0, SEEK_END) != 0) { std::fclose(in); return false; }
-    long fsz = std::ftell(in);
-    std::rewind(in);
-    if (fsz <= 0) { std::fclose(in); return false; }
 
-    // If small enough to fit safely in one shot (~56 KiB), do fast in-memory compaction
-    if (static_cast<size_t>(fsz) <= 56 * 1024) {
-        std::string raw(static_cast<size_t>(fsz), '\0');
-        size_t got = std::fread(raw.data(), 1, raw.size(), in);
-        std::fclose(in);
-        raw.resize(got);
-        std::string comp;
-        if (!compact_ra_patch_json(raw, comp)) return false;
-        FILE* out = std::fopen(out_path.c_str(), "wb");
-        if (!out) return false;
-        bool ok = (std::fwrite(comp.data(), 1, comp.size(), out) == comp.size());
-        std::fclose(out);
-        return ok;
-    }
-
-    // True streaming state machine for massive > 56 KiB patch responses (uses < 8 KiB RAM!)
-    FILE* out = std::fopen(out_path.c_str(), "wb");
-    if (!out) { std::fclose(in); return false; }
+    std::unique_ptr<char[]> in_vbuf(new (std::nothrow) char[2048]);
+    if (in_vbuf) std::setvbuf(in, in_vbuf.get(), _IOFBF, 2048);
 
     auto read_ch = [&]() -> int { return std::fgetc(in); };
-    auto write_str = [&](const char* s, size_t n) { std::fwrite(s, 1, n, out); };
 
-    // Stream token-by-token: drop Leaderboards arrays and buffer only 1 achievement object at a time.
-    int ch = 0;
-    std::string last_key;
-    bool in_str = false;
-    bool esc = false;
-    bool reading_key = false;
-    std::string cur_str;
+    auto skip_stream_string = [&]() -> bool {
+        bool iesc = false;
+        int c = 0;
+        while ((c = read_ch()) != EOF) {
+            if (iesc) iesc = false;
+            else if (c == '\\') iesc = true;
+            else if (c == '"') return true;
+        }
+        return false;
+    };
 
     auto skip_stream_container = [&](char open_c, char close_c) -> bool {
         int depth = 1;
         bool istr = false, iesc = false;
         int c = 0;
-        while ((c = read_ch()) != EOF && depth > 0) {
+        while (depth > 0 && (c = read_ch()) != EOF) {
             if (istr) {
                 if (iesc) iesc = false;
                 else if (c == '\\') iesc = true;
@@ -370,24 +378,131 @@ bool compact_ra_patch_file(const std::string& in_path, const std::string& out_pa
         return depth == 0;
     };
 
+    // Pass 1: scan top-level "Sets": [...] to identify which subset entries have "Type":"core".
+    // Uses O(1) RAM (< 256 B) so huge multiset games can discard bonus/specialty subsets cleanly.
+    std::vector<uint8_t> keep_subset;
+    {
+        int obj_depth = 0;
+        bool in_str = false, esc = false, saw_colon = false;
+        std::string cur_str, last_key;
+        int ch = 0;
+        while ((ch = read_ch()) != EOF) {
+            if (in_str) {
+                if (esc) {
+                    esc = false;
+                } else if (ch == '\\') {
+                    esc = true;
+                } else if (ch == '"') {
+                    in_str = false;
+                    if (obj_depth == 1) last_key = cur_str;
+                } else if (obj_depth == 1 && cur_str.size() < 32) {
+                    cur_str.push_back(static_cast<char>(ch));
+                }
+                continue;
+            }
+            if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue;
+            if (ch == '"') {
+                in_str = true;
+                esc = false;
+                cur_str.clear();
+                saw_colon = false;
+                continue;
+            }
+            if (ch == ':') { saw_colon = true; continue; }
+            if (ch == '{') { ++obj_depth; saw_colon = false; continue; }
+            if (ch == '}') { if (obj_depth > 0) --obj_depth; saw_colon = false; continue; }
+            if (obj_depth == 1 && saw_colon && last_key == "Sets" && ch == '[') {
+                int c = 0;
+                while ((c = read_ch()) != EOF) {
+                    if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',') continue;
+                    if (c == ']') break;
+                    if (c != '{') break;
+                    // Inspect direct top-level "Type" inside this subset object (sub_depth == 1)
+                    bool is_core = false;
+                    int sub_depth = 1;
+                    bool s_str = false, s_esc = false, s_colon = false, reading_type = false;
+                    std::string s_tok, s_key;
+                    while (sub_depth > 0 && (c = read_ch()) != EOF) {
+                        if (s_str) {
+                            if (s_esc) {
+                                s_esc = false;
+                            } else if (c == '\\') {
+                                s_esc = true;
+                            } else if (c == '"') {
+                                s_str = false;
+                                if (reading_type) {
+                                    if (s_tok == "core") is_core = true;
+                                    reading_type = false;
+                                } else if (sub_depth == 1 && !s_colon) {
+                                    s_key = s_tok;
+                                }
+                            } else if (sub_depth == 1 && s_tok.size() < 32) {
+                                s_tok.push_back(static_cast<char>(c));
+                            }
+                            continue;
+                        }
+                        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+                        if (c == '"') {
+                            s_str = true;
+                            s_esc = false;
+                            s_tok.clear();
+                            if (sub_depth == 1 && s_colon && s_key == "Type") {
+                                reading_type = true;
+                                s_colon = false;
+                            } else {
+                                reading_type = false;
+                            }
+                            continue;
+                        }
+                        if (c == ':') { if (sub_depth == 1) s_colon = true; continue; }
+                        if (c == '{' || c == '[') { ++sub_depth; s_colon = false; continue; }
+                        if (c == '}' || c == ']') { --sub_depth; s_colon = false; continue; }
+                        if (sub_depth == 1 && c == ',') { s_colon = false; s_key.clear(); }
+                    }
+                    keep_subset.push_back(is_core ? 1u : 0u);
+                }
+                break;
+            }
+            saw_colon = false;
+        }
+    }
+    bool any_core = false;
+    for (uint8_t k : keep_subset) {
+        if (k) { any_core = true; break; }
+    }
+    if (!any_core) {
+        for (uint8_t& k : keep_subset) k = 1u;
+    }
+
+    // Pass 2: true streaming compaction (always < 6 KiB RAM regardless of file size)
+    std::rewind(in);
+    FILE* out = std::fopen(out_path.c_str(), "wb");
+    if (!out) { std::fclose(in); return false; }
+
+    std::unique_ptr<char[]> out_vbuf(new (std::nothrow) char[2048]);
+    if (out_vbuf) std::setvbuf(out, out_vbuf.get(), _IOFBF, 2048);
+
+    auto write_ch  = [&](int c) { std::fputc(c, out); ++out_bytes; };
+    auto write_str = [&](const char* s, size_t n) { std::fwrite(s, 1, n, out); out_bytes += n; };
+
     auto stream_compact_ach_array = [&]() -> bool {
-        std::fputc('[', out);
+        write_ch('[');
         bool first = true;
         int c = 0;
         while ((c = read_ch()) != EOF) {
             if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',') continue;
             if (c == ']') {
-                std::fputc(']', out);
+                write_ch(']');
                 return true;
             }
             if (c != '{') return false;
-            // Buffer just this single achievement object (~500-1500 bytes)
+            // Buffer just this single achievement object (~500-2000 bytes)
             std::string obj;
             obj.reserve(1024);
             obj.push_back('{');
             int depth = 1;
             bool istr = false, iesc = false;
-            while ((c = read_ch()) != EOF && depth > 0) {
+            while (depth > 0 && (c = read_ch()) != EOF) {
                 obj.push_back(static_cast<char>(c));
                 if (istr) {
                     if (iesc) iesc = false;
@@ -401,7 +516,7 @@ bool compact_ra_patch_file(const std::string& in_path, const std::string& out_pa
             }
             std::string compacted;
             if (compact_achievement_obj(obj, 0, obj.size(), compacted)) {
-                if (!first) std::fputc(',', out);
+                if (!first) write_ch(',');
                 first = false;
                 write_str(compacted.data(), compacted.size());
             }
@@ -409,11 +524,77 @@ bool compact_ra_patch_file(const std::string& in_path, const std::string& out_pa
         return false;
     };
 
-    // Track whether the string we just saw is followed by ':' (a JSON object key)
+    // Stream a single subset object after its opening '{' has been consumed.
+    auto stream_compact_subset_obj = [&]() -> bool {
+        write_ch('{');
+        int sub_depth = 1;
+        bool istr = false, iesc = false, rkey = false, scolon = false;
+        std::string stok, skey;
+        int c = 0;
+        while (sub_depth > 0 && (c = read_ch()) != EOF) {
+            if (istr) {
+                write_ch(c);
+                if (iesc) {
+                    iesc = false;
+                    if (rkey && stok.size() < 48) stok.push_back(static_cast<char>(c));
+                } else if (c == '\\') {
+                    iesc = true;
+                } else if (c == '"') {
+                    istr = false;
+                    if (rkey) {
+                        skey = stok;
+                        rkey = false;
+                    }
+                } else if (rkey && stok.size() < 48) {
+                    stok.push_back(static_cast<char>(c));
+                }
+                continue;
+            }
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+            if (c == '"') {
+                istr = true;
+                iesc = false;
+                rkey = !scolon;
+                stok.clear();
+                scolon = false;
+                write_ch('"');
+                continue;
+            }
+            if (c == ':') { scolon = true; write_ch(':'); continue; }
+            if (scolon && c == '[') {
+                scolon = false;
+                if (skey == "Leaderboards") {
+                    if (!skip_stream_container('[', ']')) return false;
+                    write_str("[]", 2);
+                    skey.clear();
+                    continue;
+                }
+                if (skey == "Achievements") {
+                    if (!stream_compact_ach_array()) return false;
+                    skey.clear();
+                    continue;
+                }
+            }
+            if (c == '{') ++sub_depth;
+            else if (c == '}') --sub_depth;
+            scolon = false;
+            write_ch(c);
+        }
+        return sub_depth == 0;
+    };
+
+    int obj_depth = 0;
+    int ch = 0;
+    std::string last_key;
+    bool in_str = false;
+    bool esc = false;
+    bool reading_key = false;
+    std::string cur_str;
     bool saw_colon_after_key = false;
+
     while ((ch = read_ch()) != EOF) {
         if (in_str) {
-            std::fputc(ch, out);
+            write_ch(ch);
             if (esc) {
                 esc = false;
                 if (reading_key && cur_str.size() < 48) cur_str.push_back(static_cast<char>(ch));
@@ -433,24 +614,60 @@ bool compact_ra_patch_file(const std::string& in_path, const std::string& out_pa
 
         if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue;
 
+        if (strip_rich_presence && saw_colon_after_key && last_key == "RichPresencePatch" && ch == '"') {
+            saw_colon_after_key = false;
+            last_key.clear();
+            if (!skip_stream_string()) { std::fclose(in); std::fclose(out); return false; }
+            write_str("\"\"", 2);
+            continue;
+        }
+
         if (ch == '"') {
             in_str = true;
             esc = false;
-            reading_key = true;
+            reading_key = !saw_colon_after_key;
             cur_str.clear();
             saw_colon_after_key = false;
-            std::fputc('"', out);
+            write_ch('"');
             continue;
         }
 
         if (ch == ':') {
             saw_colon_after_key = true;
-            std::fputc(':', out);
+            write_ch(':');
             continue;
         }
 
         if (saw_colon_after_key && ch == '[') {
             saw_colon_after_key = false;
+            if (obj_depth == 1 && last_key == "Sets" && !keep_subset.empty()) {
+                write_ch('[');
+                size_t set_idx = 0;
+                bool first_kept = true;
+                int c = 0;
+                bool ok_sets = false;
+                while ((c = read_ch()) != EOF) {
+                    if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',') continue;
+                    if (c == ']') {
+                        write_ch(']');
+                        ok_sets = true;
+                        break;
+                    }
+                    if (c != '{') break;
+                    const bool keep = (set_idx < keep_subset.size()) ? (keep_subset[set_idx] != 0) : true;
+                    ++set_idx;
+                    if (!keep) {
+                        if (!skip_stream_container('{', '}')) break;
+                    } else {
+                        if (!first_kept) write_ch(',');
+                        first_kept = false;
+                        if (!stream_compact_subset_obj()) break;
+                    }
+                }
+                if (!ok_sets) { std::fclose(in); std::fclose(out); return false; }
+                last_key.clear();
+                continue;
+            }
             if (last_key == "Leaderboards") {
                 if (!skip_stream_container('[', ']')) { std::fclose(in); std::fclose(out); return false; }
                 write_str("[]", 2);
@@ -464,12 +681,47 @@ bool compact_ra_patch_file(const std::string& in_path, const std::string& out_pa
             }
         }
 
+        if (ch == '{') ++obj_depth;
+        else if (ch == '}' && obj_depth > 0) --obj_depth;
         saw_colon_after_key = false;
-        std::fputc(ch, out);
+        write_ch(ch);
     }
 
     std::fclose(in);
     std::fclose(out);
+    return out_bytes > 0;
+}
+
+} // namespace
+
+bool compact_ra_patch_json(const std::string& input_json, std::string& output_json) {
+    output_json.clear();
+    if (input_json.empty()) return false;
+    output_json.reserve(input_json.size() / 2 + 256);
+    compact_patch_object(input_json, 0, input_json.size(), output_json);
+    return !output_json.empty() && output_json.front() == '{';
+}
+
+// Streaming file-to-file compactor: reads only small chunks/objects at a time (< 6 KiB RAM)
+// so even massive 250+ KiB multiset JSONs compact cleanly on ESP32-S3 without PSRAM.
+bool compact_ra_patch_file(const std::string& in_path, const std::string& out_path) {
+    size_t out_bytes = 0;
+    if (!compact_ra_patch_file_impl(in_path, out_path, /*strip_rich_presence=*/false, out_bytes)) {
+        return false;
+    }
+    // If compacted core set still exceeds 24 KiB, strip RichPresencePatch to reclaim another
+    // 4-15 KiB of both JSON buffer and compiled rc_richpresence_t SRAM while keeping all achievements.
+    if (out_bytes > RA_RP_STRIP_THRESH) {
+        size_t stripped_bytes = 0;
+        if (compact_ra_patch_file_impl(in_path, out_path, /*strip_rich_presence=*/true, stripped_bytes) &&
+            stripped_bytes > 0) {
+            RA_LOGI("RA large set: stripped RichPresencePatch (%u -> %u B)",
+                    static_cast<unsigned>(out_bytes), static_cast<unsigned>(stripped_bytes));
+            return true;
+        }
+        // Fallback: re-emit with RichPresencePatch if strip pass failed
+        return compact_ra_patch_file_impl(in_path, out_path, /*strip_rich_presence=*/false, out_bytes);
+    }
     return true;
 }
 
@@ -495,6 +747,9 @@ void RetroAchievementsClient::init_host(CustomHttpHandler http_handler) {
 
 void RetroAchievementsClient::shutdown() {
     end_game_session();
+    defer_http_dispatch_ = false;
+    for (PendingHttpReq* r : deferred_reqs_) delete r;
+    deferred_reqs_.clear();
     stop_http_worker();
     if (client_) {
         rc_client_destroy(client_);
@@ -857,6 +1112,9 @@ void RetroAchievementsClient::end_game_session() {
     ++http_gen_;
     waiting_login_for_game_ = false;
     pending_fallback_load_  = false;
+    defer_http_dispatch_    = false;
+    for (PendingHttpReq* r : deferred_reqs_) delete r;
+    deferred_reqs_.clear();
     pending_game_hash_.clear();
     if (client_ && rc_client_is_game_loaded(client_)) {
         rc_client_unload_game(client_);
@@ -932,38 +1190,80 @@ void RetroAchievementsClient::poll_responses() {
             return;
         }
 
-        std::string loaded_body;
+        std::unique_ptr<char[]> loaded_buf;
+        std::string err_body;
         const char* body_ptr = resp.body.c_str();
         size_t      body_len = resp.body.size();
+        const bool  spilled  = !resp.tmp_file.empty();
 
-        if (!resp.tmp_file.empty()) {
+        if (spilled) {
             FILE* f = std::fopen(resp.tmp_file.c_str(), "rb");
             if (f) {
                 std::fseek(f, 0, SEEK_END);
                 long sz = std::ftell(f);
                 std::rewind(f);
-                bool fits = (sz > 0 && static_cast<size_t>(sz) <= RA_MAX_LOAD_MEM_B);
 #ifndef GEMOS_RA_HOST_TEST
-                if (fits) {
-                    const size_t need = static_cast<size_t>(sz) + 2048u;
-                    if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < need) {
-                        fits = false;
+                // On ESP32-S3 (no PSRAM), Wi-Fi STA + LWIP + ra_http stack hold ~80-100 KiB and
+                // cap largest_free_block around ~31 KiB. Temporarily stop ra_http and park Wi-Fi
+                // while loading & parsing a spilled achievement set so >100 KiB contiguous SRAM
+                // is free for the JSON + rcheevos parse/compile peak!
+                if (sz > 0 && static_cast<size_t>(sz) <= RA_MAX_LOAD_MEM_B && in_flight_http_ == 0) {
+                    const size_t need_largest = static_cast<size_t>(sz) + 16 * 1024u;
+                    const size_t need_free    = static_cast<size_t>(sz) + 48 * 1024u;
+                    if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < need_largest ||
+                        heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < need_free) {
+                        RA_LOGI("RA set parse (%ld B): parking Wi-Fi/worker to reclaim SRAM (before: free=%u, largest=%u)",
+                                sz,
+                                static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                                static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+                        stop_http_worker();
+                        if (wifi_) wifi_->park_now();
+                        RA_LOGI("RA set parse: SRAM after park (free=%u, largest=%u)",
+                                static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                                static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
                     }
                 }
 #endif
+                bool fits = (sz > 0 && static_cast<size_t>(sz) <= RA_MAX_LOAD_MEM_B);
+#ifndef GEMOS_RA_HOST_TEST
+                const size_t free_after    = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+                const size_t largest_after = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+                if (fits && largest_after < static_cast<size_t>(sz) + 2048u) {
+                    fits = false;
+                }
+#endif
                 if (fits) {
-                    loaded_body.resize(static_cast<size_t>(sz));
-                    size_t got = std::fread(loaded_body.data(), 1, loaded_body.size(), f);
-                    loaded_body.resize(got);
-                    body_ptr = loaded_body.c_str();
-                    body_len = loaded_body.size();
-                } else {
-                    RA_LOGE("RA response too large for SRAM (%ld B)", sz);
+                    loaded_buf.reset(new (std::nothrow) char[static_cast<size_t>(sz) + 1u]);
+                    if (loaded_buf) {
+                        size_t got = std::fread(loaded_buf.get(), 1, static_cast<size_t>(sz), f);
+                        loaded_buf[got] = '\0';
+                        body_ptr = loaded_buf.get();
+                        body_len = got;
+                    } else {
+                        fits = false;
+                    }
+                }
+                if (!fits) {
+                    char msg[64]{};
+#ifndef GEMOS_RA_HOST_TEST
+                    RA_LOGE("RA response too large for SRAM (%ld B, free=%u, largest=%u)",
+                            sz, static_cast<unsigned>(free_after), static_cast<unsigned>(largest_after));
+                    std::snprintf(msg, sizeof(msg), "RA set too large (%ldKB / %uKB)",
+                                  (sz + 512L) / 1024L, static_cast<unsigned>(largest_after / 1024u));
+#else
+                    std::snprintf(msg, sizeof(msg), "RA set too large (%ldKB)", (sz + 512L) / 1024L);
+#endif
+                    err_body = msg;
                     resp.http_status = RC_API_SERVER_RESPONSE_CLIENT_ERROR;
-                    body_ptr = "";
-                    body_len = 0;
+                    body_ptr = err_body.c_str();
+                    body_len = err_body.size();
                 }
                 std::fclose(f);
+            } else {
+                err_body = "SD temp file read failed";
+                resp.http_status = RC_API_SERVER_RESPONSE_CLIENT_ERROR;
+                body_ptr = err_body.c_str();
+                body_len = err_body.size();
             }
             std::remove(resp.tmp_file.c_str());
         }
@@ -973,8 +1273,25 @@ void RetroAchievementsClient::poll_responses() {
         srv.body             = body_ptr;
         srv.body_length      = body_len;
 
+        // Defer any synchronous follow-up HTTP requests (e.g. r=startsession triggered inside
+        // rc_client_fetch_game_sets_callback) until AFTER loaded_buf and parse temps are freed!
+        if (spilled) defer_http_dispatch_ = true;
+
         auto cb = reinterpret_cast<void (*)(const rc_api_server_response_t*, void*)>(resp.rc_callback);
         cb(&srv, resp.rc_callback_data);
+
+        // Immediately release loaded_buf before waking ra_http / Wi-Fi for follow-up requests
+        loaded_buf.reset();
+        err_body.clear();
+
+        if (spilled) {
+            defer_http_dispatch_ = false;
+            std::vector<PendingHttpReq*> queued;
+            queued.swap(deferred_reqs_);
+            for (PendingHttpReq* r : queued) {
+                enqueue_http_request(r);
+            }
+        }
 
         // Dispatch deferred fallback hash load strictly AFTER rcheevos callback finishes freeing load_state
         if (pending_fallback_load_ && session_active_ && client_ && !active_rom_hash_.empty()) {
@@ -1009,6 +1326,10 @@ void RetroAchievementsClient::poll_responses() {
 
 void RetroAchievementsClient::enqueue_http_request(PendingHttpReq* req) {
     if (!req) return;
+    if (defer_http_dispatch_) {
+        deferred_reqs_.push_back(req);
+        return;
+    }
     ++in_flight_http_;
 #ifndef GEMOS_RA_HOST_TEST
     if (!ensure_http_worker() || !req_queue_ || xQueueSend(req_queue_, &req, pdMS_TO_TICKS(50)) != pdTRUE) {
@@ -1016,6 +1337,7 @@ void RetroAchievementsClient::enqueue_http_request(PendingHttpReq* req) {
         auto* fail = new (std::nothrow) CompletedHttpResp{};
         if (fail) {
             fail->http_status       = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
+            fail->body              = "RA HTTP worker busy/low RAM";
             fail->url               = req->url;
             fail->post_data         = req->post_data;
             fail->content_type      = req->content_type;
@@ -1036,6 +1358,7 @@ void RetroAchievementsClient::enqueue_http_request(PendingHttpReq* req) {
     if (!host_http_) {
         CompletedHttpResp fail{};
         fail.http_status      = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
+        fail.body             = "No HTTP handler";
         fail.rc_callback      = req->rc_callback;
         fail.rc_callback_data = req->rc_callback_data;
         fail.is_award         = req->is_award;
@@ -1109,128 +1432,202 @@ void RetroAchievementsClient::http_worker_loop() {
 }
 
 void RetroAchievementsClient::perform_esp_http(const PendingHttpReq& req, CompletedHttpResp& out) {
+    auto set_client_err = [&](int code, const char* msg) {
+        out.http_status = code;
+        out.body        = msg ? msg : "Network error";
+        out.tmp_file.clear();
+    };
+
     if (!wifi_ || !wifi_->is_enabled() || !wifi_->has_credentials()) {
-        out.http_status = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
+        set_client_err(RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR, "Wi-Fi disabled");
         return;
     }
 
     // Auto-wake parked Wi-Fi radio cleanly and hold a lease only for this transaction
     if (!wifi_->is_connected()) {
-        if (!wifi_->wake_and_wait(8000, [&]() { return stop_worker_.load(std::memory_order_acquire); })) {
-            out.http_status = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
+        if (!wifi_->wake_and_wait(12000, [&]() { return stop_worker_.load(std::memory_order_acquire); })) {
+            set_client_err(RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR, "Wi-Fi connect timeout");
             return;
         }
     }
     ScopedWifiLease lease(*wifi_);
 
-    constexpr size_t kMinFree    = 44 * 1024;
-    constexpr size_t kMinLargest = 30 * 1024;
-    const size_t free_now    = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
-    const size_t largest_now = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    // Match scraper.cpp's hardware-verified mbedTLS thresholds (CONFIG_MBEDTLS_DYNAMIC_BUFFER=y
+    // needs a 16 KiB single contiguous block for TLS RX record, NOT 30 KiB) and wait briefly
+    // for transient heap pressure to clear before failing.
+    constexpr size_t kMinFree    = 38 * 1024;
+    constexpr size_t kMinLargest = 18 * 1024;
+    size_t free_now    = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    size_t largest_now = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    for (int wait_it = 0;
+         wait_it < 16 && (free_now < kMinFree || largest_now < kMinLargest) &&
+         !stop_worker_.load(std::memory_order_acquire);
+         ++wait_it) {
+        vTaskDelay(pdMS_TO_TICKS(150));
+        free_now    = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+        largest_now = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    }
     if (free_now < kMinFree || largest_now < kMinLargest) {
+        char msg[64]{};
+        std::snprintf(msg, sizeof(msg), "Low RAM (%u/%uKB)",
+                      static_cast<unsigned>(free_now / 1024u),
+                      static_cast<unsigned>(largest_now / 1024u));
         RA_LOGW("RA HTTP deferred due to low SRAM (free=%u, largest=%u, need_free=%u, need_largest=%u)",
                 static_cast<unsigned>(free_now),
                 static_cast<unsigned>(largest_now),
                 static_cast<unsigned>(kMinFree),
                 static_cast<unsigned>(kMinLargest));
-        out.http_status = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
+        set_client_err(RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR, msg);
         return;
     }
 
     // Keep chunk buffer on heap (not task stack!) so mbedTLS handshake has the full 10 KiB stack
     std::unique_ptr<uint8_t[]> chunk(new (std::nothrow) uint8_t[1024]);
     if (!chunk) {
-        out.http_status = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
+        set_client_err(RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR, "Low RAM (chunk)");
         return;
     }
 
-    esp_http_client_config_t cfg{};
-    cfg.url               = req.url.c_str();
-    cfg.method            = req.post_data.empty() ? HTTP_METHOD_GET : HTTP_METHOD_POST;
-    cfg.timeout_ms        = 20000;
-    cfg.buffer_size       = 4096;
-    cfg.buffer_size_tx    = 1024;
-    cfg.crt_bundle_attach = esp_crt_bundle_attach;
-    cfg.addr_type         = HTTP_ADDR_TYPE_INET;
-    cfg.user_agent        = req.user_agent.c_str();
-
-    esp_http_client_handle_t h = esp_http_client_init(&cfg);
-    if (!h) {
-        out.http_status = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
-        return;
-    }
-    if (!req.post_data.empty()) {
-        esp_http_client_set_header(h, "Content-Type",
-            req.content_type.empty() ? "application/x-www-form-urlencoded" : req.content_type.c_str());
-    }
-
-    esp_err_t err = esp_http_client_open(h, static_cast<int>(req.post_data.size()));
-    if (err != ESP_OK) {
-        RA_LOGW("RA HTTP open failed (%s, free=%u, largest=%u)",
-                esp_err_to_name(err),
-                static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
-                static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
-        esp_http_client_cleanup(h);
-        out.http_status = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
-        return;
-    }
-
-    if (!req.post_data.empty()) {
-        int written = esp_http_client_write(h, req.post_data.data(), static_cast<int>(req.post_data.size()));
-        if (written < 0) {
-            esp_http_client_close(h);
-            esp_http_client_cleanup(h);
-            out.http_status = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
-            return;
-        }
-    }
-
-    (void)esp_http_client_fetch_headers(h);
-    const int status = esp_http_client_get_status_code(h);
-    out.http_status  = (status > 0) ? status : RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
-
-    // Stream response: keep tiny responses (< 16 KiB) in RAM, spill larger ones (e.g. patch JSON)
-    // to SD so TLS socket closes and frees ~45 KiB mbedTLS RAM before rcheevos parses JSON!
-    FILE* tmp_fp = nullptr;
-    size_t total = 0;
-    while (!stop_worker_.load(std::memory_order_acquire)) {
-        int n = esp_http_client_read(h, reinterpret_cast<char*>(chunk.get()), 1024);
-        if (n < 0) {
-            out.http_status = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
-            break;
-        }
-        if (n == 0) break;
-        if (!tmp_fp && total + static_cast<size_t>(n) > RA_INLINE_MAX_B) {
-            tmp_fp = std::fopen(RA_TMP_RESP_PATH, "wb");
-            if (tmp_fp) {
-                if (!out.body.empty()) {
-                    std::fwrite(out.body.data(), 1, out.body.size(), tmp_fp);
-                    out.body.clear();
-                    out.body.shrink_to_fit();
+    // Retry once on transient TLS/network failures (rcheevos does not auto-retry fetch_game_sets)
+    for (int attempt = 0; attempt < 2 && !stop_worker_.load(std::memory_order_acquire); ++attempt) {
+        if (attempt > 0) {
+            vTaskDelay(pdMS_TO_TICKS(500));
+            if (stop_worker_.load(std::memory_order_acquire)) break;
+            if (!wifi_->is_connected()) {
+                if (!wifi_->wake_and_wait(8000, [&]() { return stop_worker_.load(std::memory_order_acquire); })) {
+                    set_client_err(RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR, "Wi-Fi lost");
+                    return;
                 }
             }
         }
+
+        out.body.clear();
+        out.tmp_file.clear();
+
+        esp_http_client_config_t cfg{};
+        cfg.url               = req.url.c_str();
+        cfg.method            = req.post_data.empty() ? HTTP_METHOD_GET : HTTP_METHOD_POST;
+        cfg.timeout_ms        = 20000;
+        cfg.buffer_size       = 4096;
+        cfg.buffer_size_tx    = 1024;
+        cfg.crt_bundle_attach = esp_crt_bundle_attach;
+        cfg.addr_type         = HTTP_ADDR_TYPE_INET;
+        cfg.user_agent        = req.user_agent.c_str();
+
+        esp_http_client_handle_t h = esp_http_client_init(&cfg);
+        if (!h) {
+            set_client_err(RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR, "HTTP init failed");
+            continue;
+        }
+        if (!req.post_data.empty()) {
+            esp_http_client_set_header(h, "Content-Type",
+                req.content_type.empty() ? "application/x-www-form-urlencoded" : req.content_type.c_str());
+        }
+
+        esp_err_t err = esp_http_client_open(h, static_cast<int>(req.post_data.size()));
+        if (err != ESP_OK) {
+            char msg[64]{};
+            std::snprintf(msg, sizeof(msg), "HTTPS open: %s", esp_err_to_name(err));
+            RA_LOGW("RA HTTP open failed (attempt %d: %s, free=%u, largest=%u)",
+                    attempt + 1, esp_err_to_name(err),
+                    static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                    static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+            esp_http_client_cleanup(h);
+            set_client_err(RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR, msg);
+            continue;
+        }
+
+        if (!req.post_data.empty()) {
+            int written = esp_http_client_write(h, req.post_data.data(), static_cast<int>(req.post_data.size()));
+            if (written < 0) {
+                RA_LOGW("RA HTTP write failed (attempt %d)", attempt + 1);
+                esp_http_client_close(h);
+                esp_http_client_cleanup(h);
+                set_client_err(RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR, "HTTPS write failed");
+                continue;
+            }
+        }
+
+        const int64_t hdr_len = esp_http_client_fetch_headers(h);
+        const int status = esp_http_client_get_status_code(h);
+        if (hdr_len < 0 || status <= 0) {
+            RA_LOGW("RA HTTP headers failed (attempt %d: hdr=%lld, status=%d)",
+                    attempt + 1, static_cast<long long>(hdr_len), status);
+            esp_http_client_close(h);
+            esp_http_client_cleanup(h);
+            set_client_err(RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR, "HTTPS header timeout");
+            continue;
+        }
+        out.http_status = status;
+
+        // Stream response: keep tiny responses (<= 8 KiB) in RAM, spill larger ones (e.g.
+        // r=achievementsets JSON) to SD so TLS socket closes and frees ~45 KiB mbedTLS RAM
+        // before compacting & parsing!
+        FILE* tmp_fp = nullptr;
+        size_t total = 0;
+        bool read_err = false;
+        int eagain_retries = 0;
+        while (!stop_worker_.load(std::memory_order_acquire)) {
+            int n = esp_http_client_read(h, reinterpret_cast<char*>(chunk.get()), 1024);
+            if (n == -ESP_ERR_HTTP_EAGAIN) {
+                if (++eagain_retries <= 3) continue;
+                read_err = true;
+                break;
+            }
+            eagain_retries = 0;
+            if (n < 0) {
+                read_err = true;
+                break;
+            }
+            if (n == 0) break;
+            if (!tmp_fp && total + static_cast<size_t>(n) > RA_INLINE_MAX_B) {
+                tmp_fp = std::fopen(RA_TMP_RESP_PATH, "wb");
+                if (tmp_fp) {
+                    if (!out.body.empty()) {
+                        std::fwrite(out.body.data(), 1, out.body.size(), tmp_fp);
+                        out.body.clear();
+                        out.body.shrink_to_fit();
+                    }
+                }
+            }
+            if (tmp_fp) {
+                std::fwrite(chunk.get(), 1, static_cast<size_t>(n), tmp_fp);
+            } else {
+                out.body.append(reinterpret_cast<const char*>(chunk.get()), static_cast<size_t>(n));
+            }
+            total += static_cast<size_t>(n);
+        }
+
+        const bool complete = esp_http_client_is_complete_data_received(h);
+        // Close & free mbedTLS immediately!
+        esp_http_client_close(h);
+        esp_http_client_cleanup(h);
+
+        if (read_err || stop_worker_.load(std::memory_order_acquire) || (total > 0 && !complete && hdr_len > 0)) {
+            if (tmp_fp) {
+                std::fclose(tmp_fp);
+                std::remove(RA_TMP_RESP_PATH);
+            }
+            RA_LOGW("RA HTTP read incomplete (attempt %d: err=%d complete=%d total=%u)",
+                    attempt + 1, read_err ? 1 : 0, complete ? 1 : 0, static_cast<unsigned>(total));
+            set_client_err(RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR, "HTTPS read failed");
+            continue;
+        }
+
+        chunk.reset();
         if (tmp_fp) {
-            std::fwrite(chunk.get(), 1, static_cast<size_t>(n), tmp_fp);
-        } else {
-            out.body.append(reinterpret_cast<const char*>(chunk.get()), static_cast<size_t>(n));
+            std::fclose(tmp_fp);
+            if (compact_ra_patch_file(RA_TMP_RESP_PATH, RA_TMP_COMP_PATH)) {
+                struct stat st{};
+                const long comp_sz = (stat(RA_TMP_COMP_PATH, &st) == 0) ? static_cast<long>(st.st_size) : -1;
+                RA_LOGI("RA compacted response: %u -> %ld B", static_cast<unsigned>(total), comp_sz);
+                std::remove(RA_TMP_RESP_PATH);
+                out.tmp_file = RA_TMP_COMP_PATH;
+            } else {
+                out.tmp_file = RA_TMP_RESP_PATH;
+            }
         }
-        total += static_cast<size_t>(n);
-    }
-
-    // Close & free mbedTLS immediately!
-    esp_http_client_close(h);
-    esp_http_client_cleanup(h);
-    chunk.reset();
-
-    if (tmp_fp) {
-        std::fclose(tmp_fp);
-        if (total > RA_COMPACT_THRESH && compact_ra_patch_file(RA_TMP_RESP_PATH, RA_TMP_COMP_PATH)) {
-            std::remove(RA_TMP_RESP_PATH);
-            out.tmp_file = RA_TMP_COMP_PATH;
-        } else {
-            out.tmp_file = RA_TMP_RESP_PATH;
-        }
+        return;
     }
 }
 #endif

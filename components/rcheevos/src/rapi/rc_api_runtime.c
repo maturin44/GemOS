@@ -154,12 +154,16 @@ static int rc_api_process_fetch_game_data_achievements(rc_api_response_t* respon
       return RC_MISSING_VALUE;
 
     rc_json_get_optional_string(&achievement->badge_url, response, &achievement_fields[13], "BadgeURL", "");
+#ifndef ESP_PLATFORM
     if (!achievement->badge_url || !achievement->badge_url[0])
       achievement->badge_url = rc_api_build_avatar_url(&response->buffer, RC_IMAGE_TYPE_ACHIEVEMENT, achievement->badge_name);
+#endif
 
     rc_json_get_optional_string(&achievement->badge_locked_url, response, &achievement_fields[14], "BadgeLockedURL", "");
+#ifndef ESP_PLATFORM
     if (!achievement->badge_locked_url || !achievement->badge_locked_url[0])
       achievement->badge_locked_url = rc_api_build_avatar_url(&response->buffer, RC_IMAGE_TYPE_ACHIEVEMENT_LOCKED, achievement->badge_name);
+#endif
 
     len = achievement_fields[6].value_end - achievement_fields[6].value_start;
     if (len == last_author_len && memcmp(achievement_fields[6].value_start, last_author_field, len) == 0) {
@@ -322,6 +326,7 @@ int rc_api_process_fetch_game_data_server_response(rc_api_fetch_game_data_respon
   if (!response->image_url || !response->image_url[0])
     response->image_url = rc_api_build_avatar_url(&response->response.buffer, RC_IMAGE_TYPE_GAME, response->image_name);
 
+#ifndef ESP_PLATFORM
   /* estimate the amount of space necessary to store the rich presence script, achievements, and leaderboards.
      determine how much space each takes as a string in the JSON, then subtract out the non-data (field names, punctuation)
      and add space for the structures. */
@@ -335,6 +340,9 @@ int rc_api_process_fetch_game_data_server_response(rc_api_fetch_game_data_respon
 
   rc_buffer_reserve(&response->response.buffer, len);
   /* end estimation */
+#else
+  (void)len;
+#endif
 
   rc_json_get_optional_string(&response->rich_presence_script, &response->response, &patchdata_fields[5], "RichPresencePatch", "");
   if (!response->rich_presence_script)
@@ -458,6 +466,7 @@ static int rc_api_process_fetch_game_sets_achievement_sets(rc_api_fetch_game_set
       rc_json_get_optional_string(&subset->image_name, &response->response, &subset_fields[4], "ImageIconUrl", "");
     }
 
+#ifndef ESP_PLATFORM
     /* estimate the amount of space necessary to store the achievements, and leaderboards.
        determine how much space each takes as a string in the JSON, then subtract out the non-data (field names, punctuation)
        and add space for the structures. */
@@ -468,6 +477,9 @@ static int rc_api_process_fetch_game_sets_achievement_sets(rc_api_fetch_game_set
 
     rc_buffer_reserve(&response->response.buffer, len);
     /* end estimation */
+#else
+    (void)len;
+#endif
 
     if (!rc_json_get_required_array(&subset->num_achievements, &array_field, &response->response, &subset_fields[5], "Achievements"))
       return RC_MISSING_VALUE;
