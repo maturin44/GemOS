@@ -107,6 +107,19 @@ int rc_trigger_state_active(int state)
 
 static int rc_condset_is_measured_from_hitcount(const rc_condset_t* condset, uint32_t measured_value)
 {
+#if defined(RC_COMPACT_CONDITIONS)
+  const rc_condition_t* condition = rc_condset_get_conditions((rc_condset_t*)condset);
+  const rc_cond_ext_hits_t* ext_hits = rc_condset_get_ext_hits(condset);
+  const uint32_t num_eval = rc_condset_num_eval_conditions(condset);
+  uint32_t i;
+  for (i = 0; i < num_eval; ++i) {
+    if (rc_cond_type(&condition[i]) == RC_CONDITION_MEASURED &&
+        rc_cond_get_req_hits(&condition[i], ext_hits) != 0 &&
+        rc_cond_get_cur_hits(&condition[i], ext_hits) == measured_value) {
+      return 1;
+    }
+  }
+#else
   const rc_condition_t* condition;
   for (condition = condset->conditions; condition; condition = condition->next) {
     if (condition->type == RC_CONDITION_MEASURED && condition->required_hits &&
@@ -114,6 +127,7 @@ static int rc_condset_is_measured_from_hitcount(const rc_condset_t* condset, uin
       return 1;
     }
   }
+#endif
 
   return 0;
 }

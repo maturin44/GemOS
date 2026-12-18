@@ -80,6 +80,7 @@ struct RaAchievementEntry {
     bool        missable{false};
     bool        progression{false};
     bool        win_condition{false};
+    bool        unsupported{false};
 };
 
 // Zero-copy view pointing directly into rcheevos's loaded game buffer (0 heap string allocations).
@@ -198,9 +199,21 @@ public:
                             RaYieldFn yield_fn = {},
                             const std::string& precomputed_hash = {},
                             const std::string& fallback_hash = {});
+    // Attach live FPGA bus reader after a pre-launch begin_game_session(..., bus_read=nullptr).
+    // Probes optional RA RAM tap magic, allocates the 4 KiB line cache, and resets triggers for frame 0.
+    bool attach_bus_reader(RaBusReadFn bus_read, RaYieldFn yield_fn = {});
     void change_disc(const std::string& new_disc_path);
     void reset_game();
     void end_game_session();
+
+    // Flush any in-flight or queued softcore unlocks before exiting, sleeping, or powering off.
+    // Returns immediately (0 ms) when nothing needs syncing.
+    using SyncStatusCallback = std::function<void(const char* title, const char* subtitle)>;
+    using SyncCancelCallback = std::function<bool()>;
+    bool sync_pending_unlocks(uint32_t timeout_ms,
+                              bool unload_game_first,
+                              SyncStatusCallback status_cb = {},
+                              SyncCancelCallback cancel_cb = {});
 
     // Per-frame & periodic ticks (always invoke from main loop)
     void poll_responses();
@@ -213,6 +226,8 @@ public:
     const RaProgressState&  progress_state() const { return progress_state_; }
     const RaChallengeState& challenge_state() const { return challenge_state_; }
     RaGameSummary           game_summary() const;
+    size_t                  achievement_count() const;
+    std::vector<RaAchievementEntry> read_achievements_window(size_t start, size_t max_count) const;
     std::vector<RaAchievementEntry> list_achievements() const;
     std::vector<RaAchievementView>  list_achievements_view() const;
     uint32_t                game_generation() const { return game_gen_; }
@@ -225,12 +240,12 @@ public:
     void release_idle_worker();
 
     // Direct access for unit testing / diagnostics
-    bool is_session_active() const { return session_active_; }
-    bool needs_live_network() const {
-        return (session_active_ && (game_loading_ || game_identified_)) ||
-               in_flight_http_ > 0 || pending_queue_count_ > 0;
-    }
-    bool active_profile_has_ra_tap() const { return session_active_ && active_profile_.probe_magic != 0; }
+    bool     is_session_active() const { return session_active_; }
+    bool     is_loading() const { return game_loading_; }
+    uint32_t in_flight_http() const { return in_flight_http_; }
+    bool     has_unsynced_unlocks() const { return in_flight_awards_ > 0 || pending_queue_count_ > 0; }
+    bool     needs_live_network() const;
+    bool     active_profile_has_ra_tap() const { return session_active_ && active_profile_.probe_magic != 0; }
     uint32_t last_frame_bus_reads() const { return reader_.last_frame_bus_reads(); }
 
 private:
@@ -290,7 +305,9 @@ private:
     size_t              pending_queue_count_{0};
     int64_t             last_idle_ms_{0};
     int64_t             last_queue_flush_ms_{0};
+    int64_t             last_http_done_ms_{0};
     uint32_t            in_flight_http_{0};
+    uint32_t            in_flight_awards_{0};
     std::vector<PendingHttpReq*> deferred_reqs_;
 
     std::deque<RaToast> toast_queue_;

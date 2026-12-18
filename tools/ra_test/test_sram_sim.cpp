@@ -641,15 +641,15 @@ int main() {
         check(r.leaked_after == 0, "Zero bytes leaked after end_game_session()");
     }
 
-    // 2) SMW + 22 KiB single-achievement monster JSON (> 16 KiB obj_cap!)
+    // 2) SMW + 22 KiB single-achievement monster JSON (now fits under 32 KiB scratch cap!)
     {
         std::string smw_monster = build_smw_json(/*include_22kb_monster=*/true, /*rp_pad_bytes=*/0);
-        auto r = run_scenario("2. SMW + 22 KiB Monster Single-Achievement JSON (> 16 KiB cap)",
+        auto r = run_scenario("2. SMW + 22 KiB Monster Single-Achievement JSON (under 32 KiB cap)",
                               kHwBaseline, /*first_fit=*/true, smw_monster, /*bypass_compactor_direct_file=*/false);
-        check(r.identified, "Monster >16KB JSON object drained without aborting game set");
-        check(r.total_achs == 96, "96 non-oversized achievements still parsed cleanly");
-        check(r.active_achs >= 88, "Normal achievements active after skipping 22KB monster");
-        check(r.unlocked_ach1, "Live trigger still works with monster skipped");
+        check(r.identified, "22KB monster JSON object handled cleanly without aborting game set");
+        check(r.total_achs == 97, "All 97 achievements (including 22KB monster) listed cleanly");
+        check(r.active_achs >= 88, "Normal achievements active alongside 22KB monster");
+        check(r.unlocked_ach1, "Live trigger still works with 22KB monster present");
         check(r.post_free >= 44u * 1024u, "Post-load free SRAM >= 44 KiB");
         check(r.post_largest >= 24u * 1024u, "Post-load largest contiguous >= 24 KiB");
         check(r.leaked_after == 0, "Zero bytes leaked");
@@ -716,11 +716,169 @@ int main() {
                               kHwBaseline, /*first_fit=*/true, rpg, /*bypass_compactor_direct_file=*/false);
         check(r.identified, "250-achievement RPG set loads cleanly with ZERO OOM abort");
         check(r.total_achs == 250, "All 250 RPG achievements visible in list");
-        check(r.active_achs >= 100, "Substantial RPG achievements active under 153 KiB cap");
+        check(r.active_achs == 250, "ALL 250/250 RPG achievements active with compact conditions!");
         check(r.unlocked_ach1, "RPG achievement #1001 triggers live");
         check(r.post_free >= 44u * 1024u, "Post-load free SRAM >= 44 KiB after 250 achievements");
         check(r.post_largest >= 24u * 1024u, "Post-load largest contiguous >= 24 KiB");
         check(r.leaked_after == 0, "Zero bytes leaked after 250-achievement RPG");
+    }
+
+    // 8) Option 5 Pre-Launch SMW Load (230 KiB SRAM before FPGA launch!) + Deferred Bus Attach
+    //    + 96/96 Active + SD-Paged Metadata Hydration + Hydrated Unlock Toast + Offline Sync!
+    {
+        std::cout << "\n=== 8. Pre-Launch 96/96 SMW + SD-Paged Metadata + Deferred Bus Attach + Offline Sync ===\n";
+        std::string smw = build_smw_json(/*include_22kb_monster=*/false, /*rp_pad_bytes=*/0);
+        const std::string fake_rom = "/tmp/gemos_sram_sim_prelaunch.sfc";
+        {
+            std::vector<uint8_t> rom(64 * 1024, 0xEA);
+            rom[0] = 0x78; rom[1] = 0x18;
+            std::ofstream ofs(fake_rom, std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(rom.data()), static_cast<std::streamsize>(rom.size()));
+        }
+        std::vector<uint8_t> snes_wram(128 * 1024, 0);
+        auto bus_read = [&](uint32_t addr, uint8_t* dst, size_t len) -> bool {
+            if (addr >= 0x40040000u && addr + len <= 0x40040000u + snes_wram.size()) {
+                std::memcpy(dst, snes_wram.data() + (addr - 0x40040000u), len);
+                return true;
+            }
+            std::memset(dst, 0, len);
+            return true;
+        };
+
+        bool fail_first_award = true;
+        int  award_attempts   = 0;
+        int  award_succeeded  = 0;
+        std::function<void(int, std::string)> deferred_sets_done;
+        std::function<void(int, std::string)> deferred_start_done;
+
+        gamebub::net::RetroAchievementsClient ra;
+        ra.init_host([&](const std::string& url,
+                         const std::string& post,
+                         const std::string& /*ctype*/,
+                         const std::string& /*ua*/,
+                         std::function<void(int, std::string)> done) {
+            const std::string req = url + "&" + post;
+            if (req.find("r=login2") != std::string::npos) {
+                done(200, R"({"Success":true,"User":"Tester","Token":"tok123","Score":100,"SoftcoreScore":250,"Messages":0})");
+            } else if (req.find("r=gameid") != std::string::npos) {
+                done(200, R"({"Success":true,"GameID":228})");
+            } else if (req.find("r=achievementsets") != std::string::npos) {
+                deferred_sets_done = std::move(done);
+            } else if (req.find("r=startsession") != std::string::npos) {
+                deferred_start_done = std::move(done);
+            } else if (req.find("r=awardachievement") != std::string::npos) {
+                ++award_attempts;
+                if (fail_first_award) {
+                    fail_first_award = false;
+                    done(0, "Simulated offline");
+                } else {
+                    ++award_succeeded;
+                    done(200, R"({"Success":true,"Score":100,"SoftcoreScore":255,"AchievementID":1001,"AchievementsRemaining":95})");
+                }
+            } else {
+                done(200, R"({"Success":true})");
+            }
+        });
+
+        ra.set_enabled(true);
+        ra.begin_login_with_password("Tester", "pw", nullptr);
+        for (int i = 0; i < 4; ++i) ra.poll_responses();
+
+        // Pre-launch begin_game_session with bus_read == nullptr!
+        bool started = ra.begin_game_session(gamebub::core::SystemType::SNES, "jeremy.SNES", "", "1.0.0",
+                                             fake_rom, false, /*bus_read=*/nullptr);
+        check(started, "Pre-launch begin_game_session(bus_read=nullptr) succeeded");
+        for (int i = 0; i < 4; ++i) ra.poll_responses();
+        if (deferred_sets_done) deferred_sets_done(200, smw);
+
+        // Pre-launch SRAM budget: 256 KiB across 2 regions (232 KiB after 24 KiB tls_guard)
+        // Even on 64-bit host (32 B/cond vs 20 B/cond on 32-bit ESP32-S3!), ALL 96/96 SMW fit!
+        sim_init_regions({ 156u * 1024u, 100u * 1024u }, /*first_fit=*/true);
+        g_sim_active = true;
+        void* tls_guard = std::malloc(24u * 1024u);
+        ra.poll_responses();
+        std::free(tls_guard);
+        g_sim_active = false;
+
+        if (deferred_start_done) {
+            deferred_start_done(200, R"({"Success":true,"Unlocks":[],"HardcoreUnlocks":[],"ServerNow":1700000100})");
+        }
+        g_sim_active = true;
+        ra.poll_responses();
+        const size_t post_free = sim_free_bytes();
+        g_sim_active = false;
+
+        check(ra.game_summary().identified, "Pre-launch SMW identified with bus_read=nullptr");
+        check(ra.achievement_count() == 96, "achievement_count() == 96");
+
+        // Verify ALL 96/96 achievements are ACTIVE (zero skipped!) & SD metadata hydrates titles/descriptions!
+        auto page0 = ra.read_achievements_window(0, 7);
+        auto page_last = ra.read_achievements_window(90, 7);
+        check(page0.size() == 7, "SD-paged window(0, 7) returned 7 items");
+        check(page_last.size() == 6, "SD-paged window(90, 7) returned 6 items");
+        check(!page0.empty() && page0[0].title == "Super Mario" &&
+                  page0[0].description == "Grab a Super Mushroom and power up",
+              "Window[0] title & description hydrated accurately from SD metadata");
+        check(!page_last.empty() && page_last.back().title == "SMW Mega Mastery #6",
+              "Window[95] mega-trigger title hydrated accurately from SD metadata");
+
+        uint32_t unsup_cnt = 0;
+        for (size_t off = 0; off < 96; off += 7) {
+            auto w = ra.read_achievements_window(off, 7);
+            for (const auto& e : w) {
+                if (e.unsupported) ++unsup_cnt;
+            }
+        }
+        check(unsup_cnt == 0, "ALL 96/96 SMW achievements ACTIVE (0 skipped!) in pre-launch SRAM budget");
+        std::cout << "  Pre-launch SMW: 96/96 active (0 skipped), post_free=" << post_free << " B\n";
+
+        // Release idle worker -> needs_live_network() drops to false immediately so Wi-Fi parks!
+        ra.release_idle_worker();
+        check(!ra.needs_live_network(), "needs_live_network() == false after pre-launch release_idle_worker()");
+
+        // Pop pre-launch game-identified toast
+        gamebub::net::RaToast info_toast{};
+        check(ra.pop_toast(info_toast) && info_toast.title == "Super Mario World",
+              "Pre-launch game summary toast queued cleanly for frame 1");
+
+        // Attach live FPGA bus reader after FPGA boots!
+        check(ra.attach_bus_reader(bus_read), "attach_bus_reader() succeeded after pre-launch");
+
+        // Tick idle frames, then trigger achievement #1001!
+        for (int f = 0; f < 3; ++f) ra.do_frame();
+        snes_wram[0x0019] = 1;
+        for (int f = 0; f < 3; ++f) ra.do_frame();
+
+        // Check hydrated unlock toast!
+        gamebub::net::RaToast unlock_toast{};
+        bool got_unlock_toast = false;
+        while (ra.pop_toast(unlock_toast)) {
+            if (unlock_toast.kind == gamebub::net::RaToastKind::Unlock) {
+                got_unlock_toast = true;
+                break;
+            }
+        }
+        check(got_unlock_toast && unlock_toast.title == "Super Mario" &&
+                  unlock_toast.subtitle == "Grab a Super Mushroom and power up",
+              "Unlock toast hydrated exact title & description from SD metadata!");
+
+        // First award simulated offline -> persisted to offline queue -> has_unsynced_unlocks() == true!
+        check(ra.has_unsynced_unlocks(), "Offline unlock flagged has_unsynced_unlocks() == true");
+
+        // Sync on Exit/Power-Off with unload_game_first=true!
+        bool status_shown = false;
+        bool synced = ra.sync_pending_unlocks(5000, /*unload_game_first=*/true,
+            [&](const char* /*t*/, const char* /*s*/) { status_shown = true; });
+        check(status_shown, "sync_pending_unlocks displayed status banner when unsynced unlocks existed");
+        check(synced && !ra.has_unsynced_unlocks() && award_succeeded == 1,
+              "sync_pending_unlocks replayed offline unlock & cleared queue!");
+        check(!ra.is_session_active(), "unload_game_first=true unloaded game session cleanly");
+
+        g_sim_active = true;
+        ra.shutdown();
+        g_sim_active = false;
+        check(g_stats.live_bytes == 0, "Zero bytes leaked after Scenario 8 shutdown");
+        std::remove(fake_rom.c_str());
     }
 
     std::cout << "\n=============================================\n";

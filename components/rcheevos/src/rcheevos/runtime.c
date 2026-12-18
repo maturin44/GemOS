@@ -700,7 +700,43 @@ void rc_runtime_reset(rc_runtime_t* self) {
     rc_reset_richpresence(self->richpresence->richpresence);
 }
 
+#if defined(RC_COMPACT_CONDITIONS)
+static int rc_operand_contains_memref_recursive(const rc_operand_t* op, const rc_memref_t* memref) {
+  if (!rc_operand_is_memref(op) || !op->value.memref)
+    return 0;
+  if (op->value.memref == memref)
+    return 1;
+  if (op->value.memref->value.memref_type == RC_MEMREF_TYPE_MODIFIED_MEMREF) {
+    const rc_modified_memref_t* mod = (const rc_modified_memref_t*)op->value.memref;
+    if (rc_operand_contains_memref_recursive(&mod->parent, memref))
+      return 1;
+    if (rc_operand_contains_memref_recursive(&mod->modifier, memref))
+      return 1;
+  }
+  return 0;
+}
+#endif
+
 static int rc_condset_contains_memref(const rc_condset_t* condset, const rc_memref_t* memref) {
+#if defined(RC_COMPACT_CONDITIONS)
+  const rc_condition_t* cond;
+  uint32_t num_eval, i;
+  if (!condset)
+    return 0;
+
+  cond = rc_condset_get_conditions((rc_condset_t*)condset);
+  num_eval = rc_condset_num_eval_conditions(condset);
+  for (i = 0; i < num_eval; ++i) {
+    rc_operand_t op1, op2;
+    rc_cond_unpack_op1(&cond[i], &op1);
+    if (rc_operand_contains_memref_recursive(&op1, memref))
+      return 1;
+    rc_cond_unpack_op2(&cond[i], &op2);
+    if (rc_operand_contains_memref_recursive(&op2, memref))
+      return 1;
+  }
+  return 0;
+#else
   rc_condition_t* cond;
   if (!condset)
     return 0;
@@ -713,6 +749,7 @@ static int rc_condset_contains_memref(const rc_condset_t* condset, const rc_memr
   }
 
   return 0;
+#endif
 }
 
 int rc_value_contains_memref(const rc_value_t* value, const rc_memref_t* memref) {

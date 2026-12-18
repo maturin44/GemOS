@@ -4162,7 +4162,9 @@ void MenuRenderer::render_ingame_menu(hal::FpgaBus& fpga,
                                       const std::vector<InGameMenuRow>& rows,
                                       int selected_idx,
                                       const std::string& notice,
-                                      const std::string& footer_hint) {
+                                      const std::string& footer_hint,
+                                      int window_start,
+                                      int total_override) {
     if (!ensure_strip()) return;
     last_hud_y0_ = -1;
     last_hud_y1_ = -1;
@@ -4178,14 +4180,17 @@ void MenuRenderer::render_ingame_menu(hal::FpgaBus& fpga,
     constexpr int FOOTER_H = 18;
     constexpr int MAX_VIS  = 8;
 
-    const int total_rows = static_cast<int>(rows.size());
-    const int vis_rows   = std::min(total_rows, MAX_VIS);
-    int scroll_top = 0;
-    if (total_rows > MAX_VIS) {
+    const bool paged      = (total_override >= 0);
+    const int total_rows  = paged ? total_override : static_cast<int>(rows.size());
+    int scroll_top        = paged ? std::max(0, window_start) : 0;
+    if (!paged && total_rows > MAX_VIS) {
         if (selected_idx >= MAX_VIS) scroll_top = selected_idx - MAX_VIS + 1;
         if (scroll_top > total_rows - MAX_VIS) scroll_top = total_rows - MAX_VIS;
         if (scroll_top < 0) scroll_top = 0;
     }
+    const int vis_rows = paged
+                             ? std::min<int>(static_cast<int>(rows.size()), MAX_VIS)
+                             : std::min<int>(total_rows, MAX_VIS);
 
     const int notice_h = notice.empty() ? 0 : 18;
     const int body_h   = vis_rows * ROW_H + 10;
@@ -4212,7 +4217,8 @@ void MenuRenderer::render_ingame_menu(hal::FpgaBus& fpga,
     int vis_val_px[MAX_VIS]{};
     for (int vi = 0; vi < vis_rows; ++vi) {
         const int i = scroll_top + vi;
-        const auto& r = rows[i];
+        const int ridx = paged ? vi : i;
+        const auto& r = rows[static_cast<size_t>(ridx)];
         const int val_px = r.value.empty() ? 0 : std::min(measure_text_px(r.value), kMaxValPx);
         const int lbl_px = r.value.empty() ? kRowInnerPx : std::max(96, kRowInnerPx - val_px - 8);
         vis_val_px[vi] = val_px;
@@ -4244,9 +4250,10 @@ void MenuRenderer::render_ingame_menu(hal::FpgaBus& fpga,
 
         for (int vi = 0; vi < vis_rows; ++vi) {
             const int i = scroll_top + vi;
+            const int ridx = paged ? vi : i;
             const int ry = rows_top + vi * ROW_H;
             const bool sel = (i == selected_idx);
-            const auto& r = rows[i];
+            const auto& r = rows[static_cast<size_t>(ridx)];
 
             if (vi > 0 && r.is_danger) {
                 fill_rect_in_strip(sy, CARD_X + 12, ry - 5, CARD_W - 24, 1, osd_theme::GRAY);
@@ -5614,9 +5621,37 @@ void MenuRenderer::render_ra_settings(hal::FpgaBus& fpga, const RaSettingsView& 
 
 void MenuRenderer::render_ra_achievements(hal::FpgaBus& fpga,
                                           const net::RaGameSummary& summary,
+                                          const std::vector<net::RaAchievementEntry>& window_items,
+                                          int total_items,
+                                          int selected_idx,
+                                          int scroll_top,
+                                          int window_start) {
+    std::vector<net::RaAchievementView> views;
+    views.reserve(window_items.size());
+    for (const auto& e : window_items) {
+        net::RaAchievementView v{};
+        v.id                = e.id;
+        v.points            = e.points;
+        v.title             = e.title.c_str();
+        v.description       = e.description.c_str();
+        v.measured_progress = e.measured_progress.c_str();
+        v.unlocked          = e.unlocked;
+        v.missable          = e.missable;
+        v.progression       = e.progression;
+        v.win_condition     = e.win_condition;
+        v.unsupported       = e.unsupported;
+        views.push_back(v);
+    }
+    render_ra_achievements(fpga, summary, views, selected_idx, scroll_top, window_start, total_items);
+}
+
+void MenuRenderer::render_ra_achievements(hal::FpgaBus& fpga,
+                                          const net::RaGameSummary& summary,
                                           const std::vector<net::RaAchievementView>& items,
                                           int selected_idx,
-                                          int scroll_top) {
+                                          int scroll_top,
+                                          int window_start,
+                                          int total_override) {
     if (!ensure_strip()) return;
     last_hud_y0_ = -1;
     last_hud_y1_ = -1;
@@ -5635,7 +5670,7 @@ void MenuRenderer::render_ra_achievements(hal::FpgaBus& fpga,
     constexpr int DESC_Y   = 168;
     constexpr int FOOTER_Y = 208;
 
-    const int total = static_cast<int>(items.size());
+    const int total = (total_override >= 0) ? total_override : static_cast<int>(items.size());
     if (total > 0) {
         selected_idx = std::clamp(selected_idx, 0, total - 1);
         int max_top  = std::max(0, total - MAX_VIS);
@@ -5646,7 +5681,13 @@ void MenuRenderer::render_ra_achievements(hal::FpgaBus& fpga,
         selected_idx = 0;
         scroll_top   = 0;
     }
-    const int vis = std::min(total, MAX_VIS);
+    const int vis = std::min(total - scroll_top, MAX_VIS);
+
+    auto get_item = [&](int global_idx) -> const net::RaAchievementView* {
+        const int local = global_idx - window_start;
+        if (local < 0 || local >= static_cast<int>(items.size())) return nullptr;
+        return &items[static_cast<size_t>(local)];
+    };
 
     char stat_buf[48]{};
     if (summary.identified) {
@@ -5681,7 +5722,9 @@ void MenuRenderer::render_ra_achievements(hal::FpgaBus& fpga,
     int row_title_px[MAX_VIS]{};
     for (int vi = 0; vi < vis; ++vi) {
         const int idx = scroll_top + vi;
-        const auto& it = items[static_cast<size_t>(idx)];
+        const net::RaAchievementView* itp = get_item(idx);
+        if (!itp) continue;
+        const auto& it = *itp;
         const bool has_prog = (it.measured_progress && it.measured_progress[0] != '\0');
         char mbuf[32]{};
         if (!it.unlocked && it.unsupported) {
@@ -5709,8 +5752,9 @@ void MenuRenderer::render_ra_achievements(hal::FpgaBus& fpga,
 
     std::string desc1, desc2;
     if (total > 0) {
-        const char* d_cstr = items[static_cast<size_t>(selected_idx)].description;
-        wrap_two_lines_px(d_cstr ? d_cstr : "", CARD_W - 20, desc1, desc2);
+        const net::RaAchievementView* selp = get_item(selected_idx);
+        const char* d_cstr = (selp && selp->description) ? selp->description : "";
+        wrap_two_lines_px(d_cstr, CARD_W - 20, desc1, desc2);
     } else {
         desc1 = truncate_text_end_px(
             summary.status_text.empty() ? std::string(TRW("No achievements loaded", 38)) : summary.status_text,
@@ -5757,7 +5801,9 @@ void MenuRenderer::render_ra_achievements(hal::FpgaBus& fpga,
         } else {
             for (int vi = 0; vi < vis; ++vi) {
                 const int idx  = scroll_top + vi;
-                const auto& it = items[static_cast<size_t>(idx)];
+                const net::RaAchievementView* itp = get_item(idx);
+                if (!itp) continue;
+                const auto& it = *itp;
                 const int ry   = LIST_Y + vi * ROW_H;
                 const bool sel = (idx == selected_idx);
                 if (sel) {
@@ -6792,7 +6838,9 @@ void MenuRenderer::render_rom_cheats(hal::FpgaBus& fpga,
                                      size_t enabled_cnt,
                                      size_t ready_cnt,
                                      const std::vector<InGameMenuRow>& rows,
-                                     int selected_idx) {
+                                     int selected_idx,
+                                     int window_start,
+                                     int total_override) {
     if (!ensure_strip()) return;
     const auto& p = pal();
 
@@ -6806,19 +6854,26 @@ void MenuRenderer::render_rom_cheats(hal::FpgaBus& fpga,
     const char* ftr_txt   = TRW("A:Toggle  X:AllOff  START:Play  B:Back", 43);
 
     constexpr int kVis = 10;
-    const int total = static_cast<int>(rows.size());
-    int scroll_top = 0;
-    if (selected_idx >= kVis) scroll_top = selected_idx - kVis + 1;
-    if (scroll_top > std::max(0, total - kVis)) scroll_top = std::max(0, total - kVis);
+    const bool paged = (total_override >= 0);
+    const int total  = paged ? total_override : static_cast<int>(rows.size());
+    int scroll_top   = paged ? std::max(0, window_start) : 0;
+    if (!paged) {
+        if (selected_idx >= kVis) scroll_top = selected_idx - kVis + 1;
+        if (scroll_top > std::max(0, total - kVis)) scroll_top = std::max(0, total - kVis);
+    }
+    const int vis_cnt = paged
+                            ? std::min<int>(static_cast<int>(rows.size()), kVis)
+                            : std::min<int>(std::max(0, total - scroll_top), kVis);
 
     std::string vis_labels[kVis];
     int vis_lbl_px[kVis]{};
     int vis_val_px[kVis]{};
-    for (int vis = 0; vis < kVis && (scroll_top + vis) < total; ++vis) {
-        const int idx = scroll_top + vis;
-        const auto& r = rows[static_cast<size_t>(idx)];
-        const int vpx = r.value.empty() ? 0 : std::min(measure_text_px(r.value), 120);
-        const int vx  = 342 - vpx;
+    for (int vis = 0; vis < vis_cnt; ++vis) {
+        const int idx  = scroll_top + vis;
+        const int ridx = paged ? vis : idx;
+        const auto& r  = rows[static_cast<size_t>(ridx)];
+        const int vpx  = r.value.empty() ? 0 : std::min(measure_text_px(r.value), 120);
+        const int vx   = 342 - vpx;
         const int lmax_px = r.value.empty() ? 324 : std::max(80, vx - 24);
         vis_val_px[vis] = vpx;
         vis_lbl_px[vis] = lmax_px;
@@ -6842,14 +6897,15 @@ void MenuRenderer::render_rom_cheats(hal::FpgaBus& fpga,
         fill_rect_in_strip(sy, 10, 25, 3, 17, p.accent2);
         draw_text_in_strip(sy, 18, 29, rom_title.c_str(), p.text, 41);
 
-        if (rows.empty()) {
+        if (total <= 0 || vis_cnt <= 0) {
             draw_text_in_strip(sy, 24, 96, empty_txt, p.dim, 40);
         } else {
-            for (int vis = 0; vis < kVis && (scroll_top + vis) < total; ++vis) {
-                const int idx = scroll_top + vis;
-                const int ry  = 48 + vis * 16;
+            for (int vis = 0; vis < vis_cnt; ++vis) {
+                const int idx  = scroll_top + vis;
+                const int ridx = paged ? vis : idx;
+                const int ry   = 48 + vis * 16;
                 const bool sel = (idx == selected_idx);
-                const auto& r  = rows[static_cast<size_t>(idx)];
+                const auto& r  = rows[static_cast<size_t>(ridx)];
 
                 if (sel) {
                     fill_rect_in_strip(sy, 10, ry - 1, 336, 14, p.sel_dk);

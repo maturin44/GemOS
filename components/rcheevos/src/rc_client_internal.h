@@ -87,16 +87,23 @@ typedef struct rc_client_achievement_info_t {
   rc_client_achievement_t public_;
 
   rc_trigger_t* trigger;
+#if !defined(RC_CLIENT_SLIM)
   uint8_t md5[16];
 
   time_t unlock_time_hardcore;
   time_t unlock_time_softcore;
+#endif
 
   uint8_t pending_events;
+#if defined(RC_CLIENT_SLIM)
+  uint16_t meta_index;
+#endif
 
+#if !defined(RC_CLIENT_SLIM)
   const char* author;
   time_t created_time;
   time_t updated_time;
+#endif
 } rc_client_achievement_info_t;
 
 struct rc_client_achievement_list_info_t;

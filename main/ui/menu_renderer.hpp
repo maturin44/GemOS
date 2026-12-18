@@ -379,7 +379,9 @@ public:
                             const std::vector<InGameMenuRow>& rows,
                             int selected_idx,
                             const std::string& notice = "",
-                            const std::string& footer_hint = "");
+                            const std::string& footer_hint = "",
+                            int window_start = 0,
+                            int total_override = -1);
 
     // Per-ROM Options screen (Launch, Manage/Download/Delete Cheats, RTC Override, Core, Hide)
     void render_rom_options(hal::FpgaBus& fpga,
@@ -403,7 +405,9 @@ public:
                            size_t enabled_cnt,
                            size_t ready_cnt,
                            const std::vector<InGameMenuRow>& rows,
-                           int selected_idx);
+                           int selected_idx,
+                           int window_start = 0,
+                           int total_override = -1);
 
     // Pre-game Cheat Version / Source Picker (shown on ambiguous matches or manual source change)
     void render_cheat_sources(hal::FpgaBus& fpga,
@@ -431,7 +435,16 @@ public:
                                 const net::RaGameSummary& summary,
                                 const std::vector<net::RaAchievementView>& items,
                                 int selected_idx,
-                                int scroll_top);
+                                int scroll_top,
+                                int window_start = 0,
+                                int total_override = -1);
+    void render_ra_achievements(hal::FpgaBus& fpga,
+                                const net::RaGameSummary& summary,
+                                const std::vector<net::RaAchievementEntry>& window_items,
+                                int total_items,
+                                int selected_idx,
+                                int scroll_top,
+                                int window_start);
     void render_theme_picker(hal::FpgaBus& fpga,
                              int selected_row,
                              UiTheme saved_theme);

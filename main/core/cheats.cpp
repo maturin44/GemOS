@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -33,6 +34,36 @@ static constexpr const char* TAG = "cheats";
 namespace {
 
 using namespace title_match;
+
+constexpr uint8_t kChtFlagMaster   = 0x01u;
+constexpr uint8_t kChtFlagHasRom   = 0x02u;
+constexpr uint8_t kChtFlagHasLive  = 0x04u;
+
+struct CheatCatalogRecord {
+    uint32_t code_off{0};
+    uint16_t code_len{0};
+    uint16_t catalog_index{0};
+    uint8_t  flags{0};
+    uint8_t  _pad{0};
+    char     tag[14]{};
+    char     desc[136]{};
+};
+static_assert(sizeof(CheatCatalogRecord) == 160, "Fixed-size SD cheat catalog record");
+
+std::atomic<uint32_t> s_next_cheat_slot{1u};
+
+void copy_utf8_trunc(char* dst, size_t dst_sz, const std::string& src) {
+    if (dst_sz == 0) return;
+    size_t n = std::min(src.size(), dst_sz - 1u);
+    // Avoid slicing in the middle of a multi-byte UTF-8 sequence
+    if (n < src.size()) {
+        while (n > 0 && (static_cast<unsigned char>(src[n]) & 0xC0u) == 0x80u) {
+            --n;
+        }
+    }
+    if (n > 0) std::memcpy(dst, src.data(), n);
+    dst[n] = '\0';
+}
 
 std::string to_lower_copy(const std::string& s) {
     std::string out = s;
@@ -4439,6 +4470,26 @@ CheatDownloadResult CheatEngine::download_candidate_for_physical_cart(
     return res;
 }
 
+CheatEngine::CheatEngine()
+    : slot_id_(s_next_cheat_slot.fetch_add(1u, std::memory_order_relaxed)) {}
+
+CheatEngine::~CheatEngine() {
+    remove_index_files();
+}
+
+void CheatEngine::remove_index_files() {
+    if (!idx_path_.empty()) {
+        std::remove(idx_path_.c_str());
+        idx_path_.clear();
+        idx_path_.shrink_to_fit();
+    }
+    if (!dat_path_.empty()) {
+        std::remove(dat_path_.c_str());
+        dat_path_.clear();
+        dat_path_.shrink_to_fit();
+    }
+}
+
 bool CheatEngine::load_for_rom(SystemType sys,
                                const std::string& rom_path,
                                uint32_t rom_sdram_base,
@@ -4453,6 +4504,9 @@ bool CheatEngine::load_for_rom(SystemType sys,
     is_cgb_mode_      = is_cgb_mode || (sys_ == SystemType::GBC);
     snes_wram_direct_ = snes_wram_direct;
     rom_sdram_base_   = rom_sdram_base;
+    rom_size_         = rom_size;
+    cart_sram_size_   = cart_sram_size;
+    rom_path_         = rom_path;
     if (!is_system_supported(sys_, rom_path)) return false;
 
     if (!explicit_cht_path.empty()) {
@@ -4844,20 +4898,38 @@ bool CheatEngine::load_for_rom(SystemType sys,
         };
         scan_sdram_md_hook(rom_fp.get(), rom_size);
     }
+    md_is_smd_ = md_is_smd;
 
-    bool sram_capped = false;
+    // Build flat SD-backed catalog index (.idx = fixed 160 B rows, .dat = raw code strings)
+    // so ONLY enabled cheats live in internal SRAM (0 B for disabled cheats!).
+#ifdef ESP_PLATFORM
+    static constexpr const char* kChtIdxDir = "/sdcard/system";
+    mkdir(kChtIdxDir, 0775);
+#else
+    static constexpr const char* kChtIdxDir = "/tmp";
+#endif
+    char pbuf[64]{};
+    std::snprintf(pbuf, sizeof(pbuf), "%s/.cht_%lu.idx", kChtIdxDir, static_cast<unsigned long>(slot_id_));
+    idx_path_ = pbuf;
+    std::snprintf(pbuf, sizeof(pbuf), "%s/.cht_%lu.dat", kChtIdxDir, static_cast<unsigned long>(slot_id_));
+    dat_path_ = pbuf;
+
+    ScopedFile idx_fp(std::fopen(idx_path_.c_str(), "wb"));
+    ScopedFile dat_fp(std::fopen(dat_path_.c_str(), "wb"));
+    if (!idx_fp || !dat_fp) {
+        idx_fp.reset();
+        dat_fp.reset();
+        remove_index_files();
+        cht_path_.clear();
+        return false;
+    }
+
+    uint32_t dat_pos = 0;
+    bool io_failed = false;
+
     auto process_raw_entry = [&](size_t idx, std::string desc, const std::string& code) {
         ++raw_parsed_count_;
-        if (cheats_.size() >= MAX_CHEATS || sram_capped) return;
-        if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 28 * 1024u ||
-            heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < 14 * 1024u) {
-            sram_capped = true;
-            ESP_LOGW(TAG, "Capped cheat catalog at %u items to preserve SRAM headroom (%u/%u B)",
-                     static_cast<unsigned>(cheats_.size()),
-                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
-                     static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
-            return;
-        }
+        if (catalog_count_ >= MAX_CHEATS || io_failed) return;
 
         CheatItem item{};
         item.desc = desc.empty()
@@ -4882,53 +4954,97 @@ bool CheatEngine::load_for_rom(SystemType sys,
                 resolve_snes_cheat(item, code, rom_fp.get(), rom_sdram_base, rom_size, snes_wram_direct_);
                 break;
             case SystemType::MegaDrive:
-                resolve_md_cheat(item, code, rom_fp.get(), rom_sdram_base, rom_size, md_hook_avail_, md_is_smd);
+                resolve_md_cheat(item, code, rom_fp.get(), rom_sdram_base, rom_size, md_hook_avail_, md_is_smd_);
                 break;
             default:
                 break;
         }
-        // Only cache working cheats — never clutter the UI with N/A or dummy enabler-only rows
+        // Only index working cheats — never clutter the UI with N/A or dummy enabler-only rows
         if (!item.supported) return;
 
         if (item.is_master || is_master_cheat_desc(item.desc)) {
             item.is_master = true;
             std::snprintf(item.tag, sizeof(item.tag), "MASTER");
         }
-        cheats_.push_back(std::move(item));
+
+        const uint16_t clen = static_cast<uint16_t>(std::min<size_t>(code.size(), 65535u));
+        if (clen > 0 && std::fwrite(code.data(), 1, clen, dat_fp.get()) != clen) {
+            io_failed = true;
+            return;
+        }
+
+        CheatCatalogRecord rec{};
+        rec.code_off      = dat_pos;
+        rec.code_len      = clen;
+        rec.catalog_index = static_cast<uint16_t>(catalog_count_);
+        if (item.is_master)            rec.flags |= kChtFlagMaster;
+        if (!item.rom_patches.empty()) rec.flags |= kChtFlagHasRom;
+        if (!item.live_ops.empty())    rec.flags |= kChtFlagHasLive;
+        const size_t tlen = std::min(std::strlen(item.tag), sizeof(rec.tag) - 1u);
+        if (tlen > 0) std::memcpy(rec.tag, item.tag, tlen);
+        rec.tag[tlen] = '\0';
+        copy_utf8_trunc(rec.desc, sizeof(rec.desc), item.desc);
+
+        if (std::fwrite(&rec, sizeof(rec), 1, idx_fp.get()) != 1) {
+            io_failed = true;
+            return;
+        }
+        dat_pos += clen;
+        if (item.is_master) {
+            master_indices_.push_back(rec.catalog_index);
+        }
+        ++catalog_count_;
     };
 
     const size_t streamed = stream_cht_file(
         cht_path_, [&](size_t idx, std::string& desc, const std::string& code) {
             process_raw_entry(idx, std::move(desc), code);
         });
-    if (streamed == 0) {
+    if (streamed == 0 && !io_failed) {
         // Fallback for non-sequential .cht files where cheatN_desc and cheatN_code are separated
-        cheats_.clear();
+        idx_fp.reset();
+        dat_fp.reset();
+        idx_fp.reset(std::fopen(idx_path_.c_str(), "wb"));
+        dat_fp.reset(std::fopen(dat_path_.c_str(), "wb"));
+        catalog_count_    = 0;
         raw_parsed_count_ = 0;
-        auto parsed = parse_cht_file(cht_path_, 512);
-        if (parsed.empty()) {
+        dat_pos           = 0;
+        master_indices_.clear();
+        if (!idx_fp || !dat_fp) {
+            idx_fp.reset();
+            dat_fp.reset();
+            remove_index_files();
             cht_path_.clear();
             return false;
         }
-        cheats_.reserve(std::min<size_t>(parsed.size(), MAX_CHEATS));
-        for (size_t i = 0; i < parsed.size(); ++i) {
+        auto parsed = parse_cht_file(cht_path_, MAX_CHEATS);
+        if (parsed.empty()) {
+            idx_fp.reset();
+            dat_fp.reset();
+            remove_index_files();
+            cht_path_.clear();
+            return false;
+        }
+        for (size_t i = 0; i < parsed.size() && !io_failed; ++i) {
             process_raw_entry(i, std::move(parsed[i].desc), parsed[i].code);
         }
     }
-    if (raw_parsed_count_ == 0) {
+
+    idx_fp.reset();
+    dat_fp.reset();
+    master_indices_.shrink_to_fit();
+
+    if (io_failed || raw_parsed_count_ == 0 || catalog_count_ == 0) {
+        remove_index_files();
+        catalog_count_ = 0;
+        master_indices_.clear();
+        master_indices_.shrink_to_fit();
         cht_path_.clear();
         return false;
     }
 
-    cheats_.shrink_to_fit();
-    for (size_t i = 0; i < cheats_.size(); ++i) {
-        cheats_[i].catalog_index = static_cast<uint16_t>(i);
-    }
-    compacted_                 = false;
-    compacted_supported_count_ = 0;
-
-    ESP_LOGD(TAG, "Loaded %u working cheats (filtered from %u raw, snes_wram=%d, gba_bios_words=%lu, gb_cave=%uB/%u, md_cave=%uB) from %s",
-             static_cast<unsigned>(cheats_.size()),
+    ESP_LOGD(TAG, "Indexed %u working cheats on SD (filtered from %u raw, snes_wram=%d, gba_bios_words=%lu, gb_cave=%uB/%u, md_cave=%uB) from %s",
+             static_cast<unsigned>(catalog_count_),
              static_cast<unsigned>(raw_parsed_count_),
              snes_wram_direct_ ? 1 : 0,
              static_cast<unsigned long>(gba_bios_.available ? gba_bios_.cave_words : 0u),
@@ -4936,21 +5052,27 @@ bool CheatEngine::load_for_rom(SystemType sys,
              static_cast<unsigned>(gb_hook_avail_ ? gb_hook_chunk_count_ : 0u),
              static_cast<unsigned>(md_hook_avail_ ? md_hook_cave_size_ : 0u),
              cht_path_.c_str());
-    return !cheats_.empty();
+    return true;
 }
 
 void CheatEngine::clear() {
-    sys_                       = SystemType::Unknown;
-    is_cgb_mode_               = false;
-    snes_wram_direct_          = false;
-    rom_sdram_base_            = 0x3000'0000u;
-    compacted_                 = false;
-    compacted_supported_count_ = 0;
+    remove_index_files();
+    sys_                   = SystemType::Unknown;
+    is_cgb_mode_           = false;
+    snes_wram_direct_      = false;
+    md_is_smd_             = false;
+    rom_sdram_base_        = 0x3000'0000u;
+    rom_size_              = 0;
+    cart_sram_size_        = 0;
+    catalog_count_         = 0;
+    rom_path_.clear();
+    rom_path_.shrink_to_fit();
     cht_path_.clear();
     cht_path_.shrink_to_fit();
     last_error_.clear();
     last_error_.shrink_to_fit();
     std::vector<CheatItem>().swap(cheats_);
+    std::vector<uint16_t>().swap(master_indices_);
     std::vector<SnesWordPatch>().swap(snes_words_buf_);
     raw_parsed_count_      = 0;
     active_live_count_     = 0;
@@ -4991,73 +5113,31 @@ void CheatEngine::clear() {
 }
 
 void CheatEngine::compact_for_gameplay() {
-    if (compacted_ || cheats_.empty()) return;
-    const size_t sup = supported_count();
-    compacted_supported_count_ = static_cast<uint16_t>(std::min<size_t>(sup, 65535u));
-
-    const size_t en = enabled_count();
-    std::vector<CheatItem> active;
-    if (en > 0) {
-        active.reserve(en);
-        for (auto& c : cheats_) {
-            if (!c.enabled) continue;
-            // Descriptions are only shown in the Cheats menu and re-hydrated on demand.
-            c.desc.clear();
-            c.desc.shrink_to_fit();
-            active.push_back(std::move(c));
-        }
-    }
-    cheats_.swap(active);
     if (cheats_.empty()) {
         std::vector<CheatItem>().swap(cheats_);
     }
     if (active_live_count_ == 0) {
         std::vector<SnesWordPatch>().swap(snes_words_buf_);
     }
-    compacted_ = true;
 }
 
-bool CheatEngine::expand_from_disk(SystemType sys,
-                                   const std::string& rom_path,
-                                   uint32_t rom_sdram_base,
-                                   uint32_t rom_size,
-                                   uint32_t cart_sram_size,
-                                   bool is_cgb_mode,
-                                   const GbaBiosHookInfo* gba_bios,
-                                   bool snes_wram_direct,
-                                   const std::string& explicit_cht_path) {
-    if (!compacted_) return has_cheats();
+bool CheatEngine::expand_from_disk(SystemType /*sys*/,
+                                   const std::string& /*rom_path*/,
+                                   uint32_t /*rom_sdram_base*/,
+                                   uint32_t /*rom_size*/,
+                                   uint32_t /*cart_sram_size*/,
+                                   bool /*is_cgb_mode*/,
+                                   const GbaBiosHookInfo* /*gba_bios*/,
+                                   bool /*snes_wram_direct*/,
+                                   const std::string& /*explicit_cht_path*/) {
+    return has_cheats();
+}
 
-    // Parse full .cht into a temporary engine so active hardware hooks, ping-pong slots,
-    // and orig_byte restore records on *this remain completely untouched if SD read fails.
-    std::unique_ptr<CheatEngine> fresh(new (std::nothrow) CheatEngine());
-    if (!fresh) return false;
-    const std::string& cht_override = !explicit_cht_path.empty() ? explicit_cht_path : cht_path_;
-    if (!fresh->load_for_rom(sys, rom_path, rom_sdram_base, rom_size, cart_sram_size,
-                             is_cgb_mode, gba_bios, snes_wram_direct, cht_override)) {
-        return false;
+bool CheatEngine::is_enabled(size_t catalog_idx) const {
+    for (const auto& c : cheats_) {
+        if (c.enabled && c.catalog_index == catalog_idx) return true;
     }
-
-    // Re-attach every currently enabled cheat (preserving exact orig_byte undo records!)
-    for (auto& act : cheats_) {
-        if (!act.enabled) continue;
-        if (act.catalog_index < fresh->cheats_.size()) {
-            auto& dst = fresh->cheats_[act.catalog_index];
-            dst.enabled     = true;
-            dst.applied_rom = act.applied_rom;
-            if (!act.rom_patches.empty() && act.rom_patches.size() == dst.rom_patches.size()) {
-                dst.rom_patches = std::move(act.rom_patches);
-            }
-        }
-    }
-
-    cheats_.swap(fresh->cheats_);
-    cht_path_                  = std::move(fresh->cht_path_);
-    raw_parsed_count_          = fresh->raw_parsed_count_;
-    compacted_                 = false;
-    compacted_supported_count_ = 0;
-    recompute_active_live_count();
-    return !cheats_.empty();
+    return false;
 }
 
 size_t CheatEngine::enabled_count() const {
@@ -5068,13 +5148,132 @@ size_t CheatEngine::enabled_count() const {
     return n;
 }
 
-size_t CheatEngine::supported_count() const {
-    if (compacted_) return static_cast<size_t>(compacted_supported_count_);
-    size_t n = 0;
-    for (const auto& c : cheats_) {
-        if (c.supported) ++n;
+size_t CheatEngine::read_catalog_window(size_t start, size_t max_count, std::vector<CheatMenuEntry>& out) const {
+    out.clear();
+    if (idx_path_.empty() || start >= catalog_count_ || max_count == 0) return 0;
+
+    ScopedFile f(std::fopen(idx_path_.c_str(), "rb"));
+    if (!f) return 0;
+    if (std::fseek(f.get(), static_cast<long>(start * sizeof(CheatCatalogRecord)), SEEK_SET) != 0) {
+        return 0;
     }
-    return n;
+
+    const size_t want = std::min<size_t>(max_count, catalog_count_ - start);
+    out.reserve(want);
+    for (size_t i = 0; i < want; ++i) {
+        CheatCatalogRecord rec{};
+        if (std::fread(&rec, sizeof(rec), 1, f.get()) != 1) break;
+        rec.tag[sizeof(rec.tag) - 1u]   = '\0';
+        rec.desc[sizeof(rec.desc) - 1u] = '\0';
+
+        CheatMenuEntry e{};
+        e.catalog_index   = rec.catalog_index;
+        e.desc            = rec.desc;
+        std::strncpy(e.tag, rec.tag, sizeof(e.tag) - 1u);
+        e.tag[sizeof(e.tag) - 1u] = '\0';
+        e.enabled         = is_enabled(rec.catalog_index);
+        e.is_master       = (rec.flags & kChtFlagMaster) != 0;
+        e.has_rom_patches = (rec.flags & kChtFlagHasRom) != 0;
+        e.has_live_ops    = (rec.flags & kChtFlagHasLive) != 0;
+        out.push_back(std::move(e));
+    }
+    return out.size();
+}
+
+bool CheatEngine::get_catalog_entry(size_t catalog_idx, CheatMenuEntry& out) const {
+    out = {};
+    if (idx_path_.empty() || catalog_idx >= catalog_count_) return false;
+
+    ScopedFile f(std::fopen(idx_path_.c_str(), "rb"));
+    if (!f) return false;
+    if (std::fseek(f.get(), static_cast<long>(catalog_idx * sizeof(CheatCatalogRecord)), SEEK_SET) != 0) {
+        return false;
+    }
+    CheatCatalogRecord rec{};
+    if (std::fread(&rec, sizeof(rec), 1, f.get()) != 1) return false;
+    rec.tag[sizeof(rec.tag) - 1u]   = '\0';
+    rec.desc[sizeof(rec.desc) - 1u] = '\0';
+
+    out.catalog_index   = rec.catalog_index;
+    out.desc            = rec.desc;
+    std::strncpy(out.tag, rec.tag, sizeof(out.tag) - 1u);
+    out.tag[sizeof(out.tag) - 1u] = '\0';
+    out.enabled         = is_enabled(rec.catalog_index);
+    out.is_master       = (rec.flags & kChtFlagMaster) != 0;
+    out.has_rom_patches = (rec.flags & kChtFlagHasRom) != 0;
+    out.has_live_ops    = (rec.flags & kChtFlagHasLive) != 0;
+    return true;
+}
+
+bool CheatEngine::materialize_cheat(size_t catalog_idx, CheatItem& out, FILE* rom_fp_override) const {
+    out = {};
+    if (idx_path_.empty() || dat_path_.empty() || catalog_idx >= catalog_count_) return false;
+
+    CheatCatalogRecord rec{};
+    {
+        ScopedFile idx_fp(std::fopen(idx_path_.c_str(), "rb"));
+        if (!idx_fp) return false;
+        if (std::fseek(idx_fp.get(), static_cast<long>(catalog_idx * sizeof(CheatCatalogRecord)), SEEK_SET) != 0 ||
+            std::fread(&rec, sizeof(rec), 1, idx_fp.get()) != 1) {
+            return false;
+        }
+    }
+
+    std::string code;
+    if (rec.code_len > 0) {
+        ScopedFile dat_fp(std::fopen(dat_path_.c_str(), "rb"));
+        if (!dat_fp) return false;
+        code.resize(rec.code_len);
+        if (std::fseek(dat_fp.get(), static_cast<long>(rec.code_off), SEEK_SET) != 0 ||
+            std::fread(code.data(), 1, rec.code_len, dat_fp.get()) != rec.code_len) {
+            return false;
+        }
+    }
+
+    ScopedFile local_rom_fp;
+    FILE* rom_fp = rom_fp_override;
+    if (!rom_fp && !rom_path_.empty()) {
+        local_rom_fp.reset(std::fopen(rom_path_.c_str(), "rb"));
+        rom_fp = local_rom_fp.get();
+    }
+
+    out.catalog_index = rec.catalog_index;
+    out.enabled       = false;
+    switch (sys_) {
+        case SystemType::GB:
+        case SystemType::GBC:
+            resolve_gb_cheat(out, code, rom_fp, rom_sdram_base_, rom_size_,
+                             cart_sram_size_, is_cgb_mode_, gb_hook_avail_);
+            break;
+        case SystemType::GBA:
+            resolve_gba_cheat(out, code, rom_fp, rom_sdram_base_, rom_size_,
+                              cart_sram_size_, gba_bios_.available);
+            break;
+        case SystemType::NES:
+            resolve_nes_cheat(out, code, rom_fp, rom_sdram_base_, rom_size_);
+            break;
+        case SystemType::SNES:
+            resolve_snes_cheat(out, code, rom_fp, rom_sdram_base_, rom_size_, snes_wram_direct_);
+            break;
+        case SystemType::MegaDrive:
+            resolve_md_cheat(out, code, rom_fp, rom_sdram_base_, rom_size_, md_hook_avail_, md_is_smd_);
+            break;
+        default:
+            break;
+    }
+
+    if (!out.supported) return false;
+    if (rec.flags & kChtFlagMaster) {
+        out.is_master = true;
+        std::snprintf(out.tag, sizeof(out.tag), "MASTER");
+    } else if (rec.tag[0]) {
+        std::strncpy(out.tag, rec.tag, sizeof(out.tag) - 1u);
+        out.tag[sizeof(out.tag) - 1u] = '\0';
+    }
+    // UI reads descriptions directly from the SD index — keep 0 B desc strings in RAM!
+    out.desc.clear();
+    out.desc.shrink_to_fit();
+    return true;
 }
 
 std::vector<uint16_t> CheatEngine::enabled_indices() const {
@@ -6471,78 +6670,87 @@ void CheatEngine::sync_master_cheats(hal::FpgaBus* fpga) {
         }
     }
 
-    bool need_gba_flush = false;
-    bool need_gb_flush  = false;
-    bool need_md_flush  = false;
+    bool need_gba_flush   = false;
+    bool need_gb_flush    = false;
+    bool need_md_flush    = false;
     bool md_master_picked = false;
-    std::vector<const CheatRomPatch*> to_flush;
+    std::vector<CheatRomPatch> to_flush;
 
-    for (auto& c : cheats_) {
-        if (!c.supported || !c.is_master) continue;
-        // On Mega Drive, auto-enable at most ONE Master Code so competing master entries never conflict
-        const bool want_on = any_non_master && !(sys_ == SystemType::MegaDrive && md_master_picked);
-        if (want_on && sys_ == SystemType::MegaDrive) md_master_picked = true;
-        if (c.enabled == want_on) continue;
+    if (any_non_master) {
+        ScopedFile shared_rom_fp;
+        for (uint16_t midx : master_indices_) {
+            if (sys_ == SystemType::MegaDrive && md_master_picked) break;
+            if (is_enabled(midx)) {
+                if (sys_ == SystemType::MegaDrive) md_master_picked = true;
+                continue;
+            }
+            if (!shared_rom_fp && !rom_path_.empty()) {
+                shared_rom_fp.reset(std::fopen(rom_path_.c_str(), "rb"));
+            }
+            CheatItem item{};
+            if (!materialize_cheat(midx, item, shared_rom_fp.get()) || !item.supported) continue;
+            item.enabled = true;
+            cheats_.push_back(std::move(item));
+            auto& c = cheats_.back();
 
-        if (want_on) {
-            c.enabled = true;
+            bool ok = true;
             if (!c.iwram_ops.empty()) {
                 std::vector<uint32_t> test_stub;
-                if (!build_gba_iwram_stub(test_stub)) {
-                    c.enabled = false;
-                    continue;
-                }
-                need_gba_flush = true;
+                if (!build_gba_iwram_stub(test_stub)) ok = false;
+                else need_gba_flush = true;
             }
-            if (!c.gb_wram_ops.empty()) {
+            if (ok && !c.gb_wram_ops.empty()) {
                 std::vector<GbPackedChunk> test_stub;
                 uint16_t test_entry = 0;
-                if (!build_gb_wram_stub(test_stub, test_entry)) {
-                    c.enabled = false;
-                    continue;
-                }
-                need_gb_flush = true;
+                if (!build_gb_wram_stub(test_stub, test_entry)) ok = false;
+                else need_gb_flush = true;
             }
-            if (!c.md_wram_ops.empty()) {
+            if (ok && !c.md_wram_ops.empty()) {
                 std::vector<uint8_t> test_stub;
-                if (!build_md_wram_stub(test_stub, md_hook_cave_size_)) {
-                    c.enabled = false;
-                    continue;
-                }
-                need_md_flush = true;
+                if (!build_md_wram_stub(test_stub, md_hook_cave_size_)) ok = false;
+                else need_md_flush = true;
             }
+            if (!ok) {
+                cheats_.pop_back();
+                continue;
+            }
+            if (sys_ == SystemType::MegaDrive) md_master_picked = true;
             if (fpga && !c.rom_patches.empty()) {
-                for (const auto& p : c.rom_patches) {
-                    to_flush.push_back(&p);
-                }
+                for (const auto& p : c.rom_patches) to_flush.push_back(p);
                 c.applied_rom = true;
             }
-        } else {
-            if (!c.iwram_ops.empty())   need_gba_flush = true;
-            if (!c.gb_wram_ops.empty()) need_gb_flush  = true;
-            if (!c.md_wram_ops.empty()) need_md_flush  = true;
-            c.enabled = false;
-            if (fpga && !c.rom_patches.empty()) {
-                for (const auto& p : c.rom_patches) {
-                    to_flush.push_back(&p);
+        }
+    } else {
+        for (auto it = cheats_.begin(); it != cheats_.end();) {
+            if (it->is_master) {
+                if (!it->iwram_ops.empty())   need_gba_flush = true;
+                if (!it->gb_wram_ops.empty()) need_gb_flush  = true;
+                if (!it->md_wram_ops.empty()) need_md_flush  = true;
+                if (fpga && !it->rom_patches.empty()) {
+                    for (const auto& p : it->rom_patches) to_flush.push_back(p);
                 }
-                c.applied_rom = false;
+                it = cheats_.erase(it);
+            } else {
+                ++it;
             }
+        }
+        if (cheats_.empty()) {
+            std::vector<CheatItem>().swap(cheats_);
         }
     }
 
     if (fpga) {
         bool touched_md_vbl = false;
         for (size_t i = 0; i < to_flush.size(); ++i) {
-            const uint32_t aligned = to_flush[i]->sdram_addr & ~3u;
-            if (sys_ == SystemType::MegaDrive && (to_flush[i]->file_off & ~3u) == 0x0078u) {
+            const uint32_t aligned = to_flush[i].sdram_addr & ~3u;
+            if (sys_ == SystemType::MegaDrive && (to_flush[i].file_off & ~3u) == 0x0078u) {
                 touched_md_vbl = true;
             }
             bool dup = false;
             for (size_t k = 0; k < i; ++k) {
-                if ((to_flush[k]->sdram_addr & ~3u) == aligned) { dup = true; break; }
+                if ((to_flush[k].sdram_addr & ~3u) == aligned) { dup = true; break; }
             }
-            if (!dup) flush_rom_word(*fpga, *to_flush[i]);
+            if (!dup) flush_rom_word(*fpga, to_flush[i]);
         }
         if (need_gba_flush) flush_gba_iwram_hook(*fpga);
         if (need_gb_flush)  flush_gb_wram_hook(*fpga);
@@ -6559,54 +6767,108 @@ void CheatEngine::sync_master_cheats(hal::FpgaBus* fpga) {
 
 bool CheatEngine::set_enabled(hal::FpgaBus* fpga, size_t idx, bool enable) {
     last_error_.clear();
-    if (compacted_) {
-        last_error_ = TRW("Cheats compacted", 35);
-        return false;
-    }
-    if (idx >= cheats_.size()) {
+    if (idx >= catalog_count_) {
         last_error_ = TRW("Invalid cheat", 35);
         return false;
     }
-    auto& c = cheats_[idx];
-    if (!c.supported) {
-        last_error_ = TRF("Unavailable (%s)", c.tag[0] ? c.tag : "N/A");
+
+    if (!enable) {
+        auto it = std::find_if(cheats_.begin(), cheats_.end(),
+                               [idx](const CheatItem& c) { return c.catalog_index == idx; });
+        if (it == cheats_.end()) return true;
+
+        const bool was_master    = it->is_master;
+        const bool had_iwram     = !it->iwram_ops.empty();
+        const bool had_gb_wram   = !it->gb_wram_ops.empty();
+        const bool had_md_wram   = !it->md_wram_ops.empty();
+        const bool had_rom       = !it->rom_patches.empty();
+        const bool need_md_csum  = (sys_ == SystemType::MegaDrive && (had_rom || had_md_wram));
+        std::vector<CheatRomPatch> undo_patches = std::move(it->rom_patches);
+        cheats_.erase(it);
+        if (cheats_.empty()) {
+            std::vector<CheatItem>().swap(cheats_);
+        }
+
+        if (fpga) {
+            bool touched_md_vbl = false;
+            for (size_t i = 0; i < undo_patches.size(); ++i) {
+                const uint32_t aligned = undo_patches[i].sdram_addr & ~3u;
+                if (sys_ == SystemType::MegaDrive && (undo_patches[i].file_off & ~3u) == 0x0078u) {
+                    touched_md_vbl = true;
+                }
+                bool dup = false;
+                for (size_t k = 0; k < i; ++k) {
+                    if ((undo_patches[k].sdram_addr & ~3u) == aligned) { dup = true; break; }
+                }
+                if (!dup) flush_rom_word(*fpga, undo_patches[i]);
+            }
+            if (had_iwram)   flush_gba_iwram_hook(*fpga);
+            if (had_gb_wram) flush_gb_wram_hook(*fpga);
+            if (had_md_wram || (touched_md_vbl && md_hook_active_)) {
+                flush_md_wram_hook(*fpga);
+            }
+        }
+
+        if (!was_master) {
+            sync_master_cheats(fpga);
+        } else {
+            recompute_active_live_count();
+        }
+        if (fpga && need_md_csum) {
+            flush_md_checksum(*fpga);
+        }
+        if (active_live_count_ == 0) {
+            std::vector<SnesWordPatch>().swap(snes_words_buf_);
+        }
+        return true;
+    }
+
+    if (is_enabled(idx)) return true;
+
+    CheatItem item{};
+    if (!materialize_cheat(idx, item) || !item.supported) {
+        last_error_ = TRW("Cheat read failed", 35);
         return false;
     }
-    if (c.enabled == enable) return true;
+    item.enabled = true;
+    const bool is_master    = item.is_master;
+    const bool has_iwram    = !item.iwram_ops.empty();
+    const bool has_gb_wram  = !item.gb_wram_ops.empty();
+    const bool has_md_wram  = !item.md_wram_ops.empty();
+    const bool has_rom      = !item.rom_patches.empty();
+    const bool need_md_csum = (sys_ == SystemType::MegaDrive && (has_rom || has_md_wram));
 
-    c.enabled = enable;
+    cheats_.push_back(std::move(item));
 
     // Validate VBlank hook capacity (both pre-game dry-run and live in-game!)
-    if (enable && !c.iwram_ops.empty()) {
+    if (has_iwram) {
         std::vector<uint32_t> test_stub;
         if (!build_gba_iwram_stub(test_stub)) {
-            c.enabled   = false;
+            cheats_.pop_back();
             last_error_ = TRW("IWRAM cheat slot limit reached", 35);
             return false;
         }
     }
-    if (enable && !c.gb_wram_ops.empty()) {
+    if (has_gb_wram) {
         std::vector<GbPackedChunk> test_stub;
         uint16_t test_entry = 0;
         if (!build_gb_wram_stub(test_stub, test_entry)) {
-            c.enabled   = false;
+            cheats_.pop_back();
             last_error_ = TRW("WRAM cheat slot limit reached", 35);
             return false;
         }
     }
-    if (enable && !c.md_wram_ops.empty()) {
+    if (has_md_wram) {
         std::vector<uint8_t> test_stub;
         if (!build_md_wram_stub(test_stub, md_hook_cave_size_)) {
-            c.enabled   = false;
+            cheats_.pop_back();
             last_error_ = TRW("WRAM cheat slot limit reached", 35);
             return false;
         }
     }
 
-    const bool need_md_csum = (sys_ == SystemType::MegaDrive &&
-                               (!c.rom_patches.empty() || !c.md_wram_ops.empty()));
     if (fpga) {
-        // Apply or restore volatile SDRAM cart-bus overrides (pure 32-bit writes, SD ROM untouched)
+        auto& c = cheats_.back();
         bool touched_md_vbl = false;
         if (!c.rom_patches.empty()) {
             for (size_t i = 0; i < c.rom_patches.size(); ++i) {
@@ -6620,17 +6882,17 @@ bool CheatEngine::set_enabled(hal::FpgaBus* fpga, size_t idx, bool enable) {
                 }
                 if (!dup) flush_rom_word(*fpga, c.rom_patches[i]);
             }
-            c.applied_rom = enable;
+            c.applied_rom = true;
         }
-        if (!c.iwram_ops.empty())   flush_gba_iwram_hook(*fpga);
-        if (!c.gb_wram_ops.empty()) flush_gb_wram_hook(*fpga);
-        if (!c.md_wram_ops.empty() || (touched_md_vbl && md_hook_active_)) {
+        if (has_iwram)   flush_gba_iwram_hook(*fpga);
+        if (has_gb_wram) flush_gb_wram_hook(*fpga);
+        if (has_md_wram || (touched_md_vbl && md_hook_active_)) {
             flush_md_wram_hook(*fpga);
         }
     }
 
     // Auto-manage MASTER codes: keep OFF by default, turn ON only while >=1 other cheat is enabled
-    if (!c.is_master) {
+    if (!is_master) {
         sync_master_cheats(fpga);
     } else {
         recompute_active_live_count();
@@ -6642,8 +6904,8 @@ bool CheatEngine::set_enabled(hal::FpgaBus* fpga, size_t idx, bool enable) {
 }
 
 bool CheatEngine::toggle(hal::FpgaBus* fpga, size_t idx) {
-    if (compacted_ || idx >= cheats_.size()) return false;
-    return set_enabled(fpga, idx, !cheats_[idx].enabled);
+    if (idx >= catalog_count_) return false;
+    return set_enabled(fpga, idx, !is_enabled(idx));
 }
 
 void CheatEngine::disable_all(hal::FpgaBus* fpga) {
@@ -6651,28 +6913,29 @@ void CheatEngine::disable_all(hal::FpgaBus* fpga) {
     bool had_wram    = false;
     bool had_md_wram = false;
     const bool had_md_hook = md_hook_active_;
-    std::vector<const CheatRomPatch*> to_restore;
-    for (size_t i = 0; i < cheats_.size(); ++i) {
-        if (!cheats_[i].enabled) continue;
-        if (!cheats_[i].iwram_ops.empty())   had_iwram   = true;
-        if (!cheats_[i].gb_wram_ops.empty()) had_wram    = true;
-        if (!cheats_[i].md_wram_ops.empty()) had_md_wram = true;
-        cheats_[i].enabled = false;
-        if (fpga && !cheats_[i].rom_patches.empty()) {
-            for (const auto& p : cheats_[i].rom_patches) {
-                to_restore.push_back(&p);
+    std::vector<CheatRomPatch> to_restore;
+    for (auto& c : cheats_) {
+        if (!c.enabled) continue;
+        if (!c.iwram_ops.empty())   had_iwram   = true;
+        if (!c.gb_wram_ops.empty()) had_wram    = true;
+        if (!c.md_wram_ops.empty()) had_md_wram = true;
+        if (fpga && !c.rom_patches.empty()) {
+            for (const auto& p : c.rom_patches) {
+                to_restore.push_back(p);
             }
-            cheats_[i].applied_rom = false;
         }
     }
+    std::vector<CheatItem>().swap(cheats_);
+    std::vector<SnesWordPatch>().swap(snes_words_buf_);
+
     if (fpga) {
         for (size_t i = 0; i < to_restore.size(); ++i) {
-            const uint32_t aligned = to_restore[i]->sdram_addr & ~3u;
+            const uint32_t aligned = to_restore[i].sdram_addr & ~3u;
             bool dup = false;
             for (size_t k = 0; k < i; ++k) {
-                if ((to_restore[k]->sdram_addr & ~3u) == aligned) { dup = true; break; }
+                if ((to_restore[k].sdram_addr & ~3u) == aligned) { dup = true; break; }
             }
-            if (!dup) flush_rom_word(*fpga, *to_restore[i]);
+            if (!dup) flush_rom_word(*fpga, to_restore[i]);
         }
         if (had_iwram   || gba_bios_hook_active_) flush_gba_iwram_hook(*fpga);
         if (had_wram    || gb_hook_active_)       flush_gb_wram_hook(*fpga);
@@ -6680,9 +6943,6 @@ void CheatEngine::disable_all(hal::FpgaBus* fpga) {
         if (sys_ == SystemType::MegaDrive && (!to_restore.empty() || had_md_wram || had_md_hook)) {
             flush_md_checksum(*fpga);
         }
-    }
-    if (compacted_) {
-        std::vector<CheatItem>().swap(cheats_);
     }
     active_live_count_  = 0;
     active_live_keypad_ = false;
@@ -6694,43 +6954,49 @@ size_t CheatEngine::apply_enabled_indices(hal::FpgaBus* fpga, const std::vector<
     bool need_gba_flush = false;
     bool need_gb_flush  = false;
     bool need_md_flush  = false;
-    std::vector<const CheatRomPatch*> to_flush;
+    std::vector<CheatRomPatch> to_flush;
+
+    ScopedFile shared_rom_fp;
+    if (!indices.empty() && !rom_path_.empty()) {
+        shared_rom_fp.reset(std::fopen(rom_path_.c_str(), "rb"));
+    }
 
     for (uint16_t raw_idx : indices) {
         const size_t idx = raw_idx;
-        if (idx >= cheats_.size() || !cheats_[idx].supported || cheats_[idx].enabled) continue;
+        if (idx >= catalog_count_ || is_enabled(idx)) continue;
 
-        cheats_[idx].enabled = true;
-        if (!cheats_[idx].iwram_ops.empty()) {
+        CheatItem item{};
+        if (!materialize_cheat(idx, item, shared_rom_fp.get()) || !item.supported) continue;
+        item.enabled = true;
+        cheats_.push_back(std::move(item));
+        auto& c = cheats_.back();
+
+        bool ok = true;
+        if (!c.iwram_ops.empty()) {
             std::vector<uint32_t> test_stub;
-            if (!build_gba_iwram_stub(test_stub)) {
-                cheats_[idx].enabled = false;
-                continue;
-            }
-            need_gba_flush = true;
+            if (!build_gba_iwram_stub(test_stub)) ok = false;
+            else need_gba_flush = true;
         }
-        if (!cheats_[idx].gb_wram_ops.empty()) {
+        if (ok && !c.gb_wram_ops.empty()) {
             std::vector<GbPackedChunk> test_stub;
             uint16_t test_entry = 0;
-            if (!build_gb_wram_stub(test_stub, test_entry)) {
-                cheats_[idx].enabled = false;
-                continue;
-            }
-            need_gb_flush = true;
+            if (!build_gb_wram_stub(test_stub, test_entry)) ok = false;
+            else need_gb_flush = true;
         }
-        if (!cheats_[idx].md_wram_ops.empty()) {
+        if (ok && !c.md_wram_ops.empty()) {
             std::vector<uint8_t> test_stub;
-            if (!build_md_wram_stub(test_stub, md_hook_cave_size_)) {
-                cheats_[idx].enabled = false;
-                continue;
-            }
-            need_md_flush = true;
+            if (!build_md_wram_stub(test_stub, md_hook_cave_size_)) ok = false;
+            else need_md_flush = true;
         }
-        if (fpga && !cheats_[idx].rom_patches.empty()) {
-            for (const auto& p : cheats_[idx].rom_patches) {
-                to_flush.push_back(&p);
+        if (!ok) {
+            cheats_.pop_back();
+            continue;
+        }
+        if (fpga && !c.rom_patches.empty()) {
+            for (const auto& p : c.rom_patches) {
+                to_flush.push_back(p);
             }
-            cheats_[idx].applied_rom = true;
+            c.applied_rom = true;
         }
         ++applied;
     }
@@ -6738,15 +7004,15 @@ size_t CheatEngine::apply_enabled_indices(hal::FpgaBus* fpga, const std::vector<
     if (fpga) {
         bool touched_md_vbl = false;
         for (size_t i = 0; i < to_flush.size(); ++i) {
-            const uint32_t aligned = to_flush[i]->sdram_addr & ~3u;
-            if (sys_ == SystemType::MegaDrive && (to_flush[i]->file_off & ~3u) == 0x0078u) {
+            const uint32_t aligned = to_flush[i].sdram_addr & ~3u;
+            if (sys_ == SystemType::MegaDrive && (to_flush[i].file_off & ~3u) == 0x0078u) {
                 touched_md_vbl = true;
             }
             bool dup = false;
             for (size_t k = 0; k < i; ++k) {
-                if ((to_flush[k]->sdram_addr & ~3u) == aligned) { dup = true; break; }
+                if ((to_flush[k].sdram_addr & ~3u) == aligned) { dup = true; break; }
             }
-            if (!dup) flush_rom_word(*fpga, *to_flush[i]);
+            if (!dup) flush_rom_word(*fpga, to_flush[i]);
         }
         if (need_gba_flush) flush_gba_iwram_hook(*fpga);
         if (need_gb_flush)  flush_gb_wram_hook(*fpga);

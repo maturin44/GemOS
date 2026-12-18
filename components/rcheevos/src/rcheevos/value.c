@@ -52,10 +52,12 @@ static void rc_parse_cond_value(rc_value_t* self, const char** memaddr, rc_parse
 
 static void rc_parse_legacy_value(rc_value_t* self, const char** memaddr, rc_parse_state_t* parse) {
   rc_condset_with_trailing_conditions_t* condset_with_conditions;
+#if !defined(RC_COMPACT_CONDITIONS)
   rc_condition_t** next;
+#endif
   rc_condset_t** next_clause;
   rc_condset_t* condset;
-  rc_condition_t local_cond;
+  rc_parsed_condition_t local_cond;
   rc_condition_t* cond;
   uint32_t num_measured_conditions;
   char buffer[64] = "A:";
@@ -112,7 +114,9 @@ static void rc_parse_legacy_value(rc_value_t* self, const char** memaddr, rc_par
     condset->num_measured_conditions = num_measured_conditions;
     cond = &condset_with_conditions->conditions[0];
 
+#if !defined(RC_COMPACT_CONDITIONS)
     next = &condset->conditions;
+#endif
 
     for (;; ++(*memaddr)) {
       buffer[0] = 'A'; /* reset to AddSource */
@@ -178,6 +182,33 @@ static void rc_parse_legacy_value(rc_value_t* self, const char** memaddr, rc_par
       }
 
       /* process the clause */
+#if defined(RC_COMPACT_CONDITIONS)
+      memset(&local_cond, 0, sizeof(local_cond));
+      buffer_ptr = buffer;
+      rc_parse_condition_internal(&local_cond, &buffer_ptr, parse);
+      if (parse->offset < 0)
+        return;
+
+      if (*buffer_ptr) {
+        /* whatever we copied as a single condition was not fully consumed */
+        parse->offset = RC_INVALID_VALUE;
+        return;
+      }
+
+      if (local_cond.type == RC_CONDITION_MEASURED && !rc_operator_is_modifying(local_cond.oper)) {
+        local_cond.oper = RC_OPERATOR_NONE;
+      }
+
+      rc_condition_update_parse_state(&local_cond, parse);
+
+      if (parse->buffer)
+        rc_cond_pack(cond, &local_cond, NULL, NULL);
+
+      if (**memaddr != '_') /* add next */
+        break;
+
+      ++cond;
+#else
       if (!parse->buffer)
         cond = &local_cond;
 
@@ -208,11 +239,25 @@ static void rc_parse_legacy_value(rc_value_t* self, const char** memaddr, rc_par
         break;
 
       ++cond;
+#endif
     }
 
     /* -- end of clause -- */
 
     /* clause must end in a Measured. if it doesn't, append one */
+#if defined(RC_COMPACT_CONDITIONS)
+    if (local_cond.type != RC_CONDITION_MEASURED) {
+      if (parse->buffer)
+        ++cond;
+
+      memset(&local_cond, 0, sizeof(local_cond));
+      buffer_ptr = "M:0";
+      rc_parse_condition_internal(&local_cond, &buffer_ptr, parse);
+      rc_condition_update_parse_state(&local_cond, parse);
+      if (parse->buffer)
+        rc_cond_pack(cond, &local_cond, NULL, NULL);
+    }
+#else
     if (cond->type != RC_CONDITION_MEASURED) {
       if (!parse->buffer)
         cond = &local_cond;
@@ -227,6 +272,7 @@ static void rc_parse_legacy_value(rc_value_t* self, const char** memaddr, rc_par
     }
 
     *next = NULL;
+#endif
 
     /* finalize clause */
     *next_clause = condset;
@@ -261,6 +307,28 @@ void rc_parse_value_internal(rc_value_t* self, const char** memaddr, rc_parse_st
     self->value.changed = 0;
     self->has_memrefs = 0;
 
+#if defined(RC_COMPACT_CONDITIONS)
+    {
+      const uint32_t num_eval = rc_condset_num_eval_conditions(self->conditions);
+      uint32_t i;
+      condition = rc_condset_get_conditions(self->conditions);
+      for (i = 0; i < num_eval; ++i) {
+        if (rc_cond_type(&condition[i]) == RC_CONDITION_MEASURED) {
+          rc_operand_t op1;
+          rc_cond_unpack_op1(&condition[i], &op1);
+          if (rc_operand_is_float(&op1)) {
+            self->value.size = RC_MEMSIZE_FLOAT;
+            self->value.type = RC_VALUE_TYPE_FLOAT;
+          }
+          else {
+            self->value.size = RC_MEMSIZE_32_BITS;
+            self->value.type = RC_VALUE_TYPE_UNSIGNED;
+          }
+          break;
+        }
+      }
+    }
+#else
     for (condition = self->conditions->conditions; condition; condition = condition->next) {
       if (condition->type == RC_CONDITION_MEASURED) {
         if (rc_operand_is_float(&condition->operand1)) {
@@ -274,6 +342,7 @@ void rc_parse_value_internal(rc_value_t* self, const char** memaddr, rc_parse_st
         break;
       }
     }
+#endif
   }
 
   parse->is_value = was_value;
@@ -407,11 +476,22 @@ int rc_value_from_hits(rc_value_t* self)
 {
   rc_condset_t* condset = self->conditions;
   for (; condset != NULL; condset = condset->next) {
+#if defined(RC_COMPACT_CONDITIONS)
+    const rc_condition_t* condition = rc_condset_get_conditions(condset);
+    const rc_cond_ext_hits_t* ext_hits = rc_condset_get_ext_hits(condset);
+    const uint32_t num_eval = rc_condset_num_eval_conditions(condset);
+    uint32_t i;
+    for (i = 0; i < num_eval; ++i) {
+      if (rc_cond_type(&condition[i]) == RC_CONDITION_MEASURED)
+        return (rc_cond_get_req_hits(&condition[i], ext_hits) != 0);
+    }
+#else
     rc_condition_t* condition = condset->conditions;
     for (; condition != NULL; condition = condition->next) {
       if (condition->type == RC_CONDITION_MEASURED)
         return (condition->required_hits != 0);
     }
+#endif
   }
 
   return 0;

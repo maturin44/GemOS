@@ -503,8 +503,14 @@ void RaFrameReader::configure(const RaCoreMemoryProfile& profile,
     yield_fn_        = std::move(yield_fn);
     frame_bus_reads_ = 0;
     gen_             = 1;
-    const bool want  = profile_.valid() && static_cast<bool>(bus_read_);
-    if (want) {
+
+    if (!profile_.valid()) {
+        lines_.reset();
+        configured_ = false;
+        return;
+    }
+
+    if (bus_read_) {
         if (!lines_) {
             lines_.reset(new (std::nothrow) CacheLine[NUM_LINES]);
         }
@@ -515,9 +521,30 @@ void RaFrameReader::configure(const RaCoreMemoryProfile& profile,
             configured_ = false;
         }
     } else {
+        // Pre-launch mode: defer the 4 KiB line cache allocation until FPGA core boots
+        // and attach_bus_reader() is called. read_memory() validates addresses against
+        // profile_.regions so rc_client_validate_memory_addresses() succeeds pre-launch!
         lines_.reset();
-        configured_ = false;
+        configured_ = true;
     }
+}
+
+bool RaFrameReader::attach_bus_reader(RaBusReadFn bus_read, RaYieldFn yield_fn) {
+    if (!profile_.valid() || !bus_read) return false;
+    bus_read_        = std::move(bus_read);
+    yield_fn_        = std::move(yield_fn);
+    frame_bus_reads_ = 0;
+    gen_             = 1;
+    if (!lines_) {
+        lines_.reset(new (std::nothrow) CacheLine[NUM_LINES]);
+    }
+    if (!lines_) {
+        configured_ = false;
+        return false;
+    }
+    for (size_t i = 0; i < NUM_LINES; ++i) lines_[i] = {};
+    configured_ = true;
+    return true;
 }
 
 void RaFrameReader::reset() {
@@ -539,7 +566,7 @@ void RaFrameReader::begin_frame() {
             for (size_t i = 0; i < NUM_LINES; ++i) lines_[i].valid = 0;
         }
     }
-    if (!configured_ || !lines_ || !profile_.prefetch_full_small_ram) return;
+    if (!configured_ || !bus_read_ || !lines_ || !profile_.prefetch_full_small_ram) return;
 
     // One-burst prefetch for tiny main RAM regions (e.g. NES 2 KiB CPU RAM -> 64 lines in ~0.5 ms)
     for (const auto& r : profile_.regions) {
@@ -583,8 +610,20 @@ const RaMemRegion* RaFrameReader::find_region(uint32_t ra_addr) const {
     return nullptr;
 }
 
+bool RaFrameReader::is_addr_mapped(uint32_t ra_addr, int depth) const {
+    if (depth > 2) return false;
+    const RaMemRegion* r = find_region(ra_addr);
+    if (!r) return false;
+    if (r->source == RaRegionSource::Mirror) {
+        const uint32_t rel = ra_addr - r->ra_start;
+        const uint32_t target_off = (r->mirror_mask != 0) ? (rel & r->mirror_mask) : rel;
+        return is_addr_mapped(r->fpga_addr + target_off, depth + 1);
+    }
+    return true;
+}
+
 const uint8_t* RaFrameReader::fetch_line(uint32_t fpga_line_addr) {
-    if (!lines_) return nullptr;
+    if (!bus_read_ || !lines_) return nullptr;
     const size_t idx = (fpga_line_addr >> LINE_SHIFT) & (NUM_LINES - 1u);
     auto& line = lines_[idx];
     if (line.valid && line.gen == gen_ && line.fpga_tag == fpga_line_addr) {
@@ -628,6 +667,14 @@ bool RaFrameReader::read_byte_mapped(uint32_t ra_addr, uint8_t& out_byte, int de
 
 uint32_t RaFrameReader::read_memory(uint32_t ra_addr, uint8_t* buffer, uint32_t num_bytes) {
     if (!configured_ || !buffer || num_bytes == 0) return 0;
+
+    // Pre-launch address validation path (FPGA core not booted yet):
+    // Validate against profile_.regions without touching FPGA bus, zero-filling mapped addresses.
+    if (!bus_read_) {
+        if (!is_addr_mapped(ra_addr, 0)) return 0;
+        std::memset(buffer, 0, num_bytes);
+        return num_bytes;
+    }
 
     // Fast path: contiguous aligned/unaligned span within a single non-swapped FpgaBus region
     const RaMemRegion* r = find_region(ra_addr);

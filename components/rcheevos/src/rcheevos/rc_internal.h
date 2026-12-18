@@ -212,6 +212,9 @@ typedef struct rc_eval_state_t {
   /* memory accessors */
   rc_peek_t peek;
   void* peek_userdata;
+#if defined(RC_COMPACT_CONDITIONS)
+  rc_cond_ext_hits_t* ext_hits;
+#endif
 
   /* processing state */
   rc_typed_value_t measured_value;     /* captured Measured value */
@@ -310,6 +313,206 @@ typedef struct rc_condset_with_trailing_conditions_t {
 } rc_condset_with_trailing_conditions_t;
 RC_ALLOW_ALIGN(rc_condset_with_trailing_conditions_t)
 
+#if defined(RC_COMPACT_CONDITIONS)
+typedef struct rc_parsed_condition_t {
+  rc_operand_t operand1;
+  rc_operand_t operand2;
+  uint32_t required_hits;
+  uint32_t current_hits;
+  uint8_t type;
+  uint8_t oper;
+  uint8_t is_true;
+  uint8_t optimized_comparator;
+} rc_parsed_condition_t;
+
+static inline uint32_t rc_cond_encode_op_type(uint8_t t) {
+  return (t == RC_OPERAND_NONE) ? 15u : ((uint32_t)t & 0x0Fu);
+}
+
+static inline uint8_t rc_cond_decode_op_type(uint32_t bits) {
+  return (bits == 15u) ? (uint8_t)RC_OPERAND_NONE : (uint8_t)bits;
+}
+
+static inline uint8_t rc_cond_type(const rc_condition_t* c) {
+  return (uint8_t)((c->op_meta >> 28) & 0x0Fu);
+}
+
+static inline uint8_t rc_cond_oper(const rc_condition_t* c) {
+  return (uint8_t)(c->kind_flags & 0x1Fu);
+}
+
+static inline uint8_t rc_cond_opt_cmp(const rc_condition_t* c) {
+  return (uint8_t)((c->kind_flags >> 5) & 0x0Fu);
+}
+
+static inline uint8_t rc_cond_is_true(const rc_condition_t* c) {
+  return (uint8_t)((c->kind_flags >> 9) & 0x07u);
+}
+
+static inline void rc_cond_set_is_true(rc_condition_t* c, uint8_t v) {
+  c->kind_flags = (uint16_t)((c->kind_flags & ~(0x07u << 9)) | (((uint16_t)v & 0x07u) << 9));
+}
+
+static inline void rc_cond_or_is_true(rc_condition_t* c, uint8_t mask) {
+  c->kind_flags = (uint16_t)(c->kind_flags | (((uint16_t)mask & 0x07u) << 9));
+}
+
+static inline int rc_cond_has_ext_hits(const rc_condition_t* c) {
+  return (c->kind_flags & (1u << 12)) != 0;
+}
+
+static inline uint8_t rc_cond_op1_type(const rc_condition_t* c) {
+  return rc_cond_decode_op_type(c->op_meta & 0x0Fu);
+}
+
+static inline uint8_t rc_cond_op1_size(const rc_condition_t* c) {
+  return (uint8_t)((c->op_meta >> 4) & 0x1Fu);
+}
+
+static inline uint8_t rc_cond_op1_access(const rc_condition_t* c) {
+  return rc_cond_decode_op_type((c->op_meta >> 9) & 0x0Fu);
+}
+
+static inline uint8_t rc_cond_op1_combining(const rc_condition_t* c) {
+  return (uint8_t)((c->op_meta >> 13) & 0x01u);
+}
+
+static inline uint8_t rc_cond_op2_type(const rc_condition_t* c) {
+  return rc_cond_decode_op_type((c->op_meta >> 14) & 0x0Fu);
+}
+
+static inline uint8_t rc_cond_op2_size(const rc_condition_t* c) {
+  return (uint8_t)((c->op_meta >> 18) & 0x1Fu);
+}
+
+static inline uint8_t rc_cond_op2_access(const rc_condition_t* c) {
+  return rc_cond_decode_op_type((c->op_meta >> 23) & 0x0Fu);
+}
+
+static inline uint8_t rc_cond_op2_combining(const rc_condition_t* c) {
+  return (uint8_t)((c->op_meta >> 27) & 0x01u);
+}
+
+static inline void rc_cond_unpack_op1(const rc_condition_t* c, rc_operand_t* out) {
+  out->value = c->val1;
+  out->type = rc_cond_op1_type(c);
+  out->size = rc_cond_op1_size(c);
+  out->memref_access_type = rc_cond_op1_access(c);
+  out->is_combining = rc_cond_op1_combining(c);
+}
+
+static inline void rc_cond_unpack_op2(const rc_condition_t* c, rc_operand_t* out) {
+  out->value = c->val2;
+  out->type = rc_cond_op2_type(c);
+  out->size = rc_cond_op2_size(c);
+  out->memref_access_type = rc_cond_op2_access(c);
+  out->is_combining = rc_cond_op2_combining(c);
+}
+
+static inline void rc_cond_pack_op1(rc_condition_t* c, const rc_operand_t* in) {
+  c->val1 = in->value;
+  c->op_meta = (c->op_meta & ~0x00003FFFu) |
+      rc_cond_encode_op_type(in->type) |
+      (((uint32_t)in->size & 0x1Fu) << 4) |
+      (rc_cond_encode_op_type(in->memref_access_type) << 9) |
+      (((uint32_t)in->is_combining & 0x01u) << 13);
+}
+
+static inline void rc_cond_pack_op2(rc_condition_t* c, const rc_operand_t* in) {
+  c->val2 = in->value;
+  c->op_meta = (c->op_meta & ~(0x00003FFFu << 14)) |
+      (rc_cond_encode_op_type(in->type) << 14) |
+      (((uint32_t)in->size & 0x1Fu) << 18) |
+      (rc_cond_encode_op_type(in->memref_access_type) << 23) |
+      (((uint32_t)in->is_combining & 0x01u) << 27);
+}
+
+static inline int rc_cond_needs_ext_hits(uint8_t type, uint32_t required_hits) {
+  return (required_hits >= 0xFFFFu ||
+          type == RC_CONDITION_ADD_HITS ||
+          type == RC_CONDITION_SUB_HITS);
+}
+
+static inline void rc_cond_pack(rc_condition_t* dst, const rc_parsed_condition_t* src,
+                                rc_cond_ext_hits_t* ext_hits, uint16_t* ext_idx) {
+  const int use_ext = rc_cond_needs_ext_hits(src->type, src->required_hits);
+  dst->val1 = src->operand1.value;
+  dst->val2 = src->operand2.value;
+  dst->op_meta =
+      rc_cond_encode_op_type(src->operand1.type) |
+      (((uint32_t)src->operand1.size & 0x1Fu) << 4) |
+      (rc_cond_encode_op_type(src->operand1.memref_access_type) << 9) |
+      (((uint32_t)src->operand1.is_combining & 0x01u) << 13) |
+      (rc_cond_encode_op_type(src->operand2.type) << 14) |
+      (((uint32_t)src->operand2.size & 0x1Fu) << 18) |
+      (rc_cond_encode_op_type(src->operand2.memref_access_type) << 23) |
+      (((uint32_t)src->operand2.is_combining & 0x01u) << 27) |
+      (((uint32_t)src->type & 0x0Fu) << 28);
+  dst->kind_flags = (uint16_t)(
+      ((uint16_t)src->oper & 0x1Fu) |
+      (((uint16_t)src->optimized_comparator & 0x0Fu) << 5) |
+      (((uint16_t)src->is_true & 0x07u) << 9) |
+      (use_ext ? (1u << 12) : 0u));
+  if (use_ext && ext_hits && ext_idx) {
+    const uint16_t slot = (*ext_idx)++;
+    ext_hits[slot].required_hits = src->required_hits;
+    ext_hits[slot].current_hits = src->current_hits;
+    dst->req_hits = slot;
+    dst->cur_hits = 0;
+  }
+  else {
+    dst->req_hits = (uint16_t)src->required_hits;
+    dst->cur_hits = (uint16_t)src->current_hits;
+  }
+}
+
+static inline uint32_t rc_cond_get_req_hits(const rc_condition_t* c, const rc_cond_ext_hits_t* ext) {
+  if (rc_cond_has_ext_hits(c) && ext)
+    return ext[c->req_hits].required_hits;
+  return (uint32_t)c->req_hits;
+}
+
+static inline uint32_t rc_cond_get_cur_hits(const rc_condition_t* c, const rc_cond_ext_hits_t* ext) {
+  if (rc_cond_has_ext_hits(c) && ext)
+    return ext[c->req_hits].current_hits;
+  return (uint32_t)c->cur_hits;
+}
+
+static inline void rc_cond_set_cur_hits(rc_condition_t* c, rc_cond_ext_hits_t* ext, uint32_t val) {
+  if (rc_cond_has_ext_hits(c) && ext)
+    ext[c->req_hits].current_hits = val;
+  else
+    c->cur_hits = (val > 0xFFFFu) ? 0xFFFFu : (uint16_t)val;
+}
+
+static inline uint32_t rc_cond_inc_cur_hits(rc_condition_t* c, rc_cond_ext_hits_t* ext) {
+  if (rc_cond_has_ext_hits(c) && ext)
+    return ++ext[c->req_hits].current_hits;
+  if (c->cur_hits < 0xFFFFu)
+    ++c->cur_hits;
+  return (uint32_t)c->cur_hits;
+}
+
+static inline uint32_t rc_condset_num_eval_conditions(const rc_condset_t* self) {
+  if (!self)
+    return 0;
+  return (uint32_t)self->num_pause_conditions +
+         (uint32_t)self->num_reset_conditions +
+         (uint32_t)self->num_hittarget_conditions +
+         (uint32_t)self->num_measured_conditions +
+         (uint32_t)self->num_other_conditions;
+}
+
+static inline rc_cond_ext_hits_t* rc_condset_get_ext_hits(const rc_condset_t* self) {
+  const uint32_t num_eval = rc_condset_num_eval_conditions(self);
+  if (!self || self->num_ext_hits == 0 || num_eval == 0)
+    return NULL;
+  return (rc_cond_ext_hits_t*)(RC_GET_TRAILING(self, rc_condset_with_trailing_conditions_t, rc_condition_t, conditions) + num_eval);
+}
+#else
+typedef rc_condition_t rc_parsed_condition_t;
+#endif
+
 rc_condset_t* rc_parse_condset(const char** memaddr, rc_parse_state_t* parse);
 int rc_test_condset(rc_condset_t* self, rc_eval_state_t* eval_state);
 void rc_reset_condset(rc_condset_t* self);
@@ -333,13 +536,15 @@ enum {
 };
 
 rc_condition_t* rc_parse_condition(const char** memaddr, rc_parse_state_t* parse);
-void rc_parse_condition_internal(rc_condition_t* self, const char** memaddr, rc_parse_state_t* parse);
-void rc_condition_update_parse_state(rc_condition_t* condition, rc_parse_state_t* parse);
+void rc_parse_condition_internal(rc_parsed_condition_t* self, const char** memaddr, rc_parse_state_t* parse);
+void rc_condition_update_parse_state(rc_parsed_condition_t* condition, rc_parse_state_t* parse);
 int rc_test_condition(rc_condition_t* self, rc_eval_state_t* eval_state);
 void rc_evaluate_condition_value(rc_typed_value_t* value, rc_condition_t* self, rc_eval_state_t* eval_state);
 int rc_condition_is_combining(const rc_condition_t* self);
-void rc_condition_convert_to_operand(const rc_condition_t* condition, rc_operand_t* operand, rc_parse_state_t* parse);
+void rc_condition_convert_to_operand(const rc_parsed_condition_t* condition, rc_operand_t* operand, rc_parse_state_t* parse);
+#if !defined(RC_COMPACT_CONDITIONS)
 const rc_operand_t* rc_condition_get_real_operand1(const rc_condition_t* self);
+#endif
 
 int rc_parse_operand(rc_operand_t* self, const char** memaddr, rc_parse_state_t* parse);
 void rc_evaluate_operand(rc_typed_value_t* value, const rc_operand_t* self, rc_eval_state_t* eval_state);

@@ -553,27 +553,57 @@ enum {
   RC_CLIENT_ACHIEVEMENT_UNLOCKED_BOTH = RC_CLIENT_ACHIEVEMENT_UNLOCKED_SOFTCORE | RC_CLIENT_ACHIEVEMENT_UNLOCKED_HARDCORE
 };
 
+#if defined(ESP_PLATFORM) || defined(RC_TEST_MEM_CAP)
+#define RC_CLIENT_SLIM 1
+#endif
+
 typedef struct rc_client_achievement_t {
   const char* title;
   const char* description;
+#if !defined(RC_CLIENT_SLIM)
   char badge_name[8];
   char measured_progress[24];
+#else
+  char measured_progress[16];
+#endif
   float measured_percent;
   uint32_t id;
   uint32_t points;
+#if !defined(RC_CLIENT_SLIM)
   time_t unlock_time;
+#endif
   uint8_t state;
   uint8_t category;
   uint8_t bucket;
   uint8_t unlocked;
+#if !defined(RC_CLIENT_SLIM)
   /* minimum version: 11.1 */
   float rarity;
   float rarity_hardcore;
+#endif
   uint8_t type;
+#if !defined(RC_CLIENT_SLIM)
   /* minimum version: 12.0 */
   const char* badge_url;
   const char* badge_locked_url;
+#endif
 } rc_client_achievement_t;
+
+typedef struct rc_client_sd_meta_record_t {
+  uint32_t id;
+  char title[64];
+  char description[160];
+} rc_client_sd_meta_record_t;
+
+RC_EXPORT const char* RC_CCONV rc_client_get_sd_meta_path(void);
+RC_EXPORT int RC_CCONV rc_client_read_sd_meta(uint32_t meta_index, rc_client_sd_meta_record_t* out);
+RC_EXPORT int RC_CCONV rc_client_find_sd_meta_by_id(uint32_t achievement_id, rc_client_sd_meta_record_t* out);
+RC_EXPORT uint32_t RC_CCONV rc_client_count_core_achievements(const rc_client_t* client);
+RC_EXPORT uint32_t RC_CCONV rc_client_get_core_achievements_page(rc_client_t* client,
+                                                                 uint32_t start,
+                                                                 uint32_t max_count,
+                                                                 const rc_client_achievement_t** out_items,
+                                                                 uint16_t* out_meta_indices);
 
 /**
  * Get information about an achievement. Returns NULL if not found.

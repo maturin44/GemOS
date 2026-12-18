@@ -58,6 +58,19 @@ static void rc_alloc_helper_variable_memref_value(rc_richpresence_display_part_t
     if (condset->num_measured_conditions == 1 &&
         !condset->num_pause_conditions && !condset->num_reset_conditions &&
         !condset->num_other_conditions && !condset->num_hittarget_conditions) {
+#if defined(RC_COMPACT_CONDITIONS)
+      const rc_condition_t* condition = rc_condset_get_conditions(condset);
+      const rc_cond_ext_hits_t* ext_hits = rc_condset_get_ext_hits(condset);
+      const uint32_t num_eval = rc_condset_num_eval_conditions(condset);
+      uint32_t i;
+      for (i = 0; i < num_eval; ++i) {
+        if (rc_cond_type(&condition[i]) == RC_CONDITION_MEASURED &&
+            rc_cond_get_req_hits(&condition[i], ext_hits) == 0) {
+          rc_cond_unpack_op1(&condition[i], &part->value);
+          break;
+        }
+      }
+#else
       rc_condition_t* condition = condset->conditions;
       for (; condition; condition = condition->next) {
         if (condition->type == RC_CONDITION_MEASURED && condition->required_hits == 0) {
@@ -65,6 +78,7 @@ static void rc_alloc_helper_variable_memref_value(rc_richpresence_display_part_t
           break;
         }
       }
+#endif
     }
   }
 

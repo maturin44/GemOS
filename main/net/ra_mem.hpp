@@ -97,6 +97,8 @@ public:
     void configure(const RaCoreMemoryProfile& profile,
                    RaBusReadFn bus_read,
                    RaYieldFn yield_fn = {});
+    bool attach_bus_reader(RaBusReadFn bus_read, RaYieldFn yield_fn = {});
+    bool has_bus_reader() const { return static_cast<bool>(bus_read_) && static_cast<bool>(lines_); }
     void reset();
 
     // Call once at the start of each frame before rc_client_do_frame().
@@ -125,6 +127,7 @@ private:
     bool                         configured_{false};
 
     const RaMemRegion* find_region(uint32_t ra_addr) const;
+    bool               is_addr_mapped(uint32_t ra_addr, int depth = 0) const;
     bool               read_byte_mapped(uint32_t ra_addr, uint8_t& out_byte, int depth = 0);
     const uint8_t*     fetch_line(uint32_t fpga_line_addr);
     void               prefetch_region(const RaMemRegion& r);

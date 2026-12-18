@@ -328,6 +328,7 @@ static void rc_validate_add_error(rc_validation_state_t* state, uint32_t error_c
   error->data2 = data2;
 }
 
+#if !defined(RC_COMPACT_CONDITIONS)
 /* rc_condition_is_combining doesn't look at conditions that build a memref (like AddSource) */
 static int rc_validate_is_combining_condition(const rc_condition_t* condition)
 {
@@ -374,6 +375,7 @@ static int rc_validate_is_invalid_recall(const rc_operand_t* operand)
     rc_operand_type_is_memref(operand->memref_access_type) &&
     !operand->value.memref;
 }
+#endif
 
 static void rc_validate_memref(const rc_memref_t* memref, rc_validation_state_t* state)
 {
@@ -441,6 +443,7 @@ int rc_validate_memrefs_for_console(const rc_memrefs_t* memrefs, char result[], 
   return 1;
 }
 
+#if !defined(RC_COMPACT_CONDITIONS)
 static uint32_t rc_max_value(const rc_operand_t* operand)
 {
   if (operand->type == RC_OPERAND_CONST)
@@ -1427,3 +1430,29 @@ int rc_validate_trigger_for_console(const rc_trigger_t* trigger, char result[], 
 
   return 1;
 }
+#else
+int rc_validate_condset(const rc_condset_t* condset, char result[], const size_t result_size, uint32_t max_address)
+{
+  (void)condset; (void)result_size; (void)max_address;
+  if (result && result_size > 0) result[0] = '\0';
+  return 1;
+}
+int rc_validate_condset_for_console(const rc_condset_t* condset, char result[], const size_t result_size, uint32_t console_id)
+{
+  (void)condset; (void)result_size; (void)console_id;
+  if (result && result_size > 0) result[0] = '\0';
+  return 1;
+}
+int rc_validate_trigger(const rc_trigger_t* trigger, char result[], const size_t result_size, uint32_t max_address)
+{
+  (void)trigger; (void)result_size; (void)max_address;
+  if (result && result_size > 0) result[0] = '\0';
+  return 1;
+}
+int rc_validate_trigger_for_console(const rc_trigger_t* trigger, char result[], const size_t result_size, uint32_t console_id)
+{
+  (void)trigger; (void)result_size; (void)console_id;
+  if (result && result_size > 0) result[0] = '\0';
+  return 1;
+}
+#endif

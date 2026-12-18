@@ -104,21 +104,23 @@ enum {
   RC_OPERAND_RECALL          /* The value captured by the last RC_CONDITION_REMEMBER condition */
 };
 
-typedef struct rc_operand_t {
-  union {
-    /* A value read from memory. */
-    rc_memref_t* memref;
+typedef union rc_operand_value_t {
+  /* A value read from memory. */
+  rc_memref_t* memref;
 
-    /* An integer value. */
-    uint32_t num;
+  /* An integer value. */
+  uint32_t num;
 
-    /* A floating point value. (rcheevos always evaluates FP operands as f32) */
+  /* A floating point value. (rcheevos always evaluates FP operands as f32) */
 #if defined(ESP_PLATFORM) || defined(RC_TEST_MEM_CAP)
-    float dbl;
+  float dbl;
 #else
-    double dbl;
+  double dbl;
 #endif
-  } value;
+} rc_operand_value_t;
+
+typedef struct rc_operand_t {
+  rc_operand_value_t value;
 
   /* specifies which member of the value union is being used (RC_OPERAND_*) */
   uint8_t type;
@@ -182,8 +184,50 @@ enum {
   RC_OPERATOR_INDIRECT_READ /* internal use */
 };
 
+#if defined(ESP_PLATFORM) || defined(RC_TEST_MEM_CAP)
+#define RC_COMPACT_CONDITIONS 1
+#endif
+
 typedef struct rc_condition_t rc_condition_t;
 
+#if defined(RC_COMPACT_CONDITIONS)
+typedef struct rc_cond_ext_hits_t {
+  uint32_t required_hits;
+  uint32_t current_hits;
+} rc_cond_ext_hits_t;
+
+struct rc_condition_t {
+  /* Operand values (4 B each on 32-bit ESP32-S3). */
+  rc_operand_value_t val1;
+  rc_operand_value_t val2;
+
+  /* Packed metadata (32 bits):
+   *   [3:0]   op1.type (0..8, 15 = RC_OPERAND_NONE)
+   *   [8:4]   op1.size (0..24)
+   *   [12:9]  op1.memref_access_type (0..8, 15 = RC_OPERAND_NONE)
+   *   [13]    op1.is_combining
+   *   [17:14] op2.type
+   *   [22:18] op2.size
+   *   [26:23] op2.memref_access_type
+   *   [27]    op2.is_combining
+   *   [31:28] condition type (RC_CONDITION_*, 0..14)
+   */
+  uint32_t op_meta;
+
+  /* Packed flags (16 bits):
+   *   [4:0]   oper (RC_OPERATOR_*, 0..17)
+   *   [8:5]   optimized_comparator (RC_PROCESSING_COMPARE_*, 0..12)
+   *   [11:9]  is_true (bit0=true, bit1=reset culprit, bit2=parse-time pause-remember flag)
+   *   [12]    has_ext_hits (1 => req_hits indexes trailing rc_cond_ext_hits_t[])
+   */
+  uint16_t kind_flags;
+
+  /* Inline 16-bit hit counters when has_ext_hits == 0 (req_hits < 0xFFFF and not Add/SubHits).
+   * When has_ext_hits == 1, req_hits is the index into trailing rc_cond_ext_hits_t[]. */
+  uint16_t req_hits;
+  uint16_t cur_hits;
+};
+#else
 struct rc_condition_t {
   /* The condition's operands. */
   rc_operand_t operand1;
@@ -217,6 +261,7 @@ struct rc_condition_t {
   /* Unique identifier of optimized comparator to use. (RC_PROCESSING_COMPARE_*) */
   uint8_t optimized_comparator;
 };
+#endif
 
 /*****************************************************************************\
 | Condition sets                                                              |
@@ -228,8 +273,10 @@ struct rc_condset_t {
   /* The next condition set in the chain. */
   rc_condset_t* next;
 
+#if !defined(RC_COMPACT_CONDITIONS)
   /* The first condition in this condition set. Then follow ->next chain. */
   rc_condition_t* conditions;
+#endif
 
   /* The number of pause conditions in this condition set. */
   /* The first pause condition is at "this + RC_ALIGN(sizeof(this)). */
@@ -247,8 +294,13 @@ struct rc_condset_t {
   /* The number of other conditions in this condition set. */
   uint16_t num_other_conditions;
 
+#if defined(RC_COMPACT_CONDITIONS)
+  /* Number of trailing 32-bit hit counter overflow entries (immediately after eval conditions). */
+  uint16_t num_ext_hits;
+#else
   /* The number of indirect conditions in this condition set. */
   uint16_t num_indirect_conditions;
+#endif
 
   /* True if any condition in the set is a pause condition. */
   uint8_t has_pause; /* DEPRECATED - just check num_pause_conditions != 0 */

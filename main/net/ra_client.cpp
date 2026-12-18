@@ -985,13 +985,23 @@ void RetroAchievementsClient::stop_http_worker() {
     vTaskDelay(pdMS_TO_TICKS(25));
     if (req_queue_) {
         PendingHttpReq* item = nullptr;
-        while (xQueueReceive(req_queue_, &item, 0) == pdTRUE) delete item;
+        while (xQueueReceive(req_queue_, &item, 0) == pdTRUE) {
+            if (item) {
+                if (in_flight_http_ > 0) --in_flight_http_;
+                if ((item->is_award || item->is_offline_replay) && in_flight_awards_ > 0) --in_flight_awards_;
+                delete item;
+            }
+        }
     }
     if (resp_queue_) {
         CompletedHttpResp* item = nullptr;
         while (xQueueReceive(resp_queue_, &item, 0) == pdTRUE) {
-            if (!item->tmp_file.empty()) std::remove(item->tmp_file.c_str());
-            delete item;
+            if (item) {
+                if (in_flight_http_ > 0) --in_flight_http_;
+                if ((item->is_award || item->is_offline_replay) && in_flight_awards_ > 0) --in_flight_awards_;
+                if (!item->tmp_file.empty()) std::remove(item->tmp_file.c_str());
+                delete item;
+            }
         }
     }
 #endif
@@ -1118,12 +1128,14 @@ bool RetroAchievementsClient::begin_game_session(core::SystemType sys,
         return false;
     }
 
-    std::string probe_err;
-    if (!probe_ra_memory_profile(prof, bus_read, probe_err)) {
-        session_status_ = probe_err;
-        push_toast(RaToastKind::Warning, "RetroAchievements", probe_err, 0, 3800);
-        RA_LOGW("RA probe failed for %s: %s", prof.core_name.c_str(), probe_err.c_str());
-        return false;
+    if (bus_read) {
+        std::string probe_err;
+        if (!probe_ra_memory_profile(prof, bus_read, probe_err)) {
+            session_status_ = probe_err;
+            push_toast(RaToastKind::Warning, "RetroAchievements", probe_err, 0, 3800);
+            RA_LOGW("RA probe failed for %s: %s", prof.core_name.c_str(), probe_err.c_str());
+            return false;
+        }
     }
 
     // Use precomputed whole-ROM MD5 (e.g. physical GB/GBC/GBA cartridge) or hash SD file via rcheevos
@@ -1161,11 +1173,12 @@ bool RetroAchievementsClient::begin_game_session(core::SystemType sys,
     ++http_gen_;
     ++game_gen_;
 
-    RA_LOGI("RA session start: core=%s console=%u hash=%s%s",
+    RA_LOGI("RA session start: core=%s console=%u hash=%s%s%s",
             active_profile_.core_name.c_str(),
             static_cast<unsigned>(active_profile_.console_id),
             active_rom_hash_.c_str(),
-            has_precomputed ? " (physical cart)" : "");
+            has_precomputed ? " (physical cart)" : "",
+            reader_.has_bus_reader() ? "" : " (pre-launch)");
 
     if (rc_client_get_user_info(client_) != nullptr && auth_state_ == RaAuthState::SignedIn) {
         rc_client_begin_load_game(client_, active_rom_hash_.c_str(), rc_load_game_cb, this);
@@ -1175,6 +1188,108 @@ bool RetroAchievementsClient::begin_game_session(core::SystemType sys,
         begin_login_with_saved_token();
     }
     return true;
+}
+
+bool RetroAchievementsClient::attach_bus_reader(RaBusReadFn bus_read, RaYieldFn yield_fn) {
+    if (!session_active_ || !bus_read) return false;
+
+    std::string probe_err;
+    if (!probe_ra_memory_profile(active_profile_, bus_read, probe_err)) {
+        session_status_ = probe_err;
+        RA_LOGW("RA deferred probe failed for %s: %s", active_profile_.core_name.c_str(), probe_err.c_str());
+        end_game_session();
+        push_toast(RaToastKind::Warning, "RetroAchievements", probe_err, 0, 3800);
+        return false;
+    }
+
+    if (!reader_.attach_bus_reader(std::move(bus_read), std::move(yield_fn))) {
+        RA_LOGW("RA attach_bus_reader failed (low RAM for 4 KiB line cache)");
+        end_game_session();
+        push_toast(RaToastKind::Warning, "RetroAchievements", "Low RAM for RA reader", 0, 3500);
+        return false;
+    }
+
+    // Reset all triggers cleanly to WAITING for frame 0 of the newly booted FPGA core
+    if (client_ && game_identified_) {
+        rc_client_reset(client_);
+    }
+    RA_LOGI("RA bus reader attached for %s (identified=%d)",
+            active_profile_.core_name.c_str(), game_identified_ ? 1 : 0);
+    return true;
+}
+
+bool RetroAchievementsClient::needs_live_network() const {
+    if (game_loading_ || auth_state_ == RaAuthState::SigningIn ||
+        in_flight_http_ > 0 || in_flight_awards_ > 0) {
+        return true;
+    }
+    if (last_http_done_ms_ > 0 && (now_millis() - last_http_done_ms_) < 4000LL) {
+        return true;
+    }
+    return false;
+}
+
+bool RetroAchievementsClient::sync_pending_unlocks(uint32_t timeout_ms,
+                                                   bool unload_game_first,
+                                                   SyncStatusCallback status_cb,
+                                                   SyncCancelCallback cancel_cb) {
+    poll_responses();
+    if (!has_unsynced_unlocks()) {
+        if (unload_game_first) end_game_session();
+        return true;
+    }
+
+#ifndef GEMOS_RA_HOST_TEST
+    if (!wifi_ || !wifi_->is_enabled() || !wifi_->has_credentials()) {
+        if (unload_game_first) end_game_session();
+        return false;
+    }
+#endif
+
+    if (status_cb) {
+        status_cb("SYNCING ACHIEVEMENTS...", "Please wait... (B:Skip)");
+    }
+#ifndef GEMOS_RA_HOST_TEST
+    wifi_->clear_auto_wake_cooldown();
+#endif
+
+    const int64_t deadline = now_millis() + static_cast<int64_t>(timeout_ms);
+    bool canceled = false;
+
+    auto wait_in_flight = [&]() {
+        while (in_flight_awards_ > 0 && now_millis() < deadline) {
+            poll_responses();
+            if (in_flight_awards_ == 0) break;
+            if (cancel_cb && cancel_cb()) {
+                canceled = true;
+                break;
+            }
+#ifndef GEMOS_RA_HOST_TEST
+            vTaskDelay(pdMS_TO_TICKS(20));
+#else
+            break;
+#endif
+        }
+    };
+
+    // Phase 1: finish any live in-flight r=awardachievement before unloading rc_client game state
+    if (in_flight_awards_ > 0) {
+        wait_in_flight();
+    }
+
+    // If exiting/powering off, unload rcheevos game RAM NOW to maximize SRAM for offline replay!
+    if (unload_game_first) {
+        end_game_session();
+    }
+
+    // Phase 2: flush SD offline queue once (each item is self-contained and does not need game loaded)
+    if (!canceled && pending_queue_count_ > 0 && now_millis() < deadline) {
+        flush_offline_queue();
+        wait_in_flight();
+    }
+
+    release_idle_worker();
+    return !has_unsynced_unlocks();
 }
 
 void RetroAchievementsClient::change_disc(const std::string& new_disc_path) {
@@ -1237,7 +1352,7 @@ void RetroAchievementsClient::end_game_session() {
 
 void RetroAchievementsClient::do_frame() {
     poll_responses();
-    if (!session_active_ || !client_ || !game_identified_) return;
+    if (!session_active_ || !client_ || !game_identified_ || !reader_.has_bus_reader()) return;
     reader_.begin_frame();
     rc_client_do_frame(client_);
 }
@@ -1250,15 +1365,20 @@ void RetroAchievementsClient::idle() {
         rc_client_idle(client_);
     }
     if (pending_queue_count_ > 0 && auth_state_ == RaAuthState::SignedIn &&
-        (now - last_queue_flush_ms_) >= 30'000LL && in_flight_http_ == 0) {
+        (now - last_queue_flush_ms_) >= 120'000LL && in_flight_http_ == 0) {
         last_queue_flush_ms_ = now;
         flush_offline_queue();
     }
 #ifndef GEMOS_RA_HOST_TEST
-    if (!session_active_ && !game_loading_ &&
+    if (!game_loading_ &&
         auth_state_ != RaAuthState::SigningIn &&
-        in_flight_http_ == 0 && http_task_.load(std::memory_order_acquire) != nullptr) {
-        stop_http_worker();
+        in_flight_http_ == 0 &&
+        http_task_.load(std::memory_order_acquire) != nullptr) {
+        const bool can_reclaim = !session_active_ ||
+            (last_http_done_ms_ > 0 && (now - last_http_done_ms_) >= 4000LL);
+        if (can_reclaim) {
+            stop_http_worker();
+        }
     }
 #endif
 }
@@ -1271,6 +1391,8 @@ void RetroAchievementsClient::poll_responses() {
 #endif
     auto dispatch_one = [&](CompletedHttpResp& resp) {
         if (in_flight_http_ > 0) --in_flight_http_;
+        if ((resp.is_award || resp.is_offline_replay) && in_flight_awards_ > 0) --in_flight_awards_;
+        last_http_done_ms_ = now_millis();
 
         if (resp.is_offline_replay) {
             // Replaying queued offline unlock: if still failing, re-queue at tail
@@ -1495,7 +1617,9 @@ void RetroAchievementsClient::enqueue_http_request(PendingHttpReq* req) {
         deferred_reqs_.push_back(req);
         return;
     }
+    const bool track_award = (req->is_award || req->is_offline_replay);
     ++in_flight_http_;
+    if (track_award) ++in_flight_awards_;
 #ifndef GEMOS_RA_HOST_TEST
     if (!ensure_http_worker() || !req_queue_ || xQueueSend(req_queue_, &req, pdMS_TO_TICKS(50)) != pdTRUE) {
         RA_LOGW("RA HTTP worker/queue unavailable, failing request cleanly");
@@ -1518,6 +1642,7 @@ void RetroAchievementsClient::enqueue_http_request(PendingHttpReq* req) {
         if (!fail || !resp_queue_ || xQueueSend(resp_queue_, &fail, 0) != pdTRUE) {
             delete fail;
             if (in_flight_http_ > 0) --in_flight_http_;
+            if (track_award && in_flight_awards_ > 0) --in_flight_awards_;
         }
     }
 #else
@@ -1992,6 +2117,95 @@ RaGameSummary RetroAchievementsClient::game_summary() const {
 // filter them out of the UI list and unlock popups too so casual play stays clean.
 static constexpr uint32_t kRaWarningAchievementId = 101000001u;
 
+namespace {
+void hydrate_achievement_meta(const rc_client_achievement_t* ach,
+                              uint16_t meta_idx,
+                              FILE* meta_fp,
+                              std::string& out_title,
+                              std::string& out_desc) {
+    out_title = (ach && ach->title) ? ach->title : "";
+    out_desc  = (ach && ach->description) ? ach->description : "";
+    if (!ach || (!out_title.empty() && !out_desc.empty())) return;
+
+    rc_client_sd_meta_record_t rec{};
+    bool ok = false;
+    if (meta_fp && meta_idx != 0xFFFFu) {
+        const long off = static_cast<long>(meta_idx) * static_cast<long>(sizeof(rec));
+        if (std::fseek(meta_fp, off, SEEK_SET) == 0 &&
+            std::fread(&rec, sizeof(rec), 1, meta_fp) == 1 &&
+            rec.id == ach->id) {
+            rec.title[sizeof(rec.title) - 1]             = '\0';
+            rec.description[sizeof(rec.description) - 1] = '\0';
+            ok = true;
+        }
+    }
+    if (!ok && meta_idx != 0xFFFFu) {
+        ok = (rc_client_read_sd_meta(meta_idx, &rec) != 0 && rec.id == ach->id);
+    }
+    if (!ok) {
+        ok = (rc_client_find_sd_meta_by_id(ach->id, &rec) != 0);
+    }
+    if (ok) {
+        if (out_title.empty() && rec.title[0])       out_title = rec.title;
+        if (out_desc.empty() && rec.description[0])  out_desc  = rec.description;
+    }
+    if (out_title.empty()) {
+        char buf[32]{};
+        std::snprintf(buf, sizeof(buf), "Achievement #%lu", static_cast<unsigned long>(ach->id));
+        out_title = buf;
+    }
+}
+} // namespace
+
+size_t RetroAchievementsClient::achievement_count() const {
+    if (!client_ || !game_identified_) return 0;
+    return static_cast<size_t>(rc_client_count_core_achievements(client_));
+}
+
+std::vector<RaAchievementEntry> RetroAchievementsClient::read_achievements_window(size_t start,
+                                                                                  size_t max_count) const {
+    std::vector<RaAchievementEntry> out;
+    if (!client_ || !game_identified_ || max_count == 0) return out;
+
+    constexpr size_t kMaxPage = 16u;
+    const size_t want = std::min(max_count, kMaxPage);
+    const rc_client_achievement_t* items[kMaxPage]{};
+    uint16_t meta_idx[kMaxPage]{};
+
+    const uint32_t got = rc_client_get_core_achievements_page(
+        client_, static_cast<uint32_t>(start), static_cast<uint32_t>(want), items, meta_idx);
+    if (got == 0) return out;
+
+    bool need_sd = false;
+    for (uint32_t i = 0; i < got; ++i) {
+        if (items[i] && ((!items[i]->title || !items[i]->title[0]) ||
+                         (!items[i]->description || !items[i]->description[0]))) {
+            need_sd = true;
+            break;
+        }
+    }
+    FILE* meta_fp = need_sd ? std::fopen(rc_client_get_sd_meta_path(), "rb") : nullptr;
+
+    out.reserve(got);
+    for (uint32_t i = 0; i < got; ++i) {
+        const rc_client_achievement_t* ach = items[i];
+        if (!ach || ach->id >= kRaWarningAchievementId) continue;
+        RaAchievementEntry e{};
+        e.id                = ach->id;
+        e.points            = ach->points;
+        hydrate_achievement_meta(ach, meta_idx[i], meta_fp, e.title, e.description);
+        e.measured_progress = ach->measured_progress;
+        e.unlocked          = (ach->unlocked != RC_CLIENT_ACHIEVEMENT_UNLOCKED_NONE);
+        e.missable          = (ach->type == RC_CLIENT_ACHIEVEMENT_TYPE_MISSABLE);
+        e.progression       = (ach->type == RC_CLIENT_ACHIEVEMENT_TYPE_PROGRESSION);
+        e.win_condition     = (ach->type == RC_CLIENT_ACHIEVEMENT_TYPE_WIN);
+        e.unsupported       = (!e.unlocked && ach->state == RC_CLIENT_ACHIEVEMENT_STATE_DISABLED);
+        out.push_back(std::move(e));
+    }
+    if (meta_fp) std::fclose(meta_fp);
+    return out;
+}
+
 std::vector<RaAchievementEntry> RetroAchievementsClient::list_achievements() const {
     std::vector<RaAchievementEntry> out;
     if (!client_ || !game_identified_) return out;
@@ -2008,13 +2222,13 @@ std::vector<RaAchievementEntry> RetroAchievementsClient::list_achievements() con
             RaAchievementEntry e{};
             e.id                = ach->id;
             e.points            = ach->points;
-            e.title             = ach->title ? ach->title : "";
-            e.description       = ach->description ? ach->description : "";
+            hydrate_achievement_meta(ach, 0xFFFFu, nullptr, e.title, e.description);
             e.measured_progress = ach->measured_progress;
             e.unlocked          = (ach->unlocked != RC_CLIENT_ACHIEVEMENT_UNLOCKED_NONE);
             e.missable          = (ach->type == RC_CLIENT_ACHIEVEMENT_TYPE_MISSABLE);
             e.progression       = (ach->type == RC_CLIENT_ACHIEVEMENT_TYPE_PROGRESSION);
             e.win_condition     = (ach->type == RC_CLIENT_ACHIEVEMENT_TYPE_WIN);
+            e.unsupported       = (!e.unlocked && ach->state == RC_CLIENT_ACHIEVEMENT_STATE_DISABLED);
             out.push_back(std::move(e));
         }
     }
@@ -2023,6 +2237,9 @@ std::vector<RaAchievementEntry> RetroAchievementsClient::list_achievements() con
 }
 
 void RetroAchievementsClient::release_idle_worker() {
+    if (in_flight_http_ == 0 && !game_loading_ && auth_state_ != RaAuthState::SigningIn) {
+        last_http_done_ms_ = 0;
+    }
 #ifndef GEMOS_RA_HOST_TEST
     if (in_flight_http_ == 0 && !game_loading_ &&
         auth_state_ != RaAuthState::SigningIn &&
@@ -2107,6 +2324,24 @@ void RetroAchievementsClient::rc_server_call_cb(const rc_api_request_t* request,
     auto* self = static_cast<RetroAchievementsClient*>(rc_client_get_userdata(client));
     if (!self || !request || !request->url) return;
 
+    const char* post_cstr = request->post_data ? request->post_data : "";
+#ifndef GEMOS_RA_HOST_TEST
+    // Keep Wi-Fi parked during gameplay (Option 5): periodic 2-minute r=ping rich-presence
+    // heartbeats must NOT wake the radio or spawn the 10 KiB ra_http stack when parked.
+    // Real achievement unlocks (r=awardachievement) ALWAYS wake Wi-Fi and sync immediately!
+    const bool is_ping = (std::strstr(post_cstr, "r=ping") != nullptr ||
+                          std::strstr(request->url, "r=ping") != nullptr);
+    if (is_ping && (!self->wifi_ || !self->wifi_->is_connected())) {
+        static constexpr const char kOkBody[] = "{\"Success\":true}";
+        rc_api_server_response_t srv{};
+        srv.http_status_code = 200;
+        srv.body             = kOkBody;
+        srv.body_length      = sizeof(kOkBody) - 1u;
+        if (callback) callback(&srv, callback_data);
+        return;
+    }
+#endif
+
     auto* req = new (std::nothrow) PendingHttpReq{};
     if (!req) {
         rc_api_server_response_t srv{};
@@ -2117,7 +2352,7 @@ void RetroAchievementsClient::rc_server_call_cb(const rc_api_request_t* request,
         return;
     }
     req->url              = request->url;
-    req->post_data        = request->post_data ? request->post_data : "";
+    req->post_data        = post_cstr;
     req->content_type     = request->content_type ? request->content_type : "";
     req->user_agent       = self->build_user_agent();
     req->rc_callback      = reinterpret_cast<void*>(callback);
@@ -2271,8 +2506,9 @@ void RetroAchievementsClient::handle_event(const rc_client_event_t* event) {
                     break;
                 }
                 ++game_gen_;
-                const std::string title = event->achievement->title ? event->achievement->title : "Achievement Unlocked!";
-                const std::string desc  = event->achievement->description ? event->achievement->description : "";
+                std::string title, desc;
+                hydrate_achievement_meta(event->achievement, 0xFFFFu, nullptr, title, desc);
+                if (title.empty()) title = "Achievement Unlocked!";
                 push_toast(RaToastKind::Unlock, title, desc, event->achievement->points, 5000);
                 user_score_softcore_ += event->achievement->points;
                 if (cfg_.unlock_haptic && haptic_cb_) haptic_cb_();
@@ -2294,9 +2530,16 @@ void RetroAchievementsClient::handle_event(const rc_client_event_t* event) {
         case RC_CLIENT_EVENT_ACHIEVEMENT_PROGRESS_INDICATOR_UPDATE:
             if (cfg_.progress_hud && event->achievement &&
                 event->achievement->id < kRaWarningAchievementId) {
+                const bool same_ach = (progress_state_.visible &&
+                                       progress_state_.achievement_id == event->achievement->id &&
+                                       !progress_state_.title.empty());
                 progress_state_.visible        = true;
                 progress_state_.achievement_id = event->achievement->id;
-                progress_state_.title          = event->achievement->title ? event->achievement->title : "";
+                if (!same_ach) {
+                    std::string title, desc;
+                    hydrate_achievement_meta(event->achievement, 0xFFFFu, nullptr, title, desc);
+                    progress_state_.title = std::move(title);
+                }
                 progress_state_.progress_text  = event->achievement->measured_progress;
                 progress_state_.percent        = event->achievement->measured_percent;
             }
@@ -2309,9 +2552,16 @@ void RetroAchievementsClient::handle_event(const rc_client_event_t* event) {
         case RC_CLIENT_EVENT_ACHIEVEMENT_CHALLENGE_INDICATOR_SHOW:
             if (cfg_.progress_hud && event->achievement &&
                 event->achievement->id < kRaWarningAchievementId) {
+                const bool same_ach = (challenge_state_.visible &&
+                                       challenge_state_.achievement_id == event->achievement->id &&
+                                       !challenge_state_.title.empty());
                 challenge_state_.visible        = true;
                 challenge_state_.achievement_id = event->achievement->id;
-                challenge_state_.title          = event->achievement->title ? event->achievement->title : "";
+                if (!same_ach) {
+                    std::string title, desc;
+                    hydrate_achievement_meta(event->achievement, 0xFFFFu, nullptr, title, desc);
+                    challenge_state_.title = std::move(title);
+                }
             }
             break;
 

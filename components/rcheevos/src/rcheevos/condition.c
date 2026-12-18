@@ -16,7 +16,7 @@ static int rc_test_condition_compare(uint32_t value1, uint32_t value2, uint8_t o
   }
 }
 
-static uint8_t rc_condition_determine_comparator(const rc_condition_t* self) {
+static uint8_t rc_condition_determine_comparator(const rc_parsed_condition_t* self) {
   switch (self->oper) {
     case RC_OPERATOR_EQ:
     case RC_OPERATOR_NE:
@@ -163,7 +163,7 @@ static int rc_parse_operator(const char** memaddr) {
   }
 }
 
-void rc_condition_convert_to_operand(const rc_condition_t* condition, rc_operand_t* operand, rc_parse_state_t* parse) {
+void rc_condition_convert_to_operand(const rc_parsed_condition_t* condition, rc_operand_t* operand, rc_parse_state_t* parse) {
   if (condition->oper == RC_OPERATOR_NONE) {
     if (operand != &condition->operand1)
       memcpy(operand, &condition->operand1, sizeof(*operand));
@@ -189,12 +189,23 @@ void rc_condition_convert_to_operand(const rc_condition_t* condition, rc_operand
 }
 
 rc_condition_t* rc_parse_condition(const char** memaddr, rc_parse_state_t* parse) {
-  rc_condition_t * self = RC_ALLOC(rc_condition_t, parse);
+  rc_condition_t* self = RC_ALLOC(rc_condition_t, parse);
+#if defined(RC_COMPACT_CONDITIONS)
+  rc_parsed_condition_t parsed;
+  memset(&parsed, 0, sizeof(parsed));
+  rc_parse_condition_internal(&parsed, memaddr, parse);
+  if (parse->offset < 0)
+    return NULL;
+  if (parse->buffer && self)
+    rc_cond_pack(self, &parsed, NULL, NULL);
+  return self;
+#else
   rc_parse_condition_internal(self, memaddr, parse);
   return (parse->offset < 0) ? NULL : self;
+#endif
 }
 
-void rc_parse_condition_internal(rc_condition_t* self, const char** memaddr, rc_parse_state_t* parse) {
+void rc_parse_condition_internal(rc_parsed_condition_t* self, const char** memaddr, rc_parse_state_t* parse) {
   const char* aux;
   int result;
   int can_modify = 0;
@@ -342,7 +353,7 @@ void rc_parse_condition_internal(rc_condition_t* self, const char** memaddr, rc_
   *memaddr = aux;
 }
 
-void rc_condition_update_parse_state(rc_condition_t* condition, rc_parse_state_t* parse) {
+void rc_condition_update_parse_state(rc_parsed_condition_t* condition, rc_parse_state_t* parse) {
   /* type of values in the chain are determined by the parent.
    * the last element of a chain is determined by the operand
    *
@@ -507,6 +518,7 @@ void rc_condition_update_parse_state(rc_condition_t* condition, rc_parse_state_t
   }
 }
 
+#if !defined(RC_COMPACT_CONDITIONS)
 static const rc_modified_memref_t* rc_operand_get_modified_memref(const rc_operand_t* operand) {
   if (!rc_operand_is_memref(operand))
     return NULL;
@@ -549,9 +561,15 @@ const rc_operand_t* rc_condition_get_real_operand1(const rc_condition_t* self) {
 
   return operand;
 }
+#endif
 
 int rc_condition_is_combining(const rc_condition_t* self) {
-  switch (self->type) {
+#if defined(RC_COMPACT_CONDITIONS)
+  const uint8_t type = rc_cond_type(self);
+#else
+  const uint8_t type = self->type;
+#endif
+  switch (type) {
     case RC_CONDITION_STANDARD:
     case RC_CONDITION_PAUSE_IF:
     case RC_CONDITION_RESET_IF:
@@ -565,39 +583,56 @@ int rc_condition_is_combining(const rc_condition_t* self) {
   }
 }
 
+#if defined(RC_COMPACT_CONDITIONS)
+#define RC_C_OP1_VAL(s)    ((s)->val1)
+#define RC_C_OP2_VAL(s)    ((s)->val2)
+#define RC_C_OP1_SIZE(s)   rc_cond_op1_size(s)
+#define RC_C_OP2_SIZE(s)   rc_cond_op2_size(s)
+#define RC_C_OPER(s)       rc_cond_oper(s)
+#define RC_C_OPT_CMP(s)    rc_cond_opt_cmp(s)
+#else
+#define RC_C_OP1_VAL(s)    ((s)->operand1.value)
+#define RC_C_OP2_VAL(s)    ((s)->operand2.value)
+#define RC_C_OP1_SIZE(s)   ((s)->operand1.size)
+#define RC_C_OP2_SIZE(s)   ((s)->operand2.size)
+#define RC_C_OPER(s)       ((s)->oper)
+#define RC_C_OPT_CMP(s)    ((s)->optimized_comparator)
+#endif
+
 static int rc_test_condition_compare_memref_to_const(rc_condition_t* self) {
-  const uint32_t value1 = self->operand1.value.memref->value.value;
-  const uint32_t value2 = self->operand2.value.num;
-  assert(self->operand1.size == self->operand1.value.memref->value.size);
-  return rc_test_condition_compare(value1, value2, self->oper);
+  const uint32_t value1 = RC_C_OP1_VAL(self).memref->value.value;
+  const uint32_t value2 = RC_C_OP2_VAL(self).num;
+  assert(RC_C_OP1_SIZE(self) == RC_C_OP1_VAL(self).memref->value.size);
+  return rc_test_condition_compare(value1, value2, RC_C_OPER(self));
 }
 
 static int rc_test_condition_compare_delta_to_const(rc_condition_t* self) {
-  const rc_memref_value_t* memref1 = &self->operand1.value.memref->value;
+  const rc_memref_value_t* memref1 = &RC_C_OP1_VAL(self).memref->value;
   const uint32_t value1 = (memref1->changed) ? memref1->prior : memref1->value;
-  const uint32_t value2 = self->operand2.value.num;
-  assert(self->operand1.size == self->operand1.value.memref->value.size);
-  return rc_test_condition_compare(value1, value2, self->oper);
+  const uint32_t value2 = RC_C_OP2_VAL(self).num;
+  assert(RC_C_OP1_SIZE(self) == RC_C_OP1_VAL(self).memref->value.size);
+  return rc_test_condition_compare(value1, value2, RC_C_OPER(self));
 }
 
 static int rc_test_condition_compare_memref_to_memref(rc_condition_t* self) {
-  const uint32_t value1 = self->operand1.value.memref->value.value;
-  const uint32_t value2 = self->operand2.value.memref->value.value;
-  assert(self->operand1.size == self->operand1.value.memref->value.size);
-  assert(self->operand2.size == self->operand2.value.memref->value.size);
-  return rc_test_condition_compare(value1, value2, self->oper);
+  const uint32_t value1 = RC_C_OP1_VAL(self).memref->value.value;
+  const uint32_t value2 = RC_C_OP2_VAL(self).memref->value.value;
+  assert(RC_C_OP1_SIZE(self) == RC_C_OP1_VAL(self).memref->value.size);
+  assert(RC_C_OP2_SIZE(self) == RC_C_OP2_VAL(self).memref->value.size);
+  return rc_test_condition_compare(value1, value2, RC_C_OPER(self));
 }
 
 static int rc_test_condition_compare_memref_to_delta(rc_condition_t* self) {
-  const rc_memref_value_t* memref = &self->operand1.value.memref->value;
-  assert(self->operand1.value.memref == self->operand2.value.memref);
-  assert(self->operand1.size == self->operand1.value.memref->value.size);
-  assert(self->operand2.size == self->operand2.value.memref->value.size);
+  const rc_memref_value_t* memref = &RC_C_OP1_VAL(self).memref->value;
+  const uint8_t oper = RC_C_OPER(self);
+  assert(RC_C_OP1_VAL(self).memref == RC_C_OP2_VAL(self).memref);
+  assert(RC_C_OP1_SIZE(self) == RC_C_OP1_VAL(self).memref->value.size);
+  assert(RC_C_OP2_SIZE(self) == RC_C_OP2_VAL(self).memref->value.size);
 
   if (memref->changed)
-    return rc_test_condition_compare(memref->value, memref->prior, self->oper);
+    return rc_test_condition_compare(memref->value, memref->prior, oper);
 
-  switch (self->oper) {
+  switch (oper) {
     case RC_OPERATOR_EQ:
     case RC_OPERATOR_GE:
     case RC_OPERATOR_LE:
@@ -609,15 +644,16 @@ static int rc_test_condition_compare_memref_to_delta(rc_condition_t* self) {
 }
 
 static int rc_test_condition_compare_delta_to_memref(rc_condition_t* self) {
-  const rc_memref_value_t* memref = &self->operand1.value.memref->value;
-  assert(self->operand1.value.memref == self->operand2.value.memref);
-  assert(self->operand1.size == self->operand1.value.memref->value.size);
-  assert(self->operand2.size == self->operand2.value.memref->value.size);
+  const rc_memref_value_t* memref = &RC_C_OP1_VAL(self).memref->value;
+  const uint8_t oper = RC_C_OPER(self);
+  assert(RC_C_OP1_VAL(self).memref == RC_C_OP2_VAL(self).memref);
+  assert(RC_C_OP1_SIZE(self) == RC_C_OP1_VAL(self).memref->value.size);
+  assert(RC_C_OP2_SIZE(self) == RC_C_OP2_VAL(self).memref->value.size);
 
   if (memref->changed)
-    return rc_test_condition_compare(memref->prior, memref->value, self->oper);
+    return rc_test_condition_compare(memref->prior, memref->value, oper);
 
-  switch (self->oper) {
+  switch (oper) {
     case RC_OPERATOR_EQ:
     case RC_OPERATOR_GE:
     case RC_OPERATOR_LE:
@@ -630,60 +666,61 @@ static int rc_test_condition_compare_delta_to_memref(rc_condition_t* self) {
 
 static int rc_test_condition_compare_memref_to_const_transformed(rc_condition_t* self) {
   rc_typed_value_t value1;
-  const uint32_t value2 = self->operand2.value.num;
+  const uint32_t value2 = RC_C_OP2_VAL(self).num;
 
   value1.type = RC_VALUE_TYPE_UNSIGNED;
-  value1.value.u32 = self->operand1.value.memref->value.value;
-  rc_transform_memref_value(&value1, self->operand1.size);
+  value1.value.u32 = RC_C_OP1_VAL(self).memref->value.value;
+  rc_transform_memref_value(&value1, RC_C_OP1_SIZE(self));
 
-  return rc_test_condition_compare(value1.value.u32, value2, self->oper);
+  return rc_test_condition_compare(value1.value.u32, value2, RC_C_OPER(self));
 }
 
 static int rc_test_condition_compare_delta_to_const_transformed(rc_condition_t* self) {
   rc_typed_value_t value1;
-  const rc_memref_value_t* memref1 = &self->operand1.value.memref->value;
-  const uint32_t value2 = self->operand2.value.num;
+  const rc_memref_value_t* memref1 = &RC_C_OP1_VAL(self).memref->value;
+  const uint32_t value2 = RC_C_OP2_VAL(self).num;
 
   value1.type = RC_VALUE_TYPE_UNSIGNED;
   value1.value.u32 = (memref1->changed) ? memref1->prior : memref1->value;
-  rc_transform_memref_value(&value1, self->operand1.size);
+  rc_transform_memref_value(&value1, RC_C_OP1_SIZE(self));
 
-  return rc_test_condition_compare(value1.value.u32, value2, self->oper);
+  return rc_test_condition_compare(value1.value.u32, value2, RC_C_OPER(self));
 }
 
 static int rc_test_condition_compare_memref_to_memref_transformed(rc_condition_t* self) {
   rc_typed_value_t value1, value2;
 
   value1.type = RC_VALUE_TYPE_UNSIGNED;
-  value1.value.u32 = self->operand1.value.memref->value.value;
-  rc_transform_memref_value(&value1, self->operand1.size);
+  value1.value.u32 = RC_C_OP1_VAL(self).memref->value.value;
+  rc_transform_memref_value(&value1, RC_C_OP1_SIZE(self));
 
   value2.type = RC_VALUE_TYPE_UNSIGNED;
-  value2.value.u32 = self->operand2.value.memref->value.value;
-  rc_transform_memref_value(&value2, self->operand2.size);
+  value2.value.u32 = RC_C_OP2_VAL(self).memref->value.value;
+  rc_transform_memref_value(&value2, RC_C_OP2_SIZE(self));
 
-  return rc_test_condition_compare(value1.value.u32, value2.value.u32, self->oper);
+  return rc_test_condition_compare(value1.value.u32, value2.value.u32, RC_C_OPER(self));
 }
 
 static int rc_test_condition_compare_memref_to_delta_transformed(rc_condition_t* self) {
-  const rc_memref_value_t* memref = &self->operand1.value.memref->value;
-  assert(self->operand1.value.memref == self->operand2.value.memref);
+  const rc_memref_value_t* memref = &RC_C_OP1_VAL(self).memref->value;
+  const uint8_t oper = RC_C_OPER(self);
+  assert(RC_C_OP1_VAL(self).memref == RC_C_OP2_VAL(self).memref);
 
   if (memref->changed) {
     rc_typed_value_t value1, value2;
 
     value1.type = RC_VALUE_TYPE_UNSIGNED;
     value1.value.u32 = memref->value;
-    rc_transform_memref_value(&value1, self->operand1.size);
+    rc_transform_memref_value(&value1, RC_C_OP1_SIZE(self));
 
     value2.type = RC_VALUE_TYPE_UNSIGNED;
     value2.value.u32 = memref->prior;
-    rc_transform_memref_value(&value2, self->operand2.size);
+    rc_transform_memref_value(&value2, RC_C_OP2_SIZE(self));
 
-    return rc_test_condition_compare(value1.value.u32, value2.value.u32, self->oper);
+    return rc_test_condition_compare(value1.value.u32, value2.value.u32, oper);
   }
 
-  switch (self->oper) {
+  switch (oper) {
     case RC_OPERATOR_EQ:
     case RC_OPERATOR_GE:
     case RC_OPERATOR_LE:
@@ -695,24 +732,25 @@ static int rc_test_condition_compare_memref_to_delta_transformed(rc_condition_t*
 }
 
 static int rc_test_condition_compare_delta_to_memref_transformed(rc_condition_t* self) {
-  const rc_memref_value_t* memref = &self->operand1.value.memref->value;
-  assert(self->operand1.value.memref == self->operand2.value.memref);
+  const rc_memref_value_t* memref = &RC_C_OP1_VAL(self).memref->value;
+  const uint8_t oper = RC_C_OPER(self);
+  assert(RC_C_OP1_VAL(self).memref == RC_C_OP2_VAL(self).memref);
 
   if (memref->changed) {
     rc_typed_value_t value1, value2;
 
     value1.type = RC_VALUE_TYPE_UNSIGNED;
     value1.value.u32 = memref->prior;
-    rc_transform_memref_value(&value1, self->operand1.size);
+    rc_transform_memref_value(&value1, RC_C_OP1_SIZE(self));
 
     value2.type = RC_VALUE_TYPE_UNSIGNED;
     value2.value.u32 = memref->value;
-    rc_transform_memref_value(&value2, self->operand2.size);
+    rc_transform_memref_value(&value2, RC_C_OP2_SIZE(self));
 
-    return rc_test_condition_compare(value1.value.u32, value2.value.u32, self->oper);
+    return rc_test_condition_compare(value1.value.u32, value2.value.u32, oper);
   }
 
-  switch (self->oper) {
+  switch (oper) {
     case RC_OPERATOR_EQ:
     case RC_OPERATOR_GE:
     case RC_OPERATOR_LE:
@@ -727,7 +765,7 @@ int rc_test_condition(rc_condition_t* self, rc_eval_state_t* eval_state) {
   rc_typed_value_t value1, value2;
 
   /* use an optimized comparator whenever possible */
-  switch (self->optimized_comparator) {
+  switch (RC_C_OPT_CMP(self)) {
     case RC_PROCESSING_COMPARE_MEMREF_TO_CONST:
       return rc_test_condition_compare_memref_to_const(self);
     case RC_PROCESSING_COMPARE_MEMREF_TO_DELTA:
@@ -753,20 +791,42 @@ int rc_test_condition(rc_condition_t* self, rc_eval_state_t* eval_state) {
     case RC_PROCESSING_COMPARE_ALWAYS_FALSE:
       return 0;
     default:
+#if defined(RC_COMPACT_CONDITIONS)
+      {
+        rc_operand_t op1, op2;
+        rc_cond_unpack_op1(self, &op1);
+        rc_cond_unpack_op2(self, &op2);
+        rc_evaluate_operand(&value1, &op1, eval_state);
+        rc_evaluate_operand(&value2, &op2, eval_state);
+        return rc_typed_value_compare(&value1, &value2, rc_cond_oper(self));
+      }
+#else
       rc_evaluate_operand(&value1, &self->operand1, eval_state);
       break;
+#endif
   }
 
+#if !defined(RC_COMPACT_CONDITIONS)
   rc_evaluate_operand(&value2, &self->operand2, eval_state);
 
   return rc_typed_value_compare(&value1, &value2, self->oper);
+#endif
 }
 
 void rc_evaluate_condition_value(rc_typed_value_t* value, rc_condition_t* self, rc_eval_state_t* eval_state) {
   rc_typed_value_t amount;
 
+#if defined(RC_COMPACT_CONDITIONS)
+  rc_operand_t op1, op2;
+  rc_cond_unpack_op1(self, &op1);
+  rc_cond_unpack_op2(self, &op2);
+  rc_evaluate_operand(value, &op1, eval_state);
+  rc_evaluate_operand(&amount, &op2, eval_state);
+  rc_typed_value_combine(value, &amount, rc_cond_oper(self));
+#else
   rc_evaluate_operand(value, &self->operand1, eval_state);
   rc_evaluate_operand(&amount, &self->operand2, eval_state);
 
   rc_typed_value_combine(value, &amount, self->oper);
+#endif
 }

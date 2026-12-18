@@ -107,6 +107,16 @@ struct CheatItem {
     char                        tag[16]{};   // Short badge: "RAM", "GENIE", "RAM+GG", "MASTER"
 };
 
+struct CheatMenuEntry {
+    uint16_t    catalog_index{0};
+    std::string desc;
+    char        tag[16]{};
+    bool        enabled{false};
+    bool        is_master{false};
+    bool        has_rom_patches{false};
+    bool        has_live_ops{false};
+};
+
 struct CheatCandidate {
     std::string name;     // Libretro .cht basename (e.g., "Super Mario World (USA)")
     int         score{0}; // Ranking score (higher = stronger match)
@@ -134,11 +144,17 @@ struct CheatDownloadResult {
 
 // Unified GameShark / Action Replay / CodeBreaker / Game Genie cheat engine backed by
 // libretro/libretro-database (.cht). Original ROM files on the SD card are NEVER modified.
-// Works identically whether cheats are enabled before gameplay (ROM Options) or during gameplay.
+// Uses an SD-paged flat binary catalog index so ONLY enabled cheats live in internal SRAM
+// (0 B when 0 enabled, ~1.5 KiB transient window when browsing the Cheats menu).
 class CheatEngine {
 public:
-    static constexpr size_t MAX_CHEATS     = 256;
+    static constexpr size_t MAX_CHEATS     = 512;
     static constexpr size_t MAX_CANDIDATES = 24;
+
+    CheatEngine();
+    ~CheatEngine();
+    CheatEngine(const CheatEngine&) = delete;
+    CheatEngine& operator=(const CheatEngine&) = delete;
 
     // Infer cheat-capable system from SystemType + ROM filename extension (handles External NES/SNES cores)
     static SystemType infer_system(SystemType sys, const std::string& rom_path);
@@ -222,9 +238,8 @@ public:
 
     void clear();
 
-    // Compact cheats_ down to ONLY enabled entries (~150 B/active cheat, 0 B when 0 enabled)
-    // during gameplay while retaining supported_count() and exact orig_byte undo data.
-    // Call expand_from_disk() when opening the Cheats menu to restore all ON+OFF entries.
+    // Compatibility shims: cheats_ now ALWAYS holds ONLY enabled entries (~150 B/active cheat,
+    // 0 B when 0 enabled) while the full working catalog stays paged on SD.
     void compact_for_gameplay();
     bool expand_from_disk(SystemType sys,
                           const std::string& rom_path,
@@ -235,20 +250,26 @@ public:
                           const GbaBiosHookInfo* gba_bios = nullptr,
                           bool snes_wram_direct = false,
                           const std::string& explicit_cht_path = {});
-    bool is_compacted() const { return compacted_; }
+    bool is_compacted() const { return false; }
 
     SystemType system() const { return sys_; }
     bool   snes_wram_direct() const { return snes_wram_direct_; }
-    bool   has_cheats() const { return !cheats_.empty() || (compacted_ && compacted_supported_count_ > 0); }
-    size_t count() const { return cheats_.size(); }
+    bool   has_cheats() const { return catalog_count_ > 0; }
+    size_t count() const { return catalog_count_; }
     size_t raw_parsed_count() const { return raw_parsed_count_; }
     size_t enabled_count() const;
-    size_t supported_count() const;
+    size_t supported_count() const { return catalog_count_; }
+    bool   is_enabled(size_t catalog_idx) const;
     bool   has_active_live_ram() const { return active_live_count_ > 0; }
     bool   needs_live_keypad() const { return active_live_keypad_; }
     const std::string& last_error() const { return last_error_; }
 
-    const std::vector<CheatItem>& items() const { return cheats_; }
+    // Stream ONLY the requested visible slice [start, start + max_count) directly from the flat
+    // SD catalog index (O(1) fseek, ~1.5 KiB transient RAM regardless of total catalog size).
+    size_t read_catalog_window(size_t start, size_t max_count, std::vector<CheatMenuEntry>& out) const;
+    bool   get_catalog_entry(size_t catalog_idx, CheatMenuEntry& out) const;
+
+    const std::vector<CheatItem>& active_items() const { return cheats_; }
     std::vector<uint16_t>         enabled_indices() const;
 
     // Collect sorted (file_off, new_byte) overrides for all currently enabled ROM patches
@@ -274,15 +295,22 @@ public:
                        const std::function<void(bool)>& pause_core_cb = {});
 
 private:
+    uint32_t               slot_id_{0};
     SystemType             sys_{SystemType::Unknown};
     bool                   is_cgb_mode_{false};
     bool                   snes_wram_direct_{false};
+    bool                   md_is_smd_{false};
     uint32_t               rom_sdram_base_{0x3000'0000u};
-    bool                   compacted_{false};
-    uint16_t               compacted_supported_count_{0};
+    uint32_t               rom_size_{0};
+    uint32_t               cart_sram_size_{0};
+    size_t                 catalog_count_{0};
+    std::string            rom_path_;
     std::string            cht_path_;
+    std::string            idx_path_;
+    std::string            dat_path_;
     std::string            last_error_;
-    std::vector<CheatItem> cheats_;
+    std::vector<CheatItem> cheats_;          // Holds ONLY currently enabled cheats!
+    std::vector<uint16_t>  master_indices_;  // Catalog indices of MASTER entries (0-2 entries)
     size_t                 raw_parsed_count_{0};
     size_t                 active_live_count_{0};
     bool                   active_live_keypad_{false};
@@ -360,6 +388,9 @@ private:
     bool compute_md_patched_checksum(uint32_t stub_addr, const std::vector<uint8_t>& stub_bytes,
                                      uint16_t& out_csum) const;
     void flush_md_checksum(hal::FpgaBus& fpga);
+
+    bool        materialize_cheat(size_t catalog_idx, CheatItem& out, FILE* rom_fp_override = nullptr) const;
+    void        remove_index_files();
 
     void sync_master_cheats(hal::FpgaBus* fpga);
     void recompute_active_live_count();

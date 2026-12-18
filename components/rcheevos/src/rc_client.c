@@ -22,6 +22,7 @@
 
 #ifdef ESP_PLATFORM
  #include <esp_heap_caps.h>
+ #include <sys/stat.h>
  static size_t rc_client_sram_free(void) {
    return heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
  }
@@ -38,6 +39,116 @@
    return rc_test_sram_largest();
  }
 #endif
+
+const char* rc_client_get_sd_meta_path(void)
+{
+#ifdef ESP_PLATFORM
+  return "/sdcard/system/.gemos_ra_meta.bin";
+#else
+  return "/tmp/gemos_ra_meta_test.bin";
+#endif
+}
+
+typedef struct rc_client_sd_meta_writer_t {
+  FILE* fp;
+  uint16_t next_index;
+} rc_client_sd_meta_writer_t;
+
+static void rc_client_copy_utf8_trunc(char* dst, size_t dst_sz, const char* src)
+{
+  size_t n;
+  if (!dst || dst_sz == 0)
+    return;
+  if (!src) {
+    dst[0] = '\0';
+    return;
+  }
+  n = strlen(src);
+  if (n >= dst_sz) {
+    n = dst_sz - 1u;
+    while (n > 0 && (((unsigned char)src[n]) & 0xC0u) == 0x80u)
+      --n;
+  }
+  if (n > 0)
+    memcpy(dst, src, n);
+  dst[n] = '\0';
+}
+
+#if defined(RC_CLIENT_SLIM)
+static void rc_client_sd_meta_open(rc_client_sd_meta_writer_t* w)
+{
+  w->fp = NULL;
+  w->next_index = 0;
+#ifdef ESP_PLATFORM
+  mkdir("/sdcard/system", 0775);
+#endif
+  w->fp = fopen(rc_client_get_sd_meta_path(), "wb");
+}
+
+static uint16_t rc_client_sd_meta_write(rc_client_sd_meta_writer_t* w, uint32_t id,
+                                        const char* title, const char* description)
+{
+  rc_client_sd_meta_record_t rec;
+  if (!w || !w->fp || w->next_index == 0xFFFFu)
+    return 0xFFFFu;
+  memset(&rec, 0, sizeof(rec));
+  rec.id = id;
+  rc_client_copy_utf8_trunc(rec.title, sizeof(rec.title), title ? title : "");
+  rc_client_copy_utf8_trunc(rec.description, sizeof(rec.description), description ? description : "");
+  if (fwrite(&rec, sizeof(rec), 1, w->fp) != 1)
+    return 0xFFFFu;
+  return w->next_index++;
+}
+
+static void rc_client_sd_meta_close(rc_client_sd_meta_writer_t* w)
+{
+  if (w && w->fp) {
+    fclose(w->fp);
+    w->fp = NULL;
+  }
+}
+#endif
+
+int rc_client_read_sd_meta(uint32_t meta_index, rc_client_sd_meta_record_t* out)
+{
+  FILE* fp;
+  if (!out || meta_index == 0xFFFFu)
+    return 0;
+  fp = fopen(rc_client_get_sd_meta_path(), "rb");
+  if (!fp)
+    return 0;
+  if (fseek(fp, (long)(meta_index * sizeof(*out)), SEEK_SET) != 0 ||
+      fread(out, sizeof(*out), 1, fp) != 1) {
+    fclose(fp);
+    return 0;
+  }
+  fclose(fp);
+  out->title[sizeof(out->title) - 1u] = '\0';
+  out->description[sizeof(out->description) - 1u] = '\0';
+  return 1;
+}
+
+int rc_client_find_sd_meta_by_id(uint32_t achievement_id, rc_client_sd_meta_record_t* out)
+{
+  FILE* fp;
+  rc_client_sd_meta_record_t rec;
+  if (!out || achievement_id == 0)
+    return 0;
+  fp = fopen(rc_client_get_sd_meta_path(), "rb");
+  if (!fp)
+    return 0;
+  while (fread(&rec, sizeof(rec), 1, fp) == 1) {
+    if (rec.id == achievement_id) {
+      fclose(fp);
+      rec.title[sizeof(rec.title) - 1u] = '\0';
+      rec.description[sizeof(rec.description) - 1u] = '\0';
+      *out = rec;
+      return 1;
+    }
+  }
+  fclose(fp);
+  return 0;
+}
 
 #define RC_CLIENT_UNKNOWN_GAME_ID (uint32_t)-1
 #define RC_CLIENT_RECENT_UNLOCK_DELAY_SECONDS (10 * 60) /* ten minutes */
@@ -228,6 +339,21 @@ void rc_client_destroy(rc_client_t* client)
   rc_mutex_unlock(&client->state.mutex);
 
   rc_client_unload_game(client);
+
+  /* Free any pending heap-allocated award/leaderboard retry callbacks still scheduled on destroy. */
+  {
+    rc_client_scheduled_callback_data_t* cb = client->state.scheduled_callbacks;
+    client->state.scheduled_callbacks = NULL;
+    while (cb) {
+      rc_client_scheduled_callback_data_t* next = cb->next;
+      if (cb->callback == rc_client_award_achievement_retry ||
+          cb->callback == rc_client_submit_leaderboard_entry_retry) {
+        free(cb->data);
+        free(cb);
+      }
+      cb = next;
+    }
+  }
 
 #ifdef RC_CLIENT_SUPPORTS_RAINTEGRATION
   rc_client_unload_raintegration(client);
@@ -986,17 +1112,23 @@ static void rc_client_subset_get_user_game_summary(const rc_client_t* client,
           ++summary->num_unlocked_achievements;
           summary->points_unlocked += achievement->public_.points;
 
+#if !defined(RC_CLIENT_SLIM)
           if (achievement->public_.unlock_time > last_unlock_time)
             last_unlock_time = achievement->public_.unlock_time;
+#endif
 
           if (achievement->public_.type == RC_CLIENT_ACHIEVEMENT_TYPE_PROGRESSION) {
             ++num_unlocked_progression_achievements;
+#if !defined(RC_CLIENT_SLIM)
             if (achievement->public_.unlock_time > last_progression_time)
               last_progression_time = achievement->public_.unlock_time;
+#endif
           }
           else if (achievement->public_.type == RC_CLIENT_ACHIEVEMENT_TYPE_WIN) {
+#if !defined(RC_CLIENT_SLIM)
             if (first_win_time == 0 || achievement->public_.unlock_time < first_win_time)
               first_win_time = achievement->public_.unlock_time;
+#endif
           }
         }
 
@@ -1438,7 +1570,9 @@ static void rc_client_update_legacy_runtime_achievements(rc_client_game_info_t* 
       for (; achievement < stop; ++achievement) {
         if (achievement->public_.state == RC_CLIENT_ACHIEVEMENT_STATE_ACTIVE) {
           trigger->id = achievement->public_.id;
+#if !defined(RC_CLIENT_SLIM)
           memcpy(trigger->md5, achievement->md5, 16);
+#endif
           trigger->trigger = achievement->trigger;
           ++trigger;
         }
@@ -1502,8 +1636,10 @@ static uint32_t rc_client_subset_toggle_hardcore_achievements(rc_client_subset_i
       }
     }
     else {
+#if !defined(RC_CLIENT_SLIM)
       achievement->public_.unlock_time = (active_bit == RC_CLIENT_ACHIEVEMENT_UNLOCKED_HARDCORE) ?
           achievement->unlock_time_hardcore : achievement->unlock_time_softcore;
+#endif
 
       if (achievement->public_.state == RC_CLIENT_ACHIEVEMENT_STATE_ACTIVE ||
           achievement->public_.state == RC_CLIENT_ACHIEVEMENT_STATE_INACTIVE) {
@@ -1720,10 +1856,12 @@ static void rc_client_apply_unlocks(rc_client_subset_info_t* subset, rc_api_unlo
       if (scan->public_.id == unlock->achievement_id) {
         scan->public_.unlocked |= mode;
 
+#if !defined(RC_CLIENT_SLIM)
         if (mode & RC_CLIENT_ACHIEVEMENT_UNLOCKED_HARDCORE)
           scan->unlock_time_hardcore = unlock->when;
         if (mode & RC_CLIENT_ACHIEVEMENT_UNLOCKED_SOFTCORE)
           scan->unlock_time_softcore = unlock->when;
+#endif
 
         if (scan == start)
           ++start;
@@ -2070,7 +2208,8 @@ static void rc_client_copy_single_achievement(rc_client_load_state_t* load_state
     rc_buffer_t* buffer,
     rc_client_achievement_info_t* achievements,
     rc_client_achievement_info_t* achievement,
-    const rc_api_achievement_definition_t* read)
+    const rc_api_achievement_definition_t* read,
+    rc_client_sd_meta_writer_t* meta_writer)
 {
   rc_client_achievement_info_t* scan;
   rc_preparse_state_t preparse;
@@ -2079,31 +2218,38 @@ static void rc_client_copy_single_achievement(rc_client_load_state_t* load_state
   int trigger_size;
   char* copied;
 
+#if defined(RC_CLIENT_SLIM)
+  achievement->meta_index = rc_client_sd_meta_write(meta_writer, read->id, read->title, read->description);
+  achievement->public_.title = "";
+  achievement->public_.description = "";
+  (void)copied;
+#else
+  (void)meta_writer;
   copied = rc_buffer_strcpy(buffer, read->title ? read->title : "");
   achievement->public_.title = copied ? copied : "";
   copied = rc_buffer_strcpy(buffer, read->description ? read->description : "");
   achievement->public_.description = copied ? copied : "";
   snprintf(achievement->public_.badge_name, sizeof(achievement->public_.badge_name), "%s",
            read->badge_name ? read->badge_name : "");
+#endif
   achievement->public_.id = read->id;
   achievement->public_.points = read->points;
   achievement->public_.category = (read->category != RC_ACHIEVEMENT_CATEGORY_CORE) ?
     RC_CLIENT_ACHIEVEMENT_CATEGORY_UNOFFICIAL : RC_CLIENT_ACHIEVEMENT_CATEGORY_CORE;
+  achievement->public_.type = read->type; /* assert: mapping is 1:1 */
+#if !defined(RC_CLIENT_SLIM)
   achievement->public_.rarity = read->rarity;
   achievement->public_.rarity_hardcore = read->rarity_hardcore;
-  achievement->public_.type = read->type; /* assert: mapping is 1:1 */
-#if !defined(ESP_PLATFORM) && !defined(RC_TEST_MEM_CAP)
   copied = rc_buffer_strcpy(buffer, read->badge_url ? read->badge_url : "");
   achievement->public_.badge_url = copied ? copied : "";
   copied = rc_buffer_strcpy(buffer, read->badge_locked_url ? read->badge_locked_url : "");
   achievement->public_.badge_locked_url = copied ? copied : "";
-#else
-  achievement->public_.badge_url = "";
-  achievement->public_.badge_locked_url = "";
 #endif
 
   memaddr = read->definition ? read->definition : "";
+#if !defined(RC_CLIENT_SLIM)
   rc_runtime_checksum(memaddr, achievement->md5);
+#endif
 
   rc_init_preparse_state(&preparse);
   preparse.parse.existing_memrefs = load_state->game->runtime.memrefs;
@@ -2135,15 +2281,15 @@ static void rc_client_copy_single_achievement(rc_client_load_state_t* load_state
     memset(&preparse.parse.scratch.objs, 0, sizeof(preparse.parse.scratch.objs));
 
 #if defined(ESP_PLATFORM) || defined(RC_TEST_MEM_CAP)
-    /* Preserve at least 20 KiB free (alongside the 24 KiB tls_guard + reusable obj_buf,
-     * yielding >= ~53 KiB free / >= 24 KiB largest post-load) AND verify a contiguous block
-     * exists before requesting a new chunk so mega-triggers (20-25 KiB) never starve mbedTLS
-     * (startsession / awardachievement / cheat downloads) or fragment the heap. */
+    /* Preserve at least 16 KiB free (alongside the 24 KiB tls_guard + reusable obj_buf,
+     * yielding >= ~44+ KiB free / >= 24 KiB largest for startsession, plus +55 KiB once
+     * Wi-Fi parks after pre-launch!) AND verify a contiguous block exists before requesting
+     * a new chunk so mega-triggers never starve mbedTLS or fragment the heap. */
     if (!rc_buffer_has_space(buffer, (size_t)trigger_size)) {
       size_t chunk_alloc = (sizeof(rc_buffer_chunk_t) + (size_t)trigger_size + 0xFFu) & ~0xFFu;
       if (chunk_alloc < 2048u)
         chunk_alloc = 2048u;
-      if (rc_client_sram_free() < chunk_alloc + (20u * 1024u) ||
+      if (rc_client_sram_free() < chunk_alloc + (16u * 1024u) ||
           rc_client_sram_largest() < chunk_alloc) {
         sram_floor_hit = 1;
       }
@@ -2190,10 +2336,10 @@ static void rc_client_copy_single_achievement(rc_client_load_state_t* load_state
 
   rc_destroy_preparse_state(&preparse);
 
+#if !defined(RC_CLIENT_SLIM)
   achievement->created_time = read->created;
   achievement->updated_time = read->updated;
 
-#if !defined(ESP_PLATFORM) && !defined(RC_TEST_MEM_CAP)
   scan = achievement;
   while (scan > achievements) {
     --scan;
@@ -2209,13 +2355,13 @@ static void rc_client_copy_single_achievement(rc_client_load_state_t* load_state
 #else
   (void)scan;
   (void)achievements;
-  achievement->author = "";
 #endif
 }
 
 static void rc_client_copy_achievements(rc_client_load_state_t* load_state,
     rc_client_subset_info_t* subset,
-    const rc_api_achievement_definition_t* achievement_definitions, uint32_t num_achievements)
+    const rc_api_achievement_definition_t* achievement_definitions, uint32_t num_achievements,
+    rc_client_sd_meta_writer_t* meta_writer)
 {
   const rc_api_achievement_definition_t* read;
   const rc_api_achievement_definition_t* stop;
@@ -2245,7 +2391,7 @@ static void rc_client_copy_achievements(rc_client_load_state_t* load_state,
       return;
   }
 
-#ifndef ESP_PLATFORM
+#if !defined(RC_CLIENT_SLIM)
   /* preallocate space for achievements */
   size = 24 /* assume average title length of 24 */
       + 48 /* assume average description length of 48 */
@@ -2272,7 +2418,7 @@ static void rc_client_copy_achievements(rc_client_load_state_t* load_state,
     if (read->category != RC_ACHIEVEMENT_CATEGORY_CORE && !load_state->client->state.unofficial_enabled)
       continue;
 
-    rc_client_copy_single_achievement(load_state, buffer, achievements, achievement, read);
+    rc_client_copy_single_achievement(load_state, buffer, achievements, achievement, read, meta_writer);
     ++achievement;
   }
 
@@ -2693,7 +2839,8 @@ static int rc_client_stream_copy_subset_achievements(rc_client_load_state_t* loa
                                                      FILE* fp,
                                                      long ach_offset,
                                                      uint32_t expected_count,
-                                                     size_t max_obj_len)
+                                                     size_t max_obj_len,
+                                                     rc_client_sd_meta_writer_t* meta_writer)
 {
   rc_buffer_t* buffer = &load_state->game->buffer;
   rc_client_achievement_info_t* achievements;
@@ -2719,15 +2866,15 @@ static int rc_client_stream_copy_subset_achievements(rc_client_load_state_t* loa
   if (want_cap < 1024u)
     want_cap = 1024u;
 #if defined(ESP_PLATFORM) || defined(RC_TEST_MEM_CAP)
-  if (want_cap > 16384u)
-    want_cap = 16384u;
+  if (want_cap > 32768u)
+    want_cap = 32768u;
 #else
   if (want_cap > 65536u)
     want_cap = 65536u;
 #endif
 
   {
-    static const size_t fallbacks[] = { 12288u, 8192u, 4096u, 2048u, 1024u };
+    static const size_t fallbacks[] = { 24576u, 16384u, 12288u, 8192u, 4096u, 2048u, 1024u };
     size_t fi;
     obj_data = (char*)malloc(want_cap);
     if (obj_data) {
@@ -2834,7 +2981,7 @@ static int rc_client_stream_copy_subset_achievements(rc_client_load_state_t* loa
     pres = rc_api_process_single_achievement_json(&one_resp, &one_ach, obj_data, obj_len);
     if (pres == RC_OK) {
       if (one_ach.category == RC_ACHIEVEMENT_CATEGORY_CORE || load_state->client->state.unofficial_enabled) {
-        rc_client_copy_single_achievement(load_state, buffer, achievements, &achievements[kept], &one_ach);
+        rc_client_copy_single_achievement(load_state, buffer, achievements, &achievements[kept], &one_ach, meta_writer);
         if (!achievements[kept].trigger)
           ++disabled_count;
         ++kept;
@@ -2969,48 +3116,58 @@ static void rc_client_fetch_game_sets_callback(const rc_api_server_response_t* s
     }
 
     /* process the game data */
-    next_subset = &first_subset;
-    for (set_index = 0; set_index < fetch_game_sets_response.num_sets; ++set_index) {
-      rc_api_achievement_set_definition_t* set = &fetch_game_sets_response.sets[set_index];
-      rc_client_subset_info_t* subset;
+    {
+      rc_client_sd_meta_writer_t meta_writer;
+      memset(&meta_writer, 0, sizeof(meta_writer));
+#if defined(RC_CLIENT_SLIM)
+      rc_client_sd_meta_open(&meta_writer);
+#endif
+      next_subset = &first_subset;
+      for (set_index = 0; set_index < fetch_game_sets_response.num_sets; ++set_index) {
+        rc_api_achievement_set_definition_t* set = &fetch_game_sets_response.sets[set_index];
+        rc_client_subset_info_t* subset;
 
-      subset = (rc_client_subset_info_t*)rc_buffer_alloc(&load_state->game->buffer, sizeof(rc_client_subset_info_t));
-      if (!subset) {
-        stream_oom = 1;
-        break;
-      }
-      memset(subset, 0, sizeof(*subset));
-      subset->public_.id = set->id;
-      subset->active = 1;
-      snprintf(subset->public_.badge_name, sizeof(subset->public_.badge_name), "%s", set->image_name);
-      subset->public_.badge_url = rc_buffer_strcpy(&load_state->game->buffer, set->image_url);
-      if (!subset->public_.badge_url) subset->public_.badge_url = "";
-      subset->public_.title = rc_buffer_strcpy(&load_state->game->buffer, set->title);
-      if (!subset->public_.title) subset->public_.title = "";
-
-      if (stream_fp && set_index < stream_num_subsets && stream_subsets[set_index].ach_count > 0) {
-        if (!rc_client_stream_copy_subset_achievements(load_state, subset, stream_fp,
-              stream_subsets[set_index].ach_offset, stream_subsets[set_index].ach_count,
-              stream_subsets[set_index].max_obj_len)) {
+        subset = (rc_client_subset_info_t*)rc_buffer_alloc(&load_state->game->buffer, sizeof(rc_client_subset_info_t));
+        if (!subset) {
           stream_oom = 1;
           break;
         }
-      }
-      else {
-        rc_client_copy_achievements(load_state, subset, set->achievements, set->num_achievements);
-      }
-      rc_client_copy_leaderboards(load_state, subset, set->leaderboards, set->num_leaderboards);
+        memset(subset, 0, sizeof(*subset));
+        subset->public_.id = set->id;
+        subset->active = 1;
+        snprintf(subset->public_.badge_name, sizeof(subset->public_.badge_name), "%s", set->image_name);
+        subset->public_.badge_url = rc_buffer_strcpy(&load_state->game->buffer, set->image_url);
+        if (!subset->public_.badge_url) subset->public_.badge_url = "";
+        subset->public_.title = rc_buffer_strcpy(&load_state->game->buffer, set->title);
+        if (!subset->public_.title) subset->public_.title = "";
 
-      if (set->type == RC_ACHIEVEMENT_SET_TYPE_CORE) {
-        if (!first_subset)
+        if (stream_fp && set_index < stream_num_subsets && stream_subsets[set_index].ach_count > 0) {
+          if (!rc_client_stream_copy_subset_achievements(load_state, subset, stream_fp,
+                stream_subsets[set_index].ach_offset, stream_subsets[set_index].ach_count,
+                stream_subsets[set_index].max_obj_len, &meta_writer)) {
+            stream_oom = 1;
+            break;
+          }
+        }
+        else {
+          rc_client_copy_achievements(load_state, subset, set->achievements, set->num_achievements, &meta_writer);
+        }
+        rc_client_copy_leaderboards(load_state, subset, set->leaderboards, set->num_leaderboards);
+
+        if (set->type == RC_ACHIEVEMENT_SET_TYPE_CORE) {
+          if (!first_subset)
+            next_subset = &subset->next;
+          subset->next = first_subset;
+          first_subset = subset;
+        }
+        else {
+          *next_subset = subset;
           next_subset = &subset->next;
-        subset->next = first_subset;
-        first_subset = subset;
+        }
       }
-      else {
-        *next_subset = subset;
-        next_subset = &subset->next;
-      }
+#if defined(RC_CLIENT_SLIM)
+      rc_client_sd_meta_close(&meta_writer);
+#endif
     }
 
     if (stream_oom) {
@@ -3864,6 +4021,9 @@ void rc_client_unload_game(rc_client_t* client)
 
     RC_CLIENT_LOG_INFO_FORMATTED(client, "Unloading game %u", game->public_.id);
     rc_client_free_game(game);
+#if defined(RC_CLIENT_SLIM)
+    remove(rc_client_get_sd_meta_path());
+#endif
   }
 }
 
@@ -4770,9 +4930,14 @@ static void rc_client_update_achievement_display_information(rc_client_t* client
 
   if (achievement->public_.state == RC_CLIENT_ACHIEVEMENT_STATE_UNLOCKED) {
     /* achievement unlocked */
+#if !defined(RC_CLIENT_SLIM)
     if (achievement->public_.unlock_time >= recent_unlock_time) {
       new_bucket = RC_CLIENT_ACHIEVEMENT_BUCKET_RECENTLY_UNLOCKED;
-    } else {
+    } else
+#else
+    (void)recent_unlock_time;
+#endif
+    {
       new_bucket = RC_CLIENT_ACHIEVEMENT_BUCKET_UNLOCKED;
 
       if (client->state.disconnect && rc_client_is_award_achievement_pending(client, achievement->public_.id))
@@ -4872,9 +5037,15 @@ static int rc_client_compare_achievement_unlock_times(const void* a, const void*
 {
   const rc_client_achievement_t* unlock_a = *(const rc_client_achievement_t**)a;
   const rc_client_achievement_t* unlock_b = *(const rc_client_achievement_t**)b;
+#if defined(RC_CLIENT_SLIM)
+  if (unlock_b->id == unlock_a->id)
+    return 0;
+  return (unlock_a->id < unlock_b->id) ? -1 : 1;
+#else
   if (unlock_b->unlock_time == unlock_a->unlock_time)
     return 0;
   return (unlock_b->unlock_time < unlock_a->unlock_time) ? -1 : 1;
+#endif
 }
 
 static int rc_client_compare_achievement_progress(const void* a, const void* b)
@@ -5256,11 +5427,110 @@ const rc_client_achievement_t* rc_client_get_next_achievement_info(rc_client_t* 
 }
 
 
+uint32_t rc_client_count_core_achievements(const rc_client_t* client)
+{
+  const rc_client_subset_info_t* subset;
+  uint32_t total = 0;
+  if (!client || !client->game)
+    return 0;
+
+  for (subset = client->game->subsets; subset; subset = subset->next) {
+    const rc_client_achievement_info_t* ach = subset->achievements;
+    const rc_client_achievement_info_t* stop = ach + subset->public_.num_achievements;
+    if (!subset->active || !ach)
+      continue;
+    for (; ach < stop; ++ach) {
+      if (ach->public_.category == RC_CLIENT_ACHIEVEMENT_CATEGORY_CORE &&
+          ach->public_.id < RC_CLIENT_ACHIEVEMENT_WARNING_ID) {
+        ++total;
+      }
+    }
+  }
+  return total;
+}
+
+uint32_t rc_client_get_core_achievements_page(rc_client_t* client,
+                                              uint32_t start,
+                                              uint32_t max_count,
+                                              const rc_client_achievement_t** out_items,
+                                              uint16_t* out_meta_indices)
+{
+  static const uint8_t kBucketOrder[] = {
+    RC_CLIENT_ACHIEVEMENT_BUCKET_ACTIVE_CHALLENGE,
+    RC_CLIENT_ACHIEVEMENT_BUCKET_RECENTLY_UNLOCKED,
+    RC_CLIENT_ACHIEVEMENT_BUCKET_ALMOST_THERE,
+    RC_CLIENT_ACHIEVEMENT_BUCKET_UNSYNCED,
+    RC_CLIENT_ACHIEVEMENT_BUCKET_LOCKED,
+    RC_CLIENT_ACHIEVEMENT_BUCKET_UNSUPPORTED,
+    RC_CLIENT_ACHIEVEMENT_BUCKET_UNLOCKED,
+    RC_CLIENT_ACHIEVEMENT_BUCKET_UNKNOWN
+  };
+  uint32_t pos = 0;
+  uint32_t collected = 0;
+  size_t bi;
+  rc_client_subset_info_t* subset;
+  const time_t recent_unlock_time = time(NULL) - RC_CLIENT_RECENT_UNLOCK_DELAY_SECONDS;
+
+  if (!client || !client->game || !out_items || max_count == 0)
+    return 0;
+
+  rc_mutex_lock(&client->state.mutex);
+
+  for (subset = client->game->subsets; subset; subset = subset->next) {
+    rc_client_achievement_info_t* ach = subset->achievements;
+    rc_client_achievement_info_t* stop = ach + subset->public_.num_achievements;
+    if (!subset->active || !ach)
+      continue;
+    for (; ach < stop; ++ach) {
+      if (ach->public_.category == RC_CLIENT_ACHIEVEMENT_CATEGORY_CORE &&
+          ach->public_.id < RC_CLIENT_ACHIEVEMENT_WARNING_ID) {
+        rc_client_update_achievement_display_information(client, ach, recent_unlock_time);
+      }
+    }
+  }
+
+  for (bi = 0; bi < sizeof(kBucketOrder) / sizeof(kBucketOrder[0]) && collected < max_count; ++bi) {
+    const uint8_t want_bucket = kBucketOrder[bi];
+    for (subset = client->game->subsets; subset && collected < max_count; subset = subset->next) {
+      const rc_client_achievement_info_t* ach = subset->achievements;
+      const rc_client_achievement_info_t* stop = ach + subset->public_.num_achievements;
+      if (!subset->active || !ach)
+        continue;
+      for (; ach < stop && collected < max_count; ++ach) {
+        if (ach->public_.category != RC_CLIENT_ACHIEVEMENT_CATEGORY_CORE ||
+            ach->public_.id >= RC_CLIENT_ACHIEVEMENT_WARNING_ID)
+          continue;
+        if (ach->public_.bucket != want_bucket)
+          continue;
+        if (pos >= start) {
+          out_items[collected] = &ach->public_;
+          if (out_meta_indices) {
+#if defined(RC_CLIENT_SLIM)
+            out_meta_indices[collected] = ach->meta_index;
+#else
+            out_meta_indices[collected] = 0xFFFFu;
+#endif
+          }
+          ++collected;
+        }
+        ++pos;
+      }
+    }
+  }
+
+  rc_mutex_unlock(&client->state.mutex);
+  return collected;
+}
+
 int rc_client_achievement_get_image_url(const rc_client_achievement_t* achievement, int state, char buffer[], size_t buffer_size)
 {
   const int image_type = (state == RC_CLIENT_ACHIEVEMENT_STATE_UNLOCKED) ?
       RC_IMAGE_TYPE_ACHIEVEMENT : RC_IMAGE_TYPE_ACHIEVEMENT_LOCKED;
 
+#if defined(RC_CLIENT_SLIM)
+  (void)achievement;
+  return rc_client_get_image_url(buffer, buffer_size, image_type, "00000");
+#else
   if (!achievement || !achievement->badge_name[0])
     return rc_client_get_image_url(buffer, buffer_size, image_type, "00000");
 
@@ -5283,6 +5553,7 @@ int rc_client_achievement_get_image_url(const rc_client_achievement_t* achieveme
   }
 
   return rc_client_get_image_url(buffer, buffer_size, image_type, achievement->badge_name);
+#endif
 }
 
 typedef struct rc_client_award_achievement_callback_data_t
@@ -5465,15 +5736,19 @@ static void rc_client_award_achievement(rc_client_t* client, rc_client_achieveme
   rc_mutex_lock(&client->state.mutex);
 
   if (client->state.hardcore) {
+#if !defined(RC_CLIENT_SLIM)
     achievement->public_.unlock_time = achievement->unlock_time_hardcore = time(NULL);
     if (achievement->unlock_time_softcore == 0)
       achievement->unlock_time_softcore = achievement->unlock_time_hardcore;
+#endif
 
     /* adjust score now - will get accurate score back from server */
     client->user.score += achievement->public_.points;
   }
   else {
+#if !defined(RC_CLIENT_SLIM)
     achievement->public_.unlock_time = achievement->unlock_time_softcore = time(NULL);
+#endif
 
     /* adjust score now - will get accurate score back from server */
     client->user.score_softcore += achievement->public_.points;

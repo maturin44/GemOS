@@ -314,12 +314,60 @@ static int rc_runtime_progress_write_condset(rc_runtime_progress_t* progress, rc
 {
   rc_condition_t* cond;
   uint32_t flags;
+#if defined(RC_COMPACT_CONDITIONS)
+  const rc_cond_ext_hits_t* ext_hits = rc_condset_get_ext_hits(condset);
+  const uint32_t num_eval = rc_condset_num_eval_conditions(condset);
+  uint32_t i;
+#endif
 
   if (progress->offset + 4 > progress->buffer_size)
     return RC_INSUFFICIENT_BUFFER;
 
   rc_runtime_progress_write_uint(progress, condset->is_paused);
 
+#if defined(RC_COMPACT_CONDITIONS)
+  cond = rc_condset_get_conditions(condset);
+  for (i = 0; i < num_eval; ++i, ++cond) {
+    rc_operand_t op1, op2;
+    rc_cond_unpack_op1(cond, &op1);
+    rc_cond_unpack_op2(cond, &op2);
+    flags = (rc_cond_is_true(cond) & RC_COND_FLAG_IS_TRUE_MASK);
+
+    if (rc_runtime_progress_is_indirect_memref(&op1)) {
+      flags |= RC_COND_FLAG_OPERAND1_IS_INDIRECT_MEMREF;
+      if (op1.value.memref->value.changed)
+        flags |= RC_COND_FLAG_OPERAND1_MEMREF_CHANGED_THIS_FRAME;
+    }
+
+    if (rc_runtime_progress_is_indirect_memref(&op2)) {
+      flags |= RC_COND_FLAG_OPERAND2_IS_INDIRECT_MEMREF;
+      if (op2.value.memref->value.changed)
+        flags |= RC_COND_FLAG_OPERAND2_MEMREF_CHANGED_THIS_FRAME;
+    }
+
+    if (progress->offset + 8 > progress->buffer_size)
+      return RC_INSUFFICIENT_BUFFER;
+
+    rc_runtime_progress_write_uint(progress, rc_cond_get_cur_hits(cond, ext_hits));
+    rc_runtime_progress_write_uint(progress, flags);
+
+    if (flags & RC_COND_FLAG_OPERAND1_IS_INDIRECT_MEMREF) {
+      if (progress->offset + 8 > progress->buffer_size)
+        return RC_INSUFFICIENT_BUFFER;
+
+      rc_runtime_progress_write_uint(progress, op1.value.memref->value.value);
+      rc_runtime_progress_write_uint(progress, op1.value.memref->value.prior);
+    }
+
+    if (flags & RC_COND_FLAG_OPERAND2_IS_INDIRECT_MEMREF) {
+      if (progress->offset + 8 > progress->buffer_size)
+        return RC_INSUFFICIENT_BUFFER;
+
+      rc_runtime_progress_write_uint(progress, op2.value.memref->value.value);
+      rc_runtime_progress_write_uint(progress, op2.value.memref->value.prior);
+    }
+  }
+#else
   cond = condset->conditions;
   while (cond) {
     flags = (cond->is_true & RC_COND_FLAG_IS_TRUE_MASK);
@@ -360,6 +408,7 @@ static int rc_runtime_progress_write_condset(rc_runtime_progress_t* progress, rc
 
     cond = cond->next;
   }
+#endif
 
   return RC_OK;
 }
@@ -368,9 +417,44 @@ static int rc_runtime_progress_read_condset(rc_runtime_progress_t* progress, rc_
 {
   rc_condition_t* cond;
   uint32_t flags;
+#if defined(RC_COMPACT_CONDITIONS)
+  rc_cond_ext_hits_t* ext_hits = rc_condset_get_ext_hits(condset);
+  const uint32_t num_eval = rc_condset_num_eval_conditions(condset);
+  uint32_t i;
+#endif
 
   condset->is_paused = (char)rc_runtime_progress_read_uint(progress);
 
+#if defined(RC_COMPACT_CONDITIONS)
+  cond = rc_condset_get_conditions(condset);
+  for (i = 0; i < num_eval; ++i, ++cond) {
+    rc_operand_t op1, op2;
+    rc_cond_set_cur_hits(cond, ext_hits, rc_runtime_progress_read_uint(progress));
+    flags = rc_runtime_progress_read_uint(progress);
+
+    rc_cond_set_is_true(cond, (uint8_t)(flags & RC_COND_FLAG_IS_TRUE_MASK));
+    rc_cond_unpack_op1(cond, &op1);
+    rc_cond_unpack_op2(cond, &op2);
+
+    if (flags & RC_COND_FLAG_OPERAND1_IS_INDIRECT_MEMREF) {
+      if (!rc_operand_is_memref(&op1))
+        return RC_INVALID_STATE;
+
+      op1.value.memref->value.value = rc_runtime_progress_read_uint(progress);
+      op1.value.memref->value.prior = rc_runtime_progress_read_uint(progress);
+      op1.value.memref->value.changed = (flags & RC_COND_FLAG_OPERAND1_MEMREF_CHANGED_THIS_FRAME) ? 1 : 0;
+    }
+
+    if (flags & RC_COND_FLAG_OPERAND2_IS_INDIRECT_MEMREF) {
+      if (!rc_operand_is_memref(&op2))
+        return RC_INVALID_STATE;
+
+      op2.value.memref->value.value = rc_runtime_progress_read_uint(progress);
+      op2.value.memref->value.prior = rc_runtime_progress_read_uint(progress);
+      op2.value.memref->value.changed = (flags & RC_COND_FLAG_OPERAND2_MEMREF_CHANGED_THIS_FRAME) ? 1 : 0;
+    }
+  }
+#else
   cond = condset->conditions;
   while (cond) {
     cond->current_hits = rc_runtime_progress_read_uint(progress);
@@ -398,6 +482,7 @@ static int rc_runtime_progress_read_condset(rc_runtime_progress_t* progress, rc_
 
     cond = cond->next;
   }
+#endif
 
   return RC_OK;
 }
@@ -412,10 +497,23 @@ static uint32_t rc_runtime_progress_should_serialize_variable_condset(const rc_c
 
   /* if any conditions has required hits, must serialize */
   /* ASSERT: Measured with comparison and no explicit target will set hit target to 0xFFFFFFFF */
+#if defined(RC_COMPACT_CONDITIONS)
+  {
+    const rc_cond_ext_hits_t* ext_hits = rc_condset_get_ext_hits(conditions);
+    const uint32_t num_eval = rc_condset_num_eval_conditions(conditions);
+    uint32_t i;
+    condition = rc_condset_get_conditions((rc_condset_t*)conditions);
+    for (i = 0; i < num_eval; ++i) {
+      if (rc_cond_get_req_hits(&condition[i], ext_hits) > 0)
+        return RC_VAR_FLAG_HAS_COND_DATA;
+    }
+  }
+#else
   for (condition = conditions->conditions; condition; condition = condition->next) {
     if (condition->required_hits > 0)
       return RC_VAR_FLAG_HAS_COND_DATA;
   }
+#endif
 
   /* can safely be reset without affecting behavior */
   return 0;
