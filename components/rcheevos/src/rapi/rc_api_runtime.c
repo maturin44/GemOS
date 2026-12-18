@@ -108,7 +108,53 @@ int rc_api_process_fetch_game_data_response(rc_api_fetch_game_data_response_t* r
   return rc_api_process_fetch_game_data_server_response(response, &response_obj);
 }
 
-static int rc_api_process_fetch_game_data_achievements(rc_api_response_t* response, rc_api_achievement_definition_t* achievement, rc_json_field_t* array_field) {
+static int rc_json_get_string_inplace(const char** out, const rc_json_field_t* field) {
+  char* src;
+  char* dst;
+  const char* scan;
+  const char* end;
+
+  if (!field->value_start || !field->value_end)
+    return 0;
+
+  src = (char*)field->value_start;
+  end = field->value_end;
+  if (src >= end)
+    return 0;
+
+  if (*src == '"') {
+    ++src;
+    if (end <= src || end[-1] != '"')
+      return 0;
+    --end;
+    for (scan = src; scan < end; ++scan) {
+      if (*scan == '\\' && (scan + 1) < end) {
+        if (scan[1] == 'u')
+          return 0; /* let rc_json_get_required_string decode \uXXXX escapes */
+        ++scan;
+      }
+    }
+    *out = dst = src;
+    while (src < end) {
+      if (*src == '\\' && (src + 1) < end) {
+        ++src;
+        if (*src == 'n') { *dst++ = '\n'; ++src; continue; }
+        if (*src == 'r') { *dst++ = '\r'; ++src; continue; }
+        if (*src == 't') { *dst++ = '\t'; ++src; continue; }
+      }
+      *dst++ = *src++;
+    }
+    *dst = '\0';
+    return 1;
+  }
+
+  return 0;
+}
+
+static int rc_api_process_fetch_game_data_achievements_ex(rc_api_response_t* response,
+                                                          rc_api_achievement_definition_t* achievement,
+                                                          rc_json_field_t* array_field,
+                                                          int inplace_memaddr) {
   rc_json_iterator_t iterator;
   const char* last_author = "";
   const char* last_author_field = "";
@@ -148,39 +194,57 @@ static int rc_api_process_fetch_game_data_achievements(rc_api_response_t* respon
       return RC_MISSING_VALUE;
     if (!rc_json_get_required_unum(&achievement->points, response, &achievement_fields[4], "Points"))
       return RC_MISSING_VALUE;
-    if (!rc_json_get_required_string(&achievement->definition, response, &achievement_fields[5], "MemAddr"))
-      return RC_MISSING_VALUE;
+    if (inplace_memaddr) {
+      if (!rc_json_get_string_inplace(&achievement->definition, &achievement_fields[5])) {
+        if (!rc_json_get_required_string(&achievement->definition, response, &achievement_fields[5], "MemAddr"))
+          return RC_MISSING_VALUE;
+      }
+    }
+    else {
+      if (!rc_json_get_required_string(&achievement->definition, response, &achievement_fields[5], "MemAddr"))
+        return RC_MISSING_VALUE;
+    }
     if (!rc_json_get_required_string(&achievement->badge_name, response, &achievement_fields[7], "BadgeName"))
       return RC_MISSING_VALUE;
 
-    rc_json_get_optional_string(&achievement->badge_url, response, &achievement_fields[13], "BadgeURL", "");
-#ifndef ESP_PLATFORM
-    if (!achievement->badge_url || !achievement->badge_url[0])
-      achievement->badge_url = rc_api_build_avatar_url(&response->buffer, RC_IMAGE_TYPE_ACHIEVEMENT, achievement->badge_name);
-#endif
-
-    rc_json_get_optional_string(&achievement->badge_locked_url, response, &achievement_fields[14], "BadgeLockedURL", "");
-#ifndef ESP_PLATFORM
-    if (!achievement->badge_locked_url || !achievement->badge_locked_url[0])
-      achievement->badge_locked_url = rc_api_build_avatar_url(&response->buffer, RC_IMAGE_TYPE_ACHIEVEMENT_LOCKED, achievement->badge_name);
-#endif
-
-    len = achievement_fields[6].value_end - achievement_fields[6].value_start;
-    if (len == last_author_len && memcmp(achievement_fields[6].value_start, last_author_field, len) == 0) {
-      achievement->author = last_author;
+#if defined(ESP_PLATFORM) || defined(RC_TEST_MEM_CAP)
+    if (inplace_memaddr) {
+      achievement->badge_url = "";
+      achievement->badge_locked_url = "";
+      achievement->author = "";
     }
-    else {
-      if (!rc_json_get_required_string(&achievement->author, response, &achievement_fields[6], "Author"))
-        return RC_MISSING_VALUE;
+    else
+#endif
+    {
+      rc_json_get_optional_string(&achievement->badge_url, response, &achievement_fields[13], "BadgeURL", "");
+#ifndef ESP_PLATFORM
+      if (!achievement->badge_url || !achievement->badge_url[0])
+        achievement->badge_url = rc_api_build_avatar_url(&response->buffer, RC_IMAGE_TYPE_ACHIEVEMENT, achievement->badge_name);
+#endif
 
-      if (achievement->author == NULL) {
-        /* ensure we don't pass NULL out to client */
-        last_author = achievement->author = "";
-        last_author_len = 0;
-      } else {
-        last_author = achievement->author;
-        last_author_field = achievement_fields[6].value_start;
-        last_author_len = len;
+      rc_json_get_optional_string(&achievement->badge_locked_url, response, &achievement_fields[14], "BadgeLockedURL", "");
+#ifndef ESP_PLATFORM
+      if (!achievement->badge_locked_url || !achievement->badge_locked_url[0])
+        achievement->badge_locked_url = rc_api_build_avatar_url(&response->buffer, RC_IMAGE_TYPE_ACHIEVEMENT_LOCKED, achievement->badge_name);
+#endif
+
+      len = achievement_fields[6].value_end - achievement_fields[6].value_start;
+      if (len == last_author_len && memcmp(achievement_fields[6].value_start, last_author_field, len) == 0) {
+        achievement->author = last_author;
+      }
+      else {
+        if (!rc_json_get_required_string(&achievement->author, response, &achievement_fields[6], "Author"))
+          return RC_MISSING_VALUE;
+
+        if (achievement->author == NULL) {
+          /* ensure we don't pass NULL out to client */
+          last_author = achievement->author = "";
+          last_author_len = 0;
+        } else {
+          last_author = achievement->author;
+          last_author_field = achievement_fields[6].value_start;
+          last_author_len = len;
+        }
       }
     }
 
@@ -227,9 +291,13 @@ static int rc_api_process_fetch_game_data_achievements(rc_api_response_t* respon
   return RC_OK;
 }
 
+static int rc_api_process_fetch_game_data_achievements(rc_api_response_t* response, rc_api_achievement_definition_t* achievement, rc_json_field_t* array_field) {
+  return rc_api_process_fetch_game_data_achievements_ex(response, achievement, array_field, 0);
+}
+
 int rc_api_process_single_achievement_json(rc_api_response_t* response,
                                            rc_api_achievement_definition_t* achievement,
-                                           const char* obj_json, size_t obj_json_len) {
+                                           char* obj_json, size_t obj_json_len) {
   rc_json_field_t array_field;
   int result;
   memset(&array_field, 0, sizeof(array_field));
@@ -237,7 +305,7 @@ int rc_api_process_single_achievement_json(rc_api_response_t* response,
   array_field.value_start = obj_json;
   array_field.value_end = obj_json + obj_json_len;
   array_field.array_size = 1;
-  result = rc_api_process_fetch_game_data_achievements(response, achievement, &array_field);
+  result = rc_api_process_fetch_game_data_achievements_ex(response, achievement, &array_field, 1);
   if (result == RC_OK && !achievement->title)
     return RC_INVALID_JSON;
   return result;

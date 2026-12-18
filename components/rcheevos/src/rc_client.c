@@ -22,6 +22,21 @@
 
 #ifdef ESP_PLATFORM
  #include <esp_heap_caps.h>
+ static size_t rc_client_sram_free(void) {
+   return heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+ }
+ static size_t rc_client_sram_largest(void) {
+   return heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+ }
+#elif defined(RC_TEST_MEM_CAP)
+ extern size_t rc_test_sram_free(void);
+ extern size_t rc_test_sram_largest(void);
+ static size_t rc_client_sram_free(void) {
+   return rc_test_sram_free();
+ }
+ static size_t rc_client_sram_largest(void) {
+   return rc_test_sram_largest();
+ }
 #endif
 
 #define RC_CLIENT_UNKNOWN_GAME_ID (uint32_t)-1
@@ -2077,7 +2092,7 @@ static void rc_client_copy_single_achievement(rc_client_load_state_t* load_state
   achievement->public_.rarity = read->rarity;
   achievement->public_.rarity_hardcore = read->rarity_hardcore;
   achievement->public_.type = read->type; /* assert: mapping is 1:1 */
-#ifndef ESP_PLATFORM
+#if !defined(ESP_PLATFORM) && !defined(RC_TEST_MEM_CAP)
   copied = rc_buffer_strcpy(buffer, read->badge_url ? read->badge_url : "");
   achievement->public_.badge_url = copied ? copied : "";
   copied = rc_buffer_strcpy(buffer, read->badge_locked_url ? read->badge_locked_url : "");
@@ -2119,15 +2134,17 @@ static void rc_client_copy_single_achievement(rc_client_load_state_t* load_state
     rc_buffer_init(&preparse.parse.scratch.buffer);
     memset(&preparse.parse.scratch.objs, 0, sizeof(preparse.parse.scratch.objs));
 
-#ifdef ESP_PLATFORM
-    /* Preserve at least 24 KiB free alongside the 24 KiB tls_guard (48 KiB post-load total)
-     * so mbedTLS (startsession / awardachievement / cheat downloads) and in-game menus never
-     * starve on sets containing 20-25 KiB mega-triggers. */
+#if defined(ESP_PLATFORM) || defined(RC_TEST_MEM_CAP)
+    /* Preserve at least 20 KiB free (alongside the 24 KiB tls_guard + reusable obj_buf,
+     * yielding >= ~53 KiB free / >= 24 KiB largest post-load) AND verify a contiguous block
+     * exists before requesting a new chunk so mega-triggers (20-25 KiB) never starve mbedTLS
+     * (startsession / awardachievement / cheat downloads) or fragment the heap. */
     if (!rc_buffer_has_space(buffer, (size_t)trigger_size)) {
       size_t chunk_alloc = (sizeof(rc_buffer_chunk_t) + (size_t)trigger_size + 0xFFu) & ~0xFFu;
       if (chunk_alloc < 2048u)
         chunk_alloc = 2048u;
-      if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < chunk_alloc + (24u * 1024u)) {
+      if (rc_client_sram_free() < chunk_alloc + (20u * 1024u) ||
+          rc_client_sram_largest() < chunk_alloc) {
         sram_floor_hit = 1;
       }
     }
@@ -2176,7 +2193,7 @@ static void rc_client_copy_single_achievement(rc_client_load_state_t* load_state
   achievement->created_time = read->created;
   achievement->updated_time = read->updated;
 
-#ifndef ESP_PLATFORM
+#if !defined(ESP_PLATFORM) && !defined(RC_TEST_MEM_CAP)
   scan = achievement;
   while (scan > achievements) {
     --scan;
@@ -2419,6 +2436,7 @@ static void rc_client_copy_leaderboards(rc_client_load_state_t* load_state,
 typedef struct rc_client_stream_subset_t {
   long ach_offset;
   uint32_t ach_count;
+  size_t max_obj_len;
 } rc_client_stream_subset_t;
 
 typedef struct rc_client_dynbuf_t {
@@ -2442,16 +2460,20 @@ static int rc_client_dynbuf_push(rc_client_dynbuf_t* b, char c)
   return 1;
 }
 
-static int rc_client_stream_skip_json_array(FILE* fp, uint32_t* out_obj_count)
+static int rc_client_stream_skip_json_array(FILE* fp, uint32_t* out_obj_count, size_t* out_max_obj_len)
 {
   int depth = 1;
   int in_str = 0;
   int esc = 0;
   uint32_t count = 0;
+  size_t cur_obj_len = 0;
+  size_t max_obj_len = 0;
   int ch;
 
   while (depth > 0 && (ch = fgetc(fp)) != EOF) {
     if (in_str) {
+      if (depth >= 2)
+        ++cur_obj_len;
       if (esc)
         esc = 0;
       else if (ch == '\\')
@@ -2461,24 +2483,45 @@ static int rc_client_stream_skip_json_array(FILE* fp, uint32_t* out_obj_count)
     }
     else {
       if (ch == '"') {
+        if (depth >= 2)
+          ++cur_obj_len;
         in_str = 1;
       }
       else if (ch == '{') {
-        if (depth == 1)
+        if (depth == 1) {
           ++count;
+          cur_obj_len = 1;
+        }
+        else {
+          ++cur_obj_len;
+        }
         ++depth;
       }
       else if (ch == '[') {
+        if (depth >= 2)
+          ++cur_obj_len;
         ++depth;
       }
       else if (ch == '}' || ch == ']') {
+        if (depth >= 2)
+          ++cur_obj_len;
         --depth;
+        if (ch == '}' && depth == 1) {
+          if (cur_obj_len > max_obj_len)
+            max_obj_len = cur_obj_len;
+          cur_obj_len = 0;
+        }
+      }
+      else if (depth >= 2) {
+        ++cur_obj_len;
       }
     }
   }
 
   if (out_obj_count)
     *out_obj_count = count;
+  if (out_max_obj_len)
+    *out_max_obj_len = max_obj_len;
   return (depth == 0);
 }
 
@@ -2506,6 +2549,23 @@ static int rc_client_stream_build_skeleton(FILE* fp,
     if (ch == '"') {
       int esc = 0;
       int capture_key = (!saw_colon && (obj_depth == 1 || (in_sets_array && obj_depth == 2)));
+#if defined(ESP_PLATFORM) || defined(RC_TEST_MEM_CAP)
+      if (obj_depth == 1 && saw_colon && strcmp(last_key, "RichPresencePatch") == 0) {
+        while ((ch = fgetc(fp)) != EOF) {
+          if (esc)
+            esc = 0;
+          else if (ch == '\\')
+            esc = 1;
+          else if (ch == '"')
+            break;
+        }
+        saw_colon = 0;
+        last_key[0] = '\0';
+        if (!rc_client_dynbuf_push(skel, '"') || !rc_client_dynbuf_push(skel, '"'))
+          return 0;
+        continue;
+      }
+#endif
       key_len = 0;
       if (capture_key)
         last_key[0] = '\0';
@@ -2550,11 +2610,13 @@ static int rc_client_stream_build_skeleton(FILE* fp,
       if (in_sets_array && obj_depth == 2 && saw_colon && strcmp(last_key, "Achievements") == 0) {
         long arr_pos = ftell(fp);
         uint32_t elem_count = 0;
-        if (!rc_client_stream_skip_json_array(fp, &elem_count))
+        size_t max_obj_len = 0;
+        if (!rc_client_stream_skip_json_array(fp, &elem_count, &max_obj_len))
           return 0;
         if (cur_subset_idx >= 0 && cur_subset_idx < RC_CLIENT_STREAM_MAX_SUBSETS) {
           subsets[cur_subset_idx].ach_offset = arr_pos;
           subsets[cur_subset_idx].ach_count = elem_count;
+          subsets[cur_subset_idx].max_obj_len = max_obj_len;
         }
         saw_colon = 0;
         last_key[0] = '\0';
@@ -2563,7 +2625,7 @@ static int rc_client_stream_build_skeleton(FILE* fp,
         continue;
       }
       if (in_sets_array && obj_depth == 2 && saw_colon && strcmp(last_key, "Leaderboards") == 0) {
-        if (!rc_client_stream_skip_json_array(fp, NULL))
+        if (!rc_client_stream_skip_json_array(fp, NULL, NULL))
           return 0;
         saw_colon = 0;
         last_key[0] = '\0';
@@ -2630,13 +2692,19 @@ static int rc_client_stream_copy_subset_achievements(rc_client_load_state_t* loa
                                                      rc_client_subset_info_t* subset,
                                                      FILE* fp,
                                                      long ach_offset,
-                                                     uint32_t expected_count)
+                                                     uint32_t expected_count,
+                                                     size_t max_obj_len)
 {
   rc_buffer_t* buffer = &load_state->game->buffer;
   rc_client_achievement_info_t* achievements;
   uint32_t kept = 0;
-  rc_client_dynbuf_t obj_buf;
+  uint32_t disabled_count = 0;
+  uint32_t oversized_skipped = 0;
+  char* obj_data = NULL;
+  size_t obj_cap = 0;
+  size_t obj_len = 0;
   size_t alloc_size;
+  size_t want_cap;
   int ch;
 
   subset->achievements = NULL;
@@ -2644,20 +2712,56 @@ static int rc_client_stream_copy_subset_achievements(rc_client_load_state_t* loa
   if (expected_count == 0)
     return 1;
 
+  /* Pre-allocate ONE reusable JSON scratch buffer sized to the subset's largest object
+   * BEFORE permanent game->buffer allocations, so temporary buffers (tls_guard + obj_data)
+   * pack together and coalesce cleanly on exit, and zero mid-stream realloc()s ever occur. */
+  want_cap = ((max_obj_len + 64u) + 255u) & ~255u;
+  if (want_cap < 1024u)
+    want_cap = 1024u;
+#if defined(ESP_PLATFORM) || defined(RC_TEST_MEM_CAP)
+  if (want_cap > 16384u)
+    want_cap = 16384u;
+#else
+  if (want_cap > 65536u)
+    want_cap = 65536u;
+#endif
+
+  {
+    static const size_t fallbacks[] = { 12288u, 8192u, 4096u, 2048u, 1024u };
+    size_t fi;
+    obj_data = (char*)malloc(want_cap);
+    if (obj_data) {
+      obj_cap = want_cap;
+    }
+    else {
+      for (fi = 0; fi < sizeof(fallbacks) / sizeof(fallbacks[0]); ++fi) {
+        if (fallbacks[fi] >= want_cap)
+          continue;
+        obj_data = (char*)malloc(fallbacks[fi]);
+        if (obj_data) {
+          obj_cap = fallbacks[fi];
+          break;
+        }
+      }
+    }
+  }
+  if (!obj_data) {
+    RC_CLIENT_LOG_WARN_FORMATTED(load_state->client, "OOM allocating JSON scratch (%u B)", (unsigned)want_cap);
+    return 0;
+  }
+
   alloc_size = sizeof(rc_client_achievement_info_t) * expected_count;
   achievements = (rc_client_achievement_info_t*)rc_buffer_alloc(buffer, alloc_size);
-  if (!achievements)
+  if (!achievements) {
+    RC_CLIENT_LOG_WARN_FORMATTED(load_state->client, "OOM allocating %u achievements (%u B)",
+      expected_count, (unsigned)alloc_size);
+    free(obj_data);
     return 0;
+  }
   memset(achievements, 0, alloc_size);
 
-  memset(&obj_buf, 0, sizeof(obj_buf));
-  obj_buf.cap = 2048;
-  obj_buf.data = (char*)malloc(obj_buf.cap);
-  if (!obj_buf.data)
-    return 0;
-
   if (fseek(fp, ach_offset, SEEK_SET) != 0) {
-    free(obj_buf.data);
+    free(obj_data);
     return 0;
   }
 
@@ -2665,6 +2769,7 @@ static int rc_client_stream_copy_subset_achievements(rc_client_load_state_t* loa
     int depth;
     int in_str;
     int esc;
+    int overflowed;
     rc_api_response_t one_resp;
     rc_api_achievement_definition_t one_ach;
     int pres;
@@ -2676,19 +2781,22 @@ static int rc_client_stream_copy_subset_achievements(rc_client_load_state_t* loa
     if (ch == ']' || ch == EOF || ch != '{')
       break;
 
-    obj_buf.len = 0;
-    if (!rc_client_dynbuf_push(&obj_buf, '{')) {
-      free(obj_buf.data);
-      return 0;
-    }
+    obj_len = 0;
+    obj_data[obj_len++] = '{';
+    obj_data[obj_len] = '\0';
 
     depth = 1;
     in_str = 0;
     esc = 0;
+    overflowed = 0;
     while (depth > 0 && (ch = fgetc(fp)) != EOF) {
-      if (!rc_client_dynbuf_push(&obj_buf, (char)ch)) {
-        depth = -1;
-        break;
+      if (!overflowed) {
+        if (obj_len + 2 <= obj_cap) {
+          obj_data[obj_len++] = (char)ch;
+        }
+        else {
+          overflowed = 1;
+        }
       }
       if (in_str) {
         if (esc)
@@ -2708,35 +2816,39 @@ static int rc_client_stream_copy_subset_achievements(rc_client_load_state_t* loa
       }
     }
 
-    if (depth < 0) {
-      free(obj_buf.data);
-      return 0;
-    }
     if (depth != 0)
       break;
 
+    if (overflowed) {
+      ++oversized_skipped;
+      RC_CLIENT_LOG_WARN_FORMATTED(load_state->client, "Skipped oversized achievement JSON (>%u B)", (unsigned)obj_cap);
+      continue;
+    }
+
+    obj_data[obj_len] = '\0';
+
     memset(&one_resp, 0, sizeof(one_resp));
     rc_buffer_init(&one_resp.buffer);
-    pres = rc_api_process_single_achievement_json(&one_resp, &one_ach, obj_buf.data, obj_buf.len);
-    /* rc_api_process_single_achievement_json copies all strings into one_resp.buffer.
-     * Release any oversized JSON scratch buffer (>2 KiB) BEFORE compiling the trigger so
-     * 16-32 KiB of temporary JSON memory does not fragment/compete with large triggers. */
-    if (obj_buf.cap > 2048) {
-      free(obj_buf.data);
-      obj_buf.data = NULL;
-      obj_buf.cap = 0;
-      obj_buf.len = 0;
-    }
+    /* MemAddr is unescaped in-place inside obj_data (0 B heap copy in one_resp.buffer),
+     * so obj_data MUST remain live across rc_client_copy_single_achievement(). */
+    pres = rc_api_process_single_achievement_json(&one_resp, &one_ach, obj_data, obj_len);
     if (pres == RC_OK) {
       if (one_ach.category == RC_ACHIEVEMENT_CATEGORY_CORE || load_state->client->state.unofficial_enabled) {
         rc_client_copy_single_achievement(load_state, buffer, achievements, &achievements[kept], &one_ach);
+        if (!achievements[kept].trigger)
+          ++disabled_count;
         ++kept;
       }
     }
     rc_buffer_destroy(&one_resp.buffer);
   }
 
-  free(obj_buf.data);
+  free(obj_data);
+  if (disabled_count > 0 || oversized_skipped > 0) {
+    RC_CLIENT_LOG_INFO_FORMATTED(load_state->client,
+      "Streamed %u/%u achievements (%u active, %u skipped for SRAM, %u oversized JSON, scratch=%u B)",
+      kept, expected_count, kept - disabled_count, disabled_count, oversized_skipped, (unsigned)obj_cap);
+  }
   subset->achievements = achievements;
   subset->public_.num_achievements = kept;
   return 1;
@@ -2878,7 +2990,8 @@ static void rc_client_fetch_game_sets_callback(const rc_api_server_response_t* s
 
       if (stream_fp && set_index < stream_num_subsets && stream_subsets[set_index].ach_count > 0) {
         if (!rc_client_stream_copy_subset_achievements(load_state, subset, stream_fp,
-              stream_subsets[set_index].ach_offset, stream_subsets[set_index].ach_count)) {
+              stream_subsets[set_index].ach_offset, stream_subsets[set_index].ach_count,
+              stream_subsets[set_index].max_obj_len)) {
           stream_oom = 1;
           break;
         }

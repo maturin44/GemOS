@@ -113,7 +113,7 @@ typedef struct rc_operand_t {
     uint32_t num;
 
     /* A floating point value. (rcheevos always evaluates FP operands as f32) */
-#ifdef ESP_PLATFORM
+#if defined(ESP_PLATFORM) || defined(RC_TEST_MEM_CAP)
     float dbl;
 #else
     double dbl;

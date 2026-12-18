@@ -90,7 +90,7 @@ uint8_t* rc_buffer_reserve(rc_buffer_t* buffer, size_t amount)
        */
       const size_t chunk_header_size = sizeof(rc_buffer_chunk_t);
       size_t alloc_size = (chunk_header_size + amount + 0xFF) & ~0xFF;
-#ifdef ESP_PLATFORM
+#if defined(ESP_PLATFORM) || defined(RC_TEST_MEM_CAP)
       /* On ESP32-S3 without PSRAM, grow in compact 2 KiB chunks rather than
        * either tiny 256-byte blocks or speculative 40-60 KiB monolithic buffers. */
       if (alloc_size < 2048)

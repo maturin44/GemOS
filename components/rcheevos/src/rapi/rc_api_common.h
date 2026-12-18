@@ -93,7 +93,7 @@ struct rc_api_achievement_definition_t;
 
 int rc_api_process_single_achievement_json(rc_api_response_t* response,
                                            struct rc_api_achievement_definition_t* achievement,
-                                           const char* obj_json, size_t obj_json_len);
+                                           char* obj_json, size_t obj_json_len);
 
 RC_END_C_DECLS
 
