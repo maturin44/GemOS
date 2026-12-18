@@ -58,6 +58,26 @@ namespace osd_theme {
 
 MenuRenderer::~MenuRenderer() {
     if (cap_fp_) end_screenshot();
+    release_strip();
+}
+
+bool MenuRenderer::ensure_strip() {
+    if (strip_) return true;
+    strip_ = static_cast<uint16_t*>(
+        heap_caps_calloc(static_cast<size_t>(WIDTH) * STRIP_H, sizeof(uint16_t),
+                         MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+    if (!strip_) {
+        ESP_LOGW(TAG, "UI strip alloc failed (%u B, free=%u, largest=%u)",
+                 static_cast<unsigned>(static_cast<size_t>(WIDTH) * STRIP_H * sizeof(uint16_t)),
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+        return false;
+    }
+    return true;
+}
+
+void MenuRenderer::release_strip() {
+    if (cap_fp_) return; // Do not release while streaming a screenshot
     release_crt_frame_buffers();
     if (strip_) {
         heap_caps_free(strip_);
@@ -66,11 +86,7 @@ MenuRenderer::~MenuRenderer() {
 }
 
 bool MenuRenderer::init() {
-    if (!strip_) {
-        strip_ = static_cast<uint16_t*>(
-            heap_caps_calloc(static_cast<size_t>(WIDTH) * STRIP_H, sizeof(uint16_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
-    }
-    if (!strip_) return false;
+    if (!ensure_strip()) return false;
     sync_crt_buffer();
     return true;
 }
@@ -633,8 +649,9 @@ void MenuRenderer::configure_marquee(const std::string& text, int clip_x, int cl
 
 void MenuRenderer::paint_marquee_box(hal::FpgaBus& fpga) {
     const auto& m = marquee_;
-    if (!strip_ || cap_fp_ || !m.active || m.clip_w <= 0) return;
+    if (cap_fp_ || !m.active || m.clip_w <= 0) return;
     if (m.clip_x < 0 || m.clip_x + m.clip_w > WIDTH || m.y < 0 || m.y + 8 > HEIGHT) return;
+    if (!ensure_strip()) return;
 
     // Use taller 12px band when string contains non-Latin-1 Unicode glyphs (CJK/Hangul/Indic)
     bool has_tall = false;
@@ -697,7 +714,7 @@ void MenuRenderer::paint_marquee_box(hal::FpgaBus& fpga) {
 
 bool MenuRenderer::tick_marquee(hal::FpgaBus& fpga, int64_t now_us) {
     auto& m = marquee_;
-    if (!strip_ || cap_fp_ || !m.active || m.finished) return false;
+    if (cap_fp_ || !m.active || m.finished) return false;
 
     // Pause partial writes whenever an overlapping Volume/Brightness OSD or Toast is on screen
     if (osd_visible_ && m.y < 32 && (m.y + 8) > 8 &&
@@ -2307,7 +2324,7 @@ void MenuRenderer::render_crt_power_frame(hal::FpgaBus& fpga,
                                           int beam_boost_q8,
                                           int dot_radius_px, int dot_bright_q8,
                                           int y_lo, int y_hi) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
 
     const auto& tint = pipboy_crt_tint(pipboy_color_);
     const int32_t bm_r = static_cast<int32_t>(tint.beam_r_q8);
@@ -2447,7 +2464,7 @@ void MenuRenderer::render_crt_standby_blank(hal::FpgaBus& fpga, bool show_standb
         render_crt_power_frame(fpga, 0, 0, 0, 0, 0);
         return;
     }
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
     const char* l1 = TRW("PIP-BUB STANDBY", 36);
     const char* l2 = TRW("Press POWER to wake", 36);
@@ -2465,7 +2482,7 @@ void MenuRenderer::render_crt_standby_blank(hal::FpgaBus& fpga, bool show_standb
 }
 
 void MenuRenderer::play_crt_sleep_anim(hal::FpgaBus& fpga, bool show_standby_hint) {
-    if (!strip_ || !ui_theme_has_crt_curve(theme_)) return;
+    if (!ui_theme_has_crt_curve(theme_) || !ensure_strip()) return;
     struct KeyFrame { int hw, hh, beam, dr, db, ms; };
     // Smooth ~60 FPS CRT raster collapse -> white-hot horizontal beam -> cathode dot decay (~305 ms total)
     static constexpr KeyFrame kOffFrames[] = {
@@ -2513,7 +2530,7 @@ void MenuRenderer::play_crt_sleep_anim(hal::FpgaBus& fpga, bool show_standby_hin
 }
 
 void MenuRenderer::play_crt_wake_anim(hal::FpgaBus& fpga) {
-    if (!strip_ || !ui_theme_has_crt_curve(theme_)) return;
+    if (!ui_theme_has_crt_curve(theme_) || !ensure_strip()) return;
     struct KeyFrame { int hw, hh, beam, dr, db, ms; };
     // Smooth ~60 FPS CRT cathode warm-up dot -> horizontal beam flash -> vertical raster bloom (~230 ms total)
     static constexpr KeyFrame kOnFrames[] = {
@@ -2558,7 +2575,7 @@ void MenuRenderer::play_crt_wake_anim(hal::FpgaBus& fpga) {
 
 void MenuRenderer::render_pipboy_boot_terminal(hal::FpgaBus& fpga, int visible_lines, bool show_cursor,
                                                int last_line_chars) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
     struct BootLine { const char* text; int y; bool centered; uint16_t col; };
     const BootLine kLines[] = {
@@ -2619,7 +2636,7 @@ void MenuRenderer::render_pipboy_boot_terminal(hal::FpgaBus& fpga, int visible_l
 }
 
 void MenuRenderer::render_pipboy_boot_mascot(hal::FpgaBus& fpga, int title_chars, bool show_sub) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
     const uint16_t kRadar = p.track;
     const uint16_t* const vt_pal   = theme_art::pipboy_palette(pipboy_color_);
@@ -2682,6 +2699,7 @@ void MenuRenderer::render_pipboy_boot_mascot(hal::FpgaBus& fpga, int title_chars
 }
 
 void MenuRenderer::flush_strip(hal::FpgaBus& fpga, int sy, bool allow_crt) {
+    if (!strip_) return;
     if (sy == 0 && !cap_fp_) {
         if (!marquee_frame_armed_) {
             marquee_.active   = false;
@@ -2787,7 +2805,7 @@ void MenuRenderer::flush_strip(hal::FpgaBus& fpga, int sy, bool allow_crt) {
 }
 
 void MenuRenderer::render_volume_osd_ingame(hal::FpgaBus& fpga, uint8_t volume, bool headphones, bool clear_transparent) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     for (int sy = 0; sy < 32; sy += STRIP_H) {
         fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
         if (!clear_transparent) {
@@ -2798,7 +2816,7 @@ void MenuRenderer::render_volume_osd_ingame(hal::FpgaBus& fpga, uint8_t volume, 
 }
 
 void MenuRenderer::render_brightness_osd_ingame(hal::FpgaBus& fpga, float brightness, bool clear_transparent) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     for (int sy = 0; sy < 32; sy += STRIP_H) {
         fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
         if (!clear_transparent) {
@@ -2809,7 +2827,7 @@ void MenuRenderer::render_brightness_osd_ingame(hal::FpgaBus& fpga, float bright
 }
 
 void MenuRenderer::render_toast_ingame(hal::FpgaBus& fpga, bool clear_transparent) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     for (int sy = 176; sy < 224; sy += STRIP_H) {
         fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
         if (!clear_transparent) {
@@ -2820,7 +2838,8 @@ void MenuRenderer::render_toast_ingame(hal::FpgaBus& fpga, bool clear_transparen
 }
 
 void MenuRenderer::clear_perf_osd_ingame(hal::FpgaBus& fpga) {
-    if (!strip_ || last_hud_y0_ < 0 || last_hud_y1_ <= last_hud_y0_) return;
+    if (last_hud_y0_ < 0 || last_hud_y1_ <= last_hud_y0_) return;
+    if (!ensure_strip()) return;
     for (int sy = last_hud_y0_; sy < last_hud_y1_; sy += STRIP_H) {
         fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
         if (osd_visible_ && sy < 32) {
@@ -2836,11 +2855,11 @@ void MenuRenderer::clear_perf_osd_ingame(hal::FpgaBus& fpga) {
 void MenuRenderer::render_perf_osd_ingame(hal::FpgaBus& fpga,
                                           const PerfOsdConfig& cfg,
                                           const PerfOsdSnapshot& snap) {
-    if (!strip_) return;
     if (!cfg.enabled || cfg.metrics == 0) {
         clear_perf_osd_ingame(fpga);
         return;
     }
+    if (!ensure_strip()) return;
 
     // Build metric strings according to selected style
     std::vector<std::string> lines;
@@ -3015,7 +3034,8 @@ void MenuRenderer::render_perf_osd_ingame(hal::FpgaBus& fpga,
 }
 
 void MenuRenderer::clear_ra_toast_ingame(hal::FpgaBus& fpga) {
-    if (!strip_ || last_ra_toast_y0_ < 0 || last_ra_toast_y1_ <= last_ra_toast_y0_) return;
+    if (last_ra_toast_y0_ < 0 || last_ra_toast_y1_ <= last_ra_toast_y0_) return;
+    if (!ensure_strip()) return;
     for (int sy = last_ra_toast_y0_; sy < last_ra_toast_y1_; sy += STRIP_H) {
         fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
         if (osd_visible_ && sy < 32) {
@@ -3031,7 +3051,7 @@ void MenuRenderer::clear_ra_toast_ingame(hal::FpgaBus& fpga) {
 void MenuRenderer::render_ra_toast_ingame(hal::FpgaBus& fpga,
                                           const net::RaToast& toast,
                                           net::RaToastPosition pos) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
 
     constexpr int BOX_W = 328;
     constexpr int BOX_H = 34;
@@ -3111,7 +3131,8 @@ void MenuRenderer::render_ra_toast_ingame(hal::FpgaBus& fpga,
 }
 
 void MenuRenderer::clear_ra_indicator_ingame(hal::FpgaBus& fpga) {
-    if (!strip_ || last_ra_ind_y0_ < 0 || last_ra_ind_y1_ <= last_ra_ind_y0_) return;
+    if (last_ra_ind_y0_ < 0 || last_ra_ind_y1_ <= last_ra_ind_y0_) return;
+    if (!ensure_strip()) return;
     for (int sy = last_ra_ind_y0_; sy < last_ra_ind_y1_; sy += STRIP_H) {
         if (last_ra_toast_y0_ >= 0 && sy >= last_ra_toast_y0_ && sy < last_ra_toast_y1_) continue;
         fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
@@ -3125,11 +3146,11 @@ void MenuRenderer::render_ra_indicator_ingame(hal::FpgaBus& fpga,
                                               const net::RaProgressState& prog,
                                               const net::RaChallengeState& chal,
                                               net::RaToastPosition toast_pos) {
-    if (!strip_) return;
     if (!prog.visible && !chal.visible) {
         clear_ra_indicator_ingame(fpga);
         return;
     }
+    if (!ensure_strip()) return;
 
     std::string pill;
     if (prog.visible) {
@@ -3170,7 +3191,7 @@ void MenuRenderer::render_ra_indicator_ingame(hal::FpgaBus& fpga,
 }
 
 void MenuRenderer::render_splash(hal::FpgaBus& fpga) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     core::ScopedFile f(fmemopen(const_cast<uint8_t*>(kSplashLogoHs), kSplashHsByteCount, "rb"));
     if (!f) return;
 
@@ -3210,7 +3231,7 @@ void MenuRenderer::render_splash(hal::FpgaBus& fpga) {
 }
 
 void MenuRenderer::render_about(hal::FpgaBus& fpga, int scroll_offset, int& out_max_scroll) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
     struct AboutLine { const char* text; uint16_t col; };
     const AboutLine kLines[] = {
@@ -3260,7 +3281,7 @@ void MenuRenderer::render_about(hal::FpgaBus& fpga, int scroll_offset, int& out_
 }
 
 void MenuRenderer::render_diagnostics_warning(hal::FpgaBus& fpga) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
 
     const char* hdr_txt = TRW("SYSTEM DIAGNOSTICS - NOTICE", 40);
@@ -3310,7 +3331,7 @@ void MenuRenderer::render_diagnostics(hal::FpgaBus& fpga,
                                       float batt_temp_c,
                                       uint16_t batt_flags,
                                       bool usb_jtag_mode) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
 
     const std::string l_sram = TRF("SRAM Free : %u / %u KB",
@@ -3407,7 +3428,7 @@ void MenuRenderer::render_flashgbx(hal::FpgaBus& fpga,
                                    bool usb_connected,
                                    uint64_t tx_bytes,
                                    uint64_t rx_bytes) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
 
     auto fmt_bytes = [](uint64_t bytes, char* buf, size_t sz) {
@@ -3484,7 +3505,7 @@ void MenuRenderer::render_core_select(hal::FpgaBus& fpga,
                                       const std::string& rom_name,
                                       const std::vector<std::string>& core_names,
                                       int selected_idx) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
     constexpr int kMaxVis = 9;
     const int total = static_cast<int>(core_names.size());
@@ -3532,7 +3553,7 @@ void MenuRenderer::render_core_select(hal::FpgaBus& fpga,
 void MenuRenderer::render_launch_core(hal::FpgaBus& fpga,
                                       const std::vector<LaunchCoreViewItem>& items,
                                       int selected_idx) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
     constexpr int kMaxVis = 5;
     const int total = static_cast<int>(items.size());
@@ -3634,7 +3655,7 @@ void MenuRenderer::render_core_slot_setup(hal::FpgaBus& fpga,
                                           bool ready_to_launch,
                                           const std::vector<CoreSlotViewRow>& rows,
                                           int selected_idx) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
     constexpr int kMaxVis = 8;
     const int total = static_cast<int>(rows.size());
@@ -3774,7 +3795,7 @@ void MenuRenderer::render_core_file_picker(hal::FpgaBus& fpga,
                                            const std::vector<CoreFilePickerEntry>& entries,
                                            int cursor_idx,
                                            int scroll_top) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
     constexpr int kMaxVis = 9;
     const int total = static_cast<int>(entries.size());
@@ -3897,7 +3918,7 @@ void MenuRenderer::render_core_file_picker(hal::FpgaBus& fpga,
 }
 
 void MenuRenderer::render_factory_reset_choice(hal::FpgaBus& fpga, int selected_opt) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
     static constexpr const char* kOpts[3] = {
         TRNW("Reset OS Only (Keep SD Card)", 40),
@@ -3940,7 +3961,7 @@ void MenuRenderer::render_factory_reset_pin(hal::FpgaBus& fpga,
                                             const int entered_pin[4],
                                             int cursor_pos,
                                             bool mismatch) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
 
     const std::string code_line = TRF("CODE:   %d   %d   %d   %d",
@@ -3989,7 +4010,7 @@ void MenuRenderer::render_factory_reset_pin(hal::FpgaBus& fpga,
 }
 
 void MenuRenderer::render_message(hal::FpgaBus& fpga, const std::string& title, const std::string& subtitle) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
         fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg);
@@ -4005,7 +4026,7 @@ void MenuRenderer::render_loading_progress(hal::FpgaBus& fpga,
                                            const std::string& subtitle,
                                            uint8_t pct,
                                            bool bar_only) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     if (pct > 100) pct = 100;
 
     // Progress bar + percentage live entirely inside strip sy=144 (y=144..159),
@@ -4049,7 +4070,7 @@ void MenuRenderer::render_ingame_menu(hal::FpgaBus& fpga,
                                       int selected_idx,
                                       const std::string& notice,
                                       const std::string& footer_hint) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     last_hud_y0_ = -1;
     last_hud_y1_ = -1;
     last_ra_toast_y0_ = -1;
@@ -4234,7 +4255,7 @@ void MenuRenderer::render_menu(hal::FpgaBus& fpga,
                                bool docked,
                                uint32_t dock_gamepads,
                                const char* art_placeholder) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
 
     const char* ph_raw   = (art_placeholder && art_placeholder[0]) ? art_placeholder : TRW("NO ART", 15);
@@ -4753,7 +4774,7 @@ void MenuRenderer::draw_settings_row_in_strip(int sy, int ry, SettingsItem item,
 }
 
 void MenuRenderer::render_home(hal::FpgaBus& fpga, int selected_tile, const HomeViewState& st) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
 
     const char* wifi_txt = nullptr;
@@ -4922,7 +4943,7 @@ void MenuRenderer::render_home(hal::FpgaBus& fpga, int selected_tile, const Home
 }
 
 void MenuRenderer::render_power_menu(hal::FpgaBus& fpga, int selected_row, bool is_gb_cart) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
 
     struct PowerOpt {
@@ -4976,7 +4997,7 @@ void MenuRenderer::render_power_dialog(hal::FpgaBus& fpga,
                                        int batt_pct,
                                        bool batt_charging,
                                        bool over_ingame_menu) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
     if (in_game) {
         last_hud_y0_ = -1;
@@ -5114,7 +5135,7 @@ void MenuRenderer::render_power_dialog(hal::FpgaBus& fpga,
 }
 
 void MenuRenderer::render_settings_hub(hal::FpgaBus& fpga, int selected_cat, const SettingsViewState& st) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
 
     const std::string disp_sub = TRF("Vol %d%%  Bri %d%%  %s  %s",
@@ -5195,7 +5216,7 @@ void MenuRenderer::render_settings_category(hal::FpgaBus& fpga,
                                             const std::vector<SettingsItem>& items,
                                             int selected_row,
                                             const SettingsViewState& st) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
 
     const char* title = TRW("SETTINGS", 15);
@@ -5290,7 +5311,7 @@ void MenuRenderer::render_settings_category(hal::FpgaBus& fpga,
 }
 
 void MenuRenderer::render_hud_config(hal::FpgaBus& fpga, const PerfOsdConfig& cfg, int selected_row) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
 
     const char* on_lbl  = TRW("[ ON  ]", 16);
@@ -5345,7 +5366,7 @@ void MenuRenderer::render_hud_config(hal::FpgaBus& fpga, const PerfOsdConfig& cf
 }
 
 void MenuRenderer::render_ra_settings(hal::FpgaBus& fpga, const RaSettingsView& view, int selected_row) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
 
     const char* on_lbl  = TRW("[ ON  ]", 16);
@@ -5472,7 +5493,7 @@ void MenuRenderer::render_ra_achievements(hal::FpgaBus& fpga,
                                           const std::vector<net::RaAchievementEntry>& items,
                                           int selected_idx,
                                           int scroll_top) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     last_hud_y0_ = -1;
     last_hud_y1_ = -1;
     last_ra_toast_y0_ = -1;
@@ -5652,7 +5673,7 @@ void MenuRenderer::render_ra_achievements(hal::FpgaBus& fpga,
 }
 
 void MenuRenderer::render_theme_picker(hal::FpgaBus& fpga, int selected_row, UiTheme saved_theme) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
 
     constexpr int kThemeCount = static_cast<int>(UiTheme::Count);
@@ -5804,7 +5825,7 @@ void MenuRenderer::render_theme_picker(hal::FpgaBus& fpga, int selected_row, UiT
 }
 
 void MenuRenderer::render_language_picker(hal::FpgaBus& fpga, int selected_row, i18n::Lang saved_lang) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
 
     constexpr int kLangCount = static_cast<int>(i18n::Lang::Count);
@@ -5874,7 +5895,7 @@ void MenuRenderer::render_pipboy_options(hal::FpgaBus& fpga,
                                          const char* vault_num,
                                          bool crt_sound_on,
                                          bool art_filter_on) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
     const bool is_vault_door = (banner == PipBoyBanner::VaultDoor);
     const int num_rows = is_vault_door ? 5 : 4;
@@ -6090,7 +6111,7 @@ void MenuRenderer::render_file_manager(hal::FpgaBus& fpga,
                                        int scroll_top,
                                        const std::string& clipboard_banner,
                                        const std::string& footer_hint) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
 
     const char* files_hdr  = TRW("FILES:", 12);
@@ -6197,7 +6218,7 @@ void MenuRenderer::render_file_action(hal::FpgaBus& fpga,
                                       bool is_dir,
                                       const std::vector<std::string>& actions,
                                       int selected_idx) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
 
     const int n = static_cast<int>(actions.size());
@@ -6250,7 +6271,7 @@ void MenuRenderer::render_confirm_dialog(hal::FpgaBus& fpga,
                                          bool is_danger,
                                          const std::string& line3,
                                          const std::string& cancel_label) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
 
     const uint16_t accent = is_danger ? p.warn : p.accent;
@@ -6318,7 +6339,7 @@ void MenuRenderer::render_rom_options(hal::FpgaBus& fpga,
                                       const std::vector<InGameMenuRow>& rows,
                                       int selected_idx,
                                       const char* header_title) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
 
     constexpr int kVis = 7;
@@ -6385,7 +6406,7 @@ void MenuRenderer::render_cart_options(hal::FpgaBus& fpga,
                                        const CartInfoView& info,
                                        const std::vector<InGameMenuRow>& rows,
                                        int selected_idx) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
 
     // Open cached .raw GBAR box art (if available) for zero-copy strip streaming
@@ -6611,7 +6632,7 @@ void MenuRenderer::render_rom_cheats(hal::FpgaBus& fpga,
                                      size_t ready_cnt,
                                      const std::vector<InGameMenuRow>& rows,
                                      int selected_idx) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
 
     const std::string badge = TRF("%u/%u ON",
@@ -6716,7 +6737,7 @@ void MenuRenderer::render_cheat_sources(hal::FpgaBus& fpga,
                                         const std::vector<InGameMenuRow>& rows,
                                         int selected_idx,
                                         const std::string& selected_full_name) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
 
     const int total = static_cast<int>(rows.size());
@@ -6829,7 +6850,7 @@ void MenuRenderer::render_cheat_sources(hal::FpgaBus& fpga,
 void MenuRenderer::render_settings(hal::FpgaBus& fpga,
                                    int selected_row,
                                    const SettingsViewState& st) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
 
     std::string status_line;
@@ -6891,7 +6912,7 @@ void MenuRenderer::render_wifi_scan(hal::FpgaBus& fpga,
                                     const std::vector<net::WifiNetwork>& networks,
                                     int selected_idx,
                                     const std::string& status_line) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
     constexpr int MAX_ROWS = 11;
     const int total = static_cast<int>(networks.size());
@@ -6950,7 +6971,7 @@ void MenuRenderer::render_osk(hal::FpgaBus& fpga,
                               const std::string& submit_label,
                               bool mono_2bit,
                               bool mask_input) {
-    if (!strip_) return;
+    if (!ensure_strip()) return;
     const auto& p = pal();
 
     static const char* ROWS_LOWER[4] = {

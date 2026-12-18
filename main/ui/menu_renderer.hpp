@@ -169,6 +169,9 @@ public:
     MenuRenderer& operator=(const MenuRenderer&) = delete;
 
     bool init();
+    bool ensure_strip();
+    void release_strip();
+    bool has_strip() const { return strip_ != nullptr; }
 
     void set_theme(UiTheme t);
     UiTheme theme() const { return theme_; }
@@ -464,7 +467,7 @@ public:
     bool tick_marquee(hal::FpgaBus& fpga, int64_t now_us);
 
     // Pip-Boy CRT animated rolling phosphor scanline sweep (active ONLY on UiTheme::PipBoy)
-    bool is_crt_animating() const { return ui_theme_has_crt_curve(theme_) && strip_ != nullptr; }
+    bool is_crt_animating() const { return ui_theme_has_crt_curve(theme_); }
     bool is_crt_sweep_active() const { return is_crt_animating() && crt_sweep_y_ >= 0; }
     bool advance_crt_scanline(int64_t now_us);
     uint32_t next_anim_wait_ms(int64_t now_us, bool allow_crt_sweep) const;

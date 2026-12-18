@@ -226,6 +226,9 @@ public:
     const std::string& active_rom_path() const { return active_rom_path_; }
     const std::string& active_rom_title() const { return active_rom_title_; }
     static void cleanup_ephemeral_cart_shadow();
+    // Release transient DMA buffers (e.g. on-demand CD/ROM transfer buffer) when another
+    // subsystem needs contiguous SRAM; reallocated lazily on next core request.
+    void release_transient_ram() { free_od_dma_buf(); }
 
 private:
     struct OnDemandEntry {

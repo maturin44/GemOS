@@ -149,7 +149,9 @@ public:
     void set_toast_position(RaToastPosition pos);
     void set_progress_hud(bool enabled);
     void set_unlock_haptic(bool enabled);
+    using ReclaimRamCallback = std::function<void()>;
     void set_haptic_callback(HapticCallback cb) { haptic_cb_ = std::move(cb); }
+    void set_reclaim_ram_callback(ReclaimRamCallback cb) { reclaim_ram_cb_ = std::move(cb); }
 
     // On-console account linking
     void begin_login_with_password(const std::string& username,
@@ -245,6 +247,7 @@ private:
     std::string         user_display_name_;
     LoginDoneCallback   login_cb_{};
     HapticCallback      haptic_cb_{};
+    ReclaimRamCallback  reclaim_ram_cb_{};
 
     bool                session_active_{false};
     bool                game_loading_{false};

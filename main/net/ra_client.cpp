@@ -1218,6 +1218,7 @@ void RetroAchievementsClient::poll_responses() {
                                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
                         stop_http_worker();
                         if (wifi_) wifi_->park_now();
+                        if (reclaim_ram_cb_) reclaim_ram_cb_();
                         RA_LOGI("RA set parse: SRAM after park (free=%u, largest=%u)",
                                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
                                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));

@@ -745,8 +745,9 @@ esp_err_t BoxArtScraper::start(DoneCallback on_done, BusyCallback on_busy) {
     if (!scrape_mtx_) scrape_mtx_ = xSemaphoreCreateMutex();
     if (!work_sem_)   work_sem_   = xSemaphoreCreateBinary();
     if (!state_mtx_ || !scrape_mtx_ || !work_sem_) return ESP_ERR_NO_MEM;
-    BaseType_t ok = xTaskCreatePinnedToCore(&worker_task, "art_scraper", 11 * 1024, this, 3, nullptr, 0);
-    return (ok == pdPASS) ? ESP_OK : ESP_ERR_NO_MEM;
+    // On-demand worker: art_scraper (11 KiB stack) is spawned only when enqueue() has work
+    // and exits automatically on disconnect or 6s idle so gameplay/RA/launching keep full SRAM.
+    return ESP_OK;
 }
 
 bool BoxArtScraper::enqueue(core::SystemType sys, const char* rom_stem, bool high_priority) {
@@ -793,6 +794,26 @@ bool BoxArtScraper::enqueue(core::SystemType sys, const char* rom_stem, bool hig
             }
             prefetch_queue_.push_back(job);
             signaled = true;
+        }
+
+        if (signaled) {
+            disconnect_req_ = false;
+            if (worker_task_.load(std::memory_order_acquire) == nullptr) {
+                TaskHandle_t hdl = nullptr;
+                BaseType_t ok = xTaskCreatePinnedToCore(&worker_task, "art_scraper", 11 * 1024, this, 3, &hdl, 0);
+                if (ok == pdPASS && hdl) {
+                    worker_task_.store(hdl, std::memory_order_release);
+                } else {
+                    ESP_LOGW(TAG, "Deferred art_scraper spawn due to low SRAM (free=%u, largest=%u)",
+                             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+                    has_priority_job_ = false;
+                    prefetch_queue_.clear();
+                    last_low_mem_.store(true, std::memory_order_release);
+                    last_error_ = "Low memory, retry later";
+                    return false;
+                }
+            }
         }
     }
 
@@ -876,17 +897,27 @@ bool BoxArtScraper::scrape_sync(core::SystemType sys, const char* rom_stem) {
 
 void BoxArtScraper::disconnect_now() {
     if (!work_sem_) return;
+    bool wake = false;
     {
         ScopedLock lock(state_mtx_);
-        disconnect_req_   = true;
         has_priority_job_ = false;
         prefetch_queue_.clear();
+        if (worker_task_.load(std::memory_order_acquire) != nullptr) {
+            disconnect_req_ = true;
+            wake = true;
+        }
     }
-    xSemaphoreGive(work_sem_);
+    if (wake) {
+        xSemaphoreGive(work_sem_);
+    } else if (scrape_mtx_ && xSemaphoreTake(scrape_mtx_, 0) == pdTRUE) {
+        if (http_client_) reset_http_client();
+        xSemaphoreGive(scrape_mtx_);
+    }
 }
 
 void BoxArtScraper::disconnect_and_wait(uint32_t timeout_ms) {
     if (!work_sem_ || !scrape_mtx_) return;
+    const bool had_worker = (worker_task_.load(std::memory_order_acquire) != nullptr);
     abort_active_.store(true, std::memory_order_release);
     disconnect_now();
     if (xSemaphoreTake(scrape_mtx_, pdMS_TO_TICKS(timeout_ms)) == pdTRUE) {
@@ -894,6 +925,15 @@ void BoxArtScraper::disconnect_and_wait(uint32_t timeout_ms) {
         xSemaphoreGive(scrape_mtx_);
     } else {
         ESP_LOGW(TAG, "Timed out waiting for scraper idle before SD unmount");
+    }
+    if (had_worker) {
+        const uint32_t max_steps = std::min<uint32_t>(timeout_ms / 15u + 1u, 40u);
+        for (uint32_t i = 0; i < max_steps && worker_task_.load(std::memory_order_acquire) != nullptr; ++i) {
+            xSemaphoreGive(work_sem_);
+            vTaskDelay(pdMS_TO_TICKS(15));
+        }
+        // Let Core 0 IDLE task immediately reclaim the deleted 11 KiB art_scraper stack
+        vTaskDelay(pdMS_TO_TICKS(25));
     }
     abort_active_.store(false, std::memory_order_release);
 }
@@ -910,7 +950,7 @@ void BoxArtScraper::clear_attempted_cache() {
 void BoxArtScraper::worker_task(void* arg) {
     auto* self = static_cast<BoxArtScraper*>(arg);
     bool wifi_boosted = false;
-    int64_t last_work_us = 0;
+    int64_t last_work_us = esp_timer_get_time();
 
     auto set_boost = [&](bool active) {
         if (wifi_boosted != active) {
@@ -943,13 +983,20 @@ void BoxArtScraper::worker_task(void* arg) {
         }
 
         if (do_disconnect) {
-            ScopedLock lock(self->scrape_mtx_);
-            self->busy_.store(false, std::memory_order_release);
-            if (self->http_client_) {
-                ESP_LOGD(TAG, "Closing TLS keep-alive on sleep/launch");
-                self->reset_http_client();
+            {
+                ScopedLock lock(self->scrape_mtx_);
+                self->busy_.store(false, std::memory_order_release);
+                if (self->http_client_) {
+                    ESP_LOGD(TAG, "Closing TLS keep-alive on sleep/launch");
+                    self->reset_http_client();
+                }
             }
             set_boost(false);
+            ScopedLock lock(self->state_mtx_);
+            if (!self->has_priority_job_ && self->prefetch_queue_.empty()) {
+                self->worker_task_.store(nullptr, std::memory_order_release);
+                break;
+            }
             continue;
         }
 
@@ -981,18 +1028,19 @@ void BoxArtScraper::worker_task(void* arg) {
 
         self->busy_.store(false, std::memory_order_release);
 
-        // Queue is currently empty: restore Wi-Fi power save after 3s idle and release TLS after 4s idle
-        TickType_t wait_ticks = portMAX_DELAY;
-        if (wifi_boosted) {
-            wait_ticks = pdMS_TO_TICKS(3000);
-        } else if (self->http_client_) {
-            int64_t elapsed_ms = (esp_timer_get_time() - last_work_us) / 1000;
-            int64_t rem_ms = 4000 - elapsed_ms;
-            wait_ticks = pdMS_TO_TICKS(rem_ms > 200 ? static_cast<uint32_t>(rem_ms) : 200u);
+        // Queue is empty: release Wi-Fi boost at 3s, close TLS at 4s, and exit worker at 6s
+        // to return the 11 KiB contiguous task stack to internal SRAM when idle!
+        const int64_t elapsed_ms = (esp_timer_get_time() - last_work_us) / 1000;
+        int64_t next_ms = 6000 - elapsed_ms;
+        if (wifi_boosted && elapsed_ms < 3000) {
+            next_ms = std::min<int64_t>(next_ms, 3000 - elapsed_ms);
+        } else if (self->http_client_ && elapsed_ms < 4000) {
+            next_ms = std::min<int64_t>(next_ms, 4000 - elapsed_ms);
         }
+        const TickType_t wait_ticks = pdMS_TO_TICKS(next_ms > 200 ? static_cast<uint32_t>(next_ms) : 200u);
 
         if (xSemaphoreTake(self->work_sem_, wait_ticks) == pdFALSE) {
-            int64_t idle_ms = (esp_timer_get_time() - last_work_us) / 1000;
+            const int64_t idle_ms = (esp_timer_get_time() - last_work_us) / 1000;
             if (wifi_boosted && idle_ms >= 2900) {
                 set_boost(false);
             }
@@ -1003,8 +1051,22 @@ void BoxArtScraper::worker_task(void* arg) {
                     self->reset_http_client();
                 }
             }
+            if (idle_ms >= 5800) {
+                set_boost(false);
+                {
+                    ScopedLock lock(self->scrape_mtx_);
+                    if (self->http_client_) self->reset_http_client();
+                }
+                ScopedLock lock(self->state_mtx_);
+                if (!self->has_priority_job_ && self->prefetch_queue_.empty() && !self->disconnect_req_) {
+                    self->worker_task_.store(nullptr, std::memory_order_release);
+                    break;
+                }
+            }
         }
     }
+
+    vTaskDelete(nullptr);
 }
 
 esp_err_t BoxArtScraper::http_event_handler(esp_http_client_event_t* evt) {

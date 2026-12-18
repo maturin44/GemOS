@@ -1045,10 +1045,18 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
 
 esp_err_t CoreLauncher::clear_file_slot(uint16_t file_id, uint32_t addr, uint32_t len,
                                         uint32_t max_hz, hal::WordSize ws) {
-    constexpr size_t CHUNK = 8 * 1024;
-    auto* buf = static_cast<uint8_t*>(heap_caps_malloc(CHUNK, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+    size_t chunk_sz = 8 * 1024;
+    uint8_t* buf = nullptr;
+    for (size_t try_sz : {size_t{8 * 1024}, size_t{4 * 1024}, size_t{2 * 1024}}) {
+        buf = static_cast<uint8_t*>(heap_caps_malloc(try_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+        if (buf) {
+            chunk_sz = try_sz;
+            break;
+        }
+    }
     if (!buf) return ESP_ERR_NO_MEM;
-    std::memset(buf, 0xFF, CHUNK);
+    std::memset(buf, 0xFF, chunk_sz);
+    const size_t CHUNK = chunk_sz;
 
     const size_t word_align = (ws == hal::WordSize::Bits64) ? 8u
                             : (ws == hal::WordSize::Bits32) ? 4u
@@ -3135,12 +3143,20 @@ bool CoreLauncher::persist_external_writable_slots(
     }
     if (!any_to_check) return true;
 
-    constexpr size_t CHUNK = 8 * 1024;
-    auto* buf = static_cast<uint8_t*>(heap_caps_malloc(CHUNK, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+    size_t chunk_sz = 8 * 1024;
+    uint8_t* buf = nullptr;
+    for (size_t try_sz : {size_t{8 * 1024}, size_t{4 * 1024}, size_t{2 * 1024}}) {
+        buf = static_cast<uint8_t*>(heap_caps_malloc(try_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+        if (buf) {
+            chunk_sz = try_sz;
+            break;
+        }
+    }
     if (!buf) {
         ESP_LOGE(TAG, "Out of DMA memory persisting writable core slots");
         return false;
     }
+    const size_t CHUNK = chunk_sz;
 
     bool all_ok = true;
     for (const auto& ws : active_ext_writable_slots_) {
@@ -3286,13 +3302,20 @@ esp_err_t CoreLauncher::exit_game(bool sync_gb_cart,
             {
                 ScopedFile f(std::fopen(tmp_sav.c_str(), "wb"));
                 if (f) {
-                    constexpr size_t CHUNK = 8 * 1024;
-                    auto* buf = static_cast<uint8_t*>(heap_caps_malloc(CHUNK, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+                    size_t chunk_sz = 8 * 1024;
+                    uint8_t* buf = nullptr;
+                    for (size_t try_sz : {size_t{8 * 1024}, size_t{4 * 1024}, size_t{2 * 1024}}) {
+                        buf = static_cast<uint8_t*>(heap_caps_malloc(try_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+                        if (buf) {
+                            chunk_sz = try_sz;
+                            break;
+                        }
+                    }
                     if (buf) {
                         save_ok = true;
                         uint32_t pos = 0;
                         while (pos < save_len) {
-                            size_t n = std::min<size_t>(CHUNK, save_len - pos);
+                            size_t n = std::min<size_t>(chunk_sz, save_len - pos);
                             if (fpga_.read_block(active_sav_max_hz_, active_sav_word_size_, active_sav_addr_ + pos, {buf, n}) != ESP_OK ||
                                 std::fwrite(buf, 1, n, f.get()) != n) {
                                 save_ok = false;

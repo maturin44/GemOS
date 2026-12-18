@@ -66,6 +66,7 @@ private:
     SemaphoreHandle_t        work_sem_{nullptr};
     SemaphoreHandle_t        state_mtx_{nullptr};
     SemaphoreHandle_t        scrape_mtx_{nullptr};
+    std::atomic<TaskHandle_t> worker_task_{nullptr};
     DoneCallback             on_done_;
     BusyCallback             on_busy_;
 
