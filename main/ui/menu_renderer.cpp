@@ -79,10 +79,101 @@ bool MenuRenderer::ensure_strip() {
 void MenuRenderer::release_strip() {
     if (cap_fp_) return; // Do not release while streaming a screenshot
     release_crt_frame_buffers();
+    release_art_cache();
     if (strip_) {
         heap_caps_free(strip_);
         strip_ = nullptr;
     }
+}
+
+void MenuRenderer::release_art_cache() {
+    if (art_cache_buf_) {
+        heap_caps_free(art_cache_buf_);
+        art_cache_buf_ = nullptr;
+    }
+    art_cache_path_.clear();
+    art_cache_path_.shrink_to_fit();
+    art_cache_w_    = 0;
+    art_cache_h_    = 0;
+    art_cache_mono_ = false;
+}
+
+bool MenuRenderer::ensure_art_cache(const std::string& path,
+                                    uint16_t max_w, uint16_t max_h,
+                                    bool mono_filter) {
+    if (!ui_theme_has_crt_curve(theme_) || cap_fp_ || !allow_art_cache_ || path.empty()) {
+        if (art_cache_buf_) release_art_cache();
+        return false;
+    }
+    if (art_cache_buf_ &&
+        art_cache_path_ == path &&
+        art_cache_mono_ == mono_filter &&
+        art_cache_w_ > 0 && art_cache_h_ > 0 &&
+        art_cache_w_ <= max_w && art_cache_h_ <= max_h) {
+        return true;
+    }
+
+    release_art_cache();
+
+    core::ScopedFile fp(std::fopen(path.c_str(), "rb"));
+    if (!fp) return false;
+
+    net::ArtHeader hdr{};
+    if (std::fread(&hdr, sizeof(hdr), 1, fp.get()) != 1 ||
+        std::memcmp(hdr.magic, "GBAR", 4) != 0 ||
+        hdr.width == 0 || hdr.height == 0 ||
+        hdr.width > max_w || hdr.height > max_h ||
+        hdr.width > 148) {
+        return false;
+    }
+
+    const size_t pixels = static_cast<size_t>(hdr.width) * static_cast<size_t>(hdr.height);
+    const size_t bytes  = pixels * (mono_filter ? 1u : 2u);
+
+    // Strictly preserve generous SRAM headroom for Wi-Fi / scraper / overlays / core launch.
+    const size_t free_sram    = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    const size_t largest_sram = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    if (free_sram < bytes + 96u * 1024u || largest_sram < bytes + 48u * 1024u) {
+        return false;
+    }
+
+    void* buf = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL);
+    if (!buf) return false;
+
+    bool ok = true;
+    if (mono_filter) {
+        uint8_t* dst = static_cast<uint8_t*>(buf);
+        uint16_t row_buf[148]{};
+        for (uint16_t y = 0; y < hdr.height; ++y) {
+            if (std::fread(row_buf, sizeof(uint16_t), hdr.width, fp.get()) != hdr.width) {
+                ok = false;
+                break;
+            }
+            uint8_t* out = dst + static_cast<size_t>(y) * hdr.width;
+            for (uint16_t x = 0; x < hdr.width; ++x) {
+                const uint16_t px = row_buf[x];
+                const uint32_t r5 = (px >> 10) & 31u;
+                const uint32_t g5 = (px >> 5)  & 31u;
+                const uint32_t b5 =  px        & 31u;
+                const uint32_t luma = (r5 * 77u + g5 * 150u + b5 * 29u + 128u) >> 8;
+                out[x] = static_cast<uint8_t>((luma > 31u) ? 31u : luma);
+            }
+        }
+    } else {
+        ok = (std::fread(buf, sizeof(uint16_t), pixels, fp.get()) == pixels);
+    }
+
+    if (!ok) {
+        heap_caps_free(buf);
+        return false;
+    }
+
+    art_cache_buf_  = buf;
+    art_cache_path_ = path;
+    art_cache_w_    = hdr.width;
+    art_cache_h_    = hdr.height;
+    art_cache_mono_ = mono_filter;
+    return true;
 }
 
 bool MenuRenderer::init() {
@@ -129,6 +220,7 @@ void MenuRenderer::set_theme(UiTheme t) {
     }
     if (theme_ != t) {
         theme_ = t;
+        release_art_cache();
         clear_marquee();
         sync_crt_buffer();
     }
@@ -137,6 +229,7 @@ void MenuRenderer::set_theme(UiTheme t) {
 bool MenuRenderer::begin_screenshot(const std::string& path) {
     if (cap_fp_ || path.empty()) return false;
     release_crt_frame_buffers();
+    release_art_cache();
     clear_crt_dirty_band();
 
     cap_final_path_ = path;
@@ -4272,22 +4365,36 @@ void MenuRenderer::render_menu(hal::FpgaBus& fpga,
         ph_col = p.accent;
     }
 
+    const uint16_t* const art_pb_ramp =
+        (theme_ == UiTheme::PipBoy && pipboy_art_filter_) ? pipboy_art_ramp(pipboy_color_) : nullptr;
+
     core::ScopedFile art_file;
     net::ArtHeader art_hdr{};
     int art_ox = 0, art_oy = 0;
     int art_next_row = 0;
+    bool use_art_cache = false;
     uint16_t art_line[148]{};
-    if (show_art_panel && !selected_art_path.empty() && crt_src_range_needed(36, 206)) {
-        art_file = core::ScopedFile(std::fopen(selected_art_path.c_str(), "rb"));
-        if (art_file) {
-            if (std::fread(&art_hdr, sizeof(art_hdr), 1, art_file.get()) == 1 &&
-                std::memcmp(art_hdr.magic, "GBAR", 4) == 0 &&
-                art_hdr.width > 0 && art_hdr.height > 0 &&
-                art_hdr.width <= 148 && art_hdr.height <= 190) {
-                art_ox = 209 + (142 - static_cast<int>(art_hdr.width)) / 2;
-                art_oy = 36  + (170 - static_cast<int>(art_hdr.height)) / 2;
-            } else {
-                art_file = core::ScopedFile();
+    if (!show_art_panel || selected_art_path.empty()) {
+        if (art_cache_buf_) release_art_cache();
+    } else if (crt_src_range_needed(36, 206)) {
+        if (ensure_art_cache(selected_art_path, 148, 190, art_pb_ramp != nullptr)) {
+            use_art_cache  = true;
+            art_hdr.width  = art_cache_w_;
+            art_hdr.height = art_cache_h_;
+            art_ox = 209 + (142 - static_cast<int>(art_hdr.width)) / 2;
+            art_oy = 36  + (170 - static_cast<int>(art_hdr.height)) / 2;
+        } else {
+            art_file = core::ScopedFile(std::fopen(selected_art_path.c_str(), "rb"));
+            if (art_file) {
+                if (std::fread(&art_hdr, sizeof(art_hdr), 1, art_file.get()) == 1 &&
+                    std::memcmp(art_hdr.magic, "GBAR", 4) == 0 &&
+                    art_hdr.width > 0 && art_hdr.height > 0 &&
+                    art_hdr.width <= 148 && art_hdr.height <= 190) {
+                    art_ox = 209 + (142 - static_cast<int>(art_hdr.width)) / 2;
+                    art_oy = 36  + (170 - static_cast<int>(art_hdr.height)) / 2;
+                } else {
+                    art_file = core::ScopedFile();
+                }
             }
         }
     }
@@ -4352,8 +4459,6 @@ void MenuRenderer::render_menu(hal::FpgaBus& fpga,
 
     const bool is_mascot = (theme_ == UiTheme::Mascot);
     const theme_art::ThemeSpriteSet* t_art = get_theme_art(theme_, pipboy_color_);
-    const uint16_t* const art_pb_ramp =
-        (theme_ == UiTheme::PipBoy && pipboy_art_filter_) ? pipboy_art_ramp(pipboy_color_) : nullptr;
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
         if (!crt_src_range_needed(sy, sy + STRIP_H - 1)) {
@@ -4474,7 +4579,26 @@ void MenuRenderer::render_menu(hal::FpgaBus& fpga,
             fill_rect_in_strip(sy, 353, 28, 1, 184, p.border);
             fill_rect_in_strip(sy, 206, 28, 148, 2, p.accent);
 
-            if (art_file) {
+            if (use_art_cache) {
+                for (int row = 0; row < STRIP_H; ++row) {
+                    int y = sy + row;
+                    int ay = y - art_oy;
+                    if (ay >= 0 && ay < static_cast<int>(art_hdr.height)) {
+                        uint16_t* dst = &strip_[row * WIDTH + art_ox];
+                        if (art_cache_mono_ && art_pb_ramp) {
+                            const uint8_t* src = static_cast<const uint8_t*>(art_cache_buf_) +
+                                                 static_cast<size_t>(ay) * art_hdr.width;
+                            for (uint16_t ax = 0; ax < art_hdr.width; ++ax) {
+                                dst[ax] = art_pb_ramp[src[ax]];
+                            }
+                        } else {
+                            const uint16_t* src = static_cast<const uint16_t*>(art_cache_buf_) +
+                                                  static_cast<size_t>(ay) * art_hdr.width;
+                            std::memcpy(dst, src, static_cast<size_t>(art_hdr.width) * 2u);
+                        }
+                    }
+                }
+            } else if (art_file) {
                 for (int row = 0; row < STRIP_H; ++row) {
                     int y = sy + row;
                     int ay = y - art_oy;
@@ -6415,23 +6539,37 @@ void MenuRenderer::render_cart_options(hal::FpgaBus& fpga,
     if (!ensure_strip()) return;
     const auto& p = pal();
 
-    // Open cached .raw GBAR box art (if available) for zero-copy strip streaming
+    const uint16_t* const art_pb_ramp =
+        (theme_ == UiTheme::PipBoy && pipboy_art_filter_) ? pipboy_art_ramp(pipboy_color_) : nullptr;
+
+    // Open cached .raw GBAR box art (if available) for zero-copy strip streaming or Pip-Boy RAM cache
     core::ScopedFile art_file;
     net::ArtHeader art_hdr{};
     int art_ox = 0, art_oy = 0;
     int art_next_row = 0;
+    bool use_art_cache = false;
     uint16_t art_line[148]{};
-    if (!info.art_path.empty() && crt_src_range_needed(30, 176)) {
-        art_file = core::ScopedFile(std::fopen(info.art_path.c_str(), "rb"));
-        if (art_file) {
-            if (std::fread(&art_hdr, sizeof(art_hdr), 1, art_file.get()) == 1 &&
-                std::memcmp(art_hdr.magic, "GBAR", 4) == 0 &&
-                art_hdr.width > 0 && art_hdr.height > 0 &&
-                art_hdr.width <= 140 && art_hdr.height <= 146) {
-                art_ox = 214 + (140 - static_cast<int>(art_hdr.width)) / 2;
-                art_oy = 30  + (146 - static_cast<int>(art_hdr.height)) / 2;
-            } else {
-                art_file = core::ScopedFile();
+    if (info.art_path.empty()) {
+        if (art_cache_buf_) release_art_cache();
+    } else if (crt_src_range_needed(30, 176)) {
+        if (ensure_art_cache(info.art_path, 140, 146, art_pb_ramp != nullptr)) {
+            use_art_cache  = true;
+            art_hdr.width  = art_cache_w_;
+            art_hdr.height = art_cache_h_;
+            art_ox = 214 + (140 - static_cast<int>(art_hdr.width)) / 2;
+            art_oy = 30  + (146 - static_cast<int>(art_hdr.height)) / 2;
+        } else {
+            art_file = core::ScopedFile(std::fopen(info.art_path.c_str(), "rb"));
+            if (art_file) {
+                if (std::fread(&art_hdr, sizeof(art_hdr), 1, art_file.get()) == 1 &&
+                    std::memcmp(art_hdr.magic, "GBAR", 4) == 0 &&
+                    art_hdr.width > 0 && art_hdr.height > 0 &&
+                    art_hdr.width <= 140 && art_hdr.height <= 146) {
+                    art_ox = 214 + (140 - static_cast<int>(art_hdr.width)) / 2;
+                    art_oy = 30  + (146 - static_cast<int>(art_hdr.height)) / 2;
+                } else {
+                    art_file = core::ScopedFile();
+                }
             }
         }
     }
@@ -6572,9 +6710,26 @@ void MenuRenderer::render_cart_options(hal::FpgaBus& fpga,
             draw_text_px_in_strip(sy, 212 + (144 - wpx) / 2, wy, wifi_off_lbl, p.wifi_of, 130);
         };
 
-        if (art_file) {
-            const uint16_t* const art_pb_ramp =
-                (theme_ == UiTheme::PipBoy && pipboy_art_filter_) ? pipboy_art_ramp(pipboy_color_) : nullptr;
+        if (use_art_cache) {
+            for (int row = 0; row < STRIP_H; ++row) {
+                const int y  = sy + row;
+                const int ay = y - art_oy;
+                if (ay >= 0 && ay < static_cast<int>(art_hdr.height)) {
+                    uint16_t* dst = &strip_[row * WIDTH + art_ox];
+                    if (art_cache_mono_ && art_pb_ramp) {
+                        const uint8_t* src = static_cast<const uint8_t*>(art_cache_buf_) +
+                                             static_cast<size_t>(ay) * art_hdr.width;
+                        for (uint16_t ax = 0; ax < art_hdr.width; ++ax) {
+                            dst[ax] = art_pb_ramp[src[ax]];
+                        }
+                    } else {
+                        const uint16_t* src = static_cast<const uint16_t*>(art_cache_buf_) +
+                                              static_cast<size_t>(ay) * art_hdr.width;
+                        std::memcpy(dst, src, static_cast<size_t>(art_hdr.width) * 2u);
+                    }
+                }
+            }
+        } else if (art_file) {
             for (int row = 0; row < STRIP_H; ++row) {
                 const int y  = sy + row;
                 const int ay = y - art_oy;

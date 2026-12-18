@@ -2065,7 +2065,11 @@ static void ui_task(void*) {
 
     std::string cur_dir = dir_exists("/sdcard/roms") ? "/sdcard/roms" : "/sdcard";
     std::vector<DirHistoryEntry> dir_stack;
-    auto open_rom_dir = [](const std::string& dir, bool force_rebuild = false, bool show_ui_status = true) {
+    bool     browser_window_valid = false;
+    uint32_t browser_window_start = 0;
+    auto open_rom_dir = [&](const std::string& dir, bool force_rebuild = false, bool show_ui_status = true) {
+        browser_window_valid = false;
+        g_ui.release_art_cache();
         return g_index.open_directory(dir, force_rebuild, [show_ui_status]() {
             if (show_ui_status) {
                 g_ui.render_message(g_fpga, TRW("INDEXING FOLDER...", 40), TRW("Sorting ROM list...", 40));
@@ -2293,6 +2297,7 @@ static void ui_task(void*) {
     UiScreen prev_rendered_screen   = UiScreen::Home;
     bool     prev_rendered_valid    = false;
     uint32_t browser_sel_art_hash   = 0;
+    bool     browser_sel_art_cached      = false;
     bool     browser_sel_art_enqueued    = false;
     int64_t  browser_sel_art_retry_at_us = 0;   // 0 = no auto-retry armed
     uint8_t  browser_sel_art_retries     = 0;
@@ -3900,14 +3905,18 @@ static void ui_task(void*) {
 
     auto render_current_screen = [&](gamebub::net::WifiState wifi_st, bool allow_scrape_enqueue) {
         if (g_power_dialog_open && !(g_launcher && g_launcher->is_running())) {
+            g_ui.release_art_cache();
             g_ui.render_power_dialog(g_fpga, power_dialog_sel, /*in_game=*/false, g_batt_pct, g_batt_charging);
             return;
         }
+        const bool art_screen = (screen == UiScreen::Browser || (screen == UiScreen::RomOptions && rom_opt_is_cart));
+        g_ui.set_allow_art_cache(art_screen && !g_scraper.is_busy());
         const bool wifi_active = (wifi_st == gamebub::net::WifiState::Active);
         if (allow_scrape_enqueue) {
             if (screen == UiScreen::Browser &&
                 (!prev_rendered_valid || prev_rendered_screen != UiScreen::Browser)) {
                 browser_sel_art_hash        = 0;
+                browser_sel_art_cached      = false;
                 browser_sel_art_enqueued    = false;
                 browser_sel_art_retry_at_us = 0;
                 browser_sel_art_retries     = 0;
@@ -3945,6 +3954,7 @@ static void ui_task(void*) {
                 else if (cursor >= nt) cursor = nt - 1;
                 if (cursor < window_start) window_start = cursor;
                 browser_sel_art_hash     = 0;
+                browser_sel_art_cached   = false;
                 browser_sel_art_enqueued = false;
             }
             std::string art;
@@ -3953,7 +3963,12 @@ static void ui_task(void*) {
             bool showing_loading = false;
             bool showing_waking  = false;
             if (g_index.count() > 0) {
-                g_index.read_window(window_start, PAGE_SIZE, window);
+                if (allow_scrape_enqueue || !browser_window_valid ||
+                    browser_window_start != window_start || window.empty()) {
+                    g_index.read_window(window_start, PAGE_SIZE, window);
+                    browser_window_valid = true;
+                    browser_window_start = window_start;
+                }
                 uint32_t rel = cursor - window_start;
                 if (rel < window.size() && !(window[rel].flags & 0x01)) {
                     auto sys = static_cast<gamebub::core::SystemType>(window[rel].system);
@@ -3962,13 +3977,19 @@ static void ui_task(void*) {
                         std::string stem = gamebub::net::BoxArtScraper::strip_extension(window[rel].filename);
                         art = gamebub::net::BoxArtScraper::art_path_for(sys, stem.c_str());
                         const uint32_t art_hash = fnv1a_32(art);
-                        if (allow_scrape_enqueue && art_hash != browser_sel_art_hash) {
+                        const bool art_changed  = (art_hash != browser_sel_art_hash);
+                        if (allow_scrape_enqueue && art_changed) {
                             browser_sel_art_hash        = art_hash;
+                            browser_sel_art_cached      = false;
                             browser_sel_art_enqueued    = false;
                             browser_sel_art_retry_at_us = 0;
                             browser_sel_art_retries     = 0;
                         }
-                        const bool art_cached = g_scraper.is_cached(sys, stem.c_str());
+                        if (allow_scrape_enqueue || art_changed) {
+                            browser_sel_art_cached = g_scraper.is_cached(sys, stem.c_str());
+                            browser_sel_art_hash   = art_hash;
+                        }
+                        const bool art_cached = browser_sel_art_cached;
                         if (!art_cached) {
                             if (allow_scrape_enqueue) {
                                 if (wifi_active) {
@@ -3989,6 +4010,7 @@ static void ui_task(void*) {
                                         }
                                     }
                                     if (!browser_sel_art_enqueued && g_scraper.needs_scrape(sys, stem.c_str())) {
+                                        g_ui.set_allow_art_cache(false);
                                         g_scraper.enqueue(sys, stem.c_str(), true);
                                         browser_sel_art_enqueued = true;
                                     }
@@ -3997,6 +4019,7 @@ static void ui_task(void*) {
                                            !browser_sel_art_enqueued &&
                                            g_scraper.needs_scrape(sys, stem.c_str())) {
                                     // Automatically wake parked Wi-Fi radio to fetch missing box art
+                                    g_ui.set_allow_art_cache(false);
                                     g_wifi.wake_async();
                                 }
                             }
@@ -4019,10 +4042,12 @@ static void ui_task(void*) {
                         }
                     } else if (allow_scrape_enqueue) {
                         browser_sel_art_hash     = 0;
+                        browser_sel_art_cached   = false;
                         browser_sel_art_enqueued = false;
                     }
                 } else if (allow_scrape_enqueue) {
                     browser_sel_art_hash     = 0;
+                    browser_sel_art_cached   = false;
                     browser_sel_art_enqueued = false;
                 }
                 // Prefetch next 2 visible supported ROMs only while Wi-Fi is already active (never wakes parked radio)
@@ -4033,15 +4058,20 @@ static void ui_task(void*) {
                             auto psys = static_cast<gamebub::core::SystemType>(entry.system);
                             if (gamebub::net::BoxArtScraper::is_supported(psys)) {
                                 std::string pstem = gamebub::net::BoxArtScraper::strip_extension(entry.filename);
-                                g_scraper.enqueue(psys, pstem.c_str(), false);
+                                if (g_scraper.needs_scrape(psys, pstem.c_str())) {
+                                    g_ui.set_allow_art_cache(false);
+                                    g_scraper.enqueue(psys, pstem.c_str(), false);
+                                }
                             }
                         }
                     }
                 }
             } else {
                 window.clear();
+                browser_window_valid = false;
                 if (allow_scrape_enqueue) {
                     browser_sel_art_hash     = 0;
+                    browser_sel_art_cached   = false;
                     browser_sel_art_enqueued = false;
                 }
             }
@@ -8993,6 +9023,9 @@ static void ui_task(void*) {
             if (cur_min != last_clock_min) needs_redraw = true;
         }
         const bool art_dirty = g_art_dirty.exchange(false);
+        if (art_dirty || g_scraper.is_busy()) {
+            g_ui.release_art_cache();
+        }
         if (screen == UiScreen::Browser) {
             const uint32_t cur_seq = g_art_done_seq.load();
             if (cur_seq != browser_art_seen_seq) {

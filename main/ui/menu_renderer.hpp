@@ -171,6 +171,11 @@ public:
     bool init();
     bool ensure_strip();
     void release_strip();
+    void release_art_cache();
+    void set_allow_art_cache(bool allow) {
+        allow_art_cache_ = allow;
+        if (!allow) release_art_cache();
+    }
     bool has_strip() const { return strip_ != nullptr; }
 
     void set_theme(UiTheme t);
@@ -206,7 +211,12 @@ public:
         pipboy_vault_num_[len] = '\0';
     }
     const char* pipboy_vault_num() const { return pipboy_vault_num_; }
-    void set_pipboy_art_filter(bool enabled) { pipboy_art_filter_ = enabled; }
+    void set_pipboy_art_filter(bool enabled) {
+        if (pipboy_art_filter_ != enabled) {
+            pipboy_art_filter_ = enabled;
+            release_art_cache();
+        }
+    }
     bool pipboy_art_filter() const { return pipboy_art_filter_; }
 
     // Streaming PNG screenshot capture (zero full-frame SRAM buffer).
@@ -580,9 +590,21 @@ private:
     std::string cap_tmp_path_;
     std::string cap_final_path_;
 
+    // Transient Pip-Boy CRT-only selected box-art pixel cache (0 B on all other themes,
+    // 0 B while scraping/in-game/outside browser, strictly SRAM-guarded). Stores 1 B/px
+    // luma indices when Pip-Boy monochrome art filter is enabled (~14-24 KiB max) or
+    // 2 B/px ARGB1555 when full-color art is selected (~28-47 KiB max).
+    void*       art_cache_buf_{nullptr};
+    std::string art_cache_path_;
+    uint16_t    art_cache_w_{0};
+    uint16_t    art_cache_h_{0};
+    bool        art_cache_mono_{false};
+    bool        allow_art_cache_{true};
+
     const ThemePalette& pal() const { return theme_palette(theme_, pipboy_color_); }
     void sync_crt_buffer();
     void release_crt_frame_buffers();
+    bool ensure_art_cache(const std::string& path, uint16_t max_w, uint16_t max_h, bool mono_filter);
     void fill_rect_in_strip(int strip_y, int x, int y, int w, int h, uint16_t color);
     void draw_sprite_4bpp_in_strip(int strip_y, int x, int y, int w, int h,
                                    const uint8_t* data4bpp, const uint16_t* palette16);
