@@ -1998,6 +1998,18 @@ std::vector<RaAchievementEntry> RetroAchievementsClient::list_achievements() con
     return out;
 }
 
+void RetroAchievementsClient::release_idle_worker() {
+#ifndef GEMOS_RA_HOST_TEST
+    if (in_flight_http_ == 0 && !game_loading_ &&
+        auth_state_ != RaAuthState::SigningIn &&
+        http_task_.load(std::memory_order_acquire) != nullptr) {
+        stop_http_worker();
+        // Allow Core 0 IDLE task to immediately reclaim the deleted 10 KiB ra_http stack
+        vTaskDelay(pdMS_TO_TICKS(25));
+    }
+#endif
+}
+
 std::vector<RaAchievementView> RetroAchievementsClient::list_achievements_view() const {
     std::vector<RaAchievementView> out;
     if (!client_ || !game_identified_) return out;
@@ -2014,6 +2026,20 @@ std::vector<RaAchievementView> RetroAchievementsClient::list_achievements_view()
             if (ach && ach->id < kRaWarningAchievementId) ++total;
         }
     }
+#ifndef GEMOS_RA_HOST_TEST
+    // Under -fno-exceptions, std::vector::reserve() aborts if allocation fails: verify headroom first
+    const size_t need_bytes = total * sizeof(RaAchievementView);
+    if (total > 0 &&
+        (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < need_bytes + 8192u ||
+         heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < need_bytes + 1024u)) {
+        RA_LOGW("list_achievements_view: low SRAM (%u/%u B) for %u items",
+                static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
+                static_cast<unsigned>(total));
+        rc_client_destroy_achievement_list(list);
+        return out;
+    }
+#endif
     out.reserve(total);
 
     for (uint32_t b = 0; b < list->num_buckets; ++b) {

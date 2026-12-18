@@ -196,7 +196,8 @@ public:
         const std::function<void(const char*)>& progress_cb = {},
         const GbaBiosHookInfo* gba_bios = nullptr,
         bool prefer_snes_wram = true,
-        SystemType catalog_sys = SystemType::Unknown);
+        SystemType catalog_sys = SystemType::Unknown,
+        bool skip_probe = false);
 
     static CheatDownloadResult download_candidate_for_physical_cart(
         const PhysicalCartInfo& cart,
@@ -204,7 +205,8 @@ public:
         const std::function<void(const char*)>& progress_cb = {},
         const GbaBiosHookInfo* gba_bios = nullptr,
         SystemType catalog_sys = SystemType::Unknown,
-        const std::string& shadow_rom_path = {});
+        const std::string& shadow_rom_path = {},
+        bool skip_probe = false);
 
     // Load matching .cht for a ROM (opens ROM strictly read-only) or an explicit .cht path (physical cart).
     // Works both pre-game (fpga=nullptr) and during active gameplay. All cheats start OFF until enabled.

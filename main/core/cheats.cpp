@@ -22,6 +22,7 @@
 #include <esp_rom_crc.h>
 #include <esp_rom_sys.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <freertos/task.h>
 
 namespace gamebub::core {
@@ -341,6 +342,137 @@ struct ChtTreeIndexCtx {
     }
 };
 
+bool check_https_heap_ready(const char* phase, std::string* out_err = nullptr) {
+    constexpr size_t kMinFree    = 38 * 1024u;
+    constexpr size_t kMinLargest = 18 * 1024u;
+    size_t free_now    = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    size_t largest_now = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    for (int i = 0; i < 6 && (free_now < kMinFree || largest_now < kMinLargest); ++i) {
+        vTaskDelay(pdMS_TO_TICKS(40));
+        free_now    = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+        largest_now = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    }
+    const uint32_t stack_hwm = static_cast<uint32_t>(uxTaskGetStackHighWaterMark(nullptr)) * sizeof(StackType_t);
+    if (free_now < kMinFree || largest_now < kMinLargest) {
+        ESP_LOGW(TAG, "Deferring cheat HTTPS [%s]: low SRAM (free=%u, largest=%u, stack_hwm=%lu)",
+                 phase ? phase : "http",
+                 static_cast<unsigned>(free_now),
+                 static_cast<unsigned>(largest_now),
+                 static_cast<unsigned long>(stack_hwm));
+        if (out_err) {
+            char msg[48];
+            std::snprintf(msg, sizeof(msg), "Low RAM (%u/%uKB)",
+                          static_cast<unsigned>(free_now / 1024u),
+                          static_cast<unsigned>(largest_now / 1024u));
+            *out_err = msg;
+        }
+        return false;
+    }
+    ESP_LOGI(TAG, "Cheat HTTPS [%s]: free=%u largest=%u stack_hwm=%lu",
+             phase ? phase : "http",
+             static_cast<unsigned>(free_now),
+             static_cast<unsigned>(largest_now),
+             static_cast<unsigned long>(stack_hwm));
+    return true;
+}
+
+struct CheatHttpsJob {
+    const char*                     phase{nullptr};
+    const esp_http_client_config_t* cfg{nullptr};
+    bool                            send_gzip{false};
+    bool                            send_github_accept{false};
+    SemaphoreHandle_t               done_sem{nullptr};
+    esp_err_t                       err{ESP_FAIL};
+    int                             status{0};
+    bool                            low_ram{false};
+    char                            err_msg[64]{};
+};
+
+void cheat_https_worker_entry(void* arg) {
+    auto* job = static_cast<CheatHttpsJob*>(arg);
+    if (job && job->cfg) {
+        std::string ram_err;
+        if (!check_https_heap_ready(job->phase, &ram_err)) {
+            job->err     = ESP_ERR_NO_MEM;
+            job->low_ram = true;
+            std::snprintf(job->err_msg, sizeof(job->err_msg), "%s", ram_err.c_str());
+        } else {
+            esp_http_client_handle_t client = esp_http_client_init(job->cfg);
+            if (!client) {
+                job->err = ESP_ERR_NO_MEM;
+            } else {
+                if (job->send_gzip) {
+                    esp_http_client_set_header(client, "Accept-Encoding", "gzip");
+                }
+                if (job->send_github_accept) {
+                    esp_http_client_set_header(client, "Accept", "application/vnd.github+json");
+                }
+                job->err    = esp_http_client_perform(client);
+                job->status = esp_http_client_get_status_code(client);
+                esp_http_client_cleanup(client);
+            }
+            const uint32_t post_hwm =
+                static_cast<uint32_t>(uxTaskGetStackHighWaterMark(nullptr)) * sizeof(StackType_t);
+            ESP_LOGI(TAG, "Cheat HTTPS [%s] done: err=%s status=%d free=%u largest=%u stack_hwm=%lu",
+                     job->phase ? job->phase : "http",
+                     esp_err_to_name(job->err), job->status,
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                     static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
+                     static_cast<unsigned long>(post_hwm));
+        }
+    }
+    if (job && job->done_sem) {
+        xSemaphoreGive(job->done_sem);
+    }
+    vTaskDelete(nullptr);
+}
+
+// Offload mbedTLS/X.509 handshake onto a pristine 10 KiB Core-0 stack so ui_task never overflows.
+esp_err_t perform_cheat_https_on_core0(const char* phase,
+                                       const esp_http_client_config_t& cfg,
+                                       bool send_gzip,
+                                       bool send_github_accept,
+                                       int& out_status,
+                                       std::string* out_err = nullptr) {
+    out_status = 0;
+    StaticSemaphore_t sem_buf{};
+    SemaphoreHandle_t done_sem = xSemaphoreCreateBinaryStatic(&sem_buf);
+    CheatHttpsJob job{};
+    job.phase              = phase;
+    job.cfg                = &cfg;
+    job.send_gzip          = send_gzip;
+    job.send_github_accept = send_github_accept;
+    job.done_sem           = done_sem;
+
+    constexpr uint32_t kWorkerStack = 10 * 1024;
+    if (xTaskCreatePinnedToCore(&cheat_https_worker_entry, "cht_http", kWorkerStack, &job, 4, nullptr, 0) != pdPASS) {
+        const size_t free_now    = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+        const size_t largest_now = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+        ESP_LOGW(TAG, "Failed to spawn cht_http [%s]: free=%u largest=%u",
+                 phase ? phase : "http",
+                 static_cast<unsigned>(free_now),
+                 static_cast<unsigned>(largest_now));
+        if (out_err) {
+            char msg[48];
+            std::snprintf(msg, sizeof(msg), "Low RAM (%u/%uKB)",
+                          static_cast<unsigned>(free_now / 1024u),
+                          static_cast<unsigned>(largest_now / 1024u));
+            *out_err = msg;
+        }
+        return ESP_ERR_NO_MEM;
+    }
+
+    xSemaphoreTake(done_sem, portMAX_DELAY);
+    // Let Core 0 IDLE task immediately reclaim the deleted 10 KiB worker stack
+    vTaskDelay(pdMS_TO_TICKS(25));
+
+    out_status = job.status;
+    if (job.low_ram && out_err && job.err_msg[0]) {
+        *out_err = job.err_msg;
+    }
+    return job.err;
+}
+
 bool ensure_cheat_index(SystemType sys, std::string& out_index_path,
                         const std::function<void(const char*)>& progress_cb) {
     const char* sdir = short_sys_dir(sys);
@@ -373,25 +505,19 @@ bool ensure_cheat_index(SystemType sys, std::string& out_index_path,
     cfg.user_data             = &dl;
     cfg.crt_bundle_attach     = esp_crt_bundle_attach;
     cfg.timeout_ms            = 20000;
-    cfg.buffer_size           = 4096;
+    cfg.buffer_size           = 2048;
     cfg.buffer_size_tx        = 1024;
     cfg.disable_auto_redirect = false;
     cfg.max_redirection_count = 3;
     cfg.user_agent            = "GemOS/" GEM_OS_VERSION;
 
-    bool dl_ok = false;
-    esp_http_client_handle_t client = esp_http_client_init(&cfg);
-    if (client) {
-        esp_http_client_set_header(client, "Accept-Encoding", "gzip");
-        esp_http_client_set_header(client, "Accept", "application/vnd.github+json");
-        esp_err_t err = esp_http_client_perform(client);
-        int status    = esp_http_client_get_status_code(client);
-        esp_http_client_cleanup(client);
-        dl_ok = (err == ESP_OK && status == 200 && dl.write_ok && dl.rx_bytes > 32);
-        if (!dl_ok) {
-            ESP_LOGW(TAG, "Cheat index fetch failed for %s (err=%s, status=%d, rx=%u)",
-                     sdir, esp_err_to_name(err), status, static_cast<unsigned>(dl.rx_bytes));
-        }
+    int status = 0;
+    esp_err_t err = perform_cheat_https_on_core0("cht_index", cfg, /*send_gzip=*/true,
+                                                 /*send_github_accept=*/true, status);
+    const bool dl_ok = (err == ESP_OK && status == 200 && dl.write_ok && dl.rx_bytes > 32);
+    if (!dl_ok) {
+        ESP_LOGW(TAG, "Cheat index fetch failed for %s (err=%s, status=%d, rx=%u)",
+                 sdir, esp_err_to_name(err), status, static_cast<unsigned>(dl.rx_bytes));
     }
     std::fclose(dl.fp);
     dl.fp = nullptr;
@@ -646,24 +772,19 @@ bool ensure_dat_index(SystemType sys, std::string& out_dat_path,
     cfg.user_data             = &dl;
     cfg.crt_bundle_attach     = esp_crt_bundle_attach;
     cfg.timeout_ms            = 25000;
-    cfg.buffer_size           = 4096;
+    cfg.buffer_size           = 2048;
     cfg.buffer_size_tx        = 1024;
     cfg.disable_auto_redirect = false;
     cfg.max_redirection_count = 3;
     cfg.user_agent            = "GemOS/" GEM_OS_VERSION;
 
-    bool dl_ok = false;
-    esp_http_client_handle_t client = esp_http_client_init(&cfg);
-    if (client) {
-        esp_http_client_set_header(client, "Accept-Encoding", "gzip");
-        esp_err_t err = esp_http_client_perform(client);
-        int status    = esp_http_client_get_status_code(client);
-        esp_http_client_cleanup(client);
-        dl_ok = (err == ESP_OK && status == 200 && dl.write_ok && dl.rx_bytes > 128);
-        if (!dl_ok) {
-            ESP_LOGW(TAG, "No-Intro DAT fetch failed for %s (err=%s, status=%d, rx=%u)",
-                     sdir, esp_err_to_name(err), status, static_cast<unsigned>(dl.rx_bytes));
-        }
+    int status = 0;
+    esp_err_t err = perform_cheat_https_on_core0("dat_index", cfg, /*send_gzip=*/true,
+                                                 /*send_github_accept=*/false, status);
+    const bool dl_ok = (err == ESP_OK && status == 200 && dl.write_ok && dl.rx_bytes > 128);
+    if (!dl_ok) {
+        ESP_LOGW(TAG, "No-Intro DAT fetch failed for %s (err=%s, status=%d, rx=%u)",
+                 sdir, esp_err_to_name(err), status, static_cast<unsigned>(dl.rx_bytes));
     }
     std::fclose(dl.fp);
     dl.fp = nullptr;
@@ -2685,6 +2806,7 @@ std::vector<ParsedChtEntry> parse_cht_file(const std::string& path, size_t max_e
         char* end_idx = nullptr;
         unsigned long idx = std::strtoul(p + 5, &end_idx, 10);
         if (!end_idx || idx >= max_entries) return;
+        if (idx >= out.size() && heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 16 * 1024u) return;
 
         bool is_desc = (std::strncmp(end_idx, "_desc", 5) == 0);
         bool is_code = (std::strncmp(end_idx, "_code", 5) == 0);
@@ -3833,25 +3955,26 @@ bool fetch_cht_file_to_path(const char* sdir, const char* ldir,
         cfg.user_data             = &dl;
         cfg.crt_bundle_attach     = esp_crt_bundle_attach;
         cfg.timeout_ms            = 15000;
-        cfg.buffer_size           = 4096;
+        cfg.buffer_size           = 2048;
         cfg.buffer_size_tx        = 1024;
         cfg.disable_auto_redirect = false;
         cfg.max_redirection_count = 3;
         cfg.user_agent            = "GemOS/" GEM_OS_VERSION;
 
         status = 0;
-        esp_http_client_handle_t client = esp_http_client_init(&cfg);
-        if (client) {
-            esp_err_t err = esp_http_client_perform(client);
-            status = esp_http_client_get_status_code(client);
-            esp_http_client_cleanup(client);
-            dl_ok = (err == ESP_OK && status == 200 && dl.write_ok && dl.rx_bytes > 12);
-        }
+        std::string ram_err;
+        esp_err_t err = perform_cheat_https_on_core0("cht_file", cfg, /*send_gzip=*/false,
+                                                     /*send_github_accept=*/false, status, &ram_err);
+        dl_ok = (err == ESP_OK && status == 200 && dl.write_ok && dl.rx_bytes > 12);
         std::fclose(dl.fp);
         dl.fp = nullptr;
 
         if (dl_ok) break;
         std::remove(tmp_path.c_str());
+        if (!ram_err.empty()) {
+            out_err = std::move(ram_err);
+            return false;
+        }
         if (status != 404) break;
     }
 
@@ -4210,7 +4333,8 @@ CheatDownloadResult CheatEngine::download_candidate_for_rom(
     const std::function<void(const char*)>& progress_cb,
     const GbaBiosHookInfo* gba_bios,
     bool prefer_snes_wram,
-    SystemType catalog_sys) {
+    SystemType catalog_sys,
+    bool skip_probe) {
     CheatDownloadResult res{};
     const SystemType eff  = infer_system(sys, rom_path);
     const SystemType csys = (catalog_sys != SystemType::Unknown) ? catalog_sys : eff;
@@ -4226,27 +4350,30 @@ CheatDownloadResult CheatEngine::download_candidate_for_rom(
         return res;
     }
 
-    // Dry-run decode against the ROM (read-only) to show accurate supported cheat count immediately
-    std::unique_ptr<CheatEngine> probe(new (std::nothrow) CheatEngine());
-    if (probe) {
-        struct stat rst{};
-        uint32_t rom_sz = (stat(rom_path.c_str(), &rst) == 0 && rst.st_size > 0)
-                              ? static_cast<uint32_t>(rst.st_size)
-                              : 0;
-        const bool is_cgb = (eff == SystemType::GBC);
-        probe->load_for_rom(eff, rom_path, 0x3000'0000u, rom_sz, 32 * 1024, is_cgb, gba_bios, prefer_snes_wram);
-        res.total_cheats     = probe->raw_parsed_count();
-        res.supported_cheats = probe->count();
+    // Dry-run decode against the ROM (read-only) when caller won't immediately reload live
+    if (!skip_probe) {
+        std::unique_ptr<CheatEngine> probe(new (std::nothrow) CheatEngine());
+        if (probe) {
+            struct stat rst{};
+            uint32_t rom_sz = (stat(rom_path.c_str(), &rst) == 0 && rst.st_size > 0)
+                                  ? static_cast<uint32_t>(rst.st_size)
+                                  : 0;
+            const bool is_cgb = (eff == SystemType::GBC);
+            probe->load_for_rom(eff, rom_path, 0x3000'0000u, rom_sz, 32 * 1024, is_cgb, gba_bios, prefer_snes_wram);
+            res.total_cheats     = probe->raw_parsed_count();
+            res.supported_cheats = probe->count();
+        }
     }
 
     res.ok           = true;
     res.matched_name = candidate_name;
     res.saved_path   = final_path;
-    ESP_LOGI(TAG, "Saved cheats: %s (%u ready / %u parsed, source='%s')",
+    ESP_LOGI(TAG, "Saved cheats: %s (%u ready / %u parsed, source='%s'%s)",
              final_path.c_str(),
              static_cast<unsigned>(res.supported_cheats),
              static_cast<unsigned>(res.total_cheats),
-             candidate_name.c_str());
+             candidate_name.c_str(),
+             skip_probe ? ", deferred probe" : "");
     return res;
 }
 
@@ -4256,7 +4383,8 @@ CheatDownloadResult CheatEngine::download_candidate_for_physical_cart(
     const std::function<void(const char*)>& progress_cb,
     const GbaBiosHookInfo* gba_bios,
     SystemType catalog_sys,
-    const std::string& shadow_rom_path) {
+    const std::string& shadow_rom_path,
+    bool skip_probe) {
     CheatDownloadResult res{};
     if (!cart.valid() || candidate_name.empty() ||
         (cart.sys != SystemType::GB && cart.sys != SystemType::GBC && cart.sys != SystemType::GBA)) {
@@ -4278,20 +4406,22 @@ CheatDownloadResult CheatEngine::download_candidate_for_physical_cart(
     }
 
     // Dry-run decode: GBA physical cart (EWRAM+BIOS) or GB/GBC Cheat Mode (against dumped shadow ROM)
-    std::unique_ptr<CheatEngine> probe(new (std::nothrow) CheatEngine());
-    if (probe) {
-        if (cart.sys == SystemType::GBA) {
-            probe->load_for_rom(SystemType::GBA, "", 0x3000'0000u, 0, 0, false, gba_bios, false, final_path);
-        } else {
-            struct stat rst{};
-            const uint32_t rom_sz = (!shadow_rom_path.empty() && stat(shadow_rom_path.c_str(), &rst) == 0 && rst.st_size > 0)
-                                        ? static_cast<uint32_t>(rst.st_size)
-                                        : 0u;
-            const bool is_cgb = (cart.sys == SystemType::GBC);
-            probe->load_for_rom(cart.sys, shadow_rom_path, 0x3000'0000u, rom_sz, 32 * 1024, is_cgb, nullptr, false, final_path);
+    if (!skip_probe) {
+        std::unique_ptr<CheatEngine> probe(new (std::nothrow) CheatEngine());
+        if (probe) {
+            if (cart.sys == SystemType::GBA) {
+                probe->load_for_rom(SystemType::GBA, "", 0x3000'0000u, 0, 0, false, gba_bios, false, final_path);
+            } else {
+                struct stat rst{};
+                const uint32_t rom_sz = (!shadow_rom_path.empty() && stat(shadow_rom_path.c_str(), &rst) == 0 && rst.st_size > 0)
+                                            ? static_cast<uint32_t>(rst.st_size)
+                                            : 0u;
+                const bool is_cgb = (cart.sys == SystemType::GBC);
+                probe->load_for_rom(cart.sys, shadow_rom_path, 0x3000'0000u, rom_sz, 32 * 1024, is_cgb, nullptr, false, final_path);
+            }
+            res.total_cheats     = probe->raw_parsed_count();
+            res.supported_cheats = probe->count();
         }
-        res.total_cheats     = probe->raw_parsed_count();
-        res.supported_cheats = probe->count();
     }
 
     res.ok           = true;
@@ -4711,9 +4841,17 @@ bool CheatEngine::load_for_rom(SystemType sys,
         scan_sdram_md_hook(rom_fp.get(), rom_size);
     }
 
+    bool sram_capped = false;
     auto process_raw_entry = [&](size_t idx, std::string desc, const std::string& code) {
         ++raw_parsed_count_;
-        if (cheats_.size() >= MAX_CHEATS) return;
+        if (cheats_.size() >= MAX_CHEATS || sram_capped) return;
+        if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 16 * 1024u) {
+            sram_capped = true;
+            ESP_LOGW(TAG, "Capped cheat catalog at %u items to preserve SRAM headroom (%u B free)",
+                     static_cast<unsigned>(cheats_.size()),
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
+            return;
+        }
 
         CheatItem item{};
         item.desc = desc.empty()

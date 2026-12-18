@@ -219,6 +219,9 @@ public:
 
     // Flush any queued offline softcore unlocks when Wi-Fi is available
     void flush_offline_queue();
+    // Reclaim the 10 KiB ra_http worker stack when no RA HTTP request is in flight
+    // (automatically respawns on next unlock/ping). Safe to call from Core 1.
+    void release_idle_worker();
 
     // Direct access for unit testing / diagnostics
     bool is_session_active() const { return session_active_; }
