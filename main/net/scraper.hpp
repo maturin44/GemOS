@@ -8,8 +8,6 @@
 #include <deque>
 #include <functional>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <esp_err.h>
 #include <esp_http_client.h>
 #include <freertos/FreeRTOS.h>
@@ -52,6 +50,7 @@ public:
     static bool is_supported(core::SystemType sys) { return libretro_system_dir(sys) != nullptr; }
     static std::string art_path_for(core::SystemType sys, const char* rom_stem);
     static std::string strip_extension(const char* filename);
+    static void log_sram_regions(const char* phase);
 
 private:
     enum class DownloadStatus { Ok, NotFound, TransportError, LowMemory };
@@ -59,7 +58,8 @@ private:
     enum class IndexStatus    { Ready, TransientError, LowMemory, Unavailable };
     enum class ScrapeOutcome  { Found, NotFound, NetworkError, LowMemory };
 
-    static constexpr size_t  MAX_ATTEMPTED_CACHE      = 512;
+    static constexpr size_t  MAX_ATTEMPTED_CACHE      = 256;
+    static constexpr size_t  MAX_RETRY_SLOTS          = 16;
     static constexpr size_t  MAX_PREFETCH_QUEUE       = 4;
     static constexpr int64_t INDEX_RETRY_COOLDOWN_US  = 30LL * 1000000LL; // 30s backoff on network/rate-limit error
 
@@ -79,12 +79,19 @@ private:
     std::string              active_path_;
     std::string              last_error_;
 
-    std::unordered_set<std::string>          attempted_;
-    std::unordered_map<uint8_t, int64_t>     index_retry_after_us_;
-    std::unordered_map<uint8_t, int64_t>     lb_retry_after_us_;
-    esp_http_client_handle_t                 http_client_{nullptr};
-    std::string                              http_host_;
+    // Zero-allocation circular cache of 64-bit FNV-1a path hashes (avoids heap fragmentation)
+    uint64_t                 attempted_hashes_[MAX_ATTEMPTED_CACHE]{};
+    size_t                   attempted_count_{0};
+    size_t                   attempted_next_{0};
+    int64_t                  index_retry_after_us_[MAX_RETRY_SLOTS]{};
+    int64_t                  lb_retry_after_us_[MAX_RETRY_SLOTS]{};
+    esp_http_client_handle_t http_client_{nullptr};
+    std::string              http_host_;
     void set_last_error(const std::string& msg);
+    static uint64_t hash_path64(const std::string& path);
+    bool has_attempted_locked(uint64_t h) const;
+    void mark_attempted_locked(uint64_t h);
+    static size_t retry_slot_for(core::SystemType sys);
 
     struct DownloadCtx {
         FILE*  fp{nullptr};

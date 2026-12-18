@@ -2,6 +2,7 @@
 #include "core/raii.hpp"
 #include "core/title_match.hpp"
 #include "hal/board_rev4.hpp"
+#include "net/paged_inflate.hpp"
 #include "ui/i18n.hpp"
 #include "version.hpp"
 
@@ -22,7 +23,6 @@
 #include <esp_rom_sys.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
-#include <zlib.h>
 
 namespace gamebub::core {
 
@@ -192,14 +192,13 @@ struct ChtTreeIndexCtx {
 
     bool     is_gzip{false};
     bool     checked_magic{false};
-    bool     z_init{false};
-    bool     z_done{false};
-    bool     z_err{false};
-    z_stream zs{};
-    uint8_t  in_buf[1024]{};
-    uint8_t  inflate_buf[1024]{};
-    char     out_buf[2048]{};
-    size_t   out_pos{0};
+    bool                     z_init{false};
+    bool                     z_done{false};
+    bool                     z_err{false};
+    gamebub::net::PagedInflater inflater{};
+    uint8_t                  in_buf[1024]{};
+    char                     out_buf[2048]{};
+    size_t                   out_pos{0};
 
     enum class State {
         ScanKey, MatchPathKey, SkipStr, SkipStrEscape,
@@ -211,10 +210,7 @@ struct ChtTreeIndexCtx {
     size_t val_len{0};
 
     ~ChtTreeIndexCtx() {
-        if (z_init) {
-            inflateEnd(&zs);
-            z_init = false;
-        }
+        inflater.reset();
     }
 
     void flush_out() {
@@ -248,29 +244,18 @@ struct ChtTreeIndexCtx {
             return;
         }
         if (!z_init) {
-            std::memset(&zs, 0, sizeof(zs));
-            if (inflateInit2(&zs, 16 + MAX_WBITS) != Z_OK) {
+            if (!inflater.init(gamebub::net::PagedInflater::Mode::Gzip)) {
                 z_err = true;
                 return;
             }
             z_init = true;
         }
-        zs.next_in  = const_cast<Bytef*>(data);
-        zs.avail_in = static_cast<uInt>(len);
-        while (zs.avail_in > 0 && write_ok && !z_err && !z_done) {
-            uInt prev_in = zs.avail_in;
-            zs.next_out  = inflate_buf;
-            zs.avail_out = sizeof(inflate_buf);
-            int ret = inflate(&zs, Z_NO_FLUSH);
-            size_t produced = sizeof(inflate_buf) - zs.avail_out;
-            if (produced > 0) feed_json(reinterpret_cast<const char*>(inflate_buf), produced);
-            if (ret == Z_STREAM_END) { z_done = true; break; }
-            if (ret == Z_BUF_ERROR) {
-                if (produced == 0 && zs.avail_in == prev_in) break;
-                continue;
-            }
-            if (ret != Z_OK) { z_err = true; break; }
-        }
+        const auto st = inflater.feed(data, len, [&](const uint8_t* out, size_t n) {
+            feed_json(reinterpret_cast<const char*>(out), n);
+            return write_ok;
+        });
+        if (st == gamebub::net::PagedInflater::Status::StreamEnd) z_done = true;
+        else if (st != gamebub::net::PagedInflater::Status::Ok)   z_err  = true;
     }
 
     void feed_json(const char* data, size_t len) {
@@ -455,14 +440,13 @@ struct DatIndexCtx {
 
     bool     is_gzip{false};
     bool     checked_magic{false};
-    bool     z_init{false};
-    bool     z_done{false};
-    bool     z_err{false};
-    z_stream zs{};
-    uint8_t  in_buf[1024]{};
-    uint8_t  inflate_buf[1024]{};
-    char     out_buf[2048]{};
-    size_t   out_pos{0};
+    bool                        z_init{false};
+    bool                        z_done{false};
+    bool                        z_err{false};
+    gamebub::net::PagedInflater inflater{};
+    uint8_t                     in_buf[1024]{};
+    char                        out_buf[2048]{};
+    size_t                      out_pos{0};
 
     char     line_buf[512]{};
     size_t   line_len{0};
@@ -473,10 +457,7 @@ struct DatIndexCtx {
     size_t   cur_serial_len{0};
 
     ~DatIndexCtx() {
-        if (z_init) {
-            inflateEnd(&zs);
-            z_init = false;
-        }
+        inflater.reset();
     }
 
     void flush_out() {
@@ -615,29 +596,18 @@ struct DatIndexCtx {
             return;
         }
         if (!z_init) {
-            std::memset(&zs, 0, sizeof(zs));
-            if (inflateInit2(&zs, 16 + MAX_WBITS) != Z_OK) {
+            if (!inflater.init(gamebub::net::PagedInflater::Mode::Gzip)) {
                 z_err = true;
                 return;
             }
             z_init = true;
         }
-        zs.next_in  = const_cast<Bytef*>(data);
-        zs.avail_in = static_cast<uInt>(len);
-        while (zs.avail_in > 0 && write_ok && !z_err && !z_done) {
-            uInt prev_in = zs.avail_in;
-            zs.next_out  = inflate_buf;
-            zs.avail_out = sizeof(inflate_buf);
-            int ret = inflate(&zs, Z_NO_FLUSH);
-            size_t produced = sizeof(inflate_buf) - zs.avail_out;
-            if (produced > 0) feed_text(reinterpret_cast<const char*>(inflate_buf), produced);
-            if (ret == Z_STREAM_END) { z_done = true; break; }
-            if (ret == Z_BUF_ERROR) {
-                if (produced == 0 && zs.avail_in == prev_in) break;
-                continue;
-            }
-            if (ret != Z_OK) { z_err = true; break; }
-        }
+        const auto st = inflater.feed(data, len, [&](const uint8_t* out, size_t n) {
+            feed_text(reinterpret_cast<const char*>(out), n);
+            return write_ok;
+        });
+        if (st == gamebub::net::PagedInflater::Status::StreamEnd) z_done = true;
+        else if (st != gamebub::net::PagedInflater::Status::Ok)   z_err  = true;
     }
 
     void finish() {

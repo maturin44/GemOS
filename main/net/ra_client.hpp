@@ -168,7 +168,9 @@ public:
     std::string        user_display_name() const;
     size_t             pending_offline_unlocks() const { return pending_queue_count_; }
 
-    // Game session lifecycle (call from main loop)
+    // Game session lifecycle (call from main loop).
+    // When precomputed_hash (32 hex chars) is provided (e.g. physical GB/GBC/GBA cartridges),
+    // skips file-based rc_hash_generate and optionally retries fallback_hash if unrecognized.
     bool begin_game_session(core::SystemType sys,
                             const std::string& ext_core_id,
                             const std::string& ext_core_dir,
@@ -176,7 +178,9 @@ public:
                             const std::string& rom_path,
                             bool is_physical_cart,
                             RaBusReadFn bus_read,
-                            RaYieldFn yield_fn = {});
+                            RaYieldFn yield_fn = {},
+                            const std::string& precomputed_hash = {},
+                            const std::string& fallback_hash = {});
     void change_disc(const std::string& new_disc_path);
     void reset_game();
     void end_game_session();
@@ -246,8 +250,10 @@ private:
     bool                game_loading_{false};
     bool                game_identified_{false};
     bool                waiting_login_for_game_{false};
+    bool                pending_fallback_load_{false};
     std::string         pending_game_hash_;
     std::string         active_rom_hash_;
+    std::string         fallback_rom_hash_;
     std::string         session_status_;
     uint32_t            http_gen_{1};
     size_t              pending_queue_count_{0};

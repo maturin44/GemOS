@@ -32,10 +32,14 @@ struct PhysicalCartInfo {
     uint32_t    rom_size{0};              // Detected ROM size in bytes
     bool        has_crc32{false};
     bool        has_crc32_fallback{false};
+    std::string ra_md5;                   // Full physical ROM RFC 1321 MD5 (32 hex chars) for RA
+    std::string ra_md5_fallback;          // Optional trimmed power-of-2 MD5 (for padded GBA flashcarts)
+
+    bool has_ra_md5() const { return ra_md5.size() == 32; }
 
     bool valid() const {
         return (sys == SystemType::GB || sys == SystemType::GBC || sys == SystemType::GBA) &&
-               (has_crc32 || !code.empty() || !title.empty());
+               (has_crc32 || has_ra_md5() || !code.empty() || !title.empty());
     }
 };
 

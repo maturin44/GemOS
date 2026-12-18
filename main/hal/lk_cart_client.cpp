@@ -10,6 +10,7 @@
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_rom_crc.h>
+#include <esp_rom_md5.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -638,8 +639,10 @@ bool LkCartClient::stream_dmg_rom(const GbCartHeaderInfo& hdr,
                                   const std::string* dst_path,
                                   uint32_t& out_rom_crc32,
                                   std::string& out_err,
-                                  const std::function<void(uint8_t pct, bool bar_only)>& progress_cb) {
+                                  const std::function<void(uint8_t pct, bool bar_only)>& progress_cb,
+                                  std::string* out_rom_md5) {
     out_rom_crc32 = 0;
+    if (out_rom_md5) out_rom_md5->clear();
     if (!session_active_ || !hdr.valid || !hdr.mapper_supported || hdr.rom_size < 0x8000u) {
         out_err = hdr.unsupported_reason.empty() ? TRW("Unsupported cartridge", 39) : hdr.unsupported_reason;
         return false;
@@ -687,6 +690,10 @@ bool LkCartClient::stream_dmg_rom(const GbCartHeaderInfo& hdr,
     };
 
     uint32_t crc = 0;
+    md5_context_t md5_ctx{};
+    if (out_rom_md5) {
+        esp_rom_md5_init(&md5_ctx);
+    }
     int      last_pct = -1;
     int64_t  last_prog_us = 0;
 
@@ -739,6 +746,9 @@ bool LkCartClient::stream_dmg_rom(const GbCartHeaderInfo& hdr,
                 return abort_stream();
             }
             crc = esp_rom_crc32_le(crc, chunk_buf.ptr, kChunkBytes);
+            if (out_rom_md5) {
+                esp_rom_md5_update(&md5_ctx, chunk_buf.ptr, kChunkBytes);
+            }
         }
 
         if (progress_cb && num_banks > 0) {
@@ -767,15 +777,26 @@ bool LkCartClient::stream_dmg_rom(const GbCartHeaderInfo& hdr,
     }
 
     out_rom_crc32 = crc;
+    if (out_rom_md5) {
+        uint8_t digest[16]{};
+        esp_rom_md5_final(digest, &md5_ctx);
+        char hex[33]{};
+        for (int i = 0; i < 16; ++i) {
+            std::snprintf(hex + i * 2, 3, "%02x", static_cast<unsigned>(digest[i]));
+        }
+        *out_rom_md5 = hex;
+    }
     if (dst_path) {
-        ESP_LOGI(TAG, "Dumped %lu KB ROM to %s (CRC32=%08lX)",
+        ESP_LOGI(TAG, "Dumped %lu KB ROM to %s (CRC32=%08lX MD5=%s)",
                  static_cast<unsigned long>(hdr.rom_size / 1024u),
                  dst_path->c_str(),
-                 static_cast<unsigned long>(out_rom_crc32));
+                 static_cast<unsigned long>(out_rom_crc32),
+                 out_rom_md5 ? out_rom_md5->c_str() : "-");
     } else {
-        ESP_LOGI(TAG, "Scanned %lu KB ROM CRC32=%08lX (in-memory)",
+        ESP_LOGI(TAG, "Scanned %lu KB ROM CRC32=%08lX MD5=%s (in-memory)",
                  static_cast<unsigned long>(hdr.rom_size / 1024u),
-                 static_cast<unsigned long>(out_rom_crc32));
+                 static_cast<unsigned long>(out_rom_crc32),
+                 out_rom_md5 ? out_rom_md5->c_str() : "-");
     }
     return true;
 }
@@ -783,16 +804,18 @@ bool LkCartClient::stream_dmg_rom(const GbCartHeaderInfo& hdr,
 bool LkCartClient::compute_dmg_rom_crc32(const GbCartHeaderInfo& hdr,
                                          uint32_t& out_rom_crc32,
                                          std::string& out_err,
-                                         const std::function<void(uint8_t pct, bool bar_only)>& progress_cb) {
-    return stream_dmg_rom(hdr, nullptr, out_rom_crc32, out_err, progress_cb);
+                                         const std::function<void(uint8_t pct, bool bar_only)>& progress_cb,
+                                         std::string* out_rom_md5) {
+    return stream_dmg_rom(hdr, nullptr, out_rom_crc32, out_err, progress_cb, out_rom_md5);
 }
 
 bool LkCartClient::dump_dmg_rom(const GbCartHeaderInfo& hdr,
                                 const std::string& dst_path,
                                 uint32_t& out_rom_crc32,
                                 std::string& out_err,
-                                const std::function<void(uint8_t pct, bool bar_only)>& progress_cb) {
-    return stream_dmg_rom(hdr, &dst_path, out_rom_crc32, out_err, progress_cb);
+                                const std::function<void(uint8_t pct, bool bar_only)>& progress_cb,
+                                std::string* out_rom_md5) {
+    return stream_dmg_rom(hdr, &dst_path, out_rom_crc32, out_err, progress_cb, out_rom_md5);
 }
 
 bool LkCartClient::read_dmg_sram(const GbCartHeaderInfo& hdr,

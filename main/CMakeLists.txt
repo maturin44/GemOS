@@ -22,6 +22,7 @@ idf_component_register(
         "core/core_launcher.cpp"
         "core/cheats.cpp"
         "net/wifi_mgr.cpp"
+        "net/paged_inflate.cpp"
         "net/scraper.cpp"
         "net/ra_mem.cpp"
         "net/ra_client.cpp"

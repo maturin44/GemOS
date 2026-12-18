@@ -79,7 +79,8 @@ public:
     esp_err_t launch_physical_cart(
         bool is_gb_cart,
         const PhysicalCartProbeResult* preprobed = nullptr,
-        const std::function<std::vector<uint16_t>(const std::string&)>& session_lookup = {});
+        const std::function<std::vector<uint16_t>(const std::string&)>& session_lookup = {},
+        bool compute_ra_hash = false);
 
     // Opt-in GB/GBC Cartridge Cheat Mode via official Lesserkuma fw_cart_backup.bin:
     // dumps ROM to an ephemeral SD temp file + computes full CRC32, syncs SRAM before launch,
@@ -130,6 +131,8 @@ public:
     const std::string& active_external_core_dir() const { return active_ext_dir_; }
     const std::string& active_external_core_version() const { return active_ext_core_ver_; }
     std::string        active_ra_rom_path() const;
+    std::string        active_ra_rom_hash() const;
+    std::string        active_ra_rom_hash_fallback() const;
     bool               ra_read_bus(uint32_t addr, uint8_t* out, size_t len);
     void               ra_pulse_haptic(uint32_t haptic_reg_addr);
     size_t             external_settings_count() const { return active_ext_settings_.size(); }
@@ -384,7 +387,12 @@ private:
                               uint32_t max_hz, hal::WordSize ws);
     void      sync_hw_sysclk_and_runtime_info();
     esp_err_t verify_rom_in_sdram(const std::string& rom_path, uint32_t rom_size);
-    bool      read_physical_gba_cart(uint8_t out_hdr[192], PhysicalCartInfo& out_cart, bool compute_crc32);
+    enum class GbaCartScanMode : uint8_t {
+        HeaderOnly    = 0,
+        FullCrcAndMd5 = 1,
+        FastMd5Only   = 2,
+    };
+    bool      read_physical_gba_cart(uint8_t out_hdr[192], PhysicalCartInfo& out_cart, GbaCartScanMode mode);
     esp_err_t write_dmg_palette(int palette_idx);
     esp_err_t write_color_correction(uint32_t base_addr, int profile_idx);
     void      write_gb_rtc_from_save_or_localtime();

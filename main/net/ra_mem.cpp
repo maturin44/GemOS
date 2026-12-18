@@ -369,8 +369,11 @@ bool resolve_ra_memory_profile(core::SystemType sys,
         }
         // VRAM ($8000-$9FFF, 8 KiB bank 0)
         out_profile.regions.push_back({0x008000u, 0x002000u, ra_tap::BASE + 0x0000'A000u, 0, RaSwapMode::None, RaRegionSource::FpgaBus});
-        // Cartridge RAM bank 0 ($A000-$BFFF, 8 KiB) in external SRAM 0x4000_0000
-        out_profile.regions.push_back({0x00A000u, 0x002000u, 0x4000'0000u, 0, RaSwapMode::None, RaRegionSource::FpgaBus});
+        if (!is_physical_cart) {
+            // Cartridge RAM bank 0 ($A000-$BFFF, 8 KiB) in external SRAM 0x4000_0000
+            // (On direct physical carts, Cart RAM lives on the cartridge PCB, not FPGA SRAM)
+            out_profile.regions.push_back({0x00A000u, 0x002000u, 0x4000'0000u, 0, RaSwapMode::None, RaRegionSource::FpgaBus});
+        }
         // System WRAM banks 0-1 ($C000-$DFFF, 8 KiB) via RA BRAM tap 0x6000_0000
         out_profile.regions.push_back({0x00C000u, 0x002000u, ra_tap::BASE + 0x0000'0000u, 0, RaSwapMode::None, RaRegionSource::FpgaBus});
         // Echo RAM ($E000-$FDFF -> $C000-$DDFF)
@@ -382,8 +385,10 @@ bool resolve_ra_memory_profile(core::SystemType sys,
         if (is_gbc) {
             // CGB WRAM banks 2-7 ($10000-$15FFF, 24 KiB)
             out_profile.regions.push_back({0x010000u, 0x006000u, ra_tap::BASE + 0x0000'2000u, 0, RaSwapMode::None, RaRegionSource::FpgaBus});
-            // CGB Cartridge RAM banks 1-15 ($16000-$33FFF, 120 KiB)
-            out_profile.regions.push_back({0x016000u, 0x01E000u, 0x4000'2000u, 0, RaSwapMode::None, RaRegionSource::FpgaBus});
+            if (!is_physical_cart) {
+                // CGB Cartridge RAM banks 1-15 ($16000-$33FFF, 120 KiB)
+                out_profile.regions.push_back({0x016000u, 0x01E000u, 0x4000'2000u, 0, RaSwapMode::None, RaRegionSource::FpgaBus});
+            }
         }
         return true;
     }
@@ -398,8 +403,10 @@ bool resolve_ra_memory_profile(core::SystemType sys,
         out_profile.regions.push_back({0x000000u, 0x008000u, ra_tap::BASE + 0x0000'0000u, 0, RaSwapMode::None, RaRegionSource::FpgaBus});
         // 256 KiB EWRAM (0x008000-0x047FFF -> GBA 0x0200_0000) in external SRAM 0x4004_0000
         out_profile.regions.push_back({0x008000u, 0x040000u, 0x4004'0000u, 0, RaSwapMode::None, RaRegionSource::FpgaBus});
-        // 64 KiB Game Pak Save RAM (0x048000-0x057FFF -> GBA 0x0E00_0000) in external SRAM 0x4000_0000
-        out_profile.regions.push_back({0x048000u, 0x010000u, 0x4000'0000u, 0, RaSwapMode::None, RaRegionSource::FpgaBus});
+        if (!is_physical_cart) {
+            // 64 KiB Game Pak Save RAM (0x048000-0x057FFF -> GBA 0x0E00_0000) in external SRAM 0x4000_0000
+            out_profile.regions.push_back({0x048000u, 0x010000u, 0x4000'0000u, 0, RaSwapMode::None, RaRegionSource::FpgaBus});
+        }
         return true;
     }
 

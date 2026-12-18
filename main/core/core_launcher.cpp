@@ -1204,7 +1204,7 @@ void CoreLauncher::cleanup_ephemeral_cart_shadow() {
     std::remove("/sdcard/.gemos/_cart_shadow.sav.tmp");
 }
 
-bool CoreLauncher::read_physical_gba_cart(uint8_t out_hdr[192], PhysicalCartInfo& out_cart, bool compute_crc32) {
+bool CoreLauncher::read_physical_gba_cart(uint8_t out_hdr[192], PhysicalCartInfo& out_cart, GbaCartScanMode mode) {
     out_cart = {};
     if (!out_hdr) return false;
     std::memset(out_hdr, 0, 192);
@@ -1216,8 +1216,12 @@ bool CoreLauncher::read_physical_gba_cart(uint8_t out_hdr[192], PhysicalCartInfo
         uint32_t crc32_primary;
         uint32_t crc32_trimmed;
         uint32_t trimmed_size;
-        uint32_t cmd; // 0 = fast header-only seating check, 1 = full ROM CRC32 scan
+        uint32_t cmd; // 0 = header-only, 1 = CRC32 + MD5, 2 = fast MD5-only
+        uint32_t md5_primary[4];
+        uint32_t md5_trimmed[4];
     };
+
+    const bool do_scan = (mode != GbaCartScanMode::HeaderOnly);
 
     constexpr size_t kProbeBytes = sizeof(cart_probes::kGbaCartCrcProbe);
     constexpr size_t kEwramClear = 192u + sizeof(GbaMailbox);
@@ -1226,13 +1230,13 @@ bool CoreLauncher::read_physical_gba_cart(uint8_t out_hdr[192], PhysicalCartInfo
         heap_caps_calloc(kDmaSz, 1, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
     if (!dma) return false;
 
-    // 1. Clear EWRAM header + mailbox area and set requested probe mode (0=header-only, 1=full CRC32)
+    // 1. Clear EWRAM header + mailbox area and set requested probe mode
     GbaMailbox init_mb{};
-    init_mb.cmd = compute_crc32 ? 1u : 0u;
+    init_mb.cmd = static_cast<uint32_t>(mode);
     std::memcpy(dma + 192u, &init_mb, sizeof(init_mb));
     fpga_.write_block(10'000'000, hal::WordSize::Bits16, 0x4004'0000u, {dma, kEwramClear});
 
-    // 2. Upload ARM7TDMI header / optional CRC32 probe into GBA BIOS BRAM (FPGA 0x1000_0000)
+    // 2. Upload ARM7TDMI header / hash probe into GBA BIOS BRAM (FPGA 0x1000_0000)
     std::memcpy(dma, cart_probes::kGbaCartCrcProbe, kProbeBytes);
     if (fpga_.write_block(10'000'000, hal::WordSize::Bits32, 0x1000'0000u, {dma, kProbeBytes}) != ESP_OK) {
         heap_caps_free(dma);
@@ -1247,31 +1251,44 @@ bool CoreLauncher::read_physical_gba_cart(uint8_t out_hdr[192], PhysicalCartInfo
     uint32_t halt_req[1]    = {cmd::CORE_HALT};
 
     GbaMailbox mb{};
-    bool crc_ok   = false;
+    bool scan_ok  = false;
     bool bad_hdr  = false;
     int  last_pct = -1;
     int64_t last_prog_us = 0;
+    uint32_t last_bytes_done = 0;
+    int64_t  last_advance_us = esp_timer_get_time();
 
     if (run_cmd(setup_req, {}, 500) == ESP_OK &&
         run_cmd(run_req, {}, 500) == ESP_OK &&
         run_cmd(focus_on, {}, 500) == ESP_OK) {
-        const int64_t deadline = esp_timer_get_time() + (compute_crc32 ? 25'000'000 : 1'500'000);
+        const int64_t start_us = esp_timer_get_time();
+        const int64_t deadline = start_us + (do_scan ? 60'000'000LL : 1'500'000LL);
+        last_advance_us = start_us;
         while (esp_timer_get_time() < deadline) {
             if (fpga_.read_block(4'000'000, hal::WordSize::Bits16, 0x4004'00C0u,
                                  {dma, sizeof(GbaMailbox)}) == ESP_OK) {
                 std::memcpy(&mb, dma, sizeof(GbaMailbox));
                 if (mb.magic == 0x5A5AA5A5u) {
-                    crc_ok = true;
+                    scan_ok = true;
                     break;
                 }
                 if (mb.magic == 0xDEAD0001u) {
                     bad_hdr = true;
                     break;
                 }
+                const int64_t now = esp_timer_get_time();
+                if (mb.bytes_done != last_bytes_done) {
+                    last_bytes_done = mb.bytes_done;
+                    last_advance_us = now;
+                } else if (do_scan && (now - last_advance_us) > 6'000'000LL) {
+                    ESP_LOGW(TAG, "Physical GBA cart scan stalled at %lu/%lu B",
+                             static_cast<unsigned long>(mb.bytes_done),
+                             static_cast<unsigned long>(mb.rom_size));
+                    break;
+                }
                 if (progress_cb_ && mb.magic == 0x5A5AA501u && mb.rom_size > 0) {
                     const uint8_t pct = static_cast<uint8_t>(
                         std::min<uint32_t>(100u, (mb.bytes_done * 100u) / mb.rom_size));
-                    const int64_t now = esp_timer_get_time();
                     if (last_pct < 0) {
                         progress_cb_(pct, false);
                         if (backlight_deferred_) {
@@ -1292,7 +1309,7 @@ bool CoreLauncher::read_physical_gba_cart(uint8_t out_hdr[192], PhysicalCartInfo
         }
     }
 
-    if (progress_cb_ && crc_ok && last_pct >= 0 && last_pct < 100) {
+    if (progress_cb_ && scan_ok && last_pct >= 0 && last_pct < 100) {
         progress_cb_(100, true);
     }
 
@@ -1329,7 +1346,7 @@ bool CoreLauncher::read_physical_gba_cart(uint8_t out_hdr[192], PhysicalCartInfo
         }
     }
 
-    // 5. Restore EWRAM 0x0200_0000..0x0200_00D7 to zero before real boot
+    // 5. Restore EWRAM 0x0200_0000..0x0200_00FB to zero before real boot
     std::memset(dma, 0, kEwramClear);
     fpga_.write_block(10'000'000, hal::WordSize::Bits16, 0x4004'0000u, {dma, kEwramClear});
     heap_caps_free(dma);
@@ -1356,22 +1373,39 @@ bool CoreLauncher::read_physical_gba_cart(uint8_t out_hdr[192], PhysicalCartInfo
     }
     if (code.size() == 4) out_cart.code = std::move(code);
 
-    if (crc_ok && mb.rom_size > 0) {
-        out_cart.crc32     = mb.crc32_primary;
-        out_cart.rom_size  = mb.rom_size;
-        out_cart.has_crc32 = true;
+    auto format_md5_words = [](const uint32_t w[4]) -> std::string {
+        uint8_t bytes[16]{};
+        std::memcpy(bytes, w, 16);
+        char hex[33]{};
+        for (int i = 0; i < 16; ++i) {
+            std::snprintf(hex + i * 2, 3, "%02x", static_cast<unsigned>(bytes[i]));
+        }
+        return std::string(hex);
+    };
+
+    if (scan_ok && do_scan && mb.rom_size > 0) {
+        out_cart.rom_size = mb.rom_size;
+        out_cart.ra_md5   = format_md5_words(mb.md5_primary);
         if (mb.trimmed_size > 0) {
-            out_cart.crc32_fallback     = mb.crc32_trimmed;
-            out_cart.has_crc32_fallback = true;
+            out_cart.ra_md5_fallback = format_md5_words(mb.md5_trimmed);
+        }
+        if (mode == GbaCartScanMode::FullCrcAndMd5) {
+            out_cart.crc32     = mb.crc32_primary;
+            out_cart.has_crc32 = true;
+            if (mb.trimmed_size > 0) {
+                out_cart.crc32_fallback     = mb.crc32_trimmed;
+                out_cart.has_crc32_fallback = true;
+            }
         }
     }
 
-    ESP_LOGI(TAG, "Physical GBA cart identified: title='%s' code='%s' rev=%u size=%luKB crc32=%08lX (ok=%d)",
+    ESP_LOGI(TAG, "Physical GBA cart identified: title='%s' code='%s' rev=%u size=%luKB crc32=%08lX md5=%s (ok=%d)",
              out_cart.title.c_str(), out_cart.code.c_str(),
              static_cast<unsigned>(out_cart.rev),
              static_cast<unsigned long>(out_cart.rom_size / 1024u),
              static_cast<unsigned long>(out_cart.crc32),
-             out_cart.has_crc32 ? 1 : 0);
+             out_cart.has_ra_md5() ? out_cart.ra_md5.c_str() : "-",
+             scan_ok ? 1 : 0);
     return true;
 }
 
@@ -2521,9 +2555,10 @@ bool CoreLauncher::probe_physical_cart(bool is_gb_cart, PhysicalCartProbeResult&
         }
 
         uint32_t rom_crc32 = 0;
+        std::string rom_md5;
         bool has_crc = false;
         if (hdr.mapper_supported) {
-            has_crc = lk.compute_dmg_rom_crc32(hdr, rom_crc32, err_msg, progress_cb_);
+            has_crc = lk.compute_dmg_rom_crc32(hdr, rom_crc32, err_msg, progress_cb_, &rom_md5);
         }
         lk.end_session();
 
@@ -2540,10 +2575,11 @@ bool CoreLauncher::probe_physical_cart(bool is_gb_cart, PhysicalCartProbeResult&
         out.cart.rom_size    = hdr.rom_size;
         out.cart.has_crc32   = has_crc;
         out.cart.crc32       = has_crc ? rom_crc32 : 0u;
+        out.cart.ra_md5      = has_crc ? rom_md5 : std::string{};
         return true;
     }
 
-    // GBA Cart Options probe: identifies header + full CRC32 for native EWRAM/BIOS cheats (zero ROM dump)
+    // GBA Cart Options probe: identifies header + full CRC32 & MD5 for cheats & RetroAchievements (zero ROM dump)
     esp_err_t err = reprogram_with_lcd_guard(resolve_system_file("gba.bit.hs"), 16 * 1024 * 1024, false);
     if (err == ESP_OK) {
         err = poll_status(cmd::STATUS_SETUP, 2000);
@@ -2563,7 +2599,7 @@ bool CoreLauncher::probe_physical_cart(bool is_gb_cart, PhysicalCartProbeResult&
         fpga_.write_u32(0x0000'0000, 0u); // Physical cartridge mode
 
         uint8_t cart_hdr[192]{};
-        if (read_physical_gba_cart(cart_hdr, out.cart, /*compute_crc32=*/true) && out.cart.valid()) {
+        if (read_physical_gba_cart(cart_hdr, out.cart, GbaCartScanMode::FullCrcAndMd5) && out.cart.valid()) {
             out.valid = true;
         }
     }
@@ -2576,11 +2612,13 @@ bool CoreLauncher::probe_physical_cart(bool is_gb_cart, PhysicalCartProbeResult&
 esp_err_t CoreLauncher::launch_physical_cart(
     bool is_gb_cart,
     const PhysicalCartProbeResult* preprobed,
-    const std::function<std::vector<uint16_t>(const std::string&)>& session_lookup) {
+    const std::function<std::vector<uint16_t>(const std::string&)>& session_lookup,
+    bool compute_ra_hash) {
     if (running_) exit_game();
-    ESP_LOGI(TAG, "Launching physical cartridge (%s, direct hardware mode, preprobed=%d)",
+    ESP_LOGI(TAG, "Launching physical cartridge (%s, direct hardware mode, preprobed=%d, ra_hash=%d)",
              is_gb_cart ? "GB/GBC" : "GBA",
-             (preprobed && preprobed->valid) ? 1 : 0);
+             (preprobed && preprobed->valid) ? 1 : 0,
+             compute_ra_hash ? 1 : 0);
 
     // Ensure cartridge slot power stays off while validating mechanical voltage switch and loading bitstream
     gpio_set_level(PIN_CART_POWER, 0);
@@ -2596,8 +2634,48 @@ esp_err_t CoreLauncher::launch_physical_cart(
     std::string gba_bios_path;
 
     if (is_gb_cart) {
+        if (preprobed && preprobed->valid && preprobed->is_gb_slot) {
+            detected_cart = preprobed->cart;
+        }
+        // When RetroAchievements is enabled & signed in and we don't already have a cached MD5,
+        // compute full-ROM MD5 in memory via boot.bit.hs PicoRV32 (zero SD writes) before loading gameboy.bit.hs.
+        // If the cartridge uses a special mapper or custom header, fall through gracefully to direct hardware boot!
+        if (compute_ra_hash && !detected_cart.has_ra_md5()) {
+            hal::LkCartClient lk(fpga_);
+            std::string err_msg;
+            if (lk.begin_dmg_session(resolve_system_file("fw_cart_backup.bin"), err_msg)) {
+                hal::GbCartHeaderInfo hdr{};
+                if (lk.read_dmg_header(hdr, err_msg)) {
+                    const bool is_cgb = (hdr.cgb_flag == 0x80u || hdr.cgb_flag == 0xC0u);
+                    detected_cart.sys      = is_cgb ? SystemType::GBC : SystemType::GB;
+                    detected_cart.title    = hdr.title;
+                    detected_cart.cgb_flag = hdr.cgb_flag;
+                    detected_cart.rev      = hdr.mask_rev;
+                    detected_cart.rom_size = hdr.rom_size;
+                    if (hdr.mapper_supported) {
+                        uint32_t rom_crc32 = 0;
+                        std::string rom_md5;
+                        if (lk.compute_dmg_rom_crc32(hdr, rom_crc32, err_msg, progress_cb_, &rom_md5)) {
+                            detected_cart.has_crc32 = true;
+                            detected_cart.crc32     = rom_crc32;
+                            detected_cart.ra_md5    = std::move(rom_md5);
+                        } else {
+                            ESP_LOGW(TAG, "GB/GBC RA pre-boot MD5 scan skipped: %s", err_msg.c_str());
+                        }
+                    } else {
+                        ESP_LOGW(TAG, "GB/GBC cart mapper '%s' unsupported for RA MD5 scan; booting directly",
+                                 hdr.mapper_label());
+                    }
+                } else {
+                    ESP_LOGW(TAG, "GB/GBC RA pre-boot header scan skipped: %s", err_msg.c_str());
+                }
+                lk.end_session(); // Cuts 5V + 60 ms capacitor discharge before programming gameboy.bit.hs
+            } else {
+                ESP_LOGW(TAG, "GB/GBC RA pre-boot session init skipped: %s", err_msg.c_str());
+            }
+        }
+
         // Pure stock GameBub direct-hardware boot: single 5V power-on after loading gameboy.bit.hs
-        // (zero pre-boot bus probe, zero double power-cycle, full compatibility with all carts/flashcarts/homebrew)
         err = reprogram_with_lcd_guard(resolve_system_file("gameboy.bit.hs"), 8 * 1024 * 1024, true);
         if (err == ESP_OK) {
             err = poll_status(cmd::STATUS_SETUP, 2000);
@@ -2656,13 +2734,24 @@ esp_err_t CoreLauncher::launch_physical_cart(
                 vTaskDelay(pdMS_TO_TICKS(80));
                 fpga_.write_u32(0x0000'0000, 0u); // Physical cartridge mode
 
-                // Fast (<5 ms) double-read header & checksum verification (zero ROM scan on direct launch)
-                if (preprobed && preprobed->valid && !preprobed->is_gb_slot) {
+                // Reuse cached Cart Info probe (if it already has MD5 when RA wants one), otherwise
+                // run ARM7TDMI BIOS probe in fast header-only (<5 ms) or fast MD5-only mode.
+                if (preprobed && preprobed->valid && !preprobed->is_gb_slot &&
+                    (!compute_ra_hash || preprobed->cart.has_ra_md5())) {
                     detected_cart = preprobed->cart;
                 } else {
                     uint8_t cart_hdr[192]{};
-                    if (!read_physical_gba_cart(cart_hdr, detected_cart, /*compute_crc32=*/false)) {
+                    const GbaCartScanMode scan_mode = compute_ra_hash
+                                                          ? GbaCartScanMode::FastMd5Only
+                                                          : GbaCartScanMode::HeaderOnly;
+                    if (!read_physical_gba_cart(cart_hdr, detected_cart, scan_mode)) {
                         ESP_LOGW(TAG, "Physical GBA header check failed; refusing to boot");
+                    } else if (preprobed && preprobed->valid && !preprobed->is_gb_slot &&
+                               preprobed->cart.has_crc32 && !detected_cart.has_crc32) {
+                        detected_cart.crc32              = preprobed->cart.crc32;
+                        detected_cart.has_crc32          = true;
+                        detected_cart.crc32_fallback     = preprobed->cart.crc32_fallback;
+                        detected_cart.has_crc32_fallback = preprobed->cart.has_crc32_fallback;
                     }
                 }
 
@@ -2744,7 +2833,13 @@ esp_err_t CoreLauncher::launch_physical_cart(
         active_sav_path_.clear();
         active_sav_size_ = 0;
         running_ = true;
-        active_sys_ = is_gb_cart ? (gb_is_cgb_boot ? SystemType::GBC : SystemType::GB) : SystemType::GBA;
+        if (is_gb_cart) {
+            active_sys_ = (detected_cart.sys == SystemType::GB || detected_cart.sys == SystemType::GBC)
+                              ? detected_cart.sys
+                              : (gb_is_cgb_boot ? SystemType::GBC : SystemType::GB);
+        } else {
+            active_sys_ = SystemType::GBA;
+        }
         return ESP_OK;
     }
 
@@ -2858,7 +2953,8 @@ bool CoreLauncher::prepare_gb_cart_cheat_mode(PhysicalCartProbeResult& out) {
     }
 
     uint32_t rom_crc32 = 0;
-    const bool dumped = lk.dump_dmg_rom(hdr, kCartShadowRomPath, rom_crc32, err_msg, progress_cb_);
+    std::string rom_md5;
+    const bool dumped = lk.dump_dmg_rom(hdr, kCartShadowRomPath, rom_crc32, err_msg, progress_cb_, &rom_md5);
     lk.end_session();
     if (!dumped) {
         cleanup_ephemeral_cart_shadow();
@@ -2878,6 +2974,7 @@ bool CoreLauncher::prepare_gb_cart_cheat_mode(PhysicalCartProbeResult& out) {
     out.cart.rom_size    = hdr.rom_size;
     out.cart.has_crc32   = true;
     out.cart.crc32       = rom_crc32;
+    out.cart.ra_md5      = std::move(rom_md5);
     return true;
 }
 
@@ -4776,6 +4873,22 @@ std::string CoreLauncher::active_ra_rom_path() const {
     if (active_is_physical_cart_) return {};
     if (active_disc_idx_ >= 0 && !active_disc_path_.empty()) return active_disc_path_;
     return active_rom_path_;
+}
+
+std::string CoreLauncher::active_ra_rom_hash() const {
+    if (!running_) return {};
+    if (active_is_physical_cart_ && active_phys_cart_.has_ra_md5()) {
+        return active_phys_cart_.ra_md5;
+    }
+    return {};
+}
+
+std::string CoreLauncher::active_ra_rom_hash_fallback() const {
+    if (!running_) return {};
+    if (active_is_physical_cart_ && active_phys_cart_.ra_md5_fallback.size() == 32u) {
+        return active_phys_cart_.ra_md5_fallback;
+    }
+    return {};
 }
 
 bool CoreLauncher::ra_read_bus(uint32_t addr, uint8_t* out, size_t len) {

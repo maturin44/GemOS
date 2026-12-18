@@ -229,9 +229,27 @@ index f47441c..6ea7e78 100644
    // The write is supposed to have occurred before the read, so forward the write data.
    val conflictWrite = RegInit(false.B)
 diff --git a/fpga/src/main/scala/net/gamebub/core/gameboy/HandheldGameboy.scala b/fpga/src/main/scala/net/gamebub/core/gameboy/HandheldGameboy.scala
-index 5335a85..447b032 100644
+index 5335a85..3a25d88 100644
 --- a/fpga/src/main/scala/net/gamebub/core/gameboy/HandheldGameboy.scala
 +++ b/fpga/src/main/scala/net/gamebub/core/gameboy/HandheldGameboy.scala
+@@ -39,7 +39,7 @@ class HandheldGameboy extends Module with Core {
+       // ~ 8.3886 MHz
+       clockSystemHz = (HandheldGameboy.mmcmVcoHz / 112).toInt,
+       clockDisplayHz = (HandheldGameboy.mmcmVcoHz / displayDivider).toInt,
+-      clockSpiHz = (HandheldGameboy.mmcmVcoHz / 5).toInt,
++      clockSpiHz = (HandheldGameboy.mmcmVcoHz / 7).toInt,
+     )
+     val video = new VideoV0(
+       videoWidth = 160,
+@@ -74,7 +74,7 @@ class HandheldGameboy extends Module with Core {
+           MMCM.ClockOut(112), // System
+           MMCM.ClockOut(28),  // SDRAM (4x)
+           MMCM.ClockOut(displayDivider),  // Display
+-          MMCM.ClockOut(5),   // Host SPI
++          MMCM.ClockOut(7),   // Host SPI (134.23 MHz: closes Artix-7 -1 timing with >1ns slack)
+       )
+   ))
+   mmcm.io.clockIn := io.clocks.clockIn50M
 @@ -145,6 +145,7 @@ class HandheldGameboy extends Module with Core {
    val biosInterface = Wire(new MemoryInterface(addressWidth = 12, dataWidth = 8)) // 4 KiB
    val dmgPaletteInterface = Wire(new MemoryInterface(addressWidth = 5, dataWidth = 16))
@@ -330,9 +348,27 @@ index 5335a85..447b032 100644
    ColorCorrection.setup(
      clock = clock,
 diff --git a/fpga/src/main/scala/net/gamebub/core/gba/HandheldGba.scala b/fpga/src/main/scala/net/gamebub/core/gba/HandheldGba.scala
-index efff352..2357f05 100644
+index efff352..982baa4 100644
 --- a/fpga/src/main/scala/net/gamebub/core/gba/HandheldGba.scala
 +++ b/fpga/src/main/scala/net/gamebub/core/gba/HandheldGba.scala
+@@ -89,7 +89,7 @@ class HandheldGba extends Module with Core {
+       // ~ 16.7772 MHz
+       clockSystemHz = (HandheldGba.mmcmVcoHz / 56).toInt,
+       clockDisplayHz = (HandheldGba.mmcmVcoHz / displayDivider).toInt,
+-      clockSpiHz = (HandheldGba.mmcmVcoHz / 5).toInt,
++      clockSpiHz = (HandheldGba.mmcmVcoHz / 7).toInt,
+     )
+     val video = new VideoV0(
+       videoWidth = 240,
+@@ -124,7 +124,7 @@ class HandheldGba extends Module with Core {
+           MMCM.ClockOut(56), // System
+           MMCM.ClockOut(14),  // SDRAM (4x)
+           MMCM.ClockOut(displayDivider),  // Display
+-          MMCM.ClockOut(5),   // Host SPI
++          MMCM.ClockOut(7),   // Host SPI (134.23 MHz: closes Artix-7 -1 timing with >1ns slack)
+       )
+   ))
+   mmcm.io.clockIn := io.clocks.clockIn50M
 @@ -194,6 +194,7 @@ class HandheldGba extends Module with Core {
    val registerInterface = Wire(new MemoryInterface(addressWidth = 16, dataWidth = 32))
    val biosInterface = Wire(new MemoryInterface(addressWidth = 14, dataWidth = 32)) // 16 KiB

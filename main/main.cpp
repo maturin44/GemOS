@@ -3391,7 +3391,9 @@ static void ui_task(void*) {
                     if (g_launcher && g_launcher->has_on_demand_files()) {
                         g_launcher->poll_core_requests();
                     }
-                });
+                },
+                g_launcher->active_ra_rom_hash(),
+                g_launcher->active_ra_rom_hash_fallback());
         }
         prev_rendered_valid = false;
         prev               = cur_in;
@@ -3421,13 +3423,20 @@ static void ui_task(void*) {
         if (!g_launcher) return false;
         rom_cheats_engine.clear();
         const bool gb_cheat_mode = is_gb && preprobed && preprobed->valid && preprobed->shadow_ready;
+        const bool want_ra_cart_hash = !gb_cheat_mode &&
+                                       g_ra.config().enabled &&
+                                       g_ra.config().has_credentials();
+        const bool need_live_ra_scan = want_ra_cart_hash &&
+                                       !(preprobed && preprobed->valid && preprobed->cart.has_ra_md5());
         const std::string slot_lbl = (preprobed && preprobed->valid && !preprobed->cart.title.empty())
                                          ? preprobed->cart.title
                                          : (is_gb ? TRW("Detected: GB / GBC Slot", 40) : TRW("Detected: GBA Slot", 40));
         g_scraper.disconnect_and_wait(1500);
         g_wifi.park_now();
         g_ui.render_message(g_fpga,
-                            gb_cheat_mode ? TRW("LOADING CHEAT MODE...", 40) : TRW("BOOTING CARTRIDGE...", 40),
+                            gb_cheat_mode
+                                ? TRW("LOADING CHEAT MODE...", 40)
+                                : (need_live_ra_scan ? TRW("IDENTIFYING CARTRIDGE...", 40) : TRW("BOOTING CARTRIDGE...", 40)),
                             slot_lbl);
         auto lookup_cb = [&](const std::string& cart_key) -> std::vector<uint16_t> {
             if (auto it = session_cheats.find(cart_key); it != session_cheats.end()) {
@@ -3447,7 +3456,12 @@ static void ui_task(void*) {
             });
             cerr = g_launcher->launch_gb_cart_cheat_mode(*preprobed, lookup_cb);
         } else {
-            cerr = g_launcher->launch_physical_cart(is_gb, preprobed, lookup_cb);
+            if (need_live_ra_scan) {
+                g_launcher->set_progress_callback([slot_lbl](uint8_t pct, bool bar_only) {
+                    g_ui.render_loading_progress(g_fpga, TRW("IDENTIFYING CARTRIDGE...", 40), slot_lbl, pct, bar_only);
+                });
+            }
+            cerr = g_launcher->launch_physical_cart(is_gb, preprobed, lookup_cb, want_ra_cart_hash);
         }
         g_launcher->set_progress_callback(nullptr);
         if (cerr == ESP_OK) {
@@ -4211,7 +4225,57 @@ static void ui_task(void*) {
         }
     };
 
+    UiScreen prev_screen = screen;
+    auto shrink_clear = [](auto& v) {
+        if (v.capacity() > 0) {
+            v.clear();
+            v.shrink_to_fit();
+        }
+    };
+
     while (true) {
+        if (screen != prev_screen) {
+            prev_screen = screen;
+            const bool in_fm = (screen == UiScreen::FileManager || screen == UiScreen::FileAction ||
+                                screen == UiScreen::FileConfirm || screen == UiScreen::TextOsk);
+            if (!in_fm) {
+                shrink_clear(fm_entries);
+                shrink_clear(fm_actions);
+                shrink_clear(fm_action_labels);
+            }
+            const bool in_rom_opt = (screen == UiScreen::RomOptions || screen == UiScreen::RomCheats ||
+                                     screen == UiScreen::CheatSourceSelect || screen == UiScreen::TextOsk);
+            if (!in_rom_opt) {
+                shrink_clear(rom_opt_rows);
+                shrink_clear(rom_opt_actions);
+                shrink_clear(rom_opt_ext_matches);
+                shrink_clear(rom_cheat_rows);
+                shrink_clear(cheat_src_candidates);
+                shrink_clear(cheat_src_rows);
+                rom_cheats_engine.clear();
+            }
+            const bool in_core_launch = (screen == UiScreen::LaunchCore || screen == UiScreen::CoreSlotSetup ||
+                                         screen == UiScreen::CoreFilePicker);
+            if (!in_core_launch) {
+                shrink_clear(lc_items);
+                shrink_clear(cslot_files);
+                shrink_clear(cslot_user_indices);
+                shrink_clear(cfp_entries);
+                shrink_clear(cfp_exts);
+            }
+            if (screen != UiScreen::CoreSelect) {
+                shrink_clear(cs_matches);
+            }
+            if (screen != UiScreen::WifiScan && screen != UiScreen::TextOsk) {
+                shrink_clear(wifi_nets);
+            }
+            if (!g_launcher || !g_launcher->is_running()) {
+                shrink_clear(ingame_disc_list);
+                shrink_clear(ingame_ra_items);
+                shrink_clear(ingame_src_candidates);
+            }
+        }
+
         // 1. Poll physical VBUS undock + pending USB Dock/PC tool commands (runs even while sleeping)
         if (screen != UiScreen::FlashGbx) {
             g_usb.poll_vbus_undock();
@@ -8858,6 +8922,7 @@ extern "C" void app_main(void) {
     g_ui.set_theme(g_ui_theme);
 
     // 7. Start Core 0 networking: Wi-Fi (NVS + fallback /sdcard/wifi.cfg) + Box Art Scraper + RetroAchievements
+    gamebub::net::BoxArtScraper::log_sram_regions("pre_wifi");
     g_wifi.init("/sdcard/wifi.cfg", [](time_t synced_ts) {
         g_sntp_pending_ts.store(static_cast<int64_t>(synced_ts));
         g_sntp_rtc_dirty.store(true);
@@ -8888,7 +8953,8 @@ extern "C" void app_main(void) {
         });
 
     // 8. Launch Core 1 real-time UI & game launcher task and wire USB/Wi-Fi/FPGA/Power IRQ wakeups
-    xTaskCreatePinnedToCore(&ui_task, "ui_task", 20 * 1024, nullptr, 5, &g_ui_task_hdl, 1);
+    xTaskCreatePinnedToCore(&ui_task, "ui_task", 16 * 1024, nullptr, 5, &g_ui_task_hdl, 1);
+    gamebub::net::BoxArtScraper::log_sram_regions("post_wifi");
     g_usb.set_notify_task(g_ui_task_hdl);
     g_wifi.set_notify_task(g_ui_task_hdl);
     g_ra.set_notify_task(g_ui_task_hdl);

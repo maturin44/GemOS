@@ -64,7 +64,7 @@ esp_err_t SdCard::mount(const char* mount_point) {
 
     esp_vfs_fat_sdmmc_mount_config_t mount_cfg{};
     mount_cfg.format_if_mount_failed = false;
-    mount_cfg.max_files              = 24;
+    mount_cfg.max_files              = 12;
     mount_cfg.allocation_unit_size   = 16 * 1024;
 
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
@@ -273,7 +273,7 @@ esp_err_t SdCard::end_usb_msc(UsbDock& usb) {
 esp_err_t SdCard::mount_system_data(const char* mount_point) {
     esp_vfs_fat_mount_config_t cfg{};
     cfg.format_if_mount_failed = false;
-    cfg.max_files              = 6;
+    cfg.max_files              = 3;
     cfg.allocation_unit_size   = 4096;
 
     esp_err_t err = esp_vfs_fat_spiflash_mount_ro(mount_point, "system_data", &cfg);

@@ -73,18 +73,20 @@ public:
     // header checksum, and classifies mapper/ROM/SRAM geometry.
     bool read_dmg_header(GbCartHeaderInfo& out_hdr, std::string& out_err);
 
-    // Computes full-ROM IEEE CRC32 in memory (zero SD writes) using proven PULSE_RD bus timing.
+    // Computes full-ROM IEEE CRC32 (and optional RFC 1321 MD5 for RA) in memory (zero SD writes).
     bool compute_dmg_rom_crc32(const GbCartHeaderInfo& hdr,
                                uint32_t& out_rom_crc32,
                                std::string& out_err,
-                               const std::function<void(uint8_t pct, bool bar_only)>& progress_cb = {});
+                               const std::function<void(uint8_t pct, bool bar_only)>& progress_cb = {},
+                               std::string* out_rom_md5 = nullptr);
 
-    // Dumps full ROM directly to dst_path while computing IEEE CRC32 in one pass.
+    // Dumps full ROM directly to dst_path while computing IEEE CRC32 (and optional MD5) in one pass.
     bool dump_dmg_rom(const GbCartHeaderInfo& hdr,
                       const std::string& dst_path,
                       uint32_t& out_rom_crc32,
                       std::string& out_err,
-                      const std::function<void(uint8_t pct, bool bar_only)>& progress_cb = {});
+                      const std::function<void(uint8_t pct, bool bar_only)>& progress_cb = {},
+                      std::string* out_rom_md5 = nullptr);
 
     // Reads cartridge battery SRAM to dst_path and returns IEEE CRC32 of raw SRAM bytes.
     bool read_dmg_sram(const GbCartHeaderInfo& hdr,
@@ -141,7 +143,8 @@ private:
                         const std::string* dst_path,
                         uint32_t& out_rom_crc32,
                         std::string& out_err,
-                        const std::function<void(uint8_t pct, bool bar_only)>& progress_cb);
+                        const std::function<void(uint8_t pct, bool bar_only)>& progress_cb,
+                        std::string* out_rom_md5 = nullptr);
     void restore_default_mbc(const GbCartHeaderInfo& hdr);
 };
 

@@ -460,12 +460,174 @@ static void test_megadrive_ra_map_json_file() {
           "MegaDrive ra_map.json matches RAMD tap layout");
 }
 
+static void test_physical_cart_maps_and_fallback_hash() {
+    std::cout << "[6/6] Testing physical GB/GBC/GBA cart RA maps, precomputed hash & flashcart fallback...\n";
+
+    // Direct physical GB/GBC cart omits FPGA SDRAM ROM ($0000) & FPGA SRAM Cart RAM ($A000/$16000)
+    {
+        RaCoreMemoryProfile prof{};
+        CHECK(resolve_ra_memory_profile(core::SystemType::GBC, "", "", "", /*is_physical_cart=*/true, prof),
+              "Physical GBC profile resolves");
+        bool has_rom0 = false, has_cram0 = false, has_cram_ext = false, has_wram = false, has_wram_ext = false, has_hram = false;
+        for (const auto& r : prof.regions) {
+            if (r.ra_start == 0x000000u) has_rom0     = true;
+            if (r.ra_start == 0x00A000u) has_cram0    = true;
+            if (r.ra_start == 0x016000u) has_cram_ext = true;
+            if (r.ra_start == 0x00C000u) has_wram     = true;
+            if (r.ra_start == 0x010000u) has_wram_ext = true;
+            if (r.ra_start == 0x00FF80u) has_hram     = true;
+        }
+        CHECK(!has_rom0 && !has_cram0 && !has_cram_ext,
+              "Physical GBC omits unmapped SDRAM ROM & FPGA Cart RAM");
+        CHECK(has_wram && has_wram_ext && has_hram,
+              "Physical GBC preserves WRAM banks 0-7 & HRAM BRAM tap");
+    }
+
+    // Direct physical GBA cart omits FPGA Save RAM (0x048000) while preserving IWRAM + EWRAM
+    {
+        RaCoreMemoryProfile prof{};
+        CHECK(resolve_ra_memory_profile(core::SystemType::GBA, "", "", "", /*is_physical_cart=*/true, prof),
+              "Physical GBA profile resolves");
+        CHECK(prof.regions.size() == 2 &&
+                  prof.regions[0].ra_start == 0x000000u && prof.regions[0].fpga_addr == ra_tap::BASE &&
+                  prof.regions[1].ra_start == 0x008000u && prof.regions[1].fpga_addr == 0x4004'0000u,
+              "Physical GBA maps live IWRAM + EWRAM and omits FPGA Save RAM");
+    }
+
+    // End-to-end physical GBA cart session with empty rom_path + padded primary hash -> fallback hash match!
+    const std::string padded_hash  = "11111111111111111111111111111111";
+    const std::string trimmed_hash = "22222222222222222222222222222222";
+    int gameid_primary_calls = 0;
+    int gameid_fallback_calls = 0;
+
+    RetroAchievementsClient ra;
+    ra.init_host([&](const std::string& url,
+                     const std::string& post_data,
+                     const std::string&,
+                     const std::string&,
+                     std::function<void(int, std::string)> done) {
+        const std::string req = url + "?" + post_data;
+        if (req.find("r=login2") != std::string::npos) {
+            done(200, R"({"Success":true,"User":"CartTester","Token":"tok_cart","Score":0,"SoftcoreScore":100,"Messages":0,"Permissions":1,"AccountType":"Registered"})");
+        } else if (req.find("r=gameid") != std::string::npos) {
+            if (req.find("m=" + padded_hash) != std::string::npos) {
+                ++gameid_primary_calls;
+                done(200, R"({"Success":true,"GameID":0})");
+            } else if (req.find("m=" + trimmed_hash) != std::string::npos) {
+                ++gameid_fallback_calls;
+                done(200, R"({"Success":true,"GameID":7777})");
+            } else {
+                done(200, R"({"Success":true,"GameID":0})");
+            }
+        } else if (req.find("r=achievementsets") != std::string::npos || req.find("r=patch") != std::string::npos) {
+            if (req.find("m=" + padded_hash) != std::string::npos) {
+                ++gameid_primary_calls;
+                done(404, R"({"Success":false,"Error":"Unknown game","Code":"not_found"})");
+                return;
+            }
+            if (req.find("m=" + trimmed_hash) != std::string::npos) {
+                ++gameid_fallback_calls;
+            }
+            done(200, R"JSON({
+                "Success": true,
+                "GameId": 7777,
+                "Title": "Physical GBA Cart Test",
+                "ConsoleId": 5,
+                "ImageIconUrl": "https://media.retroachievements.org/Images/000001.png",
+                "Sets": [{
+                    "GameId": 7777,
+                    "AchievementSetId": 7777,
+                    "Title": "Physical GBA Cart Test",
+                    "Type": "core",
+                    "ImageIconUrl": "https://media.retroachievements.org/Images/000001.png",
+                    "Achievements": [{
+                        "ID": 701,
+                        "MemAddr": "0xH000004=99",
+                        "Title": "Cart IWRAM Hit",
+                        "Description": "IWRAM[4] == 99",
+                        "Points": 10,
+                        "Author": "GemDev",
+                        "Modified": 1700000000,
+                        "Created": 1700000000,
+                        "BadgeName": "00701",
+                        "Flags": 3
+                    }],
+                    "Leaderboards": []
+                }]
+            })JSON");
+        } else if (req.find("r=startsession") != std::string::npos) {
+            done(200, R"({"Success":true,"HardcoreUnlocks":[],"Unlocks":[],"ServerNow":1700000100})");
+        } else if (req.find("r=awardachievement") != std::string::npos) {
+            done(200, R"({"Success":true,"Score":0,"SoftcoreScore":110,"AchievementID":701,"AchievementsRemaining":0})");
+        } else {
+            done(200, R"({"Success":true})");
+        }
+    });
+
+    ra.set_enabled(true);
+    bool logged = false;
+    ra.begin_login_with_password("CartTester", "pw", [&](bool ok, const std::string&) { logged = ok; });
+    ra.poll_responses();
+    CHECK(logged, "Physical cart RA test signed in");
+
+    std::vector<uint8_t> iwram(0x8000, 0);
+    auto gba_bus = [&](uint32_t addr, uint8_t* out, size_t len) -> bool {
+        if (addr == ra_tap::MAGIC_ADDR && len == 4) {
+            uint32_t m = ra_tap::MAGIC_GBA;
+            std::memcpy(out, &m, 4);
+            return true;
+        }
+        if (addr >= ra_tap::BASE && addr + len <= ra_tap::BASE + iwram.size()) {
+            std::memcpy(out, iwram.data() + (addr - ra_tap::BASE), len);
+            return true;
+        }
+        std::memset(out, 0, len);
+        return true;
+    };
+
+    CHECK(ra.begin_game_session(core::SystemType::GBA, "", "", "", /*rom_path=*/"",
+                                /*is_physical_cart=*/true, gba_bus, {},
+                                padded_hash, trimmed_hash),
+          "Physical GBA cart RA session starts with precomputed + fallback MD5 (empty rom_path)");
+    for (int i = 0; i < 8; ++i) ra.poll_responses();
+
+    if (gameid_primary_calls != 1 || gameid_fallback_calls != 1) {
+        std::cerr << "  DEBUG gameid calls: primary=" << gameid_primary_calls
+                  << " fallback=" << gameid_fallback_calls
+                  << " status='" << ra.game_summary().status_text << "'\n";
+    }
+    CHECK(gameid_primary_calls == 1 && gameid_fallback_calls == 1,
+          "Primary padded hash tried first, then trimmed fallback hash retried automatically");
+    auto sum = ra.game_summary();
+    CHECK(sum.identified && sum.game_id == 7777 && sum.rom_hash == trimmed_hash,
+          "Physical GBA cart identified via fallback hash");
+
+    RaToast t{};
+    while (ra.pop_toast(t)) {} // Drain info toast
+
+    // Frame 1: condition false (activates achievement runtime)
+    ra.do_frame();
+    ra.poll_responses();
+    CHECK(!ra.pop_toast(t), "No premature unlock on physical GBA cart");
+
+    // Frame 2: IWRAM[4] = 99 -> triggers unlock via live BRAM tap!
+    iwram[4] = 99;
+    ra.do_frame();
+    ra.poll_responses();
+    CHECK(ra.pop_toast(t) && (t.kind == RaToastKind::Unlock || t.kind == RaToastKind::Mastered),
+          "Physical GBA cart unlocks achievement via live IWRAM BRAM tap!");
+
+    ra.end_game_session();
+    ra.shutdown();
+}
+
 int main() {
     test_profiles_and_frame_reader();
     test_patch_compactor();
     test_rc_hash_gb_and_nes();
     test_end_to_end_softcore_unlock_and_offline_queue();
     test_megadrive_ra_map_json_file();
+    test_physical_cart_maps_and_fallback_hash();
 
     std::cout << "\nSummary: " << g_pass << " passed, " << g_fail << " failed.\n";
     return (g_fail == 0) ? 0 : 1;

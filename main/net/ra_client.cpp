@@ -760,10 +760,13 @@ bool RetroAchievementsClient::begin_game_session(core::SystemType sys,
                                                  const std::string& rom_path,
                                                  bool is_physical_cart,
                                                  RaBusReadFn bus_read,
-                                                 RaYieldFn yield_fn) {
+                                                 RaYieldFn yield_fn,
+                                                 const std::string& precomputed_hash,
+                                                 const std::string& fallback_hash) {
     end_game_session();
     if (!cfg_.enabled || !cfg_.has_credentials()) return false;
-    if (rom_path.empty()) return false;
+    const bool has_precomputed = (precomputed_hash.size() == 32u);
+    if (!has_precomputed && rom_path.empty()) return false;
 
     RaCoreMemoryProfile prof{};
     if (!resolve_ra_memory_profile(sys, ext_core_id, ext_core_dir, ext_core_version, is_physical_cart, prof)) {
@@ -779,16 +782,21 @@ bool RetroAchievementsClient::begin_game_session(core::SystemType sys,
         return false;
     }
 
-    // Compute official RetroAchievements ROM/disc MD5 hash directly from the unmodified SD file
+    // Use precomputed whole-ROM MD5 (e.g. physical GB/GBC/GBA cartridge) or hash SD file via rcheevos
     char hash[33]{};
-    rc_hash_iterator_t it{};
-    rc_hash_initialize_iterator(&it, rom_path.c_str(), nullptr, 0);
-    int hashed = rc_hash_generate(hash, prof.console_id, &it);
-    rc_hash_destroy_iterator(&it);
-    if (!hashed || hash[0] == '\0') {
-        session_status_ = "ROM hash failed";
-        RA_LOGW("RA hash failed for console=%u path=%s", static_cast<unsigned>(prof.console_id), rom_path.c_str());
-        return false;
+    if (has_precomputed) {
+        std::memcpy(hash, precomputed_hash.data(), 32u);
+        hash[32] = '\0';
+    } else {
+        rc_hash_iterator_t it{};
+        rc_hash_initialize_iterator(&it, rom_path.c_str(), nullptr, 0);
+        int hashed = rc_hash_generate(hash, prof.console_id, &it);
+        rc_hash_destroy_iterator(&it);
+        if (!hashed || hash[0] == '\0') {
+            session_status_ = "ROM hash failed";
+            RA_LOGW("RA hash failed for console=%u path=%s", static_cast<unsigned>(prof.console_id), rom_path.c_str());
+            return false;
+        }
     }
 
     if (!ensure_client() || !ensure_http_worker()) {
@@ -796,8 +804,11 @@ bool RetroAchievementsClient::begin_game_session(core::SystemType sys,
         return false;
     }
 
-    active_profile_  = std::move(prof);
-    active_rom_hash_ = hash;
+    active_profile_    = std::move(prof);
+    active_rom_hash_   = hash;
+    fallback_rom_hash_ = (fallback_hash.size() == 32u && fallback_hash != active_rom_hash_)
+                             ? fallback_hash
+                             : std::string{};
     reader_.configure(active_profile_, std::move(bus_read), std::move(yield_fn));
     session_active_  = true;
     game_loading_    = true;
@@ -805,10 +816,11 @@ bool RetroAchievementsClient::begin_game_session(core::SystemType sys,
     session_status_  = "Identifying game...";
     ++http_gen_;
 
-    RA_LOGI("RA session start: core=%s console=%u hash=%s",
+    RA_LOGI("RA session start: core=%s console=%u hash=%s%s",
             active_profile_.core_name.c_str(),
             static_cast<unsigned>(active_profile_.console_id),
-            active_rom_hash_.c_str());
+            active_rom_hash_.c_str(),
+            has_precomputed ? " (physical cart)" : "");
 
     if (rc_client_get_user_info(client_) != nullptr && auth_state_ == RaAuthState::SignedIn) {
         rc_client_begin_load_game(client_, active_rom_hash_.c_str(), rc_load_game_cb, this);
@@ -829,6 +841,7 @@ void RetroAchievementsClient::change_disc(const std::string& new_disc_path) {
     rc_hash_destroy_iterator(&it);
     if (hashed && hash[0]) {
         active_rom_hash_ = hash;
+        fallback_rom_hash_.clear();
         rc_client_begin_change_media(client_, hash, rc_change_media_cb, this);
     }
 }
@@ -843,6 +856,7 @@ void RetroAchievementsClient::end_game_session() {
     if (!session_active_ && !game_loading_) return;
     ++http_gen_;
     waiting_login_for_game_ = false;
+    pending_fallback_load_  = false;
     pending_game_hash_.clear();
     if (client_ && rc_client_is_game_loaded(client_)) {
         rc_client_unload_game(client_);
@@ -850,6 +864,7 @@ void RetroAchievementsClient::end_game_session() {
     reader_.reset();
     active_profile_  = {};
     active_rom_hash_.clear();
+    fallback_rom_hash_.clear();
     session_active_  = false;
     game_loading_    = false;
     game_identified_ = false;
@@ -960,6 +975,12 @@ void RetroAchievementsClient::poll_responses() {
 
         auto cb = reinterpret_cast<void (*)(const rc_api_server_response_t*, void*)>(resp.rc_callback);
         cb(&srv, resp.rc_callback_data);
+
+        // Dispatch deferred fallback hash load strictly AFTER rcheevos callback finishes freeing load_state
+        if (pending_fallback_load_ && session_active_ && client_ && !active_rom_hash_.empty()) {
+            pending_fallback_load_ = false;
+            rc_client_begin_load_game(client_, active_rom_hash_.c_str(), rc_load_game_cb, this);
+        }
     };
 
 #ifndef GEMOS_RA_HOST_TEST
@@ -1494,8 +1515,22 @@ void RetroAchievementsClient::handle_load_game_result(int result, const char* er
     game_loading_ = false;
     if (!session_active_) return;
 
+    const auto* g = (result == RC_OK) ? rc_client_get_game_info(client_) : nullptr;
+    const bool unrecognized = (result == RC_NO_GAME_LOADED) || (result == RC_OK && (!g || g->id == 0));
+
+    if (unrecognized && !fallback_rom_hash_.empty()) {
+        // Padded GBA flashcart fallback: defer trimmed power-of-2 MD5 hash load until callback unwinds
+        std::string fb = std::move(fallback_rom_hash_);
+        fallback_rom_hash_.clear();
+        active_rom_hash_       = fb;
+        game_loading_          = true;
+        pending_fallback_load_ = true;
+        session_status_        = "Identifying game...";
+        RA_LOGI("RA primary cart hash unrecognized; queuing trimmed fallback hash=%s", active_rom_hash_.c_str());
+        return;
+    }
+
     if (result == RC_OK) {
-        const auto* g = rc_client_get_game_info(client_);
         if (g && g->id != 0) {
             game_identified_ = true;
             rc_client_user_game_summary_t sum{};

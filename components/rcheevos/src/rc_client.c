@@ -6214,14 +6214,14 @@ static void rc_client_raise_achievement_events(rc_client_t* client, rc_client_su
   }
 }
 
-static void rc_client_raise_mastery_event(rc_client_t* client, rc_client_subset_info_t* subset)
+static void rc_client_raise_mastery_event(rc_client_t* client, rc_client_game_info_t* game, rc_client_subset_info_t* subset)
 {
   rc_client_event_t client_event;
 
   memset(&client_event, 0, sizeof(client_event));
   client_event.subset = &subset->public_;
 
-  if (subset == client->game->subsets)
+  if (game && subset == game->subsets)
     client_event.type = RC_CLIENT_EVENT_GAME_COMPLETED;
   else
     client_event.type = RC_CLIENT_EVENT_SUBSET_COMPLETED;
@@ -6381,7 +6381,7 @@ static void rc_client_reset_pending_events(rc_client_t* client)
     subset->pending_events = RC_CLIENT_SUBSET_PENDING_EVENT_NONE;
 }
 
-static void rc_client_subset_raise_pending_events(rc_client_t* client, rc_client_subset_info_t* subset)
+static void rc_client_subset_raise_pending_events(rc_client_t* client, rc_client_game_info_t* game, rc_client_subset_info_t* subset)
 {
   /* raise any pending achievement events */
   if (subset->pending_events & RC_CLIENT_SUBSET_PENDING_EVENT_ACHIEVEMENT)
@@ -6393,7 +6393,7 @@ static void rc_client_subset_raise_pending_events(rc_client_t* client, rc_client
 
   /* raise mastery event if pending */
   if (subset->mastery == RC_CLIENT_MASTERY_STATE_PENDING)
-    rc_client_raise_mastery_event(client, subset);
+    rc_client_raise_mastery_event(client, game, subset);
 }
 
 static void rc_client_raise_pending_events(rc_client_t* client, rc_client_game_info_t* game)
@@ -6405,7 +6405,7 @@ static void rc_client_raise_pending_events(rc_client_t* client, rc_client_game_i
     rc_client_raise_leaderboard_tracker_events(client, game);
 
   for (subset = game->subsets; subset; subset = subset->next)
-    rc_client_subset_raise_pending_events(client, subset);
+    rc_client_subset_raise_pending_events(client, game, subset);
 
   /* raise progress tracker events after achievement events so formatted values are updated for tracker event */
   if (game->pending_events & RC_CLIENT_GAME_PENDING_EVENT_PROGRESS_TRACKER)
