@@ -692,6 +692,94 @@ bool compact_ra_patch_file_impl(const std::string& in_path,
     return out_bytes > 0;
 }
 
+// --- Yielding rcheevos File Reader & Error Capture ---
+// Prevents Core 1 IDLE task WDT starvation when hashing large ROMs (32 MiB GBA / 64 MiB N64)
+// and keeps on-demand FPGA core file requests (e.g. PSX) serviced during disc hashing.
+struct RaHashFileHandle {
+    FILE*            fp{nullptr};
+    const RaYieldFn* yield_fn{nullptr};
+    size_t           since_yield{0};
+};
+
+const RaYieldFn* g_active_hash_yield = nullptr;
+
+void* ra_hash_fopen(const char* path) {
+    if (!path || !path[0]) return nullptr;
+    FILE* fp = std::fopen(path, "rb");
+    if (!fp) return nullptr;
+    auto* h = new (std::nothrow) RaHashFileHandle{fp, g_active_hash_yield, 0};
+    if (!h) {
+        std::fclose(fp);
+        return nullptr;
+    }
+    return h;
+}
+
+void ra_hash_fseek(void* handle, int64_t offset, int origin) {
+    auto* h = static_cast<RaHashFileHandle*>(handle);
+    if (h && h->fp) {
+        std::fseek(h->fp, static_cast<long>(offset), origin);
+    }
+}
+
+int64_t ra_hash_ftell(void* handle) {
+    auto* h = static_cast<RaHashFileHandle*>(handle);
+    return (h && h->fp) ? static_cast<int64_t>(std::ftell(h->fp)) : -1;
+}
+
+size_t ra_hash_fread(void* handle, void* buffer, size_t requested_bytes) {
+    auto* h = static_cast<RaHashFileHandle*>(handle);
+    if (!h || !h->fp) return 0;
+    const size_t got = std::fread(buffer, 1, requested_bytes, h->fp);
+    h->since_yield += got;
+    if (h->since_yield >= 256u * 1024u) {
+        h->since_yield = 0;
+        if (h->yield_fn && *h->yield_fn) (*h->yield_fn)();
+#ifndef GEMOS_RA_HOST_TEST
+        vTaskDelay(1);
+#endif
+    }
+    return got;
+}
+
+void ra_hash_fclose(void* handle) {
+    auto* h = static_cast<RaHashFileHandle*>(handle);
+    if (h) {
+        if (h->fp) std::fclose(h->fp);
+        delete h;
+    }
+}
+
+void ra_hash_err_cb(const char* message, const rc_hash_iterator_t* iterator) {
+    if (!message || !iterator || !iterator->userdata) return;
+    auto* err = static_cast<std::string*>(iterator->userdata);
+    if (err->empty()) *err = message;
+}
+
+bool hash_rom_file_streaming(uint32_t console_id,
+                             const std::string& path,
+                             const RaYieldFn* yield_fn,
+                             char out_hash[33],
+                             std::string& out_err) {
+    out_hash[0] = '\0';
+    out_err.clear();
+    rc_hash_iterator_t it{};
+    rc_hash_initialize_iterator(&it, path.c_str(), nullptr, 0);
+    it.userdata                   = &out_err;
+    it.callbacks.error_message    = ra_hash_err_cb;
+    it.callbacks.filereader.open  = ra_hash_fopen;
+    it.callbacks.filereader.seek  = ra_hash_fseek;
+    it.callbacks.filereader.tell  = ra_hash_ftell;
+    it.callbacks.filereader.read  = ra_hash_fread;
+    it.callbacks.filereader.close = ra_hash_fclose;
+
+    g_active_hash_yield = yield_fn;
+    const int ok = rc_hash_generate(out_hash, console_id, &it);
+    g_active_hash_yield = nullptr;
+    rc_hash_destroy_iterator(&it);
+    return ok && out_hash[0] != '\0';
+}
+
 } // namespace
 
 bool compact_ra_patch_json(const std::string& input_json, std::string& output_json) {
@@ -1043,13 +1131,13 @@ bool RetroAchievementsClient::begin_game_session(core::SystemType sys,
         std::memcpy(hash, precomputed_hash.data(), 32u);
         hash[32] = '\0';
     } else {
-        rc_hash_iterator_t it{};
-        rc_hash_initialize_iterator(&it, rom_path.c_str(), nullptr, 0);
-        int hashed = rc_hash_generate(hash, prof.console_id, &it);
-        rc_hash_destroy_iterator(&it);
-        if (!hashed || hash[0] == '\0') {
-            session_status_ = "ROM hash failed";
-            RA_LOGW("RA hash failed for console=%u path=%s", static_cast<unsigned>(prof.console_id), rom_path.c_str());
+        std::string hash_err;
+        if (!hash_rom_file_streaming(prof.console_id, rom_path, &yield_fn, hash, hash_err)) {
+            session_status_ = hash_err.empty() ? "ROM hash failed" : ("ROM hash: " + hash_err);
+            push_toast(RaToastKind::Warning, "RetroAchievements", session_status_, 0, 3800);
+            RA_LOGW("RA hash failed for console=%u path=%s (%s)",
+                    static_cast<unsigned>(prof.console_id), rom_path.c_str(),
+                    hash_err.empty() ? "unknown" : hash_err.c_str());
             return false;
         }
     }
@@ -1090,14 +1178,15 @@ bool RetroAchievementsClient::begin_game_session(core::SystemType sys,
 void RetroAchievementsClient::change_disc(const std::string& new_disc_path) {
     if (!session_active_ || !client_ || new_disc_path.empty()) return;
     char hash[33]{};
-    rc_hash_iterator_t it{};
-    rc_hash_initialize_iterator(&it, new_disc_path.c_str(), nullptr, 0);
-    int hashed = rc_hash_generate(hash, active_profile_.console_id, &it);
-    rc_hash_destroy_iterator(&it);
-    if (hashed && hash[0]) {
+    std::string hash_err;
+    if (hash_rom_file_streaming(active_profile_.console_id, new_disc_path, nullptr, hash, hash_err)) {
         active_rom_hash_ = hash;
         fallback_rom_hash_.clear();
         rc_client_begin_change_media(client_, hash, rc_change_media_cb, this);
+    } else {
+        RA_LOGW("RA change_disc hash failed for console=%u path=%s (%s)",
+                static_cast<unsigned>(active_profile_.console_id), new_disc_path.c_str(),
+                hash_err.empty() ? "unknown" : hash_err.c_str());
     }
 }
 

@@ -592,12 +592,142 @@ static int rc_hash_from_buffer(char hash[33], uint32_t console_id, const rc_hash
   }
 }
 
-int rc_hash_whole_file(char hash[33], const rc_hash_iterator_t* iterator)
+static int rc_hash_stream_file_range(char hash[33], const rc_hash_iterator_t* iterator,
+                                     void* file_handle, int64_t offset, size_t remaining)
 {
   md5_state_t md5;
-  uint8_t* buffer;
+  uint8_t stack_buf[1024];
+  uint8_t* heap_buf = NULL;
+  uint8_t* buffer = stack_buf;
+  size_t buffer_size = sizeof(stack_buf);
+  const size_t preferred_size = 8192;
+
+  heap_buf = (uint8_t*)malloc(preferred_size);
+  if (heap_buf) {
+    buffer = heap_buf;
+    buffer_size = preferred_size;
+  }
+
+  md5_init(&md5);
+  rc_file_seek(iterator, file_handle, offset, SEEK_SET);
+
+  while (remaining > 0) {
+    const size_t want = (remaining > buffer_size) ? buffer_size : remaining;
+    const size_t got = rc_file_read(iterator, file_handle, buffer, (int)want);
+    if (got == 0) {
+      if (heap_buf)
+        free(heap_buf);
+      return rc_hash_iterator_error(iterator, "Unexpected end of file while hashing");
+    }
+    md5_append(&md5, buffer, (int)got);
+    remaining -= got;
+  }
+
+  if (heap_buf)
+    free(heap_buf);
+
+  return rc_hash_finalize(iterator, &md5, hash);
+}
+
+static int rc_hash_streaming_headered_file(char hash[33], uint32_t console_id, const rc_hash_iterator_t* iterator)
+{
   int64_t size;
-  const size_t buffer_size = 65536;
+  size_t header_size = 0;
+  uint8_t header[16];
+  size_t header_read = 0;
+  void* file_handle;
+  int result = 0;
+
+  file_handle = rc_file_open(iterator, iterator->path);
+  if (!file_handle)
+    return rc_hash_iterator_error(iterator, "Could not open file");
+
+  rc_file_seek(iterator, file_handle, 0, SEEK_END);
+  size = rc_file_tell(iterator, file_handle);
+  if (size < 0) {
+    rc_file_close(iterator, file_handle);
+    return rc_hash_iterator_error(iterator, "Could not determine file size");
+  }
+
+  if (size > MAX_BUFFER_SIZE) {
+    rc_hash_iterator_verbose_formatted(iterator, "Hashing first %u bytes (of %u bytes) of %s",
+      MAX_BUFFER_SIZE, (unsigned)size, rc_path_get_filename(iterator->path));
+    size = MAX_BUFFER_SIZE;
+  }
+  else {
+    rc_hash_iterator_verbose_formatted(iterator, "Hashing %s (%u bytes)",
+      rc_path_get_filename(iterator->path), (unsigned)size);
+  }
+
+  if (size > 0) {
+    rc_file_seek(iterator, file_handle, 0, SEEK_SET);
+    header_read = rc_file_read(iterator, file_handle, header,
+                               (size < (int64_t)sizeof(header)) ? (int)size : (int)sizeof(header));
+  }
+
+  switch (console_id) {
+    case RC_CONSOLE_ATARI_7800:
+      if (size > 128 && header_read >= 10 && memcmp(&header[1], "ATARI7800", 9) == 0) {
+        rc_hash_iterator_verbose(iterator, "Ignoring 7800 header");
+        header_size = 128;
+      }
+      break;
+
+    case RC_CONSOLE_ATARI_LYNX:
+      if (size > 64 && header_read >= 5 && memcmp(&header[0], "LYNX", 5) == 0) {
+        rc_hash_iterator_verbose(iterator, "Ignoring LYNX header");
+        header_size = 64;
+      }
+      break;
+
+    case RC_CONSOLE_FAMICOM_DISK_SYSTEM:
+    case RC_CONSOLE_NINTENDO:
+      if (size > 16 && header_read >= 4 && memcmp(&header[0], "NES\x1a", 4) == 0) {
+        rc_hash_iterator_verbose(iterator, "Ignoring NES header");
+        header_size = 16;
+      }
+      else if (size > 16 && header_read >= 4 && memcmp(&header[0], "FDS\x1a", 4) == 0) {
+        rc_hash_iterator_verbose(iterator, "Ignoring FDS header");
+        header_size = 16;
+      }
+      break;
+
+    case RC_CONSOLE_PC_ENGINE:
+      if ((size_t)size & 512) {
+        rc_hash_iterator_verbose(iterator, "Ignoring PCE header");
+        header_size = 512;
+      }
+      break;
+
+    case RC_CONSOLE_SUPER_CASSETTEVISION:
+      if (size > 32 && header_read >= 6 && memcmp(&header[0], "EmuSCV", 6) == 0) {
+        rc_hash_iterator_verbose(iterator, "Ignoring SCV header");
+        header_size = 32;
+      }
+      break;
+
+    case RC_CONSOLE_SUPER_NINTENDO: {
+      uint32_t calc_size = ((uint32_t)size / 0x2000u) * 0x2000u;
+      if ((uint32_t)size - calc_size == 512u) {
+        rc_hash_iterator_verbose(iterator, "Ignoring SNES header");
+        header_size = 512;
+      }
+      break;
+    }
+
+    default:
+      break;
+  }
+
+  result = rc_hash_stream_file_range(hash, iterator, file_handle,
+                                     (int64_t)header_size, (size_t)size - header_size);
+  rc_file_close(iterator, file_handle);
+  return result;
+}
+
+int rc_hash_whole_file(char hash[33], const rc_hash_iterator_t* iterator)
+{
+  int64_t size;
   void* file_handle;
   size_t remaining;
   int result = 0;
@@ -608,6 +738,10 @@ int rc_hash_whole_file(char hash[33], const rc_hash_iterator_t* iterator)
 
   rc_file_seek(iterator, file_handle, 0, SEEK_END);
   size = rc_file_tell(iterator, file_handle);
+  if (size < 0) {
+    rc_file_close(iterator, file_handle);
+    return rc_hash_iterator_error(iterator, "Could not determine file size");
+  }
 
   if (size > MAX_BUFFER_SIZE) {
     rc_hash_iterator_verbose_formatted(iterator, "Hashing first %u bytes (of %u bytes) of %s", MAX_BUFFER_SIZE, (unsigned)size, rc_path_get_filename(iterator->path));
@@ -618,26 +752,7 @@ int rc_hash_whole_file(char hash[33], const rc_hash_iterator_t* iterator)
     remaining = (size_t)size;
   }
 
-  md5_init(&md5);
-
-  buffer = (uint8_t*)malloc(buffer_size);
-  if (buffer) {
-    rc_file_seek(iterator, file_handle, 0, SEEK_SET);
-    while (remaining >= buffer_size) {
-      rc_file_read(iterator, file_handle, buffer, (int)buffer_size);
-      md5_append(&md5, buffer, (int)buffer_size);
-      remaining -= buffer_size;
-    }
-
-    if (remaining > 0) {
-      rc_file_read(iterator, file_handle, buffer, (int)remaining);
-      md5_append(&md5, buffer, (int)remaining);
-    }
-
-    free(buffer);
-    result = rc_hash_finalize(iterator, &md5, hash);
-  }
-
+  result = rc_hash_stream_file_range(hash, iterator, file_handle, 0, remaining);
   rc_file_close(iterator, file_handle);
   return result;
 }
@@ -856,8 +971,8 @@ static int rc_hash_from_file(char hash[33], uint32_t console_id, const rc_hash_i
     case RC_CONSOLE_PC_ENGINE:
     case RC_CONSOLE_SUPER_CASSETTEVISION:
     case RC_CONSOLE_SUPER_NINTENDO:
-      /* additional logic whole-file hash - buffer then call rc_hash_generate_from_buffer */
-      return rc_hash_buffered_file(hash, console_id, iterator);
+      /* header-aware streaming whole-file hash (8 KiB buffer, zero whole-ROM malloc) */
+      return rc_hash_streaming_headered_file(hash, console_id, iterator);
 
     case RC_CONSOLE_AMSTRAD_PC:
     case RC_CONSOLE_APPLE_II:

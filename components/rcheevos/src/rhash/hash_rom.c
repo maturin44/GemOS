@@ -221,9 +221,12 @@ int rc_hash_nes(char hash[33], const rc_hash_iterator_t* iterator)
 
 int rc_hash_n64(char hash[33], const rc_hash_iterator_t* iterator)
 {
-  uint8_t* buffer;
+  uint32_t stack_buf[256];
+  uint8_t* heap_buf = NULL;
+  uint8_t* buffer = (uint8_t*)stack_buf;
   uint8_t* stop;
-  const size_t buffer_size = 65536;
+  size_t buffer_size = sizeof(stack_buf);
+  const size_t preferred_size = 8192;
   md5_state_t md5;
   size_t remaining;
   void* file_handle;
@@ -234,16 +237,19 @@ int rc_hash_n64(char hash[33], const rc_hash_iterator_t* iterator)
   if (!file_handle)
     return rc_hash_iterator_error(iterator, "Could not open file");
 
-  buffer = (uint8_t*)malloc(buffer_size);
-  if (!buffer) {
-    rc_file_close(iterator, file_handle);
-    return rc_hash_iterator_error(iterator, "Could not allocate temporary buffer");
+  heap_buf = (uint8_t*)malloc(preferred_size);
+  if (heap_buf) {
+    buffer = heap_buf;
+    buffer_size = preferred_size;
   }
-  stop = buffer + buffer_size;
 
   /* read first byte so we can detect endianness */
   rc_file_seek(iterator, file_handle, 0, SEEK_SET);
-  rc_file_read(iterator, file_handle, buffer, 1);
+  if (rc_file_read(iterator, file_handle, buffer, 1) != 1) {
+    if (heap_buf) free(heap_buf);
+    rc_file_close(iterator, file_handle);
+    return rc_hash_iterator_error(iterator, "Could not read N64 header");
+  }
 
   if (buffer[0] == 0x80) { /* z64 format (big endian [native]) */
   }
@@ -258,7 +264,7 @@ int rc_hash_n64(char hash[33], const rc_hash_iterator_t* iterator)
   else if (buffer[0] == 0xE8 || buffer[0] == 0x22) { /* ndd format (don't byteswap) */
   }
   else {
-    free(buffer);
+    if (heap_buf) free(heap_buf);
     rc_file_close(iterator, file_handle);
 
     rc_hash_iterator_verbose(iterator, "Not a Nintendo 64 ROM");
@@ -267,9 +273,15 @@ int rc_hash_n64(char hash[33], const rc_hash_iterator_t* iterator)
 
   /* calculate total file size */
   rc_file_seek(iterator, file_handle, 0, SEEK_END);
-  remaining = (size_t)rc_file_tell(iterator, file_handle);
-  if (remaining > MAX_BUFFER_SIZE)
-    remaining = MAX_BUFFER_SIZE;
+  {
+    int64_t fsize = rc_file_tell(iterator, file_handle);
+    if (fsize <= 0) {
+      if (heap_buf) free(heap_buf);
+      rc_file_close(iterator, file_handle);
+      return rc_hash_iterator_error(iterator, "Could not determine N64 file size");
+    }
+    remaining = (fsize > MAX_BUFFER_SIZE) ? (size_t)MAX_BUFFER_SIZE : (size_t)fsize;
+  }
 
   rc_hash_iterator_verbose_formatted(iterator, "Hashing %u bytes", (unsigned)remaining);
 
@@ -277,33 +289,34 @@ int rc_hash_n64(char hash[33], const rc_hash_iterator_t* iterator)
   md5_init(&md5);
 
   rc_file_seek(iterator, file_handle, 0, SEEK_SET);
-  while (remaining >= buffer_size) {
-    rc_file_read(iterator, file_handle, buffer, (int)buffer_size);
+  while (remaining > 0) {
+    const size_t want = (remaining > buffer_size) ? buffer_size : remaining;
+    size_t got = 0;
+    while (got < want) {
+      const size_t n = rc_file_read(iterator, file_handle, buffer + got, (int)(want - got));
+      if (n == 0)
+        break;
+      got += n;
+    }
+    if (got == 0) {
+      if (heap_buf) free(heap_buf);
+      rc_file_close(iterator, file_handle);
+      return rc_hash_iterator_error(iterator, "Unexpected end of file while hashing N64 ROM");
+    }
 
+    stop = buffer + got;
     if (is_v64)
       rc_hash_byteswap16(buffer, stop);
     else if (is_n64)
       rc_hash_byteswap32(buffer, stop);
 
-    md5_append(&md5, buffer, (int)buffer_size);
-    remaining -= buffer_size;
-  }
-
-  if (remaining > 0) {
-    rc_file_read(iterator, file_handle, buffer, (int)remaining);
-
-    stop = buffer + remaining;
-    if (is_v64)
-      rc_hash_byteswap16(buffer, stop);
-    else if (is_n64)
-      rc_hash_byteswap32(buffer, stop);
-
-    md5_append(&md5, buffer, (int)remaining);
+    md5_append(&md5, buffer, (int)got);
+    remaining -= got;
   }
 
   /* cleanup */
   rc_file_close(iterator, file_handle);
-  free(buffer);
+  if (heap_buf) free(heap_buf);
 
   return rc_hash_finalize(iterator, &md5, hash);
 }
@@ -319,9 +332,12 @@ int rc_hash_neogeo_cart(char hash[33], const rc_hash_iterator_t* iterator)
    * https://github.com/libretro/geolith-libretro (src/geo_neo.c)
    */
   const size_t header_size = 4096;
-  const size_t chunk_size = 65536;
+  uint8_t stack_buf[1024];
+  uint8_t* heap_buf = NULL;
+  uint8_t* buffer = stack_buf;
+  size_t chunk_size = sizeof(stack_buf);
+  const size_t preferred_size = 8192;
   md5_state_t md5;
-  uint8_t* buffer;
   uint8_t header[4];
   int64_t size;
   void* file_handle;
@@ -369,25 +385,26 @@ int rc_hash_neogeo_cart(char hash[33], const rc_hash_iterator_t* iterator)
 
   md5_init(&md5);
 
-  buffer = (uint8_t*)malloc(chunk_size);
-  if (!buffer) {
-    rc_file_close(iterator, file_handle);
-    return rc_hash_iterator_error(iterator, "Could not allocate temporary buffer");
+  heap_buf = (uint8_t*)malloc(preferred_size);
+  if (heap_buf) {
+    buffer = heap_buf;
+    chunk_size = preferred_size;
   }
 
   rc_file_seek(iterator, file_handle, (int64_t)header_size, SEEK_SET);
-  while (remaining >= chunk_size) {
-    rc_file_read(iterator, file_handle, buffer, (int)chunk_size);
-    md5_append(&md5, buffer, (int)chunk_size);
-    remaining -= chunk_size;
+  while (remaining > 0) {
+    const size_t want = (remaining > chunk_size) ? chunk_size : remaining;
+    const size_t got = rc_file_read(iterator, file_handle, buffer, (int)want);
+    if (got == 0) {
+      if (heap_buf) free(heap_buf);
+      rc_file_close(iterator, file_handle);
+      return rc_hash_iterator_error(iterator, "Unexpected end of file while hashing .neo file");
+    }
+    md5_append(&md5, buffer, (int)got);
+    remaining -= got;
   }
 
-  if (remaining > 0) {
-    rc_file_read(iterator, file_handle, buffer, (int)remaining);
-    md5_append(&md5, buffer, (int)remaining);
-  }
-
-  free(buffer);
+  if (heap_buf) free(heap_buf);
   result = rc_hash_finalize(iterator, &md5, hash);
 
   rc_file_close(iterator, file_handle);

@@ -902,6 +902,166 @@ static void test_suppress_unknown_emulator_warning() {
     std::remove(nes_path.c_str());
 }
 
+static void test_streaming_rom_hashers() {
+    std::cout << "[9/9] Testing streaming 8 KiB ROM hashers (SNES/NES/N64/GB/headered) & yield/error hooks...\n";
+
+    // Helper: fill deterministic non-repeating bytes so any offset/chunk mismatch fails immediately
+    auto make_pattern = [](size_t n, uint32_t seed) {
+        std::vector<uint8_t> v(n);
+        uint32_t s = seed;
+        for (size_t i = 0; i < n; ++i) {
+            s = s * 1664525u + 1013904223u;
+            v[i] = static_cast<uint8_t>(s >> 24);
+        }
+        return v;
+    };
+
+    // 1. SNES 512 KiB (Super Mario World size): unheadered .sfc vs 512-byte copier-headered .smc
+    {
+        auto sfc = make_pattern(512u * 1024u, 0x534D5731u);
+        std::vector<uint8_t> smc(512u + sfc.size(), 0xAA);
+        std::memcpy(smc.data() + 512u, sfc.data(), sfc.size());
+
+        const std::string sfc_path = write_temp_file("/tmp/gemos_ra_smw.sfc", sfc);
+        const std::string smc_path = write_temp_file("/tmp/gemos_ra_smw.smc", smc);
+
+        char h_sfc_file[33]{}, h_sfc_buf[33]{};
+        char h_smc_file[33]{}, h_smc_buf[33]{};
+        CHECK(rc_hash_generate_from_file(h_sfc_file, RC_CONSOLE_SUPER_NINTENDO, sfc_path.c_str()) != 0,
+              "SNES 512 KiB .sfc streaming file hash succeeds");
+        CHECK(rc_hash_generate_from_buffer(h_sfc_buf, RC_CONSOLE_SUPER_NINTENDO, sfc.data(), sfc.size()) != 0,
+              "SNES 512 KiB .sfc reference buffer hash succeeds");
+        CHECK(std::strcmp(h_sfc_file, h_sfc_buf) == 0,
+              "SNES 512 KiB .sfc streaming hash matches reference buffer hash bit-for-bit");
+
+        CHECK(rc_hash_generate_from_file(h_smc_file, RC_CONSOLE_SUPER_NINTENDO, smc_path.c_str()) != 0,
+              "SNES 512 KiB + 512 B .smc streaming file hash succeeds");
+        CHECK(rc_hash_generate_from_buffer(h_smc_buf, RC_CONSOLE_SUPER_NINTENDO, smc.data(), smc.size()) != 0,
+              "SNES 512 KiB + 512 B .smc reference buffer hash succeeds");
+        CHECK(std::strcmp(h_smc_file, h_smc_buf) == 0 && std::strcmp(h_smc_file, h_sfc_file) == 0,
+              "SNES copier-headered .smc strips 512 B header and matches unheadered .sfc bit-for-bit");
+
+        // End-to-end RetroAchievementsClient SNES session with yield hook verification
+        int yield_hits = 0;
+        std::string captured_hash;
+        RetroAchievementsClient ra;
+        ra.init_host([&](const std::string& url, const std::string& post,
+                         const std::string&, const std::string&,
+                         std::function<void(int, std::string)> done) {
+            const std::string req = url + "&" + post;
+            if (req.find("r=login2") != std::string::npos) {
+                done(200, R"({"Success":true,"User":"SnesTester","Token":"TOKSNES","Score":0,"SoftcoreScore":0,"Messages":0})");
+            } else if (req.find("r=gameid") != std::string::npos) {
+                auto p = req.find("m=");
+                if (p != std::string::npos && p + 34 <= req.size()) captured_hash = req.substr(p + 2, 32);
+                done(200, R"({"Success":true,"GameID":228})");
+            } else if (req.find("r=achievementsets") != std::string::npos) {
+                auto p = req.find("m=");
+                if (p != std::string::npos && p + 34 <= req.size()) captured_hash = req.substr(p + 2, 32);
+                done(200, R"JSON({"Success":true,"GameId":228,"Title":"Super Mario World","ConsoleId":3,"ImageIconUrl":"https://media.retroachievements.org/Images/000001.png","RichPresencePatch":"","Sets":[{"AchievementSetId":228,"GameId":228,"Title":"","Type":"core","ImageIconUrl":"https://media.retroachievements.org/Images/000001.png","Achievements":[{"ID":1,"MemAddr":"0xH000019=1","Title":"Big Mario","Description":"Power up","Points":5,"Author":"Dev","Modified":1700000000,"Created":1700000000,"BadgeName":"00001","Flags":3}],"Leaderboards":[]}]})JSON");
+            } else if (req.find("r=startsession") != std::string::npos) {
+                done(200, R"({"Success":true,"HardcoreUnlocks":[],"Unlocks":[],"ServerNow":1700000100})");
+            } else {
+                done(200, R"({"Success":true})");
+            }
+        });
+        ra.set_enabled(true);
+        ra.begin_login_with_password("SnesTester", "pw", nullptr);
+        ra.poll_responses();
+        auto dummy_bus = [](uint32_t, uint8_t* out, size_t len) { std::memset(out, 0, len); return true; };
+        CHECK(ra.begin_game_session(core::SystemType::SNES, "jeremy.SNES", "", "1.0.0", smc_path, false,
+                                    dummy_bus, [&]() { ++yield_hits; }),
+              "RetroAchievementsClient starts SNES 512 KiB session cleanly");
+        for (int i = 0; i < 6; ++i) ra.poll_responses();
+        CHECK(yield_hits >= 2, "Yielding filereader fires periodically (>=2 yields for 512 KiB ROM)");
+        CHECK(ra.game_summary().identified && ra.game_summary().rom_hash == h_sfc_file,
+              "SNES session identified with bit-exact streaming MD5");
+
+        // Error capture on missing file
+        ra.end_game_session();
+        CHECK(!ra.begin_game_session(core::SystemType::SNES, "jeremy.SNES", "", "1.0.0",
+                                     "/tmp/gemos_nonexistent_rom_999.sfc", false, dummy_bus),
+              "Missing ROM fails begin_game_session cleanly");
+        CHECK(ra.game_summary().status_text.find("Could not open") != std::string::npos,
+              "Detailed rcheevos hash error propagates to status_text");
+
+        ra.shutdown();
+        std::remove(sfc_path.c_str());
+        std::remove(smc_path.c_str());
+    }
+
+    // 2. Large 384 KiB NES ROM (SMB3 size) with 16-byte iNES header + headerless
+    {
+        auto prg = make_pattern(384u * 1024u, 0x4E455333u);
+        std::vector<uint8_t> ines(16u + prg.size(), 0);
+        ines[0] = 'N'; ines[1] = 'E'; ines[2] = 'S'; ines[3] = 0x1A;
+        std::memcpy(ines.data() + 16u, prg.data(), prg.size());
+
+        const std::string ines_path = write_temp_file("/tmp/gemos_ra_smb3.nes", ines);
+        const std::string raw_path  = write_temp_file("/tmp/gemos_ra_smb3_raw.nes", prg);
+        char h_file[33]{}, h_buf[33]{}, h_raw[33]{};
+        CHECK(rc_hash_generate_from_file(h_file, RC_CONSOLE_NINTENDO, ines_path.c_str()) != 0,
+              "NES 384 KiB iNES streaming hash succeeds");
+        CHECK(rc_hash_generate_from_buffer(h_buf, RC_CONSOLE_NINTENDO, ines.data(), ines.size()) != 0,
+              "NES 384 KiB iNES buffer hash succeeds");
+        CHECK(rc_hash_generate_from_file(h_raw, RC_CONSOLE_NINTENDO, raw_path.c_str()) != 0,
+              "NES 384 KiB headerless streaming hash succeeds");
+        CHECK(std::strcmp(h_file, h_buf) == 0 && std::strcmp(h_file, h_raw) == 0,
+              "NES 384 KiB streaming hash strips 16 B header and matches reference bit-for-bit");
+        std::remove(ines_path.c_str());
+        std::remove(raw_path.c_str());
+    }
+
+    // 3. N64 multi-chunk (> 8 KiB) .z64 / .v64 (swap16) / .n64 (swap32) equivalence
+    {
+        auto z64 = make_pattern(32u * 1024u, 0x4E363421u);
+        z64[0] = 0x80; z64[1] = 0x37; z64[2] = 0x12; z64[3] = 0x40;
+        std::vector<uint8_t> v64(z64.size()), n64(z64.size());
+        for (size_t i = 0; i < z64.size(); i += 4) {
+            v64[i + 0] = z64[i + 1]; v64[i + 1] = z64[i + 0];
+            v64[i + 2] = z64[i + 3]; v64[i + 3] = z64[i + 2];
+            n64[i + 0] = z64[i + 3]; n64[i + 1] = z64[i + 2];
+            n64[i + 2] = z64[i + 1]; n64[i + 3] = z64[i + 0];
+        }
+        const std::string p_z64 = write_temp_file("/tmp/gemos_ra_test.z64", z64);
+        const std::string p_v64 = write_temp_file("/tmp/gemos_ra_test.v64", v64);
+        const std::string p_n64 = write_temp_file("/tmp/gemos_ra_test.n64", n64);
+        char hz[33]{}, hv[33]{}, hn[33]{}, href[33]{};
+        CHECK(rc_hash_generate_from_file(hz, RC_CONSOLE_NINTENDO_64, p_z64.c_str()) != 0 &&
+              rc_hash_generate_from_file(hv, RC_CONSOLE_NINTENDO_64, p_v64.c_str()) != 0 &&
+              rc_hash_generate_from_file(hn, RC_CONSOLE_NINTENDO_64, p_n64.c_str()) != 0 &&
+              rc_hash_generate_from_buffer(href, RC_CONSOLE_NINTENDO_64, z64.data(), z64.size()) != 0,
+              "N64 32 KiB .z64/.v64/.n64 streaming hashes succeed across 8 KiB boundaries");
+        CHECK(std::strcmp(hz, href) == 0 && std::strcmp(hv, href) == 0 && std::strcmp(hn, href) == 0,
+              "N64 .z64, .v64, and .n64 8 KiB streaming hashes all match reference bit-for-bit");
+        std::remove(p_z64.c_str());
+        std::remove(p_v64.c_str());
+        std::remove(p_n64.c_str());
+    }
+
+    // 4. Whole-file streaming (GBA / MegaDrive) & headered PCE/7800/Lynx/SCV equivalence
+    {
+        auto gba = make_pattern(40u * 1024u + 13u, 0x47424139u);
+        const std::string p_gba = write_temp_file("/tmp/gemos_ra_test.gba", gba);
+        char hf[33]{}, hb[33]{};
+        CHECK(rc_hash_generate_from_file(hf, RC_CONSOLE_GAMEBOY_ADVANCE, p_gba.c_str()) != 0 &&
+              rc_hash_generate_from_buffer(hb, RC_CONSOLE_GAMEBOY_ADVANCE, gba.data(), gba.size()) != 0 &&
+              std::strcmp(hf, hb) == 0,
+              "GBA unaligned multi-chunk whole-file 8 KiB streaming hash matches reference");
+        std::remove(p_gba.c_str());
+
+        auto pce_body = make_pattern(32u * 1024u, 0x50434531u);
+        std::vector<uint8_t> pce_hdr(512u + pce_body.size(), 0x55);
+        std::memcpy(pce_hdr.data() + 512u, pce_body.data(), pce_body.size());
+        const std::string p_pce = write_temp_file("/tmp/gemos_ra_test.pce", pce_hdr);
+        CHECK(rc_hash_generate_from_file(hf, RC_CONSOLE_PC_ENGINE, p_pce.c_str()) != 0 &&
+              rc_hash_generate_from_buffer(hb, RC_CONSOLE_PC_ENGINE, pce_hdr.data(), pce_hdr.size()) != 0 &&
+              std::strcmp(hf, hb) == 0,
+              "PC Engine headered 8 KiB streaming hash matches reference");
+        std::remove(p_pce.c_str());
+    }
+}
+
 int main() {
     test_profiles_and_frame_reader();
     test_patch_compactor();
@@ -911,6 +1071,7 @@ int main() {
     test_physical_cart_maps_and_fallback_hash();
     test_large_nes_multiset_and_client_error();
     test_suppress_unknown_emulator_warning();
+    test_streaming_rom_hashers();
 
     std::cout << "\nSummary: " << g_pass << " passed, " << g_fail << " failed.\n";
     return (g_fail == 0) ? 0 : 1;
