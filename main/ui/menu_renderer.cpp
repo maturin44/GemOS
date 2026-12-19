@@ -1772,8 +1772,8 @@ void MenuRenderer::draw_footer_bar(int strip_y, const char* hint, int max_chars)
     draw_text_in_strip(strip_y, 8, 226, hint, p.dim, max_chars);
 }
 
-void MenuRenderer::draw_meter_osd_in_strip(int strip_y, const char* prefix, int pct, bool warn_zero, bool mono_2bit) {
-    constexpr int OSD_Y = 8;
+void MenuRenderer::draw_meter_osd_in_strip(int strip_y, const char* prefix, int pct, bool warn_zero, bool mono_2bit, int osd_y) {
+    const int OSD_Y     = osd_y;
     constexpr int OSD_H = 24;
     constexpr int OSD_X = 90;
     constexpr int OSD_W = 180;
@@ -1811,14 +1811,14 @@ void MenuRenderer::draw_meter_osd_in_strip(int strip_y, const char* prefix, int 
     }
 }
 
-void MenuRenderer::draw_volume_osd_in_strip(int strip_y, uint8_t volume, bool headphones, bool mono_2bit) {
+void MenuRenderer::draw_volume_osd_in_strip(int strip_y, uint8_t volume, bool headphones, bool mono_2bit, int osd_y) {
     int pct = (static_cast<int>(volume) * 100 + 127) / 255;
-    draw_meter_osd_in_strip(strip_y, headphones ? TRW("HP", 5) : TRW("VOL", 5), pct, true, mono_2bit);
+    draw_meter_osd_in_strip(strip_y, headphones ? TRW("HP", 5) : TRW("VOL", 5), pct, true, mono_2bit, osd_y);
 }
 
-void MenuRenderer::draw_brightness_osd_in_strip(int strip_y, float brightness, bool mono_2bit) {
+void MenuRenderer::draw_brightness_osd_in_strip(int strip_y, float brightness, bool mono_2bit, int osd_y) {
     int pct = static_cast<int>(std::clamp(brightness, 0.0f, 1.0f) * 100.0f + 0.5f);
-    draw_meter_osd_in_strip(strip_y, TRW("BRI", 5), pct, false, mono_2bit);
+    draw_meter_osd_in_strip(strip_y, TRW("BRI", 5), pct, false, mono_2bit, osd_y);
 }
 
 void MenuRenderer::draw_toast_in_strip(int strip_y, bool mono_2bit) {
@@ -2897,35 +2897,117 @@ void MenuRenderer::flush_strip(hal::FpgaBus& fpga, int sy, bool allow_crt) {
     write_strip_raw(fpga, sy, rows, strip_);
 }
 
-void MenuRenderer::render_volume_osd_ingame(hal::FpgaBus& fpga, uint8_t volume, bool headphones, bool clear_transparent) {
+void MenuRenderer::reset_ingame_overlays() {
+    last_hud_y0_      = -1;
+    last_hud_y1_      = -1;
+    last_osd_y0_      = -1;
+    last_osd_y1_      = -1;
+    osd_ingame_y_     = 8;
+    last_ra_toast_y0_ = -1;
+    last_ra_toast_y1_ = -1;
+    ra_toast_active_  = false;
+    last_ra_ind_y0_   = -1;
+    last_ra_ind_y1_   = -1;
+    ra_ind_active_    = false;
+    ra_ind_pill_[0]   = '\0';
+}
+
+void MenuRenderer::draw_active_meter_osd_in_strip(int sy) {
+    if (!osd_visible_ || last_osd_y0_ < 0 || last_osd_y1_ <= last_osd_y0_) return;
+    if (sy < last_osd_y0_ || sy >= last_osd_y1_) return;
+    if (osd_is_bri_) draw_brightness_osd_in_strip(sy, osd_bri_, /*mono_2bit=*/true, osd_ingame_y_);
+    else             draw_volume_osd_in_strip(sy, osd_volume_, osd_hp_, /*mono_2bit=*/true, osd_ingame_y_);
+}
+
+void MenuRenderer::render_meter_osd_ingame(hal::FpgaBus& fpga, bool is_bri,
+                                           uint8_t volume, bool headphones, float brightness,
+                                           bool clear_transparent) {
     if (!ensure_strip()) return;
-    for (int sy = 0; sy < 32; sy += STRIP_H) {
-        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
-        if (!clear_transparent) {
-            draw_volume_osd_in_strip(sy, volume, headphones, /*mono_2bit=*/true);
+
+    const int old_y0 = last_osd_y0_;
+    const int old_y1 = last_osd_y1_;
+
+    if (clear_transparent) {
+        const int clr_y0 = (old_y0 >= 0 && old_y1 > old_y0) ? old_y0 : 0;
+        const int clr_y1 = (old_y0 >= 0 && old_y1 > old_y0) ? old_y1 : 32;
+        last_osd_y0_  = -1;
+        last_osd_y1_  = -1;
+        osd_ingame_y_ = 8;
+        for (int sy = clr_y0; sy < clr_y1; sy += STRIP_H) {
+            if (ra_toast_active_ && last_ra_toast_y0_ >= 0 &&
+                sy >= last_ra_toast_y0_ && sy < last_ra_toast_y1_) {
+                continue;
+            }
+            fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
+            draw_ra_indicator_in_strip(sy);
+            flush_strip(fpga, sy, /*allow_crt=*/false);
         }
+        return;
+    }
+
+    // Shift Volume/Brightness OSD neatly below an active Top RA toast so pressing Vol+/Vol-
+    // or Home+Vol never overwrites, flickers, or obscures a single pixel of an unlock banner.
+    const bool avoid_top_ra = (ra_toast_active_ && last_ra_toast_y0_ >= 0 && last_ra_toast_y0_ < 48);
+    const int target_y = avoid_top_ra ? 48 : 8;
+    const int new_y0   = (target_y / STRIP_H) * STRIP_H;
+    const int new_y1   = std::min<int>(HEIGHT, ((target_y + 24 + STRIP_H - 1) / STRIP_H) * STRIP_H);
+
+    // Clear any previously-occupied OSD strips if the bar moved vertically
+    if (old_y0 >= 0 && old_y1 > old_y0) {
+        for (int sy = old_y0; sy < old_y1; sy += STRIP_H) {
+            if (sy >= new_y0 && sy < new_y1) continue;
+            if (ra_toast_active_ && last_ra_toast_y0_ >= 0 &&
+                sy >= last_ra_toast_y0_ && sy < last_ra_toast_y1_) {
+                continue;
+            }
+            fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
+            draw_ra_indicator_in_strip(sy);
+            flush_strip(fpga, sy, /*allow_crt=*/false);
+        }
+    }
+
+    osd_ingame_y_ = target_y;
+    last_osd_y0_  = new_y0;
+    last_osd_y1_  = new_y1;
+
+    for (int sy = new_y0; sy < new_y1; sy += STRIP_H) {
+        if (ra_toast_active_ && last_ra_toast_y0_ >= 0 &&
+            sy >= last_ra_toast_y0_ && sy < last_ra_toast_y1_) {
+            continue;
+        }
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
+        if (is_bri) draw_brightness_osd_in_strip(sy, brightness, /*mono_2bit=*/true, target_y);
+        else        draw_volume_osd_in_strip(sy, volume, headphones, /*mono_2bit=*/true, target_y);
+        draw_ra_indicator_in_strip(sy, 90, 270);
         flush_strip(fpga, sy, /*allow_crt=*/false);
     }
+}
+
+void MenuRenderer::render_volume_osd_ingame(hal::FpgaBus& fpga, uint8_t volume, bool headphones, bool clear_transparent) {
+    render_meter_osd_ingame(fpga, /*is_bri=*/false, volume, headphones, 0.0f, clear_transparent);
 }
 
 void MenuRenderer::render_brightness_osd_ingame(hal::FpgaBus& fpga, float brightness, bool clear_transparent) {
-    if (!ensure_strip()) return;
-    for (int sy = 0; sy < 32; sy += STRIP_H) {
-        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
-        if (!clear_transparent) {
-            draw_brightness_osd_in_strip(sy, brightness, /*mono_2bit=*/true);
-        }
-        flush_strip(fpga, sy, /*allow_crt=*/false);
-    }
+    render_meter_osd_ingame(fpga, /*is_bri=*/true, 0, false, brightness, clear_transparent);
 }
 
 void MenuRenderer::render_toast_ingame(hal::FpgaBus& fpga, bool clear_transparent) {
+    // Never overwrite or clip an active Bottom RA toast (strips 192..240)
+    if (!clear_transparent && ra_toast_active_ && last_ra_toast_y0_ >= 0 &&
+        last_ra_toast_y0_ < 224 && last_ra_toast_y1_ > 176) {
+        return;
+    }
     if (!ensure_strip()) return;
     for (int sy = 176; sy < 224; sy += STRIP_H) {
+        if (ra_toast_active_ && last_ra_toast_y0_ >= 0 &&
+            sy >= last_ra_toast_y0_ && sy < last_ra_toast_y1_) {
+            continue;
+        }
         fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
         if (!clear_transparent) {
             draw_toast_in_strip(sy, /*mono_2bit=*/true);
         }
+        draw_ra_indicator_in_strip(sy);
         flush_strip(fpga, sy, /*allow_crt=*/false);
     }
 }
@@ -2934,12 +3016,12 @@ void MenuRenderer::clear_perf_osd_ingame(hal::FpgaBus& fpga) {
     if (last_hud_y0_ < 0 || last_hud_y1_ <= last_hud_y0_) return;
     if (!ensure_strip()) return;
     for (int sy = last_hud_y0_; sy < last_hud_y1_; sy += STRIP_H) {
-        if (last_ra_toast_y0_ >= 0 && sy >= last_ra_toast_y0_ && sy < last_ra_toast_y1_) continue;
-        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
-        if (osd_visible_ && sy < 32) {
-            if (osd_is_bri_) draw_brightness_osd_in_strip(sy, osd_bri_, true);
-            else             draw_volume_osd_in_strip(sy, osd_volume_, osd_hp_, true);
+        if (ra_toast_active_ && last_ra_toast_y0_ >= 0 &&
+            sy >= last_ra_toast_y0_ && sy < last_ra_toast_y1_) {
+            continue;
         }
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
+        draw_active_meter_osd_in_strip(sy);
         draw_ra_indicator_in_strip(sy);
         flush_strip(fpga, sy, /*allow_crt=*/false);
     }
@@ -3083,26 +3165,38 @@ void MenuRenderer::render_perf_osd_ingame(hal::FpgaBus& fpga,
     const int new_y0 = (box_y / STRIP_H) * STRIP_H;
     const int new_y1 = std::min<int>(HEIGHT, ((box_y + box_h + STRIP_H - 1) / STRIP_H) * STRIP_H);
 
+    // If an active RetroAchievements toast owns this vertical edge, cleanly yield the entire HUD
+    // (including any overhanging CompactBox strips) until the toast expires.
+    if (ra_toast_active_ && last_ra_toast_y0_ >= 0 &&
+        new_y0 < last_ra_toast_y1_ && new_y1 > last_ra_toast_y0_) {
+        if (last_hud_y0_ >= 0 && last_hud_y1_ > last_hud_y0_) {
+            clear_perf_osd_ingame(fpga);
+        }
+        return;
+    }
+
     // Clear any previously-occupied strips that are no longer part of the new HUD bounds
     if (last_hud_y0_ >= 0 && last_hud_y1_ > last_hud_y0_) {
         for (int sy = last_hud_y0_; sy < last_hud_y1_; sy += STRIP_H) {
             if (sy >= new_y0 && sy < new_y1) continue;
-            if (last_ra_toast_y0_ >= 0 && sy >= last_ra_toast_y0_ && sy < last_ra_toast_y1_) continue;
-            fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
-            if (osd_visible_ && sy < 32) {
-                if (osd_is_bri_) draw_brightness_osd_in_strip(sy, osd_bri_, true);
-                else             draw_volume_osd_in_strip(sy, osd_volume_, osd_hp_, true);
+            if (ra_toast_active_ && last_ra_toast_y0_ >= 0 &&
+                sy >= last_ra_toast_y0_ && sy < last_ra_toast_y1_) {
+                continue;
             }
+            fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
+            draw_active_meter_osd_in_strip(sy);
             draw_ra_indicator_in_strip(sy);
             flush_strip(fpga, sy, /*allow_crt=*/false);
         }
     }
 
     // Never overwrite strips currently displaying an active RetroAchievements toast banner!
-    // (When the toast expires, clear_ra_toast_ingame triggers hud_force_redraw = true.)
     const int text_max_px = std::max(8, box_w - pad_x * 2);
     for (int sy = new_y0; sy < new_y1; sy += STRIP_H) {
-        if (last_ra_toast_y0_ >= 0 && sy >= last_ra_toast_y0_ && sy < last_ra_toast_y1_) continue;
+        if (ra_toast_active_ && last_ra_toast_y0_ >= 0 &&
+            sy >= last_ra_toast_y0_ && sy < last_ra_toast_y1_) {
+            continue;
+        }
         fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
 
         if (is_text) {
@@ -3121,11 +3215,8 @@ void MenuRenderer::render_perf_osd_ingame(hal::FpgaBus& fpga,
             draw_text_px_in_strip(sy, box_x + pad_x, ty, lines[i].c_str(), osd_theme::WHITE, text_max_px);
         }
 
-        // Preserve Volume / Brightness OSD if currently showing in the top strips
-        if (osd_visible_ && sy < 32) {
-            if (osd_is_bri_) draw_brightness_osd_in_strip(sy, osd_bri_, true);
-            else             draw_volume_osd_in_strip(sy, osd_volume_, osd_hp_, true);
-        }
+        // Preserve Volume / Brightness OSD if currently showing in this strip
+        draw_active_meter_osd_in_strip(sy);
         // Composite active RA progress/challenge pill on the same strip if horizontally disjoint
         draw_ra_indicator_in_strip(sy, box_x, box_x + box_w);
         flush_strip(fpga, sy, /*allow_crt=*/false);
@@ -3135,25 +3226,77 @@ void MenuRenderer::render_perf_osd_ingame(hal::FpgaBus& fpga,
     last_hud_y1_ = new_y1;
 }
 
+void MenuRenderer::draw_ra_toast_in_strip(int sy) {
+    if (!ra_toast_active_) return;
+    constexpr int BOX_W = 328;
+    constexpr int BOX_H = 34;
+    constexpr int BOX_X = (WIDTH - BOX_W) / 2; // 16
+    const int box_y     = ra_toast_box_y_;
+    if (box_y + BOX_H <= sy || box_y >= sy + STRIP_H) return;
+
+    const int pts_px       = measure_text_px(ra_toast_pts_);
+    const int text_x       = BOX_X + 32;
+    const int title_max_px = std::max(64, (BOX_X + BOX_W - 8) - text_x - pts_px - 8);
+    const int sub_max_px   = (BOX_X + BOX_W - 8) - text_x;
+
+    // High-contrast 2-bit monochrome framed toast banner
+    fill_rect_in_strip(sy, BOX_X, box_y, BOX_W, BOX_H, osd_theme::BLACK);
+    const uint16_t bcol = ra_toast_is_trophy_ ? osd_theme::WHITE : osd_theme::GRAY;
+    fill_rect_in_strip(sy, BOX_X, box_y, BOX_W, 1, bcol);
+    fill_rect_in_strip(sy, BOX_X, box_y + BOX_H - 1, BOX_W, 1, bcol);
+    fill_rect_in_strip(sy, BOX_X, box_y, 2, BOX_H, bcol);
+    fill_rect_in_strip(sy, BOX_X + BOX_W - 1, box_y, 1, BOX_H, bcol);
+
+    // Left 22x22 icon badge (trophy cup for unlocks, RA crest for info/warning)
+    const int ix = BOX_X + 6;
+    const int iy = box_y + 6;
+    fill_rect_in_strip(sy, ix, iy, 22, 22, osd_theme::GRAY);
+    fill_rect_in_strip(sy, ix + 1, iy + 1, 20, 20, osd_theme::BLACK);
+    if (ra_toast_is_trophy_) {
+        // Crisp pixel trophy cup
+        fill_rect_in_strip(sy, ix + 6, iy + 4, 10, 7, osd_theme::WHITE);
+        fill_rect_in_strip(sy, ix + 4, iy + 5, 2, 4, osd_theme::WHITE);
+        fill_rect_in_strip(sy, ix + 16, iy + 5, 2, 4, osd_theme::WHITE);
+        fill_rect_in_strip(sy, ix + 8, iy + 11, 6, 2, osd_theme::WHITE);
+        fill_rect_in_strip(sy, ix + 10, iy + 13, 2, 3, osd_theme::WHITE);
+        fill_rect_in_strip(sy, ix + 6, iy + 16, 10, 2, osd_theme::WHITE);
+    } else {
+        draw_text_in_strip(sy, ix + 3, iy + 7, ra_toast_is_warn_ ? "!!" : "RA",
+                           osd_theme::WHITE, 2);
+    }
+
+    // Title + points pill + subtitle
+    draw_text_px_in_strip(sy, text_x, box_y + 5, ra_toast_title_, osd_theme::WHITE, title_max_px);
+    draw_text_px_in_strip(sy, BOX_X + BOX_W - 8 - pts_px, box_y + 5, ra_toast_pts_, osd_theme::WHITE, pts_px + 2);
+    draw_text_px_in_strip(sy, text_x, box_y + 19, ra_toast_sub_, osd_theme::GRAY, sub_max_px);
+}
+
 void MenuRenderer::clear_ra_toast_ingame(hal::FpgaBus& fpga) {
-    if (last_ra_toast_y0_ < 0 || last_ra_toast_y1_ <= last_ra_toast_y0_) return;
-    if (!ensure_strip()) return;
+    ra_toast_active_ = false;
+    if (last_ra_toast_y0_ < 0 || last_ra_toast_y1_ <= last_ra_toast_y0_) {
+        last_ra_toast_y0_ = -1;
+        last_ra_toast_y1_ = -1;
+        return;
+    }
+    if (!ensure_strip()) {
+        last_ra_toast_y0_ = -1;
+        last_ra_toast_y1_ = -1;
+        return;
+    }
     for (int sy = last_ra_toast_y0_; sy < last_ra_toast_y1_; sy += STRIP_H) {
         fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
-        if (osd_visible_ && sy < 32) {
-            if (osd_is_bri_) draw_brightness_osd_in_strip(sy, osd_bri_, true);
-            else             draw_volume_osd_in_strip(sy, osd_volume_, osd_hp_, true);
-        }
+        draw_active_meter_osd_in_strip(sy);
+        draw_ra_indicator_in_strip(sy);
         flush_strip(fpga, sy, /*allow_crt=*/false);
     }
     last_ra_toast_y0_ = -1;
     last_ra_toast_y1_ = -1;
 }
 
-void MenuRenderer::render_ra_toast_ingame(hal::FpgaBus& fpga,
+bool MenuRenderer::render_ra_toast_ingame(hal::FpgaBus& fpga,
                                           const net::RaToast& toast,
                                           net::RaToastPosition pos) {
-    if (!ensure_strip()) return;
+    if (!ensure_strip()) return false;
 
     constexpr int BOX_W = 328;
     constexpr int BOX_H = 34;
@@ -3166,6 +3309,21 @@ void MenuRenderer::render_ra_toast_ingame(hal::FpgaBus& fpga,
     // Clear previous toast band if position moved
     if (last_ra_toast_y0_ >= 0 && (last_ra_toast_y0_ != new_y0 || last_ra_toast_y1_ != new_y1)) {
         clear_ra_toast_ingame(fpga);
+    }
+
+    // Clear any overhanging same-edge Perf HUD strips (e.g., tall CompactBox) so no fragment
+    // dangles below/above the toast while it is displayed.
+    if (last_hud_y0_ >= 0 && last_hud_y1_ > last_hud_y0_ &&
+        last_hud_y0_ < new_y1 && last_hud_y1_ > new_y0) {
+        for (int sy = last_hud_y0_; sy < last_hud_y1_; sy += STRIP_H) {
+            if (sy >= new_y0 && sy < new_y1) continue; // Overwritten immediately below
+            fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
+            draw_active_meter_osd_in_strip(sy);
+            draw_ra_indicator_in_strip(sy);
+            flush_strip(fpga, sy, /*allow_crt=*/false);
+        }
+        last_hud_y0_ = -1;
+        last_hud_y1_ = -1;
     }
 
     char pts_buf[20]{};
@@ -3185,51 +3343,28 @@ void MenuRenderer::render_ra_toast_ingame(hal::FpgaBus& fpga,
     const std::string t_str = truncate_text_end_px(toast.title, title_max_px);
     const std::string s_str = truncate_text_end_px(toast.subtitle, sub_max_px);
 
-    const bool is_trophy = (toast.kind == net::RaToastKind::Unlock || toast.kind == net::RaToastKind::Mastered);
+    ra_toast_active_    = true;
+    ra_toast_is_trophy_ = (toast.kind == net::RaToastKind::Unlock || toast.kind == net::RaToastKind::Mastered);
+    ra_toast_is_warn_   = (toast.kind == net::RaToastKind::Warning);
+    ra_toast_box_y_     = box_y;
+    std::snprintf(ra_toast_title_, sizeof(ra_toast_title_), "%s", t_str.c_str());
+    std::snprintf(ra_toast_sub_,   sizeof(ra_toast_sub_),   "%s", s_str.c_str());
+    std::snprintf(ra_toast_pts_,   sizeof(ra_toast_pts_),   "%s", pts_buf);
+    last_ra_toast_y0_   = new_y0;
+    last_ra_toast_y1_   = new_y1;
 
     for (int sy = new_y0; sy < new_y1; sy += STRIP_H) {
         fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
-
-        // High-contrast 2-bit monochrome framed toast banner
-        fill_rect_in_strip(sy, BOX_X, box_y, BOX_W, BOX_H, osd_theme::BLACK);
-        const uint16_t bcol = is_trophy ? osd_theme::WHITE : osd_theme::GRAY;
-        fill_rect_in_strip(sy, BOX_X, box_y, BOX_W, 1, bcol);
-        fill_rect_in_strip(sy, BOX_X, box_y + BOX_H - 1, BOX_W, 1, bcol);
-        fill_rect_in_strip(sy, BOX_X, box_y, 2, BOX_H, bcol);
-        fill_rect_in_strip(sy, BOX_X + BOX_W - 1, box_y, 1, BOX_H, bcol);
-
-        // Left 22x22 icon badge (trophy cup for unlocks, RA crest for info/warning)
-        const int ix = BOX_X + 6;
-        const int iy = box_y + 6;
-        fill_rect_in_strip(sy, ix, iy, 22, 22, osd_theme::GRAY);
-        fill_rect_in_strip(sy, ix + 1, iy + 1, 20, 20, osd_theme::BLACK);
-        if (is_trophy) {
-            // Crisp pixel trophy cup
-            fill_rect_in_strip(sy, ix + 6, iy + 4, 10, 7, osd_theme::WHITE);
-            fill_rect_in_strip(sy, ix + 4, iy + 5, 2, 4, osd_theme::WHITE);
-            fill_rect_in_strip(sy, ix + 16, iy + 5, 2, 4, osd_theme::WHITE);
-            fill_rect_in_strip(sy, ix + 8, iy + 11, 6, 2, osd_theme::WHITE);
-            fill_rect_in_strip(sy, ix + 10, iy + 13, 2, 3, osd_theme::WHITE);
-            fill_rect_in_strip(sy, ix + 6, iy + 16, 10, 2, osd_theme::WHITE);
-        } else {
-            draw_text_in_strip(sy, ix + 3, iy + 7, toast.kind == net::RaToastKind::Warning ? "!!" : "RA",
-                               osd_theme::WHITE, 2);
-        }
-
-        // Title + points pill + subtitle
-        draw_text_px_in_strip(sy, text_x, box_y + 5, t_str.c_str(), osd_theme::WHITE, title_max_px);
-        draw_text_px_in_strip(sy, BOX_X + BOX_W - 8 - pts_px, box_y + 5, pts_buf, osd_theme::WHITE, pts_px + 2);
-        draw_text_px_in_strip(sy, text_x, box_y + 19, s_str.c_str(), osd_theme::GRAY, sub_max_px);
-
-        if (osd_visible_ && sy < 32) {
-            if (osd_is_bri_) draw_brightness_osd_in_strip(sy, osd_bri_, true);
-            else             draw_volume_osd_in_strip(sy, osd_volume_, osd_hp_, true);
-        }
+        draw_ra_toast_in_strip(sy);
         flush_strip(fpga, sy, /*allow_crt=*/false);
     }
 
-    last_ra_toast_y0_ = new_y0;
-    last_ra_toast_y1_ = new_y1;
+    // If Volume/Brightness OSD was already showing in the top band, relocate it cleanly below
+    // the Top RA toast (y=48..72) so both remain 100% legible with zero overlap.
+    if (osd_visible_ && new_y0 < 48) {
+        render_meter_osd_ingame(fpga, osd_is_bri_, osd_volume_, osd_hp_, osd_bri_, /*clear_transparent=*/false);
+    }
+    return true;
 }
 
 void MenuRenderer::draw_ra_indicator_in_strip(int sy, int avoid_x0, int avoid_x1) {
@@ -3252,11 +3387,19 @@ void MenuRenderer::clear_ra_indicator_ingame(hal::FpgaBus& fpga) {
     ra_ind_active_  = false;
     ra_ind_pill_[0] = '\0';
     if (last_ra_ind_y0_ < 0 || last_ra_ind_y1_ <= last_ra_ind_y0_) return;
-    if (!ensure_strip()) return;
+    if (!ensure_strip()) {
+        last_ra_ind_y0_ = -1;
+        last_ra_ind_y1_ = -1;
+        return;
+    }
     for (int sy = last_ra_ind_y0_; sy < last_ra_ind_y1_; sy += STRIP_H) {
-        if (last_ra_toast_y0_ >= 0 && sy >= last_ra_toast_y0_ && sy < last_ra_toast_y1_) continue;
+        if (ra_toast_active_ && last_ra_toast_y0_ >= 0 &&
+            sy >= last_ra_toast_y0_ && sy < last_ra_toast_y1_) {
+            continue;
+        }
         if (last_hud_y0_ >= 0 && sy >= last_hud_y0_ && sy < last_hud_y1_) continue;
         fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
+        draw_active_meter_osd_in_strip(sy);
         flush_strip(fpga, sy, /*allow_crt=*/false);
     }
     last_ra_ind_y0_ = -1;
@@ -3286,7 +3429,10 @@ void MenuRenderer::render_ra_indicator_ingame(hal::FpgaBus& fpga,
     const int new_y1 = std::min<int>(HEIGHT, ((box_y + box_h + STRIP_H - 1) / STRIP_H) * STRIP_H);
 
     // Do not clobber an active toast in the same strip band
-    if (last_ra_toast_y0_ >= 0 && new_y0 < last_ra_toast_y1_ && new_y1 > last_ra_toast_y0_) return;
+    if (ra_toast_active_ && last_ra_toast_y0_ >= 0 &&
+        new_y0 < last_ra_toast_y1_ && new_y1 > last_ra_toast_y0_) {
+        return;
+    }
 
     if (last_ra_ind_y0_ >= 0 && (last_ra_ind_y0_ != new_y0 || last_ra_ind_y1_ != new_y1)) {
         clear_ra_indicator_ingame(fpga);
@@ -3301,6 +3447,7 @@ void MenuRenderer::render_ra_indicator_ingame(hal::FpgaBus& fpga,
         // If Perf HUD occupies this strip, let render_perf_osd_ingame composite both cleanly
         if (last_hud_y0_ >= 0 && sy >= last_hud_y0_ && sy < last_hud_y1_) continue;
         fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
+        draw_active_meter_osd_in_strip(sy);
         draw_ra_indicator_in_strip(sy);
         flush_strip(fpga, sy, /*allow_crt=*/false);
     }
@@ -4192,14 +4339,7 @@ void MenuRenderer::render_ingame_menu(hal::FpgaBus& fpga,
                                       int window_start,
                                       int total_override) {
     if (!ensure_strip()) return;
-    last_hud_y0_ = -1;
-    last_hud_y1_ = -1;
-    last_ra_toast_y0_ = -1;
-    last_ra_toast_y1_ = -1;
-    last_ra_ind_y0_ = -1;
-    last_ra_ind_y1_ = -1;
-    ra_ind_active_  = false;
-    ra_ind_pill_[0] = '\0';
+    reset_ingame_overlays();
 
     constexpr int CARD_W   = 308;
     constexpr int CARD_X   = (WIDTH - CARD_W) / 2;
@@ -5159,8 +5299,7 @@ void MenuRenderer::render_power_dialog(hal::FpgaBus& fpga,
     if (!ensure_strip()) return;
     const auto& p = pal();
     if (in_game) {
-        last_hud_y0_ = -1;
-        last_hud_y1_ = -1;
+        reset_ingame_overlays();
     }
 
     const char* cancel_desc = !in_game          ? TRW("Dismiss power menu", 33)
@@ -5681,14 +5820,7 @@ void MenuRenderer::render_ra_achievements(hal::FpgaBus& fpga,
                                           int window_start,
                                           int total_override) {
     if (!ensure_strip()) return;
-    last_hud_y0_ = -1;
-    last_hud_y1_ = -1;
-    last_ra_toast_y0_ = -1;
-    last_ra_toast_y1_ = -1;
-    last_ra_ind_y0_ = -1;
-    last_ra_ind_y1_ = -1;
-    ra_ind_active_  = false;
-    ra_ind_pill_[0] = '\0';
+    reset_ingame_overlays();
 
     constexpr int CARD_W   = 336;
     constexpr int CARD_X   = (WIDTH - CARD_W) / 2;

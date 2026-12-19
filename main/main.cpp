@@ -1432,6 +1432,7 @@ static void adjust_volume(int delta_pct, bool& needs_redraw) {
 
     if (g_launcher && g_launcher->is_running() && !g_ingame_menu && !g_power_dialog_open) {
         g_ui.render_volume_osd_ingame(g_fpga, v, g_hp_plugged, false);
+        g_ui.release_strip();
     } else {
         needs_redraw = true; // Composited cleanly into the menu / Home / Power overlay with zero flicker
     }
@@ -1458,6 +1459,7 @@ static void adjust_brightness(int delta_pct, bool& needs_redraw, bool show_osd =
 
     if (g_launcher && g_launcher->is_running() && !g_ingame_menu && !g_power_dialog_open) {
         g_ui.render_brightness_osd_ingame(g_fpga, g_user_brightness, false);
+        g_ui.release_strip();
     } else {
         needs_redraw = true;
     }
@@ -1469,6 +1471,7 @@ static void show_toast(const std::string& msg, bool& needs_redraw, int64_t durat
     g_ui.set_toast(true, msg);
     if (g_launcher && g_launcher->is_running() && !g_ingame_menu && !g_power_dialog_open) {
         g_ui.render_toast_ingame(g_fpga, false);
+        g_ui.release_strip();
     } else {
         needs_redraw = true;
     }
@@ -2314,6 +2317,7 @@ static void ui_task(void*) {
     std::string ra_status_override;
     gamebub::net::RaAuthState ra_last_auth_state = g_ra.auth_state();
     bool        ra_toast_active   = false;
+    bool        ra_toast_pending  = false;
     int64_t     ra_toast_until_us = 0;
     gamebub::net::RaToast ra_active_toast{};
     bool        ra_ind_visible    = false;
@@ -3610,8 +3614,10 @@ static void ui_task(void*) {
         g_toast_visible    = false;
         g_ui.set_volume_osd(false, g_dac.get_volume(), g_hp_plugged);
         g_ui.set_toast(false);
+        g_ui.reset_ingame_overlays();
         g_dac.set_power_down(0, false);
         ra_toast_active    = false;
+        ra_toast_pending   = false;
         ra_toast_until_us  = 0;
         ra_ind_visible     = false;
         ra_ind_ach_id      = 0;
@@ -4662,6 +4668,10 @@ static void ui_task(void*) {
                         g_backlight.set_enabled(true);
                     }
                     if (g_launcher && g_launcher->is_running() && !g_ingame_menu && !g_power_dialog_open) {
+                        ra_toast_active  = false;
+                        ra_toast_pending = false;
+                        ra_ind_visible   = false;
+                        g_ui.reset_ingame_overlays();
                         g_launcher->resume_game();
                         g_dac.set_power_down(0, false);
                         sync_perf_hud_state();
@@ -4720,15 +4730,20 @@ static void ui_task(void*) {
             }
 
             if (should_resume) {
-                g_osd_visible = false;
-                g_osd_is_bri  = false;
+                g_osd_visible    = false;
+                g_osd_is_bri     = false;
+                ra_toast_active  = false;
+                ra_toast_pending = false;
+                ra_ind_visible   = false;
                 g_ui.set_volume_osd(false, g_dac.get_volume(), g_hp_plugged);
+                g_ui.reset_ingame_overlays();
                 g_usb.get_snapshot(dock_snap);
                 g_input.sync_dock_hid(g_fpga, g_usb, dock_snap, g_launcher->active_external_core_id(), /*has_focus=*/false);
                 g_launcher->resume_game();
                 g_dac.set_power_down(0, false);
                 last_cheat_tick_us = 0;
                 sync_perf_hud_state();
+                g_ui.release_strip();
             } else if (was_running && g_ingame_menu) {
                 ingame_needs_redraw = true;
             } else {
@@ -4763,8 +4778,15 @@ static void ui_task(void*) {
             if (g_sleeping) {
                 exit_sleep(needs_redraw);
                 if (g_launcher && g_launcher->is_running()) {
-                    if (g_ingame_menu) ingame_needs_redraw = true;
-                    else               sync_perf_hud_state();
+                    if (g_ingame_menu) {
+                        ingame_needs_redraw = true;
+                    } else {
+                        ra_toast_active  = false;
+                        ra_toast_pending = false;
+                        ra_ind_visible   = false;
+                        g_ui.reset_ingame_overlays();
+                        sync_perf_hud_state();
+                    }
                 }
                 g_usb.get_snapshot(dock_snap);
                 prev                  = g_input.poll(g_fpga, &dock_snap);
@@ -4842,11 +4864,8 @@ static void ui_task(void*) {
                 } else {
                     g_ui.render_volume_osd_ingame(g_fpga, 0, false, true);
                 }
-                if (ra_toast_active && now_us < ra_toast_until_us) {
-                    g_ui.render_ra_toast_ingame(g_fpga, ra_active_toast, g_ra.config().toast_pos);
-                }
+                g_ui.release_strip();
                 if (g_perf_osd.enabled) hud_force_redraw = true;
-                else release_strip_if_ingame_idle();
             } else {
                 needs_redraw = true;
             }
@@ -4860,11 +4879,8 @@ static void ui_task(void*) {
                 power_dialog_needs_redraw = true;
             } else if (g_launcher && g_launcher->is_running() && !g_ingame_menu) {
                 g_ui.render_toast_ingame(g_fpga, true);
-                if (ra_toast_active && now_us < ra_toast_until_us) {
-                    g_ui.render_ra_toast_ingame(g_fpga, ra_active_toast, g_ra.config().toast_pos);
-                }
+                g_ui.release_strip();
                 if (g_perf_osd.enabled) hud_force_redraw = true;
-                else release_strip_if_ingame_idle();
             } else {
                 needs_redraw = true;
             }
@@ -5253,17 +5269,24 @@ static void ui_task(void*) {
                     }
 
                     // Toast banner lifecycle (top or bottom edge, 2-bit monochrome safe)
-                    if (ra_toast_active && now_us >= ra_toast_until_us) {
+                    const int64_t toast_now_us = esp_timer_get_time();
+                    if (ra_toast_active && toast_now_us >= ra_toast_until_us) {
                         g_ui.clear_ra_toast_ingame(g_fpga);
                         ra_toast_active = false;
                         if (g_perf_osd.enabled) hud_force_redraw = true;
                         g_ui.release_strip();
                     }
-                    if (!ra_toast_active && g_ra.pop_toast(ra_active_toast)) {
-                        g_ui.render_ra_toast_ingame(g_fpga, ra_active_toast, g_ra.config().toast_pos);
-                        g_ui.release_strip();
-                        ra_toast_active   = true;
-                        ra_toast_until_us = now_us + static_cast<int64_t>(ra_active_toast.duration_ms) * 1000LL;
+                    if (!ra_toast_active && !ra_toast_pending && g_ra.pop_toast(ra_active_toast)) {
+                        ra_toast_pending = true;
+                    }
+                    if (!ra_toast_active && ra_toast_pending) {
+                        if (g_ui.render_ra_toast_ingame(g_fpga, ra_active_toast, g_ra.config().toast_pos)) {
+                            g_ui.release_strip();
+                            ra_toast_pending  = false;
+                            ra_toast_active   = true;
+                            ra_toast_until_us = esp_timer_get_time() +
+                                                static_cast<int64_t>(ra_active_toast.duration_ms) * 1000LL;
+                        }
                     }
 
                     // Measured progress / challenge pill indicator
@@ -5295,11 +5318,18 @@ static void ui_task(void*) {
 
                 // Update configurable minimal diagnostic/performance HUD when enabled
                 if (g_perf_osd.enabled) {
+                    const bool hud_is_bottom = (g_perf_osd.position == gamebub::ui::PerfOsdPosition::BottomLeft ||
+                                                g_perf_osd.position == gamebub::ui::PerfOsdPosition::BottomRight);
+                    const bool toast_is_bottom = (g_ra.config().toast_pos == gamebub::net::RaToastPosition::Bottom);
+                    const bool hud_yield_to_ra_toast = ra_toast_active && (hud_is_bottom == toast_is_bottom);
+
                     const int64_t elapsed_us = now_us - hud_window_start_us;
                     const int64_t interval   = g_perf_osd.refresh_interval_us();
-                    if (hud_force_redraw || elapsed_us >= interval) {
+                    if ((hud_force_redraw && !hud_yield_to_ra_toast) || elapsed_us >= interval) {
                         const bool full_sample = (elapsed_us >= interval);
-                        hud_force_redraw = false;
+                        if (!hud_yield_to_ra_toast) {
+                            hud_force_redraw = false;
+                        }
 
                         if (full_sample) {
                             if (g_perf_osd.has_metric(gamebub::ui::perf_metric::FPS) && elapsed_us > 100'000) {
@@ -5318,39 +5348,41 @@ static void ui_task(void*) {
                             }
                         }
 
-                        const bool want_fg = g_perf_osd.has_metric(gamebub::ui::perf_metric::BATTERY) ||
-                                             g_perf_osd.has_metric(gamebub::ui::perf_metric::POWER);
-                        if (want_fg && (full_sample || (now_us - hud_last_batt_us >= 500'000))) {
-                            hud_last_batt_us = now_us;
-                            int bp = g_batt_pct, bma = g_batt_ma;
-                            float bv = g_batt_volts;
-                            bool fg_chg = g_batt_charging;
-                            if (g_fuel_gauge.read_status(bp, bv, fg_chg, &bma) == ESP_OK) {
-                                g_batt_pct      = bp;
-                                g_batt_volts    = bv;
-                                g_batt_ma       = bma;
-                                g_batt_charging = gamebub::hal::UsbDock::is_battery_charging() ||
-                                                  (gamebub::hal::UsbDock::is_vbus_present() && fg_chg);
+                        if (!hud_yield_to_ra_toast) {
+                            const bool want_fg = g_perf_osd.has_metric(gamebub::ui::perf_metric::BATTERY) ||
+                                                 g_perf_osd.has_metric(gamebub::ui::perf_metric::POWER);
+                            if (want_fg && (full_sample || (now_us - hud_last_batt_us >= 500'000))) {
+                                hud_last_batt_us = now_us;
+                                int bp = g_batt_pct, bma = g_batt_ma;
+                                float bv = g_batt_volts;
+                                bool fg_chg = g_batt_charging;
+                                if (g_fuel_gauge.read_status(bp, bv, fg_chg, &bma) == ESP_OK) {
+                                    g_batt_pct      = bp;
+                                    g_batt_volts    = bv;
+                                    g_batt_ma       = bma;
+                                    g_batt_charging = gamebub::hal::UsbDock::is_battery_charging() ||
+                                                      (gamebub::hal::UsbDock::is_vbus_present() && fg_chg);
+                                }
                             }
+
+                            gamebub::ui::PerfOsdSnapshot snap{};
+                            snap.fps_x10       = hud_last_fps_x10;
+                            snap.cpu0_pct      = hud_last_cpu0;
+                            snap.cpu1_pct      = hud_last_cpu1;
+                            snap.free_ram_kb   = static_cast<uint32_t>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024u);
+                            snap.batt_pct      = g_batt_pct;
+                            snap.batt_volts    = g_batt_volts;
+                            snap.batt_ma       = g_batt_ma;
+                            snap.batt_mw       = static_cast<int>(g_batt_volts * static_cast<float>(g_batt_ma));
+                            snap.batt_charging = g_batt_charging;
+                            snap.stall_pct_x10 = hud_last_stall_x10;
+                            int dummy_min = 0;
+                            std::string clk = format_clock_hhmm(dummy_min);
+                            std::snprintf(snap.clock_str, sizeof(snap.clock_str), "%s", clk.c_str());
+
+                            g_ui.render_perf_osd_ingame(g_fpga, g_perf_osd, snap);
+                            g_ui.release_strip();
                         }
-
-                        gamebub::ui::PerfOsdSnapshot snap{};
-                        snap.fps_x10       = hud_last_fps_x10;
-                        snap.cpu0_pct      = hud_last_cpu0;
-                        snap.cpu1_pct      = hud_last_cpu1;
-                        snap.free_ram_kb   = static_cast<uint32_t>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024u);
-                        snap.batt_pct      = g_batt_pct;
-                        snap.batt_volts    = g_batt_volts;
-                        snap.batt_ma       = g_batt_ma;
-                        snap.batt_mw       = static_cast<int>(g_batt_volts * static_cast<float>(g_batt_ma));
-                        snap.batt_charging = g_batt_charging;
-                        snap.stall_pct_x10 = hud_last_stall_x10;
-                        int dummy_min = 0;
-                        std::string clk = format_clock_hhmm(dummy_min);
-                        std::snprintf(snap.clock_str, sizeof(snap.clock_str), "%s", clk.c_str());
-
-                        g_ui.render_perf_osd_ingame(g_fpga, g_perf_osd, snap);
-                        g_ui.release_strip();
                     }
                 }
 
@@ -5397,11 +5429,13 @@ static void ui_task(void*) {
                 if (open_menu) {
                     last_input_us = now_us;
                     restore_if_dimmed();
-                    g_osd_visible = false;
-                    g_osd_is_bri  = false;
-                    ra_toast_active = false;
-                    ra_ind_visible  = false;
+                    g_osd_visible    = false;
+                    g_osd_is_bri     = false;
+                    ra_toast_active  = false;
+                    ra_toast_pending = false;
+                    ra_ind_visible   = false;
                     g_ui.set_volume_osd(false, g_dac.get_volume(), g_hp_plugged);
+                    g_ui.reset_ingame_overlays();
                     g_dac.set_power_down(0, true);
                     g_launcher->set_vblank_irq_enabled(false);
                     g_launcher->pause_game(/*darken_video=*/true);
@@ -5674,11 +5708,13 @@ static void ui_task(void*) {
                 if (!ra_wants_network() || !g_ra.needs_live_network()) {
                     g_wifi.park_now();
                 }
-                g_osd_visible = false;
-                g_osd_is_bri  = false;
-                ra_toast_active = false;
-                ra_ind_visible  = false;
+                g_osd_visible    = false;
+                g_osd_is_bri     = false;
+                ra_toast_active  = false;
+                ra_toast_pending = false;
+                ra_ind_visible   = false;
                 g_ui.set_volume_osd(false, g_dac.get_volume(), g_hp_plugged);
+                g_ui.reset_ingame_overlays();
                 g_usb.get_snapshot(dock_snap);
                 g_input.sync_dock_hid(g_fpga, g_usb, dock_snap, g_launcher->active_external_core_id(), /*has_focus=*/false);
                 g_launcher->resume_game();
@@ -5715,8 +5751,10 @@ static void ui_task(void*) {
                 sync_ra_before_power_event(/*unload_game_first=*/true, /*timeout_ms=*/8000);
                 g_ra.end_game_session();
                 shrink_clear_vec(ingame_disc_list);
-                ra_toast_active = false;
-                ra_ind_visible  = false;
+                ra_toast_active  = false;
+                ra_toast_pending = false;
+                ra_ind_visible   = false;
+                g_ui.reset_ingame_overlays();
                 if (!g_ra.needs_live_network()) {
                     g_wifi.park_now();
                 }
@@ -6054,11 +6092,13 @@ static void ui_task(void*) {
                     wait_close_released();
                     g_ui.clear_marquee();
                     if (!ra_wants_network() || !g_ra.needs_live_network()) g_wifi.park_now();
-                    g_osd_visible = false;
-                    g_osd_is_bri  = false;
-                    ra_toast_active = false;
-                    ra_ind_visible  = false;
+                    g_osd_visible    = false;
+                    g_osd_is_bri     = false;
+                    ra_toast_active  = false;
+                    ra_toast_pending = false;
+                    ra_ind_visible   = false;
                     g_ui.set_volume_osd(false, g_dac.get_volume(), g_hp_plugged);
+                    g_ui.reset_ingame_overlays();
                     g_launcher->restart_core();
                     g_ra.reset_game();
                     g_usb.clear_mouse_deltas();

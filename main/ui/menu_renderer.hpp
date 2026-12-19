@@ -253,8 +253,11 @@ public:
     void render_perf_osd_ingame(hal::FpgaBus& fpga, const PerfOsdConfig& cfg, const PerfOsdSnapshot& snap);
     void clear_perf_osd_ingame(hal::FpgaBus& fpga);
 
+    // Reset tracked in-game overlay bounds after full overlay clears (game launch/resume/menu)
+    void reset_ingame_overlays();
+
     // Live non-blocking RetroAchievements in-game toast & progress/challenge indicator (2-bit monochrome safe)
-    void render_ra_toast_ingame(hal::FpgaBus& fpga, const net::RaToast& toast, net::RaToastPosition pos);
+    bool render_ra_toast_ingame(hal::FpgaBus& fpga, const net::RaToast& toast, net::RaToastPosition pos);
     void clear_ra_toast_ingame(hal::FpgaBus& fpga);
     void render_ra_indicator_ingame(hal::FpgaBus& fpga,
                                     const net::RaProgressState& prog,
@@ -586,17 +589,32 @@ private:
     MarqueeState marquee_{};
     bool         marquee_frame_armed_{false};
 
-    // Track last in-game performance HUD & RetroAchievements overlay strip bounds for fast zero-flicker clearing
+    // Track last in-game performance HUD, Volume/Brightness OSD & RetroAchievements overlay strip bounds
     int       last_hud_y0_{-1};
     int       last_hud_y1_{-1};
+    int       last_osd_y0_{-1};
+    int       last_osd_y1_{-1};
+    int       osd_ingame_y_{8};
     int       last_ra_toast_y0_{-1};
     int       last_ra_toast_y1_{-1};
+    bool      ra_toast_active_{false};
+    bool      ra_toast_is_trophy_{false};
+    bool      ra_toast_is_warn_{false};
+    int       ra_toast_box_y_{8};
+    char      ra_toast_title_[96]{};
+    char      ra_toast_sub_[112]{};
+    char      ra_toast_pts_[20]{};
     int       last_ra_ind_y0_{-1};
     int       last_ra_ind_y1_{-1};
     bool      ra_ind_active_{false};
     int       ra_ind_box_y_{0};
     char      ra_ind_pill_[32]{};
+    void      draw_ra_toast_in_strip(int sy);
     void      draw_ra_indicator_in_strip(int sy, int avoid_x0 = -1, int avoid_x1 = -1);
+    void      draw_active_meter_osd_in_strip(int sy);
+    void      render_meter_osd_ingame(hal::FpgaBus& fpga, bool is_bri,
+                                      uint8_t volume, bool headphones, float brightness,
+                                      bool clear_transparent);
 
     // Active streaming PNG screenshot state (opaque pointers to avoid pulling <png.h> into header)
     FILE*       cap_fp_{nullptr};
@@ -648,9 +666,9 @@ private:
     void draw_home_hero_banner(int strip_y, const char* hero_sub);
     void draw_header_bar(int strip_y, const char* title, uint16_t title_col, int max_chars = 38);
     void draw_footer_bar(int strip_y, const char* hint, int max_chars = 43);
-    void draw_meter_osd_in_strip(int strip_y, const char* prefix, int pct, bool warn_zero, bool mono_2bit);
-    void draw_volume_osd_in_strip(int strip_y, uint8_t volume, bool headphones, bool mono_2bit = false);
-    void draw_brightness_osd_in_strip(int strip_y, float brightness, bool mono_2bit = false);
+    void draw_meter_osd_in_strip(int strip_y, const char* prefix, int pct, bool warn_zero, bool mono_2bit, int osd_y = 8);
+    void draw_volume_osd_in_strip(int strip_y, uint8_t volume, bool headphones, bool mono_2bit = false, int osd_y = 8);
+    void draw_brightness_osd_in_strip(int strip_y, float brightness, bool mono_2bit = false, int osd_y = 8);
     void draw_toast_in_strip(int strip_y, bool mono_2bit = false);
     void draw_overlays_in_strip(int strip_y, bool mono_2bit = false);
     void draw_settings_row_in_strip(int sy, int ry, SettingsItem item, bool sel, const SettingsViewState& st);
