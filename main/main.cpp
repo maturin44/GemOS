@@ -4842,6 +4842,9 @@ static void ui_task(void*) {
                 } else {
                     g_ui.render_volume_osd_ingame(g_fpga, 0, false, true);
                 }
+                if (ra_toast_active && now_us < ra_toast_until_us) {
+                    g_ui.render_ra_toast_ingame(g_fpga, ra_active_toast, g_ra.config().toast_pos);
+                }
                 if (g_perf_osd.enabled) hud_force_redraw = true;
                 else release_strip_if_ingame_idle();
             } else {
@@ -4857,6 +4860,9 @@ static void ui_task(void*) {
                 power_dialog_needs_redraw = true;
             } else if (g_launcher && g_launcher->is_running() && !g_ingame_menu) {
                 g_ui.render_toast_ingame(g_fpga, true);
+                if (ra_toast_active && now_us < ra_toast_until_us) {
+                    g_ui.render_ra_toast_ingame(g_fpga, ra_active_toast, g_ra.config().toast_pos);
+                }
                 if (g_perf_osd.enabled) hud_force_redraw = true;
                 else release_strip_if_ingame_idle();
             } else {
@@ -5270,6 +5276,7 @@ static void ui_task(void*) {
                         const std::string& ptxt = rp.visible ? rp.progress_text : rc.title;
                         if (!ra_ind_visible || ra_ind_ach_id != ach_id || ra_ind_is_chal != is_chal || ra_ind_prog_str != ptxt) {
                             g_ui.render_ra_indicator_ingame(g_fpga, rp, rc, g_ra.config().toast_pos);
+                            if (g_perf_osd.enabled) hud_force_redraw = true;
                             g_ui.release_strip();
                             ra_ind_visible  = true;
                             ra_ind_ach_id   = ach_id;

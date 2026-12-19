@@ -593,6 +593,10 @@ private:
     int       last_ra_toast_y1_{-1};
     int       last_ra_ind_y0_{-1};
     int       last_ra_ind_y1_{-1};
+    bool      ra_ind_active_{false};
+    int       ra_ind_box_y_{0};
+    char      ra_ind_pill_[32]{};
+    void      draw_ra_indicator_in_strip(int sy, int avoid_x0 = -1, int avoid_x1 = -1);
 
     // Active streaming PNG screenshot state (opaque pointers to avoid pulling <png.h> into header)
     FILE*       cap_fp_{nullptr};

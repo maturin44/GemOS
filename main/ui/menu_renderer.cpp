@@ -2934,11 +2934,13 @@ void MenuRenderer::clear_perf_osd_ingame(hal::FpgaBus& fpga) {
     if (last_hud_y0_ < 0 || last_hud_y1_ <= last_hud_y0_) return;
     if (!ensure_strip()) return;
     for (int sy = last_hud_y0_; sy < last_hud_y1_; sy += STRIP_H) {
+        if (last_ra_toast_y0_ >= 0 && sy >= last_ra_toast_y0_ && sy < last_ra_toast_y1_) continue;
         fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
         if (osd_visible_ && sy < 32) {
             if (osd_is_bri_) draw_brightness_osd_in_strip(sy, osd_bri_, true);
             else             draw_volume_osd_in_strip(sy, osd_volume_, osd_hp_, true);
         }
+        draw_ra_indicator_in_strip(sy);
         flush_strip(fpga, sy, /*allow_crt=*/false);
     }
     last_hud_y0_ = -1;
@@ -3085,17 +3087,22 @@ void MenuRenderer::render_perf_osd_ingame(hal::FpgaBus& fpga,
     if (last_hud_y0_ >= 0 && last_hud_y1_ > last_hud_y0_) {
         for (int sy = last_hud_y0_; sy < last_hud_y1_; sy += STRIP_H) {
             if (sy >= new_y0 && sy < new_y1) continue;
+            if (last_ra_toast_y0_ >= 0 && sy >= last_ra_toast_y0_ && sy < last_ra_toast_y1_) continue;
             fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
             if (osd_visible_ && sy < 32) {
                 if (osd_is_bri_) draw_brightness_osd_in_strip(sy, osd_bri_, true);
                 else             draw_volume_osd_in_strip(sy, osd_volume_, osd_hp_, true);
             }
+            draw_ra_indicator_in_strip(sy);
             flush_strip(fpga, sy, /*allow_crt=*/false);
         }
     }
 
+    // Never overwrite strips currently displaying an active RetroAchievements toast banner!
+    // (When the toast expires, clear_ra_toast_ingame triggers hud_force_redraw = true.)
     const int text_max_px = std::max(8, box_w - pad_x * 2);
     for (int sy = new_y0; sy < new_y1; sy += STRIP_H) {
+        if (last_ra_toast_y0_ >= 0 && sy >= last_ra_toast_y0_ && sy < last_ra_toast_y1_) continue;
         fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
 
         if (is_text) {
@@ -3119,6 +3126,8 @@ void MenuRenderer::render_perf_osd_ingame(hal::FpgaBus& fpga,
             if (osd_is_bri_) draw_brightness_osd_in_strip(sy, osd_bri_, true);
             else             draw_volume_osd_in_strip(sy, osd_volume_, osd_hp_, true);
         }
+        // Composite active RA progress/challenge pill on the same strip if horizontally disjoint
+        draw_ra_indicator_in_strip(sy, box_x, box_x + box_w);
         flush_strip(fpga, sy, /*allow_crt=*/false);
     }
 
@@ -3223,11 +3232,30 @@ void MenuRenderer::render_ra_toast_ingame(hal::FpgaBus& fpga,
     last_ra_toast_y1_ = new_y1;
 }
 
+void MenuRenderer::draw_ra_indicator_in_strip(int sy, int avoid_x0, int avoid_x1) {
+    if (!ra_ind_active_ || ra_ind_pill_[0] == '\0') return;
+    constexpr int box_h = 14;
+    if (ra_ind_box_y_ + box_h <= sy || ra_ind_box_y_ >= sy + STRIP_H) return;
+    const int txt_px = std::min(measure_text_px(ra_ind_pill_), 120);
+    const int box_w  = txt_px + 10;
+    const int box_x  = WIDTH - box_w - 6;
+    if (avoid_x0 >= 0 && box_x < avoid_x1 + 2 && (box_x + box_w) > avoid_x0 - 2) return;
+    fill_rect_in_strip(sy, box_x, ra_ind_box_y_, box_w, box_h, osd_theme::BLACK);
+    fill_rect_in_strip(sy, box_x, ra_ind_box_y_, box_w, 1, osd_theme::GRAY);
+    fill_rect_in_strip(sy, box_x, ra_ind_box_y_ + box_h - 1, box_w, 1, osd_theme::GRAY);
+    fill_rect_in_strip(sy, box_x, ra_ind_box_y_, 1, box_h, osd_theme::GRAY);
+    fill_rect_in_strip(sy, box_x + box_w - 1, ra_ind_box_y_, 1, box_h, osd_theme::GRAY);
+    draw_text_px_in_strip(sy, box_x + 5, ra_ind_box_y_ + 3, ra_ind_pill_, osd_theme::WHITE, txt_px);
+}
+
 void MenuRenderer::clear_ra_indicator_ingame(hal::FpgaBus& fpga) {
+    ra_ind_active_  = false;
+    ra_ind_pill_[0] = '\0';
     if (last_ra_ind_y0_ < 0 || last_ra_ind_y1_ <= last_ra_ind_y0_) return;
     if (!ensure_strip()) return;
     for (int sy = last_ra_ind_y0_; sy < last_ra_ind_y1_; sy += STRIP_H) {
         if (last_ra_toast_y0_ >= 0 && sy >= last_ra_toast_y0_ && sy < last_ra_toast_y1_) continue;
+        if (last_hud_y0_ >= 0 && sy >= last_hud_y0_ && sy < last_hud_y1_) continue;
         fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
         flush_strip(fpga, sy, /*allow_crt=*/false);
     }
@@ -3243,7 +3271,6 @@ void MenuRenderer::render_ra_indicator_ingame(hal::FpgaBus& fpga,
         clear_ra_indicator_ingame(fpga);
         return;
     }
-    if (!ensure_strip()) return;
 
     std::string pill;
     if (prog.visible) {
@@ -3251,10 +3278,7 @@ void MenuRenderer::render_ra_indicator_ingame(hal::FpgaBus& fpga,
     } else {
         pill = "RA [!]";
     }
-    const int txt_px = std::min(measure_text_px(pill), 120);
-    const int box_w  = txt_px + 10;
-    const int box_h  = 14;
-    const int box_x  = WIDTH - box_w - 6;
+    constexpr int box_h = 14;
     // Place indicator on opposite vertical edge from toast to avoid overlap
     const int box_y  = (toast_pos == net::RaToastPosition::Top) ? (HEIGHT - box_h - 4) : 4;
 
@@ -3268,14 +3292,16 @@ void MenuRenderer::render_ra_indicator_ingame(hal::FpgaBus& fpga,
         clear_ra_indicator_ingame(fpga);
     }
 
+    ra_ind_active_ = true;
+    ra_ind_box_y_  = box_y;
+    std::snprintf(ra_ind_pill_, sizeof(ra_ind_pill_), "%s", pill.c_str());
+
+    if (!ensure_strip()) return;
     for (int sy = new_y0; sy < new_y1; sy += STRIP_H) {
+        // If Perf HUD occupies this strip, let render_perf_osd_ingame composite both cleanly
+        if (last_hud_y0_ >= 0 && sy >= last_hud_y0_ && sy < last_hud_y1_) continue;
         fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, osd_theme::TRANS);
-        fill_rect_in_strip(sy, box_x, box_y, box_w, box_h, osd_theme::BLACK);
-        fill_rect_in_strip(sy, box_x, box_y, box_w, 1, osd_theme::GRAY);
-        fill_rect_in_strip(sy, box_x, box_y + box_h - 1, box_w, 1, osd_theme::GRAY);
-        fill_rect_in_strip(sy, box_x, box_y, 1, box_h, osd_theme::GRAY);
-        fill_rect_in_strip(sy, box_x + box_w - 1, box_y, 1, box_h, osd_theme::GRAY);
-        draw_text_px_in_strip(sy, box_x + 5, box_y + 3, pill.c_str(), osd_theme::WHITE, txt_px);
+        draw_ra_indicator_in_strip(sy);
         flush_strip(fpga, sy, /*allow_crt=*/false);
     }
 
@@ -4172,6 +4198,8 @@ void MenuRenderer::render_ingame_menu(hal::FpgaBus& fpga,
     last_ra_toast_y1_ = -1;
     last_ra_ind_y0_ = -1;
     last_ra_ind_y1_ = -1;
+    ra_ind_active_  = false;
+    ra_ind_pill_[0] = '\0';
 
     constexpr int CARD_W   = 308;
     constexpr int CARD_X   = (WIDTH - CARD_W) / 2;
@@ -5659,6 +5687,8 @@ void MenuRenderer::render_ra_achievements(hal::FpgaBus& fpga,
     last_ra_toast_y1_ = -1;
     last_ra_ind_y0_ = -1;
     last_ra_ind_y1_ = -1;
+    ra_ind_active_  = false;
+    ra_ind_pill_[0] = '\0';
 
     constexpr int CARD_W   = 336;
     constexpr int CARD_X   = (WIDTH - CARD_W) / 2;
