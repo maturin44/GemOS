@@ -27,13 +27,18 @@ struct CoreFileSlot {
     uint32_t                 exact_size{0};
     uint32_t                 max_transfer_khz{5000};
     hal::WordSize            word_size{hal::WordSize::Bits32};
-    bool                     optional{false};
+    // Stock Game Bub files.json semantics: "optional" defaults to TRUE when the key is omitted.
+    bool                     optional{true};
     bool                     read_only{false};
     bool                     user_selected{false};
     bool                     dependent_on_0{false};
     bool                     initialize{false};
     bool                     on_demand{false};
     bool                     save_on_pause{false};
+    // Disc-image cores (e.g. jeremy.PSX): file 0 marked "disc" names its non-per_disc
+    // dependent saves after the game (" (Disc N)" dropped) and enables in-game Change Disc.
+    bool                     disc{false};
+    bool                     per_disc{false};
 };
 
 enum class CoreSettingKind : uint8_t {
@@ -76,11 +81,15 @@ struct ExternalCoreInfo {
     std::string                  id;
     std::string                  name;
     std::string                  author;
+    std::string                  version;
     std::string                  dir_path;
     std::string                  bitstream_path;
     std::string                  min_firmware;
     bool                         firmware_too_new{false};
     CoreCartridgeMode            cartridge_enable{CoreCartridgeMode::No};
+    // core.json "firmware_features": register the firmware writes its feature bits to before loading files
+    bool                         has_firmware_features{false};
+    uint32_t                     firmware_features_addr{0};
     std::vector<CoreFileSlot>    files;
     std::vector<CoreSettingSpec> settings;
 
@@ -88,6 +97,7 @@ struct ExternalCoreInfo {
     bool   matches_primary_extension(const std::string& ext_lower) const;
     int    find_user_slot_for_extension(const std::string& ext_lower) const;
     int    find_file_0_index() const;
+    int    find_disc_index() const;
     size_t user_selected_count() const;
     bool   has_multiple_user_slots() const { return user_selected_count() > 1; }
 };

@@ -3,7 +3,9 @@
 #include "core/rom_index.hpp"
 #include "hal/fpga_bus.hpp"
 #include "hal/perf_osd.hpp"
+#include "net/ra_client.hpp"
 #include "net/wifi_mgr.hpp"
+#include "ui/i18n.hpp"
 #include "ui/ui_theme.hpp"
 
 #include <cstdint>
@@ -39,6 +41,7 @@ enum class SettingsItem : int {
     PowerOnHold,
     WifiRadio,
     WifiScan,
+    RetroAchievements,
     FileManager,
     LaunchCore,
     BootCart,
@@ -51,7 +54,21 @@ enum class SettingsItem : int {
     PowerOff,
     About,
     FactoryReset,
+    Language,
     Count
+};
+
+struct RaSettingsView {
+    bool                 enabled{false};
+    bool                 signed_in{false};
+    bool                 signing_in{false};
+    std::string          username;
+    uint32_t             softcore_points{0};
+    std::string          status_line;
+    size_t               pending_sync_count{0};
+    net::RaToastPosition toast_pos{net::RaToastPosition::Top};
+    bool                 progress_hud{true};
+    bool                 unlock_haptic{true};
 };
 
 struct SettingsViewState {
@@ -79,6 +96,8 @@ struct SettingsViewState {
     bool           wifi_parked{false};
     std::string    ssid;
     std::string    ip;
+    bool           ra_enabled{false};
+    std::string    ra_summary;
 };
 
 struct HomeViewState {
@@ -150,6 +169,14 @@ public:
     MenuRenderer& operator=(const MenuRenderer&) = delete;
 
     bool init();
+    bool ensure_strip();
+    void release_strip();
+    void release_art_cache();
+    void set_allow_art_cache(bool allow) {
+        allow_art_cache_ = allow;
+        if (!allow) release_art_cache();
+    }
+    bool has_strip() const { return strip_ != nullptr; }
 
     void set_theme(UiTheme t);
     UiTheme theme() const { return theme_; }
@@ -184,7 +211,12 @@ public:
         pipboy_vault_num_[len] = '\0';
     }
     const char* pipboy_vault_num() const { return pipboy_vault_num_; }
-    void set_pipboy_art_filter(bool enabled) { pipboy_art_filter_ = enabled; }
+    void set_pipboy_art_filter(bool enabled) {
+        if (pipboy_art_filter_ != enabled) {
+            pipboy_art_filter_ = enabled;
+            release_art_cache();
+        }
+    }
     bool pipboy_art_filter() const { return pipboy_art_filter_; }
 
     // Streaming PNG screenshot capture (zero full-frame SRAM buffer).
@@ -220,6 +252,15 @@ public:
     // Configurable minimal in-game performance / diagnostic HUD (2-bit monochrome overlay)
     void render_perf_osd_ingame(hal::FpgaBus& fpga, const PerfOsdConfig& cfg, const PerfOsdSnapshot& snap);
     void clear_perf_osd_ingame(hal::FpgaBus& fpga);
+
+    // Live non-blocking RetroAchievements in-game toast & progress/challenge indicator (2-bit monochrome safe)
+    void render_ra_toast_ingame(hal::FpgaBus& fpga, const net::RaToast& toast, net::RaToastPosition pos);
+    void clear_ra_toast_ingame(hal::FpgaBus& fpga);
+    void render_ra_indicator_ingame(hal::FpgaBus& fpga,
+                                    const net::RaProgressState& prog,
+                                    const net::RaChallengeState& chal,
+                                    net::RaToastPosition toast_pos);
+    void clear_ra_indicator_ingame(hal::FpgaBus& fpga);
 
     // Modern retro synthwave OS Home screen + Power & Cart screen + Power button modal
     void render_home(hal::FpgaBus& fpga, int selected_tile, const HomeViewState& st);
@@ -338,7 +379,9 @@ public:
                             const std::vector<InGameMenuRow>& rows,
                             int selected_idx,
                             const std::string& notice = "",
-                            const std::string& footer_hint = "");
+                            const std::string& footer_hint = "",
+                            int window_start = 0,
+                            int total_override = -1);
 
     // Per-ROM Options screen (Launch, Manage/Download/Delete Cheats, RTC Override, Core, Hide)
     void render_rom_options(hal::FpgaBus& fpga,
@@ -362,7 +405,9 @@ public:
                            size_t enabled_cnt,
                            size_t ready_cnt,
                            const std::vector<InGameMenuRow>& rows,
-                           int selected_idx);
+                           int selected_idx,
+                           int window_start = 0,
+                           int total_override = -1);
 
     // Pre-game Cheat Version / Source Picker (shown on ambiguous matches or manual source change)
     void render_cheat_sources(hal::FpgaBus& fpga,
@@ -383,9 +428,29 @@ public:
     void render_hud_config(hal::FpgaBus& fpga,
                            const PerfOsdConfig& cfg,
                            int selected_row);
+    void render_ra_settings(hal::FpgaBus& fpga,
+                            const RaSettingsView& view,
+                            int selected_row);
+    void render_ra_achievements(hal::FpgaBus& fpga,
+                                const net::RaGameSummary& summary,
+                                const std::vector<net::RaAchievementView>& items,
+                                int selected_idx,
+                                int scroll_top,
+                                int window_start = 0,
+                                int total_override = -1);
+    void render_ra_achievements(hal::FpgaBus& fpga,
+                                const net::RaGameSummary& summary,
+                                const std::vector<net::RaAchievementEntry>& window_items,
+                                int total_items,
+                                int selected_idx,
+                                int scroll_top,
+                                int window_start);
     void render_theme_picker(hal::FpgaBus& fpga,
                              int selected_row,
                              UiTheme saved_theme);
+    void render_language_picker(hal::FpgaBus& fpga,
+                                int selected_row,
+                                i18n::Lang saved_lang);
     void render_pipboy_options(hal::FpgaBus& fpga,
                                int selected_row,
                                PipBoyColor color,
@@ -410,7 +475,8 @@ public:
                     int col,
                     bool shift,
                     const std::string& submit_label = "Connect",
-                    bool mono_2bit = false);
+                    bool mono_2bit = false,
+                    bool mask_input = false);
 
     // Smooth pixel-clipped ping-pong marquee for highlighted long list items.
     // Repaints only the 8 scanlines of the highlighted text box (zero full-frame redraw or SD I/O)
@@ -424,7 +490,7 @@ public:
     bool tick_marquee(hal::FpgaBus& fpga, int64_t now_us);
 
     // Pip-Boy CRT animated rolling phosphor scanline sweep (active ONLY on UiTheme::PipBoy)
-    bool is_crt_animating() const { return ui_theme_has_crt_curve(theme_) && strip_ != nullptr; }
+    bool is_crt_animating() const { return ui_theme_has_crt_curve(theme_); }
     bool is_crt_sweep_active() const { return is_crt_animating() && crt_sweep_y_ >= 0; }
     bool advance_crt_scanline(int64_t now_us);
     uint32_t next_anim_wait_ms(int64_t now_us, bool allow_crt_sweep) const;
@@ -520,9 +586,17 @@ private:
     MarqueeState marquee_{};
     bool         marquee_frame_armed_{false};
 
-    // Track last in-game performance HUD strip bounds for fast zero-flicker clearing
+    // Track last in-game performance HUD & RetroAchievements overlay strip bounds for fast zero-flicker clearing
     int       last_hud_y0_{-1};
     int       last_hud_y1_{-1};
+    int       last_ra_toast_y0_{-1};
+    int       last_ra_toast_y1_{-1};
+    int       last_ra_ind_y0_{-1};
+    int       last_ra_ind_y1_{-1};
+    bool      ra_ind_active_{false};
+    int       ra_ind_box_y_{0};
+    char      ra_ind_pill_[32]{};
+    void      draw_ra_indicator_in_strip(int sy, int avoid_x0 = -1, int avoid_x1 = -1);
 
     // Active streaming PNG screenshot state (opaque pointers to avoid pulling <png.h> into header)
     FILE*       cap_fp_{nullptr};
@@ -533,16 +607,33 @@ private:
     std::string cap_tmp_path_;
     std::string cap_final_path_;
 
+    // Transient Pip-Boy CRT-only selected box-art pixel cache (0 B on all other themes,
+    // 0 B while scraping/in-game/outside browser, strictly SRAM-guarded). Stores 1 B/px
+    // luma indices when Pip-Boy monochrome art filter is enabled (~14-24 KiB max) or
+    // 2 B/px ARGB1555 when full-color art is selected (~28-47 KiB max).
+    void*       art_cache_buf_{nullptr};
+    std::string art_cache_path_;
+    uint16_t    art_cache_w_{0};
+    uint16_t    art_cache_h_{0};
+    bool        art_cache_mono_{false};
+    bool        allow_art_cache_{true};
+
     const ThemePalette& pal() const { return theme_palette(theme_, pipboy_color_); }
     void sync_crt_buffer();
     void release_crt_frame_buffers();
+    bool ensure_art_cache(const std::string& path, uint16_t max_w, uint16_t max_h, bool mono_filter);
     void fill_rect_in_strip(int strip_y, int x, int y, int w, int h, uint16_t color);
     void draw_sprite_4bpp_in_strip(int strip_y, int x, int y, int w, int h,
                                    const uint8_t* data4bpp, const uint16_t* palette16);
     void draw_sprite_4bpp_scaled_in_strip(int strip_y, int x, int y, int w, int h,
                                           const uint8_t* data4bpp, const uint16_t* palette16,
                                           int scale);
+    void draw_glyph8x8_in_strip(int strip_y, int x, int y, const uint8_t* glyph, uint16_t fg,
+                                int clip_x0 = 0, int clip_x1 = WIDTH);
+    void draw_unicode_glyph_in_strip(int strip_y, int x, int y, uint32_t cp, uint16_t fg,
+                                     int clip_x0 = 0, int clip_x1 = WIDTH);
     void draw_char_in_strip(int strip_y, int x, int y, char c, uint16_t fg);
+    void draw_text_px_in_strip(int strip_y, int x, int y, const char* text, uint16_t fg, int max_px);
     void draw_text_in_strip(int strip_y, int x, int y, const char* text, uint16_t fg, int max_chars);
     void draw_micro_text_in_strip(int strip_y, int x, int y, const char* text, uint16_t fg);
     void draw_text_clipped_in_strip(int strip_y, int clip_x, int clip_w,
@@ -555,8 +646,8 @@ private:
     void draw_pipboy_hero_banner_at(int strip_y, int y_off, const char* hero_sub,
                                     PipBoyBanner banner, const char* vault_num);
     void draw_home_hero_banner(int strip_y, const char* hero_sub);
-    void draw_header_bar(int strip_y, const char* title, uint16_t title_col, int max_chars = 36);
-    void draw_footer_bar(int strip_y, const char* hint, int max_chars = 42);
+    void draw_header_bar(int strip_y, const char* title, uint16_t title_col, int max_chars = 38);
+    void draw_footer_bar(int strip_y, const char* hint, int max_chars = 43);
     void draw_meter_osd_in_strip(int strip_y, const char* prefix, int pct, bool warn_zero, bool mono_2bit);
     void draw_volume_osd_in_strip(int strip_y, uint8_t volume, bool headphones, bool mono_2bit = false);
     void draw_brightness_osd_in_strip(int strip_y, float brightness, bool mono_2bit = false);

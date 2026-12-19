@@ -39,7 +39,7 @@ private:
     bool                         usb_msc_active_{false};
     UsbMode                      prev_usb_mode_{UsbMode::DockAndConsole};
     const char*                  mount_point_{"/sdcard"};
-    char                         last_usb_err_[64]{};
+    char                         last_usb_err_[128]{};
 };
 
 } // namespace gamebub::hal

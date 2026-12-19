@@ -79,7 +79,8 @@ public:
     esp_err_t launch_physical_cart(
         bool is_gb_cart,
         const PhysicalCartProbeResult* preprobed = nullptr,
-        const std::function<std::vector<uint16_t>(const std::string&)>& session_lookup = {});
+        const std::function<std::vector<uint16_t>(const std::string&)>& session_lookup = {},
+        bool compute_ra_hash = false);
 
     // Opt-in GB/GBC Cartridge Cheat Mode via official Lesserkuma fw_cart_backup.bin:
     // dumps ROM to an ephemeral SD temp file + computes full CRC32, syncs SRAM before launch,
@@ -127,6 +128,13 @@ public:
 
     // External community core settings.json exposed live in the Home menu
     const std::string& active_external_core_id() const { return active_ext_core_id_; }
+    const std::string& active_external_core_dir() const { return active_ext_dir_; }
+    const std::string& active_external_core_version() const { return active_ext_core_ver_; }
+    std::string        active_ra_rom_path() const;
+    std::string        active_ra_rom_hash() const;
+    std::string        active_ra_rom_hash_fallback() const;
+    bool               ra_read_bus(uint32_t addr, uint8_t* out, size_t len);
+    void               ra_pulse_haptic(uint32_t haptic_reg_addr);
     size_t             external_settings_count() const { return active_ext_settings_.size(); }
     std::string        external_setting_label(size_t idx) const;
     std::string        external_setting_value_label(size_t idx) const;
@@ -138,6 +146,14 @@ public:
     esp_err_t          adjust_external_setting_live(size_t idx, int delta);
     bool               has_save_on_pause_slots() const;
     bool               persist_pause_saves(std::string* out_summary = nullptr);
+
+    // Multi-disc external cores (files.json "disc"): swap the disc while the game is paused.
+    bool                     supports_disc_change() const {
+        return running_ && active_disc_idx_ >= 0 && !active_disc_path_.empty();
+    }
+    const std::string&       active_disc_path() const { return active_disc_path_; }
+    std::vector<std::string> list_disc_candidates() const;   // sibling discs of the same game
+    esp_err_t                change_disc(const std::string& new_path, std::string& out_msg);
 
     void set_imu(hal::ImuLsm6ds3trc* imu) { imu_ = imu; }
     void set_dmg_palette(int idx)      { dmg_palette_ = idx; }
@@ -164,9 +180,12 @@ public:
     bool                    active_snes_wram_direct() const;
     bool                    active_rom_writes_supported_live() const;
     bool                    has_cheats() const { return cheats_.has_cheats(); }
+    bool                    has_cheats_available() const { return cheats_.has_cheats(); }
+    size_t                  cheats_supported_count() const { return cheats_.supported_count(); }
     const CheatEngine&      cheats() const { return cheats_; }
     const PhysicalCartInfo& active_physical_cart() const { return active_phys_cart_; }
-    bool                    reload_cheats_live();
+    bool                    ensure_cheats_loaded();
+    void                    compact_cheats();
     bool                    toggle_cheat(size_t idx);
     void                    disable_all_cheats();
     void                    tick_live_cheats(int32_t merged_gba_keyinput = -1);
@@ -178,8 +197,8 @@ public:
     bool has_save_file() const {
         if (active_sav_size_ > 0 && !active_sav_path_.empty()) return true;
         if (!active_ext_writable_slots_.empty()) return true;
-        for (const auto& e : on_demand_files_) {
-            if (!e.read_only) return true;
+        for (const auto& f : on_demand_files_) {
+            if (!f.read_only) return true;
         }
         return false;
     }
@@ -210,6 +229,14 @@ public:
     const std::string& active_rom_path() const { return active_rom_path_; }
     const std::string& active_rom_title() const { return active_rom_title_; }
     static void cleanup_ephemeral_cart_shadow();
+    // Release transient DMA buffers and disabled cheat catalog entries when another
+    // subsystem needs contiguous SRAM; both reload lazily on demand.
+    void release_transient_ram(bool allow_compact_cheats = true) {
+        free_od_dma_buf();
+        if (allow_compact_cheats) {
+            compact_cheats();
+        }
+    }
 
 private:
     struct OnDemandEntry {
@@ -261,6 +288,8 @@ private:
     uint32_t      active_sav_addr_{0x4000'0000};
     hal::WordSize active_sav_word_size_{hal::WordSize::Bits16};
     uint32_t      active_sav_max_hz_{10'000'000};
+    uint32_t      ra_read_hz_{10'000'000};
+    bool          ra_underflow_cleared_{false};
     uint32_t      active_cart_cfg_base_{0};
     bool          active_has_rumble_{false};
     bool          active_default_rtc_{false};
@@ -284,6 +313,7 @@ private:
     uint32_t      prev_stat_cycles_{0};
     bool          has_prev_stats_{false};
     CheatEngine           cheats_;
+    void                  clear_cheats_state() { cheats_.clear(); }
     std::string           pending_cheat_rom_;
     std::vector<uint16_t> pending_cheat_indices_;
     void                  apply_pending_cheats_before_start(const std::string& rom_path);
@@ -305,13 +335,20 @@ private:
         hal::WordSize word_size{hal::WordSize::Bits32};
         uint32_t      max_hz{10'000'000};
         bool          save_on_pause{false};
+        bool          per_disc{false};   // named after the disc (e.g. save states) -> swapped on Change Disc
+        size_t        slot_idx{0};       // index into active_ext_files_
     };
     std::string                                   last_launch_error_;
     std::string                                   active_ext_core_id_;
+    std::string                                   active_ext_core_ver_;
     std::vector<CoreSettingSpec>                  active_ext_settings_;
     std::vector<std::pair<uint16_t, uint32_t>>    active_ext_setting_vals_;
     std::vector<std::pair<uint16_t, std::string>> active_ext_file_paths_;
     std::vector<WritableSlot>                     active_ext_writable_slots_;
+    std::vector<CoreFileSlot>                     active_ext_files_;
+    std::string                                   active_ext_dir_;
+    int                                           active_disc_idx_{-1};
+    std::string                                   active_disc_path_;
     struct OnDemandHandle;
     static constexpr size_t                       MAX_OPEN_OD = 4;
     std::vector<OnDemandEntry>                    on_demand_files_;
@@ -346,7 +383,8 @@ private:
     bool      persist_external_writable_slots(
                   bool only_save_on_pause,
                   const std::function<void(const char* title, const char* subtitle)>& status_cb,
-                  std::vector<std::string>* out_saved_labels = nullptr);
+                  std::vector<std::string>* out_saved_labels = nullptr,
+                  bool only_per_disc = false);
 
     esp_err_t run_cmd(std::span<const uint32_t> req, std::span<uint32_t> resp = {}, uint32_t timeout_ms = 100);
     esp_err_t poll_status(uint32_t expected, uint32_t timeout_ms = 200, bool service_core_requests = false);
@@ -363,7 +401,12 @@ private:
                               uint32_t max_hz, hal::WordSize ws);
     void      sync_hw_sysclk_and_runtime_info();
     esp_err_t verify_rom_in_sdram(const std::string& rom_path, uint32_t rom_size);
-    bool      read_physical_gba_cart(uint8_t out_hdr[192], PhysicalCartInfo& out_cart, bool compute_crc32);
+    enum class GbaCartScanMode : uint8_t {
+        HeaderOnly    = 0,
+        FullCrcAndMd5 = 1,
+        FastMd5Only   = 2,
+    };
+    bool      read_physical_gba_cart(uint8_t out_hdr[192], PhysicalCartInfo& out_cart, GbaCartScanMode mode);
     esp_err_t write_dmg_palette(int palette_idx);
     esp_err_t write_color_correction(uint32_t base_addr, int profile_idx);
     void      write_gb_rtc_from_save_or_localtime();

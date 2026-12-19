@@ -1,6 +1,7 @@
 #include "hal/lk_cart_client.hpp"
 #include "core/raii.hpp"
 #include "hal/board_rev4.hpp"
+#include "ui/i18n.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -9,6 +10,7 @@
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_rom_crc.h>
+#include <esp_rom_md5.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -84,7 +86,7 @@ bool LkCartClient::sync_cart_power(std::string* out_err) {
         if (!verify_gb_switch_stable()) {
             gpio_set_level(rev4::PIN_CART_POWER, 0);
             cart_powered_ = false;
-            if (out_err) *out_err = "5V GB switch not stably seated";
+            if (out_err) *out_err = TRW("5V GB switch not stably seated", 39);
             ESP_LOGW(TAG, "Refused cart power-on: PIN_CART_SWITCH not stably in GB (5V) position");
             return false;
         }
@@ -111,7 +113,7 @@ bool LkCartClient::fifo_write(const uint8_t* data, size_t len, uint32_t timeout_
             const size_t chunk = std::min({len - sent, avail, static_cast<size_t>(FIFO_CAP)});
             std::memcpy(dma_buf_, data + sent, chunk);
             if (fpga_.write_block(FIFO_SPI_HZ, WordSize::Bits8, FIFO_BASE, {dma_buf_, chunk}) != ESP_OK) {
-                if (out_err) *out_err = "FPGA FIFO write error";
+                if (out_err) *out_err = TRW("FPGA FIFO write error", 39);
                 return false;
             }
             sent += chunk;
@@ -123,7 +125,7 @@ bool LkCartClient::fifo_write(const uint8_t* data, size_t len, uint32_t timeout_
             ESP_LOGE(TAG, "LK FIFO write timeout (%u/%u B, trap=%lu)",
                      static_cast<unsigned>(sent), static_cast<unsigned>(len),
                      static_cast<unsigned long>(trap));
-            if (out_err) *out_err = "Cartridge controller timeout";
+            if (out_err) *out_err = TRW("Cartridge controller timeout", 39);
             return false;
         }
         vTaskDelay(1);
@@ -145,7 +147,7 @@ bool LkCartClient::fifo_read(uint8_t* out, size_t len, uint32_t timeout_ms, std:
             fpga_.write_u32(rev4::reg::CTRL_IRQ_PENDING, rev4::reg::irq::SPI_RESP_UNDERFLOW);
             if (fpga_.write_u32(REG_TX_READ_LIMIT, count) != ESP_OK ||
                 fpga_.read_block(FIFO_SPI_HZ, WordSize::Bits8, FIFO_BASE, {dma_buf_, count}) != ESP_OK) {
-                if (out_err) *out_err = "FPGA FIFO read error";
+                if (out_err) *out_err = TRW("FPGA FIFO read error", 39);
                 return false;
             }
             uint32_t irq_p = 0;
@@ -154,7 +156,7 @@ bool LkCartClient::fifo_read(uint8_t* out, size_t len, uint32_t timeout_ms, std:
                 fpga_.write_u32(rev4::reg::CTRL_IRQ_PENDING, rev4::reg::irq::SPI_RESP_UNDERFLOW);
                 ESP_LOGE(TAG, "SPI response underflow reading %lu B from LK FIFO",
                          static_cast<unsigned long>(count));
-                if (out_err) *out_err = "SPI transfer underflow";
+                if (out_err) *out_err = TRW("SPI transfer underflow", 39);
                 return false;
             }
             std::memcpy(out + got, dma_buf_, count);
@@ -167,7 +169,7 @@ bool LkCartClient::fifo_read(uint8_t* out, size_t len, uint32_t timeout_ms, std:
             ESP_LOGE(TAG, "LK FIFO read timeout (%u/%u B, trap=%lu)",
                      static_cast<unsigned>(got), static_cast<unsigned>(len),
                      static_cast<unsigned long>(trap));
-            if (out_err) *out_err = "Cartridge controller timeout";
+            if (out_err) *out_err = TRW("Cartridge controller timeout", 39);
             return false;
         }
         vTaskDelay(1);
@@ -180,7 +182,7 @@ bool LkCartClient::send_cmd_expect_ok(uint8_t cmd, uint32_t timeout_ms, std::str
     uint8_t st = 0;
     if (!fifo_read(&st, 1, timeout_ms, out_err)) return false;
     if (st != lk::STATUS_OK) {
-        if (out_err && out_err->empty()) *out_err = "Cartridge command error";
+        if (out_err && out_err->empty()) *out_err = TRW("Cartridge command error", 39);
         return false;
     }
     return true;
@@ -261,7 +263,7 @@ bool LkCartClient::dmg_write_sram_bytes(uint32_t addr, const uint8_t* data, size
     constexpr size_t kWriteChunk = 512u;
     while (pos < len) {
         if (gpio_get_level(rev4::PIN_CART_SWITCH) != 1) {
-            if (out_err) *out_err = "Cartridge switch moved during write";
+            if (out_err) *out_err = TRW("Cartridge switch moved during write", 39);
             ok = false;
             break;
         }
@@ -279,7 +281,7 @@ bool LkCartClient::dmg_write_sram_bytes(uint32_t addr, const uint8_t* data, size
         }
         uint8_t st = 0;
         if (!fifo_read(&st, 1, 3000, out_err) || st != lk::STATUS_OK) {
-            if (out_err && out_err->empty()) *out_err = "Cartridge SRAM write failed";
+            if (out_err && out_err->empty()) *out_err = TRW("Cartridge SRAM write failed", 39);
             ok = false;
             break;
         }
@@ -353,13 +355,13 @@ bool LkCartClient::begin_dmg_session(const std::string& fw_path, std::string& ou
     out_err.clear();
 
     if (!verify_gb_switch_stable()) {
-        out_err = "Switch not seated in GB/GBC (5V) position";
+        out_err = TRW("Switch not in GB/GBC (5V) position", 39);
         return false;
     }
 
     core::ScopedFile fp(std::fopen(fw_path.c_str(), "rb"));
     if (!fp) {
-        out_err = "Missing fw_cart_backup.bin in /system";
+        out_err = TRW("Missing fw_cart_backup.bin in /system", 39);
         ESP_LOGE(TAG, "Cannot open %s", fw_path.c_str());
         return false;
     }
@@ -367,7 +369,7 @@ bool LkCartClient::begin_dmg_session(const std::string& fw_path, std::string& ou
     dma_buf_ = static_cast<uint8_t*>(
         heap_caps_malloc(FIFO_CAP, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
     if (!dma_buf_) {
-        out_err = "Out of DMA memory";
+        out_err = TRW("Out of DMA memory", 39);
         return false;
     }
 
@@ -392,19 +394,19 @@ bool LkCartClient::begin_dmg_session(const std::string& fw_path, std::string& ou
         if (n == 0) break;
         const size_t aligned = (n + 3u) & ~3u;
         if (offset + aligned > MAX_FW_BYTES) {
-            out_err = "fw_cart_backup.bin exceeds 64 KiB BRAM";
+            out_err = TRW("fw_cart_backup.bin exceeds 64 KiB BRAM", 39);
             end_session();
             return false;
         }
         if (fpga_.write_block(8'000'000, WordSize::Bits32, MEM_BASE + offset, {dma_buf_, aligned}) != ESP_OK) {
-            out_err = "FPGA BRAM upload failed";
+            out_err = TRW("FPGA BRAM upload failed", 39);
             end_session();
             return false;
         }
         offset += static_cast<uint32_t>(aligned);
     }
     if (offset == 0) {
-        out_err = "fw_cart_backup.bin is empty";
+        out_err = TRW("fw_cart_backup.bin is empty", 39);
         end_session();
         return false;
     }
@@ -414,7 +416,7 @@ bool LkCartClient::begin_dmg_session(const std::string& fw_path, std::string& ou
     for (uint32_t zoff = offset; zoff < MAX_FW_BYTES; zoff += FIFO_CAP) {
         const size_t zchunk = std::min<size_t>(FIFO_CAP, MAX_FW_BYTES - zoff);
         if (fpga_.write_block(8'000'000, WordSize::Bits32, MEM_BASE + zoff, {dma_buf_, zchunk}) != ESP_OK) {
-            out_err = "FPGA BRAM .bss clear failed";
+            out_err = TRW("FPGA BRAM .bss clear failed", 39);
             end_session();
             return false;
         }
@@ -422,7 +424,7 @@ bool LkCartClient::begin_dmg_session(const std::string& fw_path, std::string& ou
 
     // 3. Release PicoRV32 from reset and handshake via LK_CMD_PING
     if (fpga_.write_u32(REG_CPU_RESET_N, 1u) != ESP_OK) {
-        out_err = "Failed to start PicoRV32";
+        out_err = TRW("Failed to start PicoRV32", 39);
         end_session();
         return false;
     }
@@ -433,7 +435,7 @@ bool LkCartClient::begin_dmg_session(const std::string& fw_path, std::string& ou
     uint8_t pong = 0;
     if (!fifo_write(ping_pkt, sizeof(ping_pkt), 500, &out_err) ||
         !fifo_read(&pong, 1, 500, &out_err) || pong != 0x5Au) {
-        if (out_err.empty()) out_err = "LK firmware handshake failed";
+        if (out_err.empty()) out_err = TRW("LK firmware handshake failed", 39);
         end_session();
         return false;
     }
@@ -443,7 +445,7 @@ bool LkCartClient::begin_dmg_session(const std::string& fw_path, std::string& ou
     uint8_t sw_state = 0;
     if (!fifo_write(&sw_cmd, 1, 500, &out_err) || !fifo_read(&sw_state, 1, 500, &out_err) ||
         (sw_state & 0x02u) == 0u) {
-        out_err = "FPGA switch not in GB/GBC (5V) mode";
+        out_err = TRW("FPGA switch not in GB/GBC (5V) mode", 39);
         end_session();
         return false;
     }
@@ -455,13 +457,13 @@ bool LkCartClient::begin_dmg_session(const std::string& fw_path, std::string& ou
         !set_var(1, lk::VAR8_DMG_READ_METHOD, 0u, &out_err) ||
         !set_var(1, lk::VAR8_DMG_RD_CS_PULSE, 0u, &out_err) ||
         !set_var(1, lk::VAR8_DMG_WR_CS_PULSE, 0u, &out_err)) {
-        if (out_err.empty()) out_err = "DMG mode setup failed";
+        if (out_err.empty()) out_err = TRW("DMG mode setup failed", 39);
         end_session();
         return false;
     }
 
     if (!send_cmd_expect_ok(lk::CMD_CART_PWR_ON, 2000, &out_err) || !cart_powered_) {
-        if (out_err.empty()) out_err = "Cartridge power-on aborted";
+        if (out_err.empty()) out_err = TRW("Cartridge power-on aborted", 39);
         end_session();
         return false;
     }
@@ -504,7 +506,7 @@ void LkCartClient::end_session() {
 bool LkCartClient::read_dmg_header(GbCartHeaderInfo& out_hdr, std::string& out_err) {
     out_hdr = {};
     if (!session_active_) {
-        out_err = "Cartridge session not active";
+        out_err = TRW("Cartridge session not active", 39);
         return false;
     }
 
@@ -515,11 +517,11 @@ bool LkCartClient::read_dmg_header(GbCartHeaderInfo& out_hdr, std::string& out_e
         return false;
     }
     if (std::memcmp(hdr1, hdr2, sizeof(hdr1)) != 0) {
-        out_err = "Unstable cart contacts - clean pins";
+        out_err = TRW("Unstable cart contacts - clean pins", 39);
         return false;
     }
     if (std::memcmp(hdr1 + 0x04u, kNintendoLogo, sizeof(kNintendoLogo)) != 0) {
-        out_err = "No valid GB/GBC cartridge detected";
+        out_err = TRW("No valid GB/GBC cartridge detected", 39);
         return false;
     }
 
@@ -528,7 +530,7 @@ bool LkCartClient::read_dmg_header(GbCartHeaderInfo& out_hdr, std::string& out_e
         sum = static_cast<uint8_t>(sum - hdr1[i] - 1u);
     }
     if (sum != hdr1[0x4Du]) {
-        out_err = "Cartridge header checksum mismatch";
+        out_err = TRW("Cartridge header checksum mismatch", 39);
         return false;
     }
 
@@ -569,13 +571,13 @@ bool LkCartClient::read_dmg_header(GbCartHeaderInfo& out_hdr, std::string& out_e
         case 0x1E: out_hdr.mbc_family = 5; out_hdr.has_rumble = true; out_hdr.has_ram = true; out_hdr.has_battery = true; out_hdr.mapper_supported = true; break;
         default:
             out_hdr.mapper_supported = false;
-            out_hdr.unsupported_reason = "Special mapper - use Direct Hardware";
+            out_hdr.unsupported_reason = TRW("Special mapper - use Direct Hardware", 39);
             break;
     }
 
     if (out_hdr.mapper_supported && out_hdr.rom_size == 0) {
         out_hdr.mapper_supported   = false;
-        out_hdr.unsupported_reason = "Unusual ROM size - use Direct Hardware";
+        out_hdr.unsupported_reason = TRW("Unusual ROM size - use Direct Hardware", 39);
     }
 
     // Decode SRAM size
@@ -637,10 +639,12 @@ bool LkCartClient::stream_dmg_rom(const GbCartHeaderInfo& hdr,
                                   const std::string* dst_path,
                                   uint32_t& out_rom_crc32,
                                   std::string& out_err,
-                                  const std::function<void(uint8_t pct, bool bar_only)>& progress_cb) {
+                                  const std::function<void(uint8_t pct, bool bar_only)>& progress_cb,
+                                  std::string* out_rom_md5) {
     out_rom_crc32 = 0;
+    if (out_rom_md5) out_rom_md5->clear();
     if (!session_active_ || !hdr.valid || !hdr.mapper_supported || hdr.rom_size < 0x8000u) {
-        out_err = hdr.unsupported_reason.empty() ? "Unsupported cartridge" : hdr.unsupported_reason;
+        out_err = hdr.unsupported_reason.empty() ? TRW("Unsupported cartridge", 39) : hdr.unsupported_reason;
         return false;
     }
 
@@ -648,7 +652,7 @@ bool LkCartClient::stream_dmg_rom(const GbCartHeaderInfo& hdr,
     if (dst_path) {
         out_f = core::ScopedFile(std::fopen(dst_path->c_str(), "wb"));
         if (!out_f) {
-            out_err = "Cannot create temp ROM on SD";
+            out_err = TRW("Cannot create temp ROM on SD", 39);
             return false;
         }
     }
@@ -658,7 +662,7 @@ bool LkCartClient::stream_dmg_rom(const GbCartHeaderInfo& hdr,
     constexpr size_t kChunkBytes = FIFO_CAP; // 4096 B
     ScopedHeapBuf chunk_buf(kChunkBytes);
     if (!chunk_buf) {
-        out_err = "Out of internal RAM";
+        out_err = TRW("Out of internal RAM", 39);
         if (dst_path) {
             out_f.reset();
             std::remove(dst_path->c_str());
@@ -686,12 +690,16 @@ bool LkCartClient::stream_dmg_rom(const GbCartHeaderInfo& hdr,
     };
 
     uint32_t crc = 0;
+    md5_context_t md5_ctx{};
+    if (out_rom_md5) {
+        esp_rom_md5_init(&md5_ctx);
+    }
     int      last_pct = -1;
     int64_t  last_prog_us = 0;
 
     for (uint32_t b = 0; b < num_banks; ++b) {
         if (gpio_get_level(rev4::PIN_CART_SWITCH) != 1) {
-            out_err = dst_path ? "Cartridge removed during dump" : "Cartridge removed during scan";
+            out_err = dst_path ? TRW("Cartridge removed during dump", 39) : TRW("Cartridge removed during scan", 39);
             return abort_stream();
         }
 
@@ -734,10 +742,13 @@ bool LkCartClient::stream_dmg_rom(const GbCartHeaderInfo& hdr,
                 return abort_stream();
             }
             if (out_f && std::fwrite(chunk_buf.ptr, 1, kChunkBytes, out_f.get()) != kChunkBytes) {
-                out_err = "SD card write failed";
+                out_err = TRW("SD card write failed", 34);
                 return abort_stream();
             }
             crc = esp_rom_crc32_le(crc, chunk_buf.ptr, kChunkBytes);
+            if (out_rom_md5) {
+                esp_rom_md5_update(&md5_ctx, chunk_buf.ptr, kChunkBytes);
+            }
         }
 
         if (progress_cb && num_banks > 0) {
@@ -759,22 +770,33 @@ bool LkCartClient::stream_dmg_rom(const GbCartHeaderInfo& hdr,
     restore_default_mbc(hdr);
 
     if (out_f && std::fflush(out_f.get()) != 0) {
-        out_err = "SD card flush failed";
+        out_err = TRW("SD card flush failed", 39);
         out_f.reset();
         std::remove(dst_path->c_str());
         return false;
     }
 
     out_rom_crc32 = crc;
+    if (out_rom_md5) {
+        uint8_t digest[16]{};
+        esp_rom_md5_final(digest, &md5_ctx);
+        char hex[33]{};
+        for (int i = 0; i < 16; ++i) {
+            std::snprintf(hex + i * 2, 3, "%02x", static_cast<unsigned>(digest[i]));
+        }
+        *out_rom_md5 = hex;
+    }
     if (dst_path) {
-        ESP_LOGI(TAG, "Dumped %lu KB ROM to %s (CRC32=%08lX)",
+        ESP_LOGI(TAG, "Dumped %lu KB ROM to %s (CRC32=%08lX MD5=%s)",
                  static_cast<unsigned long>(hdr.rom_size / 1024u),
                  dst_path->c_str(),
-                 static_cast<unsigned long>(out_rom_crc32));
+                 static_cast<unsigned long>(out_rom_crc32),
+                 out_rom_md5 ? out_rom_md5->c_str() : "-");
     } else {
-        ESP_LOGI(TAG, "Scanned %lu KB ROM CRC32=%08lX (in-memory)",
+        ESP_LOGI(TAG, "Scanned %lu KB ROM CRC32=%08lX MD5=%s (in-memory)",
                  static_cast<unsigned long>(hdr.rom_size / 1024u),
-                 static_cast<unsigned long>(out_rom_crc32));
+                 static_cast<unsigned long>(out_rom_crc32),
+                 out_rom_md5 ? out_rom_md5->c_str() : "-");
     }
     return true;
 }
@@ -782,16 +804,18 @@ bool LkCartClient::stream_dmg_rom(const GbCartHeaderInfo& hdr,
 bool LkCartClient::compute_dmg_rom_crc32(const GbCartHeaderInfo& hdr,
                                          uint32_t& out_rom_crc32,
                                          std::string& out_err,
-                                         const std::function<void(uint8_t pct, bool bar_only)>& progress_cb) {
-    return stream_dmg_rom(hdr, nullptr, out_rom_crc32, out_err, progress_cb);
+                                         const std::function<void(uint8_t pct, bool bar_only)>& progress_cb,
+                                         std::string* out_rom_md5) {
+    return stream_dmg_rom(hdr, nullptr, out_rom_crc32, out_err, progress_cb, out_rom_md5);
 }
 
 bool LkCartClient::dump_dmg_rom(const GbCartHeaderInfo& hdr,
                                 const std::string& dst_path,
                                 uint32_t& out_rom_crc32,
                                 std::string& out_err,
-                                const std::function<void(uint8_t pct, bool bar_only)>& progress_cb) {
-    return stream_dmg_rom(hdr, &dst_path, out_rom_crc32, out_err, progress_cb);
+                                const std::function<void(uint8_t pct, bool bar_only)>& progress_cb,
+                                std::string* out_rom_md5) {
+    return stream_dmg_rom(hdr, &dst_path, out_rom_crc32, out_err, progress_cb, out_rom_md5);
 }
 
 bool LkCartClient::read_dmg_sram(const GbCartHeaderInfo& hdr,
@@ -800,7 +824,7 @@ bool LkCartClient::read_dmg_sram(const GbCartHeaderInfo& hdr,
                                  std::string& out_err) {
     out_sram_crc32 = 0;
     if (!session_active_ || !hdr.valid || !hdr.mapper_supported) {
-        out_err = "Cartridge session invalid";
+        out_err = TRW("Cartridge session invalid", 39);
         return false;
     }
     if (!hdr.has_battery || hdr.sram_size == 0) {
@@ -812,13 +836,13 @@ bool LkCartClient::read_dmg_sram(const GbCartHeaderInfo& hdr,
     const uint32_t num_banks = hdr.sram_size / static_cast<uint32_t>(bank_len);
     ScopedHeapBuf bank_buf(bank_len);
     if (!bank_buf) {
-        out_err = "Out of internal RAM";
+        out_err = TRW("Out of internal RAM", 39);
         return false;
     }
 
     core::ScopedFile out_f(std::fopen(dst_path.c_str(), "wb"));
     if (!out_f) {
-        out_err = "Cannot create SRAM file on SD";
+        out_err = TRW("Cannot create SRAM file on SD", 39);
         return false;
     }
 
@@ -842,7 +866,7 @@ bool LkCartClient::read_dmg_sram(const GbCartHeaderInfo& hdr,
             }
         }
         if (std::fwrite(bank_buf.ptr, 1, bank_len, out_f.get()) != bank_len) {
-            out_err = "SD card write failed";
+            out_err = TRW("SD card write failed", 34);
             ok = false;
             break;
         }
@@ -855,7 +879,7 @@ bool LkCartClient::read_dmg_sram(const GbCartHeaderInfo& hdr,
     if (!ok || std::fflush(out_f.get()) != 0) {
         out_f.reset();
         std::remove(dst_path.c_str());
-        if (out_err.empty()) out_err = "SRAM read failed";
+        if (out_err.empty()) out_err = TRW("SRAM read failed", 39);
         return false;
     }
 
@@ -873,7 +897,7 @@ bool LkCartClient::write_and_verify_dmg_sram(const GbCartHeaderInfo& expected_hd
                                              std::string& out_err) {
     if (!session_active_ || !expected_hdr.valid || !expected_hdr.mapper_supported ||
         !expected_hdr.has_battery || expected_hdr.sram_size == 0) {
-        out_err = "Invalid cartridge SRAM configuration";
+        out_err = TRW("Invalid cartridge SRAM configuration", 39);
         return false;
     }
 
@@ -885,7 +909,7 @@ bool LkCartClient::write_and_verify_dmg_sram(const GbCartHeaderInfo& expected_hd
     if (cur_hdr.hdr_crc32 != expected_hdr.hdr_crc32 ||
         cur_hdr.cart_type != expected_hdr.cart_type ||
         cur_hdr.sram_size != expected_hdr.sram_size) {
-        out_err = "Different cartridge detected";
+        out_err = TRW("Different cartridge detected", 39);
         ESP_LOGE(TAG, "Cart mismatch before SRAM write! exp=%08lX got=%08lX",
                  static_cast<unsigned long>(expected_hdr.hdr_crc32),
                  static_cast<unsigned long>(cur_hdr.hdr_crc32));
@@ -895,11 +919,11 @@ bool LkCartClient::write_and_verify_dmg_sram(const GbCartHeaderInfo& expected_hd
     // 2. Verify SD save integrity in streaming 4 KiB pass before unlocking cart SRAM
     uint32_t src_crc = 0;
     if (!compute_sram_file_crc32(src_path, expected_hdr.sram_size, expected_hdr.mbc_family == 2, src_crc)) {
-        out_err = "Cannot read SD save file";
+        out_err = TRW("Cannot read SD save file", 39);
         return false;
     }
     if (expected_sram_crc32 != 0 && src_crc != expected_sram_crc32) {
-        out_err = "SD save CRC mismatch";
+        out_err = TRW("SD save CRC mismatch", 39);
         return false;
     }
 
@@ -910,13 +934,13 @@ bool LkCartClient::write_and_verify_dmg_sram(const GbCartHeaderInfo& expected_hd
     ScopedHeapBuf bank_src(bank_len);
     ScopedHeapBuf verify_buf(bank_len);
     if (!bank_src || !verify_buf) {
-        out_err = "Out of internal RAM";
+        out_err = TRW("Out of internal RAM", 39);
         return false;
     }
 
     core::ScopedFile in_f(std::fopen(src_path.c_str(), "rb"));
     if (!in_f) {
-        out_err = "Cannot open SD save file";
+        out_err = TRW("Cannot open SD save file", 39);
         return false;
     }
 
@@ -928,7 +952,7 @@ bool LkCartClient::write_and_verify_dmg_sram(const GbCartHeaderInfo& expected_hd
     bool write_ok = true;
     for (uint32_t rb = 0; rb < num_banks; ++rb) {
         if (std::fread(bank_src.ptr, 1, bank_len, in_f.get()) != bank_len) {
-            out_err = "SD save read truncated";
+            out_err = TRW("SD save read truncated", 39);
             write_ok = false;
             break;
         }
@@ -964,7 +988,7 @@ bool LkCartClient::write_and_verify_dmg_sram(const GbCartHeaderInfo& expected_hd
         }
 
         if (!bank_ok) {
-            if (out_err.empty()) out_err = "SRAM verify failed - check pins";
+            if (out_err.empty()) out_err = TRW("SRAM verify failed - check pins", 39);
             write_ok = false;
             break;
         }
@@ -993,7 +1017,7 @@ bool LkCartClient::write_and_verify_dmg_sram(const GbCartHeaderInfo& expected_hd
                 rb_crc = esp_rom_crc32_le(rb_crc, verify_buf.ptr, bank_len);
             }
             if (write_ok && rb_crc != src_crc) {
-                out_err = "Full SRAM read-back CRC mismatch";
+                out_err = TRW("Full SRAM read-back CRC mismatch", 39);
                 ESP_LOGE(TAG, "Full SRAM read-back mismatch: want=%08lX got=%08lX",
                          static_cast<unsigned long>(src_crc),
                          static_cast<unsigned long>(rb_crc));

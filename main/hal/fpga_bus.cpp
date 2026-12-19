@@ -263,10 +263,13 @@ esp_err_t FpgaBus::program_from_stream(FILE* raw_f, bool is_hs, const char* path
     }
 
     size_t buf_sz = PROG_DMA_CHUNK;
-    auto* dma_buf = static_cast<uint8_t*>(heap_caps_malloc(buf_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
-    if (!dma_buf) {
-        buf_sz = 16 * 1024;
-        dma_buf = static_cast<uint8_t*>(heap_caps_malloc(buf_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+    uint8_t* dma_buf = nullptr;
+    for (size_t try_sz : {size_t{PROG_DMA_CHUNK}, size_t{16 * 1024}, size_t{8 * 1024}}) {
+        dma_buf = static_cast<uint8_t*>(heap_caps_malloc(try_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+        if (dma_buf) {
+            buf_sz = try_sz;
+            break;
+        }
     }
     if (!dma_buf) return ESP_ERR_NO_MEM;
 

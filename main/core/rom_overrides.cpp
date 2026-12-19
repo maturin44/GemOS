@@ -1,5 +1,6 @@
 #include "core/rom_overrides.hpp"
 #include "core/raii.hpp"
+#include "ui/i18n.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -88,11 +89,11 @@ void RomOverrides::set_rtc(const std::string& rom_path, RtcOverride mode) {
 
 const char* RomOverrides::rtc_label(RtcOverride mode, bool auto_default_on) {
     switch (mode) {
-        case RtcOverride::ForceOn:  return "Force On";
-        case RtcOverride::ForceOff: return "Force Off";
+        case RtcOverride::ForceOn:  return TRNW("Force On", 14);
+        case RtcOverride::ForceOff: return TRNW("Force Off", 14);
         case RtcOverride::Auto:
         default:
-            return auto_default_on ? "Auto (On)" : "Auto (Off)";
+            return auto_default_on ? TRNW("Auto (On)", 14) : TRNW("Auto (Off)", 14);
     }
 }
 

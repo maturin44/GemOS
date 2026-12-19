@@ -22,8 +22,13 @@ idf_component_register(
         "core/core_launcher.cpp"
         "core/cheats.cpp"
         "net/wifi_mgr.cpp"
+        "net/paged_inflate.cpp"
         "net/scraper.cpp"
+        "net/ra_mem.cpp"
+        "net/ra_client.cpp"
         "ui/menu_renderer.cpp"
+        "ui/i18n.cpp"
+        "ui/font_unicode.cpp"
     INCLUDE_DIRS "."
     EMBED_FILES
         "assets/boot_crt.bit.hs"
@@ -48,6 +53,7 @@ idf_component_register(
         lwip
         wear_levelling
         esp_tinyusb
+        rcheevos
 )
 
 target_compile_options(${COMPONENT_LIB} PRIVATE -std=gnu++20 -Wall -Wextra -Wno-missing-field-initializers)

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ui/i18n.hpp"
+
 #include <cstdint>
 
 namespace gamebub::ui {
@@ -49,27 +51,27 @@ struct PerfOsdConfig {
 
     static const char* position_label(PerfOsdPosition p) {
         switch (p) {
-            case PerfOsdPosition::TopLeft:     return "Top-Left";
-            case PerfOsdPosition::TopRight:    return "Top-Right";
-            case PerfOsdPosition::BottomLeft:  return "Bot-Left";
-            case PerfOsdPosition::BottomRight: return "Bot-Right";
-            default:                           return "Top-Left";
+            case PerfOsdPosition::TopLeft:     return TRW("Top-Left", 14);
+            case PerfOsdPosition::TopRight:    return TRW("Top-Right", 14);
+            case PerfOsdPosition::BottomLeft:  return TRW("Bot-Left", 14);
+            case PerfOsdPosition::BottomRight: return TRW("Bot-Right", 14);
+            default:                           return TRW("Top-Left", 14);
         }
     }
 
     static const char* style_label(PerfOsdStyle s) {
         switch (s) {
-            case PerfOsdStyle::MinimalBar: return "Minimal Bar";
-            case PerfOsdStyle::CompactBox: return "Compact Box";
-            case PerfOsdStyle::TextOnly:   return "Text Only";
-            default:                       return "Minimal Bar";
+            case PerfOsdStyle::MinimalBar: return TRW("Minimal Bar", 14);
+            case PerfOsdStyle::CompactBox: return TRW("Compact Box", 14);
+            case PerfOsdStyle::TextOnly:   return TRW("Text Only", 14);
+            default:                       return TRW("Minimal Bar", 14);
         }
     }
 
     static const char* refresh_label(uint8_t mode) {
-        if (mode == 0) return "0.5s";
-        if (mode == 2) return "2.0s";
-        return "1.0s";
+        if (mode == 0) return TRW("0.5s", 14);
+        if (mode == 2) return TRW("2.0s", 14);
+        return TRW("1.0s", 14);
     }
 };
 

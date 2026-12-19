@@ -88,6 +88,40 @@ def format_u32_array(name, words):
     return "\n".join(lines)
 
 
+def verify_md5_on_host(tmp):
+    import hashlib
+    harness = os.path.join(tmp, "md5_test.c")
+    exe = os.path.join(tmp, "md5_test")
+    main_c = os.path.join(ROOT, "tools/gba_cart_crc/main.c")
+    with open(harness, "w") as f:
+        f.write(
+            '#define GBA_PROBE_HOST_TEST 1\n'
+            f'#include "{main_c}"\n'
+            '#include <stdio.h>\n'
+            '#include <stdlib.h>\n'
+            'int main(void) {\n'
+            '    uint32_t sz = 1048576u;\n'
+            '    uint8_t *buf = (uint8_t *)malloc(sz);\n'
+            '    for (uint32_t i = 0; i < sz; ++i) buf[i] = (uint8_t)((i * 73u + (i >> 8) * 19u + 0xA5u) & 0xFFu);\n'
+            '    uint32_t st[4] = {0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u};\n'
+            '    for (uint32_t off = 0; off < sz; off += 64u) md5_compress(st, (const uint32_t *)(buf + off));\n'
+            '    uint32_t out[4];\n'
+            '    md5_finalize_aligned64(st, sz, out);\n'
+            '    const uint8_t *b = (const uint8_t *)out;\n'
+            '    for (int i = 0; i < 16; ++i) printf("%02x", b[i]);\n'
+            '    printf("\\n");\n'
+            '    free(buf);\n'
+            '    return 0;\n'
+            '}\n'
+        )
+    subprocess.check_call(["clang", "-O2", "-Wall", "-Wextra", harness, "-o", exe])
+    got = subprocess.check_output([exe], text=True).strip()
+    buf = bytes(((i * 73 + (i >> 8) * 19 + 0xA5) & 0xFF) for i in range(1048576))
+    exp = hashlib.md5(buf).hexdigest()
+    assert got == exp, f"MD5 mismatch! got={got} expected={exp}"
+    print(f"Verified GBA probe MD5 on 1 MiB vector: {got}")
+
+
 def main():
     # Verify our CRC32 polynomial matches IEEE 802.3 ("123456789" -> 0xCBF43926)
     tbl = []
@@ -102,6 +136,7 @@ def main():
     assert (~crc & 0xFFFFFFFF) == 0xCBF43926 == (zlib.crc32(b"123456789") & 0xFFFFFFFF)
 
     with tempfile.TemporaryDirectory() as tmp:
+        verify_md5_on_host(tmp)
         gba_words = build_gba_arm_probe(tmp)
 
     out_path = os.path.join(ROOT, "main/core/cart_crc_probes.hpp")

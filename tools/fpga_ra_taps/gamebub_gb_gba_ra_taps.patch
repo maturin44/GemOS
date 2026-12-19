@@ -1,0 +1,427 @@
+diff --git a/fpga/src/main/scala/gameboy/Gameboy.scala b/fpga/src/main/scala/gameboy/Gameboy.scala
+index 616da29..8614302 100644
+--- a/fpga/src/main/scala/gameboy/Gameboy.scala
++++ b/fpga/src/main/scala/gameboy/Gameboy.scala
+@@ -48,6 +48,17 @@ class Gameboy(config: Gameboy.Configuration) extends Module {
+     val tCycle = Output(UInt(2.W))
+     val cpuDebug = Output(new Cpu.DebugState)
+     val serialDebug = Output(new SerialDebug)
++
++    // Read-only RetroAchievements memory tap (zero CPU stalls):
++    //   0x0000..0x7FFF: 32 KiB WRAM (banks 0..7)
++    //   0x8000..0x807F: 128 B HRAM ($FF80..$FFFE)
++    //   0xA000..0xDFFF: 16 KiB VRAM (banks 0..1)
++    //   0xE000..0xE09F: 160 B OAM ($FE00..$FE9F)
++    val raTap = new Bundle {
++      val enabled = Input(Bool())
++      val address = Input(UInt(16.W))
++      val dataRead = Output(UInt(8.W))
++    }
+   })
+ 
+   // Clock control module
+@@ -91,13 +102,39 @@ class Gameboy(config: Gameboy.Configuration) extends Module {
+   apu.io.cgbMode := systemControl.io.cgbMode
+   io.apu := apu.io.output
+ 
+-  // Memories
++  // Memories (with zero-stall Port B read taps for RetroAchievements)
+   val workRamSize = 32 * 1024  // 32 KiB in CGB, 8 KiB in DMG
+-  val workRam = Module(new SinglePortRam(workRamSize)) // DMG: 0xC000 to 0xDFFF
++  val workRam = Module(new SinglePortRam(workRamSize, withReadTap = true)) // DMG: 0xC000 to 0xDFFF
+   val videoRamSize = 16 * 1024  // 16 KiB in CGB, 8 KiB in DMG
+-  val videoRam = Module(new SinglePortRam(videoRamSize)) // 0x8000 to 0x9FFF
+-  val oam = Module(new SinglePortRam(160)) // 0xFE00 to 0xFE9F
+-  val highRam = Module(new HighRam)
++  val videoRam = Module(new SinglePortRam(videoRamSize, withReadTap = true)) // 0x8000 to 0x9FFF
++  val oam = Module(new SinglePortRam(160, withReadTap = true)) // 0xFE00 to 0xFE9F
++  val highRam = Module(new HighRam(withReadTap = true))
++
++  // Wire unified 1-cycle RA read tap across WRAM, HRAM, VRAM, OAM
++  val raTapSelWram = !io.raTap.address(15)
++  val raTapSelHram = io.raTap.address(15, 13) === 4.U
++  val raTapSelVram = io.raTap.address(15, 13) === 5.U || io.raTap.address(15, 13) === 6.U
++  val raTapSelOam  = io.raTap.address(15, 13) === 7.U && io.raTap.address(12, 0) < 160.U
++
++  workRam.io.tap.get.enabled := io.raTap.enabled && raTapSelWram
++  workRam.io.tap.get.address := io.raTap.address(14, 0)
++  highRam.tap.get.enabled    := io.raTap.enabled && raTapSelHram
++  highRam.tap.get.address    := io.raTap.address(6, 0)
++  videoRam.io.tap.get.enabled := io.raTap.enabled && raTapSelVram
++  videoRam.io.tap.get.address := Cat(io.raTap.address(15, 13) === 6.U, io.raTap.address(12, 0))
++  oam.io.tap.get.enabled     := io.raTap.enabled && raTapSelOam
++  oam.io.tap.get.address     := io.raTap.address(7, 0)
++
++  val raTapSelWramReg = RegEnable(raTapSelWram, io.raTap.enabled)
++  val raTapSelHramReg = RegEnable(raTapSelHram, io.raTap.enabled)
++  val raTapSelVramReg = RegEnable(raTapSelVram, io.raTap.enabled)
++  val raTapSelOamReg  = RegEnable(raTapSelOam,  io.raTap.enabled)
++  io.raTap.dataRead := MuxCase(0.U(8.W), Seq(
++    raTapSelWramReg -> workRam.io.tap.get.dataRead,
++    raTapSelHramReg -> highRam.tap.get.dataRead,
++    raTapSelVramReg -> videoRam.io.tap.get.dataRead,
++    raTapSelOamReg  -> oam.io.tap.get.dataRead,
++  ))
+ 
+   // Peripheral: Timer
+   val timer = Module(new Timer)
+diff --git a/fpga/src/main/scala/gameboy/Peripheral.scala b/fpga/src/main/scala/gameboy/Peripheral.scala
+index 571d9e4..e374c5e 100644
+--- a/fpga/src/main/scala/gameboy/Peripheral.scala
++++ b/fpga/src/main/scala/gameboy/Peripheral.scala
+@@ -18,11 +18,16 @@ class PeripheralAccess extends Bundle {
+   val valid = Output(Bool())
+ }
+ 
+-class HighRam extends Module {
++class HighRam(withReadTap: Boolean = false) extends Module {
+   val io = IO(new PeripheralAccess)
++  val tap = Option.when(withReadTap)(IO(new Bundle {
++    val enabled = Input(Bool())
++    val address = Input(UInt(7.W))
++    val dataRead = Output(UInt(8.W))
++  }))
+ 
+   // But only 127 bytes are accessible
+-  val memory = SRAM(128, UInt(8.W), numReadPorts = 0, numWritePorts = 0, numReadwritePorts = 1)
++  val memory = SRAM(128, UInt(8.W), numReadPorts = if (withReadTap) 1 else 0, numWritePorts = 0, numReadwritePorts = 1)
+   val port = memory.readwritePorts(0)
+ 
+   port.enable := io.enabled && io.address >= 0x80.U && io.address <= 0xFE.U
+@@ -31,4 +36,11 @@ class HighRam extends Module {
+   port.writeData := io.dataWrite
+   io.dataRead := port.readData
+   io.valid := port.enable && !port.isWrite
++
++  if (withReadTap) {
++    val tapPort = memory.readPorts(0)
++    tapPort.enable := tap.get.enabled
++    tapPort.address := tap.get.address
++    tap.get.dataRead := tapPort.data
++  }
+ }
+diff --git a/fpga/src/main/scala/gameboy/util/SinglePortRam.scala b/fpga/src/main/scala/gameboy/util/SinglePortRam.scala
+index d795ca3..9214ae0 100644
+--- a/fpga/src/main/scala/gameboy/util/SinglePortRam.scala
++++ b/fpga/src/main/scala/gameboy/util/SinglePortRam.scala
+@@ -3,8 +3,8 @@ package gameboy.util
+ import chisel3._
+ import chisel3.util._
+ 
+-/** Synchronous read/write single port (one read *or* one write) RAM */
+-class SinglePortRam(size: Int) extends Module {
++/** Synchronous read/write single port (one read *or* one write) RAM with optional zero-stall Port B read tap */
++class SinglePortRam(size: Int, withReadTap: Boolean = false) extends Module {
+   val io = IO(new Bundle {
+     /** Address select */
+     val address = Input(UInt(log2Ceil(size).W))
+@@ -16,9 +16,15 @@ class SinglePortRam(size: Int) extends Module {
+     val dataWrite = Input(UInt(8.W))
+     /** The data being read */
+     val dataRead = Output(UInt(8.W))
++    /** Optional read-only Port B tap (e.g. RetroAchievements host reads) */
++    val tap = Option.when(withReadTap)(new Bundle {
++      val enabled = Input(Bool())
++      val address = Input(UInt(log2Ceil(size).W))
++      val dataRead = Output(UInt(8.W))
++    })
+   })
+ 
+-  val ram = SRAM(size, UInt(8.W), numReadPorts = 0, numWritePorts = 0, numReadwritePorts = 1)
++  val ram = SRAM(size, UInt(8.W), numReadPorts = if (withReadTap) 1 else 0, numWritePorts = 0, numReadwritePorts = 1)
+   val port = ram.readwritePorts(0)
+ 
+   port.enable := io.enabled
+@@ -26,4 +32,11 @@ class SinglePortRam(size: Int) extends Module {
+   port.isWrite := io.write
+   port.writeData := io.dataWrite
+   io.dataRead := port.readData
++
++  if (withReadTap) {
++    val tapPort = ram.readPorts(0)
++    tapPort.enable := io.tap.get.enabled
++    tapPort.address := io.tap.get.address
++    io.tap.get.dataRead := tapPort.data
++  }
+ }
+diff --git a/fpga/src/main/scala/gba/GBA.scala b/fpga/src/main/scala/gba/GBA.scala
+index ebb50ce..14ad741 100644
+--- a/fpga/src/main/scala/gba/GBA.scala
++++ b/fpga/src/main/scala/gba/GBA.scala
+@@ -47,6 +47,13 @@ class GBA extends Module {
+ 
+     /// Game Boy Player Rumble
+     val gbpRumble = Output(Bool())
++
++    /// Read-only RetroAchievements IWRAM tap (32 KiB, 8192 x 32-bit LE words)
++    val iwramTap = new Bundle {
++      val enable = Input(Bool())
++      val address = Input(UInt(13.W))
++      val dataRead = Output(UInt(32.W))
++    }
+   })
+ 
+   val bus = Module(new mem.Bus(Seq(
+@@ -82,10 +89,13 @@ class GBA extends Module {
+   bios.io.busAddress := bus.io.initiatorPort.ADDR
+   bios.io.busIsData := bus.io.initiatorPort.PROT.data
+ 
+-  // IWRAM
+-  val iwram = Module(new SimpleRam("IWRAM", 32 * 1024, 32.W))
++  // IWRAM (with zero-stall passive mirror tap for RetroAchievements)
++  val iwram = Module(new SimpleRam("IWRAM", 32 * 1024, 32.W, withReadTap = true))
+   iwram.io.enable := io.enable
+   bus.io.targetPort(2) <> iwram.io.target
++  iwram.io.tap.get.enable := io.iwramTap.enable
++  iwram.io.tap.get.address := io.iwramTap.address
++  io.iwramTap.dataRead := iwram.io.tap.get.dataRead
+ 
+   // EWRAM (proxy)
+   val ewram = Module(new EwramController)
+diff --git a/fpga/src/main/scala/gba/mem/SimpleRam.scala b/fpga/src/main/scala/gba/mem/SimpleRam.scala
+index f47441c..6ea7e78 100644
+--- a/fpga/src/main/scala/gba/mem/SimpleRam.scala
++++ b/fpga/src/main/scala/gba/mem/SimpleRam.scala
+@@ -4,14 +4,20 @@ import chisel3._
+ import chisel3.util._
+ 
+ /// Simple ram that only supports single-cycle accesses of words (and smaller).
+-class SimpleRam(name: String, size: Int, width: Width, waitStates: Int = 0) extends Module {
++class SimpleRam(name: String, size: Int, width: Width, waitStates: Int = 0, withReadTap: Boolean = false) extends Module {
++  val widthBytes = width.get / 8
++  val numWords = size / widthBytes
++  val addrShift = log2Ceil(widthBytes)
++
+   val io = IO(new Bundle {
+     val enable = Input(Bool())
+     val target = new TargetInterface(width)
++    val tap = Option.when(withReadTap)(new Bundle {
++      val enable = Input(Bool())
++      val address = Input(UInt(log2Ceil(numWords).W))
++      val dataRead = Output(UInt(width))
++    })
+   })
+-  val widthBytes = width.get / 8
+-  val numWords = size / widthBytes
+-  val addrShift = log2Ceil(widthBytes)
+ 
+   val busy = RegInit(false.B)
+   val busyCounter = Reg(UInt(log2Ceil(waitStates + 1).W))
+@@ -35,6 +41,20 @@ class SimpleRam(name: String, size: Int, width: Width, waitStates: Int = 0) exte
+   io.target.done := false.B
+   io.target.dataRead := DontCare
+ 
++  // Optional passive write-mirror BRAM for zero-stall host RetroAchievements reads (zero impact on CPU read path)
++  if (withReadTap) {
++    val mirror = SRAM.masked(numWords, Vec(widthBytes, UInt(8.W)), numReadPorts = 1, numWritePorts = 1, numReadwritePorts = 0)
++    val mw = mirror.writePorts(0)
++    mw.enable := memWritePort.enable
++    mw.address := memWritePort.address
++    mw.mask.get := memWritePort.mask.get
++    mw.data := memWritePort.data
++    val mr = mirror.readPorts(0)
++    mr.enable := io.tap.get.enable
++    mr.address := io.tap.get.address
++    io.tap.get.dataRead := mr.data.asUInt
++  }
++
+   // Read / write conflict handling (on different ports).
+   // The write is supposed to have occurred before the read, so forward the write data.
+   val conflictWrite = RegInit(false.B)
+diff --git a/fpga/src/main/scala/net/gamebub/core/gameboy/HandheldGameboy.scala b/fpga/src/main/scala/net/gamebub/core/gameboy/HandheldGameboy.scala
+index 5335a85..3a25d88 100644
+--- a/fpga/src/main/scala/net/gamebub/core/gameboy/HandheldGameboy.scala
++++ b/fpga/src/main/scala/net/gamebub/core/gameboy/HandheldGameboy.scala
+@@ -39,7 +39,7 @@ class HandheldGameboy extends Module with Core {
+       // ~ 8.3886 MHz
+       clockSystemHz = (HandheldGameboy.mmcmVcoHz / 112).toInt,
+       clockDisplayHz = (HandheldGameboy.mmcmVcoHz / displayDivider).toInt,
+-      clockSpiHz = (HandheldGameboy.mmcmVcoHz / 5).toInt,
++      clockSpiHz = (HandheldGameboy.mmcmVcoHz / 7).toInt,
+     )
+     val video = new VideoV0(
+       videoWidth = 160,
+@@ -74,7 +74,7 @@ class HandheldGameboy extends Module with Core {
+           MMCM.ClockOut(112), // System
+           MMCM.ClockOut(28),  // SDRAM (4x)
+           MMCM.ClockOut(displayDivider),  // Display
+-          MMCM.ClockOut(5),   // Host SPI
++          MMCM.ClockOut(7),   // Host SPI (134.23 MHz: closes Artix-7 -1 timing with >1ns slack)
+       )
+   ))
+   mmcm.io.clockIn := io.clocks.clockIn50M
+@@ -145,6 +145,7 @@ class HandheldGameboy extends Module with Core {
+   val biosInterface = Wire(new MemoryInterface(addressWidth = 12, dataWidth = 8)) // 4 KiB
+   val dmgPaletteInterface = Wire(new MemoryInterface(addressWidth = 5, dataWidth = 16))
+   val colorCorrectInterface = Wire(new MemoryInterface(addressWidth = 16, dataWidth = 16))
++  val raInterface = Wire(new MemoryInterface(addressWidth = 20, dataWidth = 32))
+   val commandInterface = Wire(new MemoryInterface(addressWidth = 16, dataWidth = 32))
+   val memoryMap = MemoryMap(
+     addressWidth = 32,
+@@ -156,6 +157,7 @@ class HandheldGameboy extends Module with Core {
+       0x3.U(4.W) -> sdramHost,
+       0x4.U(4.W) -> sramHost,
+       0x5.U(4.W) -> colorCorrectInterface,
++      0x6.U(4.W) -> raInterface,
+       0xF0.U(8.W) -> commandInterface,
+     ))
+   io.host.mem.unsafe :<>= memoryMap.unsafe
+@@ -599,6 +601,80 @@ class HandheldGameboy extends Module with Core {
+     io.sdram.dataDir := controller.io.signals.dataDir
+   }
+ 
++  // RetroAchievements Read-Only RAM Tap (0x6000_0000, zero CPU stalls) & Haptic Pulse
++  //   0x00000..0x07FFF: 32 KiB WRAM (banks 0..7)
++  //   0x08000..0x0807F: 128 B HRAM ($FF80..$FFFE)
++  //   0x0A000..0x0DFFF: 16 KiB VRAM (banks 0..1)
++  //   0x0E000..0x0E09F: 160 B OAM ($FE00..$FE9F)
++  //   0xFFFF8 (write):  Trigger ~120 ms handheld haptic pulse
++  //   0xFFFFC (read):   Capability magic 0x52414742 ("RAGB")
++  val raState = RegInit(0.U(3.W))
++  val raBaseWord = Reg(UInt(14.W))
++  val raByte0 = Reg(UInt(8.W))
++  val raByte1 = Reg(UInt(8.W))
++  val raByte2 = Reg(UInt(8.W))
++  val raDataReg = RegInit(0.U(32.W))
++  val raDoneReg = RegInit(false.B)
++  val raHapticCounter = RegInit(0.U(20.W))
++  when (raHapticCounter > 0.U) {
++    raHapticCounter := raHapticCounter - 1.U
++    io.input.rumble.get := true.B
++  }
++
++  gameboy.io.raTap.enabled := false.B
++  gameboy.io.raTap.address := 0.U
++  raInterface.dataRead := raDataReg
++  raInterface.done := raDoneReg
++  raDoneReg := false.B
++
++  switch (raState) {
++    is (0.U) {
++      when (raInterface.enable && !raDoneReg) {
++        when (!raInterface.write && (raInterface.address(19, 2) === 0x3FFFF.U)) {
++          raDataReg := "h52414742".U(32.W) // "RAGB"
++          raDoneReg := true.B
++        } .elsewhen (raInterface.write && (raInterface.address(19, 2) === 0x3FFFE.U)) {
++          when (raInterface.dataWrite(0)) {
++            raHapticCounter := 1_000_000.U // ~119 ms @ 8.39 MHz
++          }
++          raDataReg := 0.U
++          raDoneReg := true.B
++        } .elsewhen (raInterface.write || (raInterface.address(19, 16) =/= 0.U)) {
++          raDataReg := 0.U
++          raDoneReg := true.B
++        } .otherwise {
++          raBaseWord := raInterface.address(15, 2)
++          gameboy.io.raTap.enabled := true.B
++          gameboy.io.raTap.address := Cat(raInterface.address(15, 2), 0.U(2.W))
++          raState := 1.U
++        }
++      }
++    }
++    is (1.U) {
++      raByte0 := gameboy.io.raTap.dataRead
++      gameboy.io.raTap.enabled := true.B
++      gameboy.io.raTap.address := Cat(raBaseWord, 1.U(2.W))
++      raState := 2.U
++    }
++    is (2.U) {
++      raByte1 := gameboy.io.raTap.dataRead
++      gameboy.io.raTap.enabled := true.B
++      gameboy.io.raTap.address := Cat(raBaseWord, 2.U(2.W))
++      raState := 3.U
++    }
++    is (3.U) {
++      raByte2 := gameboy.io.raTap.dataRead
++      gameboy.io.raTap.enabled := true.B
++      gameboy.io.raTap.address := Cat(raBaseWord, 3.U(2.W))
++      raState := 4.U
++    }
++    is (4.U) {
++      raDataReg := Cat(gameboy.io.raTap.dataRead, raByte2, raByte1, raByte0)
++      raDoneReg := true.B
++      raState := 0.U
++    }
++  }
++
+   // Video filter (color correction)
+   ColorCorrection.setup(
+     clock = clock,
+diff --git a/fpga/src/main/scala/net/gamebub/core/gba/HandheldGba.scala b/fpga/src/main/scala/net/gamebub/core/gba/HandheldGba.scala
+index efff352..982baa4 100644
+--- a/fpga/src/main/scala/net/gamebub/core/gba/HandheldGba.scala
++++ b/fpga/src/main/scala/net/gamebub/core/gba/HandheldGba.scala
+@@ -89,7 +89,7 @@ class HandheldGba extends Module with Core {
+       // ~ 16.7772 MHz
+       clockSystemHz = (HandheldGba.mmcmVcoHz / 56).toInt,
+       clockDisplayHz = (HandheldGba.mmcmVcoHz / displayDivider).toInt,
+-      clockSpiHz = (HandheldGba.mmcmVcoHz / 5).toInt,
++      clockSpiHz = (HandheldGba.mmcmVcoHz / 7).toInt,
+     )
+     val video = new VideoV0(
+       videoWidth = 240,
+@@ -124,7 +124,7 @@ class HandheldGba extends Module with Core {
+           MMCM.ClockOut(56), // System
+           MMCM.ClockOut(14),  // SDRAM (4x)
+           MMCM.ClockOut(displayDivider),  // Display
+-          MMCM.ClockOut(5),   // Host SPI
++          MMCM.ClockOut(7),   // Host SPI (134.23 MHz: closes Artix-7 -1 timing with >1ns slack)
+       )
+   ))
+   mmcm.io.clockIn := io.clocks.clockIn50M
+@@ -194,6 +194,7 @@ class HandheldGba extends Module with Core {
+   val registerInterface = Wire(new MemoryInterface(addressWidth = 16, dataWidth = 32))
+   val biosInterface = Wire(new MemoryInterface(addressWidth = 14, dataWidth = 32)) // 16 KiB
+   val colorCorrectInterface = Wire(new MemoryInterface(addressWidth = 16, dataWidth = 16))
++  val raInterface = Wire(new MemoryInterface(addressWidth = 20, dataWidth = 32))
+   val commandInterface = Wire(new MemoryInterface(addressWidth = 16, dataWidth = 32))
+   val memoryMap = MemoryMap(
+     addressWidth = 32,
+@@ -204,6 +205,7 @@ class HandheldGba extends Module with Core {
+       0x3.U(4.W) -> sdramHost,
+       0x4.U(4.W) -> sramHost,
+       0x5.U(4.W) -> colorCorrectInterface,
++      0x6.U(4.W) -> raInterface,
+       0xF0.U(8.W) -> commandInterface,
+     ))
+   io.host.mem.unsafe :<>= memoryMap.unsafe
+@@ -534,6 +536,39 @@ class HandheldGba extends Module with Core {
+     io.sdram.dataDir := controller.io.signals.dataDir
+   }
+   
++  // RetroAchievements Read-Only IWRAM Tap (0x6000_0000, zero CPU stalls) & Haptic Pulse
++  //   0x00000..0x07FFF: 32 KiB IWRAM (passive write-mirror BRAM, 1-cycle read)
++  //   0xFFFF8 (write):  Trigger ~120 ms handheld haptic pulse
++  //   0xFFFFC (read):   Capability magic 0x52414741 ("RAGA")
++  val raDoneReg = RegInit(false.B)
++  val raKindReg = RegInit(0.U(2.W)) // 0=zero, 1=magic, 2=iwram
++  val raHapticCounter = RegInit(0.U(21.W))
++  when (raHapticCounter > 0.U) {
++    raHapticCounter := raHapticCounter - 1.U
++    io.input.rumble.get := true.B
++  }
++
++  val raStart = raInterface.enable && !raDoneReg
++  val raIsIwram = raStart && !raInterface.write && (raInterface.address(19, 15) === 0.U)
++  val raIsMagic = raStart && !raInterface.write && (raInterface.address(19, 2) === 0x3FFFF.U)
++  val raIsHaptic = raStart && raInterface.write && (raInterface.address(19, 2) === 0x3FFFE.U)
++
++  gba.io.iwramTap.enable := raIsIwram
++  gba.io.iwramTap.address := raInterface.address(14, 2)
++  raDoneReg := raStart
++  when (raStart) {
++    raKindReg := Mux(raIsIwram, 2.U, Mux(raIsMagic, 1.U, 0.U))
++    when (raIsHaptic && raInterface.dataWrite(0)) {
++      raHapticCounter := 2_000_000.U // ~119 ms @ 16.78 MHz
++    }
++  }
++  raInterface.done := raDoneReg
++  raInterface.dataRead := Mux(
++    raKindReg === 2.U,
++    gba.io.iwramTap.dataRead,
++    Mux(raKindReg === 1.U, "h52414741".U(32.W), 0.U(32.W))
++  )
++
+   // Video filter (color correction)
+   ColorCorrection.setup(
+     clock = clock,

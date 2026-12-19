@@ -54,9 +54,11 @@ public:
     void      release_network();
     void      touch_activity();
     void      park_now();
-    void      poll_idle_park();
+    void      poll_idle_park(bool allow_park = true);
+    void      clear_auto_wake_cooldown() { auto_wake_blocked_until_us_.store(0); }
     bool      wake_async();
     bool      wake_and_wait(uint32_t timeout_ms, const std::function<bool()>& cancel_cb = {});
+    esp_err_t last_wake_error() const { return last_wake_err_.load(std::memory_order_acquire); }
 
     std::string current_ssid() const;
     std::string ip_address() const;
@@ -69,7 +71,7 @@ private:
     static constexpr int64_t kModemSleepDelayUs  =   3'000'000LL; // 3s idle -> WIFI_PS_MAX_MODEM
     static constexpr int64_t kIdleParkDelayUs    =  20'000'000LL; // 20s idle -> stop radio (NET-IDLE)
     static constexpr int64_t kUnavailParkDelayUs =  20'000'000LL; // 20s unreachable AP -> stop radio
-    static constexpr int64_t kAutoWakeCooldownUs = 180'000'000LL; // 3m cooldown after AP unreachable
+    static constexpr int64_t kAutoWakeCooldownUs =  45'000'000LL; // 45s cooldown after AP unreachable
 
     SemaphoreHandle_t mtx_{nullptr};
     SemaphoreHandle_t ctrl_mtx_{nullptr};
@@ -88,6 +90,8 @@ private:
     std::atomic<int64_t> last_activity_us_{0};
     std::atomic<int64_t> auto_wake_blocked_until_us_{0};
     std::atomic<uint8_t> reconnect_attempt_{0};
+    std::atomic<uint32_t> stop_done_seq_{0};
+    std::atomic<esp_err_t> last_wake_err_{ESP_OK};
     std::atomic<TaskHandle_t> notify_task_{nullptr};
     std::string ssid_;
     std::string pass_;

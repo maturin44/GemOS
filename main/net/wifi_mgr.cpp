@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <esp_heap_caps.h>
 #include <esp_http_client.h>
 #include <esp_log.h>
 #include <esp_netif.h>
@@ -168,6 +169,7 @@ bool WifiManager::fetch_auto_tz_offset_min(int& out_offset_min) {
     cfg.url         = "http://ip-api.com/line/?fields=offset";
     cfg.timeout_ms  = 5000;
     cfg.buffer_size = 256;
+    cfg.addr_type   = HTTP_ADDR_TYPE_INET;
 
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) return false;
@@ -213,13 +215,12 @@ void WifiManager::event_handler(void* arg, esp_event_base_t base, int32_t id, vo
             esp_wifi_connect();
         }
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_STOP) {
-        if (self->parked_.load() || !self->enabled_.load()) {
-            self->start_issued_.store(false);
-        }
         self->sta_started_.store(false);
+        self->start_issued_.store(false);
         self->connected_.store(false);
         self->modem_ps_active_.store(false);
         self->cancel_reconnect();
+        self->stop_done_seq_.fetch_add(1, std::memory_order_release);
         self->notify_ui();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         self->connected_.store(false);
@@ -301,6 +302,8 @@ esp_err_t WifiManager::init(const char* fallback_cfg_path, TimeSyncCallback on_t
         wifi_config_t wcfg{};
         std::strncpy(reinterpret_cast<char*>(wcfg.sta.ssid), loaded_ssid.c_str(), sizeof(wcfg.sta.ssid) - 1);
         std::strncpy(reinterpret_cast<char*>(wcfg.sta.password), loaded_pass.c_str(), sizeof(wcfg.sta.password) - 1);
+        wcfg.sta.pmf_cfg.capable  = true;
+        wcfg.sta.pmf_cfg.required = false;
         esp_wifi_set_config(WIFI_IF_STA, &wcfg);
     }
 
@@ -367,8 +370,16 @@ esp_err_t WifiManager::set_enabled(bool enabled) {
         modem_ps_active_.store(false);
         { ScopedMutex lock(mtx_); ip_str_.clear(); }
         if (sta_started_.load() || start_issued_.load()) {
+            const uint32_t seq_before = stop_done_seq_.load(std::memory_order_acquire);
+            const bool wait_stop = sta_started_.load();
             esp_wifi_disconnect();
             esp_err_t err = esp_wifi_stop();
+            if (err == ESP_OK && wait_stop) {
+                for (int i = 0; i < 12 && stop_done_seq_.load(std::memory_order_acquire) == seq_before; ++i) {
+                    vTaskDelay(pdMS_TO_TICKS(10));
+                }
+            }
+            sta_started_.store(false);
             start_issued_.store(false);
             return err;
         }
@@ -399,7 +410,8 @@ void WifiManager::park_now() {
     ScopedMutex ctrl(ctrl_mtx_);
     if (!enabled_.load() || scanning_.load()) return;
 
-    const bool was_started = sta_started_.load() || start_issued_.load();
+    const bool was_sta     = sta_started_.load();
+    const bool was_started = was_sta || start_issued_.load();
     const bool was_parked  = parked_.load();
     parked_.store(true);
     cancel_reconnect();
@@ -410,8 +422,17 @@ void WifiManager::park_now() {
 
     if (was_started) {
         ESP_LOGI(TAG, "Parking Wi-Fi radio into NET-IDLE (0 mA power save)");
+        const uint32_t seq_before = stop_done_seq_.load(std::memory_order_acquire);
         esp_wifi_disconnect();
-        esp_wifi_stop();
+        esp_err_t serr = esp_wifi_stop();
+        // Wait briefly for sys_evt to finish dispatching WIFI_EVENT_STA_STOP while we still
+        // hold ctrl_mtx_, preventing a stale STA_STOP from racing with an immediate wake_and_wait().
+        if (serr == ESP_OK && was_sta) {
+            for (int i = 0; i < 12 && stop_done_seq_.load(std::memory_order_acquire) == seq_before; ++i) {
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
+        }
+        sta_started_.store(false);
         start_issued_.store(false);
     }
     if (!was_parked || was_started) {
@@ -419,7 +440,7 @@ void WifiManager::park_now() {
     }
 }
 
-void WifiManager::poll_idle_park() {
+void WifiManager::poll_idle_park(bool allow_park) {
     if (!initialized_.load() || !enabled_.load() || parked_.load() ||
         scanning_.load() || active_leases_.load() > 0) {
         return;
@@ -432,7 +453,7 @@ void WifiManager::poll_idle_park() {
 
     const int64_t idle_us = esp_timer_get_time() - last_activity_us_.load();
     if (connected_.load()) {
-        if (idle_us >= kIdleParkDelayUs) {
+        if (allow_park && idle_us >= kIdleParkDelayUs) {
             park_now();
         } else if (idle_us >= kModemSleepDelayUs && !modem_ps_active_.exchange(true)) {
             esp_wifi_set_ps(WIFI_PS_MAX_MODEM);
@@ -458,7 +479,7 @@ bool WifiManager::wake_async() {
         touch_activity();
         return true;
     }
-    if (!parked_.load()) {
+    if (!parked_.load() && (sta_started_.load() || start_issued_.load())) {
         return true; // Already waking/connecting; keep existing unreachable timeout intact
     }
     if (esp_timer_get_time() < auto_wake_blocked_until_us_.load()) {
@@ -471,7 +492,7 @@ bool WifiManager::wake_async() {
         touch_activity();
         return true;
     }
-    if (!parked_.load()) return true;
+    if (!parked_.load() && (sta_started_.load() || start_issued_.load())) return true;
 
     std::string saved_ssid, saved_pass;
     {
@@ -491,6 +512,8 @@ bool WifiManager::wake_async() {
     const size_t pn = std::min(saved_pass.size(), sizeof(wcfg.sta.password) - 1);
     std::memcpy(wcfg.sta.ssid, saved_ssid.data(), sn);
     std::memcpy(wcfg.sta.password, saved_pass.data(), pn);
+    wcfg.sta.pmf_cfg.capable  = true;
+    wcfg.sta.pmf_cfg.required = false;
     esp_wifi_set_config(WIFI_IF_STA, &wcfg);
 
     if (!sta_started_.load() && !start_issued_.load()) {
@@ -503,13 +526,27 @@ bool WifiManager::wake_async() {
         esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
     } else if (sta_started_.load() && !connected_.load()) {
         esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
-        esp_wifi_connect();
+        if (esp_wifi_connect() == ESP_ERR_WIFI_NOT_STARTED) {
+            sta_started_.store(false);
+            if (esp_wifi_start() != ESP_OK) {
+                parked_.store(true);
+                start_issued_.store(false);
+                return false;
+            }
+            start_issued_.store(true);
+            esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+        }
     }
     return true;
 }
 
 bool WifiManager::wake_and_wait(uint32_t timeout_ms, const std::function<bool()>& cancel_cb) {
-    if (!initialized_.load() || !enabled_.load() || !has_credentials()) return false;
+    last_wake_err_.store(ESP_OK, std::memory_order_release);
+    if (!initialized_.load() || !enabled_.load() || !has_credentials()) {
+        last_wake_err_.store(ESP_ERR_INVALID_STATE, std::memory_order_release);
+        return false;
+    }
+    ScopedWifiLease lease(*this);
     auto_wake_blocked_until_us_.store(0);
     if (connected_.load() && !parked_.load()) {
         touch_activity();
@@ -517,42 +554,79 @@ bool WifiManager::wake_and_wait(uint32_t timeout_ms, const std::function<bool()>
         return true;
     }
 
-    {
-        ScopedMutex ctrl(ctrl_mtx_);
-        if (!enabled_.load()) return false;
+    auto kick_radio_locked = [&](bool apply_cfg) -> esp_err_t {
+        if (!enabled_.load()) return ESP_ERR_INVALID_STATE;
         std::string saved_ssid, saved_pass;
         {
             ScopedMutex lock(mtx_);
             saved_ssid = ssid_;
             saved_pass = pass_;
         }
-        if (saved_ssid.empty()) return false;
+        if (saved_ssid.empty()) return ESP_ERR_INVALID_STATE;
 
+        const bool was_parked = parked_.load();
         parked_.store(false);
         reconnect_attempt_.store(0);
         last_activity_us_.store(esp_timer_get_time());
         modem_ps_active_.store(false);
 
-        wifi_config_t wcfg{};
-        std::strncpy(reinterpret_cast<char*>(wcfg.sta.ssid), saved_ssid.c_str(), sizeof(wcfg.sta.ssid) - 1);
-        std::strncpy(reinterpret_cast<char*>(wcfg.sta.password), saved_pass.c_str(), sizeof(wcfg.sta.password) - 1);
-        esp_wifi_set_config(WIFI_IF_STA, &wcfg);
+        if (apply_cfg || was_parked || !sta_started_.load()) {
+            wifi_config_t wcfg{};
+            std::strncpy(reinterpret_cast<char*>(wcfg.sta.ssid), saved_ssid.c_str(), sizeof(wcfg.sta.ssid) - 1);
+            std::strncpy(reinterpret_cast<char*>(wcfg.sta.password), saved_pass.c_str(), sizeof(wcfg.sta.password) - 1);
+            wcfg.sta.pmf_cfg.capable  = true;
+            wcfg.sta.pmf_cfg.required = false;
+            esp_wifi_set_config(WIFI_IF_STA, &wcfg);
+        }
 
         if (!sta_started_.load() && !start_issued_.load()) {
             ESP_LOGI(TAG, "Waking parked Wi-Fi radio (SSID='%s')", saved_ssid.c_str());
-            if (esp_wifi_start() != ESP_OK) {
+            esp_err_t serr = esp_wifi_start();
+            if (serr != ESP_OK) {
+                ESP_LOGW(TAG, "esp_wifi_start failed: %s (free=%u, largest=%u)",
+                         esp_err_to_name(serr),
+                         static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                         static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
                 parked_.store(true);
-                return false;
+                return serr;
             }
             start_issued_.store(true);
             esp_wifi_set_ps(WIFI_PS_NONE);
         } else if (sta_started_.load() && !connected_.load()) {
             esp_wifi_set_ps(WIFI_PS_NONE);
-            esp_wifi_connect();
+            esp_err_t cerr = esp_wifi_connect();
+            if (cerr == ESP_ERR_WIFI_NOT_STARTED) {
+                sta_started_.store(false);
+                esp_err_t serr = esp_wifi_start();
+                if (serr != ESP_OK) {
+                    ESP_LOGW(TAG, "esp_wifi_start recovery failed: %s (free=%u, largest=%u)",
+                             esp_err_to_name(serr),
+                             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+                    parked_.store(true);
+                    start_issued_.store(false);
+                    return serr;
+                }
+                start_issued_.store(true);
+                esp_wifi_set_ps(WIFI_PS_NONE);
+            }
+        }
+        return ESP_OK;
+    };
+
+    {
+        ScopedMutex ctrl(ctrl_mtx_);
+        esp_err_t kerr = kick_radio_locked(/*apply_cfg=*/false);
+        if (kerr != ESP_OK) {
+            last_wake_err_.store(kerr, std::memory_order_release);
+            return false;
         }
     }
 
-    const int64_t deadline_us = esp_timer_get_time() + static_cast<int64_t>(timeout_ms) * 1000LL;
+    const int64_t start_us    = esp_timer_get_time();
+    const int64_t deadline_us = start_us + static_cast<int64_t>(timeout_ms) * 1000LL;
+    int64_t last_kick_us      = start_us;
+    bool    recovered_start   = false;
     while (esp_timer_get_time() < deadline_us) {
         if (connected_.load()) {
             touch_activity();
@@ -561,8 +635,38 @@ bool WifiManager::wake_and_wait(uint32_t timeout_ms, const std::function<bool()>
             return true;
         }
         if (cancel_cb && cancel_cb()) {
+            last_wake_err_.store(ESP_ERR_INVALID_STATE, std::memory_order_release);
             park_now();
             return false;
+        }
+        const int64_t now = esp_timer_get_time();
+        if (!sta_started_.load() && start_issued_.load() && !recovered_start &&
+            (now - start_us) >= 1'500'000LL) {
+            // Recover if an earlier start event was lost or dropped
+            recovered_start = true;
+            ScopedMutex ctrl(ctrl_mtx_);
+            if (!sta_started_.load() && !connected_.load()) {
+                ESP_LOGW(TAG, "STA_START not received after 1.5s; retrying esp_wifi_start");
+                start_issued_.store(false);
+                esp_err_t kerr = kick_radio_locked(/*apply_cfg=*/true);
+                if (kerr != ESP_OK) {
+                    last_wake_err_.store(kerr, std::memory_order_release);
+                    return false;
+                }
+            }
+            last_kick_us = now;
+        } else if (sta_started_.load() && !connected_.load() &&
+                   (now - last_kick_us) >= 3'500'000LL) {
+            // Re-kick association if the first connect stalled or a stale disconnect arrived
+            esp_wifi_set_ps(WIFI_PS_NONE);
+            esp_err_t cerr = esp_wifi_connect();
+            if (cerr == ESP_ERR_WIFI_NOT_STARTED) {
+                ScopedMutex ctrl(ctrl_mtx_);
+                sta_started_.store(false);
+                start_issued_.store(false);
+                (void)kick_radio_locked(/*apply_cfg=*/true);
+            }
+            last_kick_us = now;
         }
         vTaskDelay(pdMS_TO_TICKS(40));
     }
@@ -573,6 +677,7 @@ bool WifiManager::wake_and_wait(uint32_t timeout_ms, const std::function<bool()>
         modem_ps_active_.store(false);
         return true;
     }
+    last_wake_err_.store(ESP_ERR_TIMEOUT, std::memory_order_release);
     return false;
 }
 
@@ -679,6 +784,8 @@ esp_err_t WifiManager::connect_and_save(const std::string& ssid, const std::stri
     wifi_config_t wcfg{};
     std::strncpy(reinterpret_cast<char*>(wcfg.sta.ssid), ssid.c_str(), sizeof(wcfg.sta.ssid) - 1);
     std::strncpy(reinterpret_cast<char*>(wcfg.sta.password), pass.c_str(), sizeof(wcfg.sta.password) - 1);
+    wcfg.sta.pmf_cfg.capable  = true;
+    wcfg.sta.pmf_cfg.required = false;
     esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &wcfg);
     if (err != ESP_OK) return err;
 
