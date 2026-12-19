@@ -1,4 +1,4 @@
-# GEM OS v1.2.5
+# GEM OS v1.2.6
 
 Custom C++20 / ESP-IDF firmware for the **Game Bub (Rev 4)** open-source FPGA handheld (ESP32-S3 + Xilinx XC7A35T).
 
@@ -18,20 +18,17 @@ Custom C++20 / ESP-IDF firmware for the **Game Bub (Rev 4)** open-source FPGA ha
 
 ---
 
-## Highlights (New in v1.2.5)
+## Highlights (New in v1.2.6)
 
-- **Softcore RetroAchievements Support (`rcheevos` v12.5.0):** Sign in directly on-device (or via `/sdcard/ra_login.txt`), automatically hash ROMs and physical cartridges, and track softcore achievements across **GB, GBC, GBA** (both SD ROMs and physical cartridges via RA-enabled built-in bitstreams), **NES, SNES, Mega Drive / Genesis, PlayStation (PSX), and N64**. Achievements preload cleanly before launching the core, park Wi-Fi at 0 mA during gameplay, wake Wi-Fi automatically only when an achievement unlocks (with 5-second unlock banners, haptic buzz, optional `RA [!]` / `RA X/Y` challenge & progress indicators, and an in-game Achievements viewer), and sync any pending unlocks on game exit, sleep, or clean power-off.
-- **10-Language Localized UI with Native Scripts:** Switch GEM OS's interface language on the fly across **English**, **Deutsch** (German), **Español** (Spanish), **Français** (French), **Italiano** (Italian), **Português** (Portuguese), **简体中文** (Simplified Chinese), **日本語** (Japanese), **한국어** (Korean), and **हिन्दी** (Hindi)—displayed in their native scripts across all built-in menus and all 13 themes (including Pip-Boy CRT).
-- **PlayStation (PSX) Core Compatibility:** Full firmware parity for `jeremy.PSX` (`files.json` optional-slot defaults matching stock firmware, fixing `"Cannot open State 1"`), including multi-disc switching and on-demand disc streaming.
-- **Global Box-Art Scraper Reliability & 60 FPS Pip-Boy Browser:** Resolved regional DNS/TLS and low-SRAM scraping failures (Cloudflare `1.1.1.1` fallback DNS, 4×8 KiB paged-window PNG decompression eliminating `zlib -4` errors, transient retry handling, and dock/undock Wi-Fi hardening), plus zero-SD-I/O art caching so the **Pip-Boy CRT** scanline stays smooth at 60 FPS while browsing ROMs.
-- **Pre-Launch Cheats & Zero-Wear Persistent Cheat Cache:** Download, search, and manage cheats before launch from **ROM / Cartridge Options** (right alongside manual box art scraping). In-game **Cheats...** automatically hides when no `.cht` file is present, keeps Wi-Fi strictly off during gameplay, stores only enabled cheats in RAM, and caches indexed cheat catalogs on SD with **0 bytes written** on repeat launches.
+- **Rock-Solid 5-Second RetroAchievements Unlock Banners with OSD & Overlay HUD Enabled:** Fixed remaining overlay collisions that could dismiss or clip active RetroAchievements unlock toasts early while the in-game **Overlay HUD** or **Volume / Brightness OSD** is active. Same-edge Overlay HUDs (including tall multi-line **Compact Box** layouts) now cleanly yield and pause redraws for the full 5-second unlock banner—and automatically return as soon as the banner expires—while **Volume / Brightness** bars smoothly shift below a Top unlock banner instead of overwriting it.
+- **Built on v1.2.5's Major Feature Drop:** Includes full softcore **RetroAchievements** (`GB`, `GBC`, `GBA`, `NES`, `SNES`, `Mega Drive`, `PSX`, `N64` + physical cartridges), **10-language native-script UI**, **PlayStation (PSX)** core compatibility, global box-art scraping reliability with 60 FPS Pip-Boy browsing, and pre-launch zero-wear cheat caching.
 
 ---
 
 ## Features
 
 - **Built-In Handhelds & External FPGA Cores (`/sdcard/cores/`):** Native `.gb`, `.gbc`, and `.gba` ROM and physical cartridge execution (including GBA **Game Boy Player** and GB/GBC/GBA Link Cable compatibility), plus full stock v1.1.0 external core auto-discovery (including **PlayStation / `jeremy.PSX`**, **NES**, **SNES**, **Mega Drive**, **N64**, and more), **Launch Core** multi-slot setup, per-folder core memory, live multi-disc swapping, and 2–4 GiB on-demand streaming.
-- **Softcore RetroAchievements (`rcheevos` v12.5.0):** On-console login, pre-launch achievement set loading, SD-paged metadata and compact 20-byte triggers supporting huge 96–250+ achievement sets on 512 KiB ESP32-S3 SRAM, 5-second unlock banners, optional challenge/progress HUD pills, haptic unlock buzz, offline unlock queue, and automatic sync on exit, sleep, and clean power-off.
+- **Softcore RetroAchievements (`rcheevos` v12.5.0):** On-console login, pre-launch achievement set loading, SD-paged metadata and compact 20-byte triggers supporting huge 96–250+ achievement sets on 512 KiB ESP32-S3 SRAM, full 5-second unlock banners, optional challenge/progress HUD pills, haptic unlock buzz, offline unlock queue, and automatic sync on exit, sleep, and clean power-off.
 - **10-Language UI & Unicode Font Engine:** Full localization in English, German, Spanish, French, Italian, Portuguese, Simplified Chinese, Japanese, Korean, and Hindi with native-script picker and pixel-width-verified layouts across all themes.
 - **Official Game Bub Dock Support:** Plug-and-play HDMI TV output with live hot-dock/undock switching (plus an optional **Dock Display** setting to keep the built-in LCD active while docked), up to 4 USB/Bluetooth controllers, and automatic USB HID mouse/keyboard/lightgun routing when supported by dock firmware.
 - **13 Built-In UI Themes & Curved Pip-Boy CRT Mode:** Live-preview **Theme Picker** spanning Modern and Classic modes with custom Home hero artwork, plus a dedicated **Pip-Boy CRT** experience offering 5 phosphor colors, 7 selectable hero banners (including customizable Vault Door numbers), 60 FPS animated scanline sweeps even while displaying ROM box art, optional monochrome phosphor box-art filtering, tube sleep/wake animations, and optional FPGA-synthesized CRT menu sound effects.
@@ -39,30 +36,32 @@ Custom C++20 / ESP-IDF firmware for the **Game Bub (Rev 4)** open-source FPGA ha
 - **Modern Home Dashboard (+ Classic Mode):** Clean 5-tile dashboard (**Play Games**, **Launch Core**, **File Manager**, **Settings**, **Power & Cartridge**), categorized Settings submenus, floating **Power Menu**, smooth ping-pong marquee + smart truncation, debounced controls, and a **Classic Mode** toggle to boot straight into the ROM browser.
 - **Fast ROM Indexing & Built-In SD File Manager:** Single-pass in-RAM indexing with instant session folder caching, plus on-device **Move**, **Copy**, **Rename**, **Delete**, and **New Folder** tools.
 - **Smart Dual-Source Box Art (`GB`, `GBC`, `GBA`, `NES`, `SNES`, `MD`):** Automatically wakes parked Wi-Fi when browsing titles missing box art, scrapes `libretro-thumbnails` with an indexed **LaunchBox Games DB** fallback for ROM hacks, homebrews, and ModRetro titles, and supports per-ROM refresh, batch scraping, paged-window PNG decoding, and optional Pip-Boy phosphor color-matching.
-- **Customizable In-Game Performance & Power HUD:** Minimal toggleable 2-bit monochrome overlay displaying real-time **FPS**, **Power Draw (mA)**, **Battery %**, **CPU %**, **Free SRAM**, **FPGA Stall %**, and **Clock** in your chosen corner, style, and refresh rate—cleanly composited with RetroAchievements unlock toasts and challenge/progress pills.
+- **Customizable In-Game Performance & Power HUD:** Minimal toggleable 2-bit monochrome overlay displaying real-time **FPS**, **Power Draw (mA)**, **Battery %**, **CPU %**, **Free SRAM**, **FPGA Stall %**, and **Clock** in your chosen corner, style, and refresh rate—cleanly composited with RetroAchievements unlock toasts, challenge/progress pills, and Volume/Brightness bars.
 - **Display, Audio & Hardware Utilities:** mGBA DMG palettes & Pokefan531/hunterk color correction profiles (live-adjustable in-game), exact 5%-snapped volume & brightness, zero-buffer PNG screenshots (`SELECT` or docked `Capture`), built-in **FlashGBX** USB cartridge dump/flash utility, USB SD Mass Storage, per-ROM RTC overrides, auto-timezone + SNTP clock sync, mechanical 5V/3.3V cartridge interlocks, BQ27427 battery thermal/voltage protection, and **System Diagnostics**.
 - **All-Day Battery & Smart 3-State Wi-Fi:** Color-coded **`NET`** (active) / **`NET-IDLE`** (0 mA parked) / **`NET-OFF`** (disabled) power manager that sleeps automatically when idle and remains parked at 0 mA throughout active gameplay (waking mid-game only to submit a RetroAchievements unlock).
 - **Standalone All-in-One UF2:** One `gem_os.uf2` image flashes both GEM OS and the complete `system_data` partition (`boot.bit.hs`, `gameboy.bit.hs`, `gba.bit.hs`, FlashGBX cartridge firmware, and open-source DMG/CGB/GBA BIOSes)—no stock firmware flash needed first.
 
 ---
 
-## What's New in v1.2.5 (Technical Recap vs. v1.2.4)
+## What's New in v1.2.6 (Technical Recap vs. v1.2.5)
 
-### Softcore RetroAchievements Architecture (`components/rcheevos`, `main/net/ra_client.*`, `main/net/ra_mem.*`)
-- **SD-Paged Achievement Metadata (`RC_CLIENT_SLIM`):** Streams achievement titles and descriptions to `/sdcard/system/.gemos_ra_meta.bin` during pre-launch load, shrinking `rc_client_achievement_info_t` from `152 B` to `52 B` (`0 B` of achievement text in RAM during gameplay). Only the 7 visible rows hydrate on demand in the in-game Achievements viewer (freed immediately on exit), and single unlock toasts hydrate one 196-byte record on trigger.
-- **Compact 20-Byte Conditions (`RC_COMPACT_CONDITIONS`):** Packs `rc_condition_t` (`32 B → 20 B`) and `rc_condset_t` (`24 B → 20 B`) on 32-bit ESP32-S3, drops unused indirect `rc_condition_t` slots (`-100%` on `AddAddress`/`AddSource` chains), and preserves full 32-bit hit counts (`rc_cond_ext_hits_t`) and `PauseIf`/`Remember`/`Recall` semantics—verified **100.0% bit-for-bit identical** against stock `rcheevos` across 212 differential trigger traces (`tools/ra_test/test_diff_triggers.cpp`).
-- **Pre-Launch Loading, Idle Stack Reclaim & Wi-Fi Park/Sync:** Preloads RA (`login2` + `gameid` + `achievementsets` + `startsession`) before FPGA boot while ~215–235 KiB SRAM is free (releasing menu RAM and the 28.8 KiB UI strip), tears down the 10 KiB `ra_http` worker stack after 4 s idle, parks Wi-Fi at 0 mA during gameplay (suppressing 2-minute `r=ping` heartbeats and background offline-queue timers while parked), wakes Wi-Fi exclusively on live achievement unlocks, and flushes pending/offline unlocks on clean ROM Exit, Sleep (pausing FPGA first), Clean Power-Off, and Reboot.
-- **Vivado 2025.2 RA-Enabled GB/GBC & GBA Bitstreams (`system_data/`):** Rebuilt `gameboy.bit.hs` and `gba.bit.hs` with RetroAchievements bus-readable RAM taps and fixed GB QSPI read underflow & 16-bit SRAM reads, plus 8 KiB chunked streaming ROM hashers (SNES/NES/N64/GB/headered) and suppression of synthetic `101000001` Unknown Emulator warnings.
-- **Overlay Compositing & Toast Protection (`main/ui/menu_renderer.cpp`):** Protected active RA unlock toast strips from Overlay HUD and Volume/Brightness OSD overwrites so 5-second unlock banners never flash off prematurely, and composited same-edge Overlay HUD + `RA [!]` / `RA X/Y` pills without flicker.
+- **Unified In-Game Overlay Compositor (`main/ui/menu_renderer.hpp`, `main/ui/menu_renderer.cpp`):**
+  - Added full-HUD yielding when an active RetroAchievements toast shares a vertical edge with the **Overlay HUD** (including clearing overhanging strips from multi-line **Compact Box** HUDs before rendering the toast and suppressing same-edge HUD redraws until the toast expires, while continuing background FPS/CPU/stall sampling).
+  - Relocated in-game **Volume / Brightness OSD** bars dynamically to `y = 48..72` whenever a Top RA toast occupies `y = 0..48` (and protected Bottom RA toasts from `render_toast_ingame`), preventing volume/brightness adjustments or OSD auto-hide timeouts from wiping or obscuring active unlock banners.
+  - Added `MenuRenderer::reset_ingame_overlays()` across launch, resume, restart, sleep-wake, Power Menu, and in-game menu transitions to eliminate stale overlay strip-bound state.
+- **Exact Post-Render RA Toast Timing & OOM Retry (`main/main.cpp`):**
+  - Changed `render_ra_toast_ingame()` to return `bool` with pending-toast retry (`ra_toast_pending`) so transient strip-allocation contention during Wi-Fi wake never drops a toast or desynchronizes `last_ra_toast_y0_`, and stamped `ra_toast_until_us` from a fresh post-render `esp_timer_get_time()` so every unlock banner stays visible for its full 5.0 seconds.
+  - Released the 11.5 KiB DMA UI strip immediately after in-game Volume/Brightness/System toast flushes.
+- **Automated Pixel-Level Overlay Regression Suite (`tools/ui_harness/harness_main.cpp`):**
+  - Added `--test-overlays` verifying **306/306** framebuffer assertions across all 4 Overlay HUD corners × 3 styles × Top/Bottom RA toasts, Volume/Brightness OSD shifting and clearing, System Toasts, and RA progress/challenge indicators.
 
-### 10-Language UI & Unicode Font System (`main/ui/i18n.*`, `main/ui/font_unicode.*`)
-- Added static flash-backed translations (`TR`/`TRF`/`TRW`) for 10 languages including CJK (Simplified Chinese, Japanese, Korean) and pre-shaped Devanagari (Hindi) with pixel-width budget enforcement across every built-in screen and all 13 themes.
+---
 
-### PlayStation (PSX) Core Support & Global Scraper / SRAM Hardening
-- **PSX Core Parity (`main/core/core_registry.cpp`):** Defaulted `files.json` `"optional"` to `true` matching stock v1.1.0 firmware, resolving `jeremy.PSX`'s `"Cannot open State 1"` launch failure.
-- **4×8 KiB Paged-Window PNG/DEFLATE Decoder (`main/net/paged_inflate.*`):** Eliminated `zlib Z_MEM_ERROR (-4)` contiguous-32 KiB allocation failures under fragmented ESP32-S3 DIRAM; switched lwIP fallback DNS explicitly to Cloudflare `1.1.1.1`; hardened HTTP/TLS buffer sizes (`2 KiB`), transient retry handling, and Wi-Fi park/wake synchronization across handheld and docked modes.
-- **Zero-Wear Persistent SD Cheat Cache (`main/core/cheats.*`):** Moved cheat downloading/searching exclusively to pre-launch **ROM / Cartridge Options**, hid in-game **Cheats...** when no `.cht` exists, kept only enabled cheats in RAM (`0 B` for disabled cheats), and replaced throwaway per-launch index files with a validated persistent cache in `/sdcard/system/cht_cache/` (`0 B` written on repeat opens/launches; automatically invalidated on edit/download/delete).
-- **Smooth 60 FPS Pip-Boy Browser & Host Verification (`tools/ra_test/`):** Added an auto-reclaimed selected-art pixel cache eliminating SD reads during Pip-Boy scanline animation, plus a 153 KiB capped ESP32-S3 SRAM heap simulator, ASAN/UBSAN test coverage, and an 88-byte upstream `rc_client_destroy` scheduled-retry leak fix.
+### Previous Release Summary — v1.2.5
+
+- **Softcore RetroAchievements (`rcheevos` v12.5.0):** SD-paged metadata (`RC_CLIENT_SLIM`, `0 B` text in gameplay RAM), compact 20-byte conditions (`RC_COMPACT_CONDITIONS`), pre-launch set loading, 0 mA gameplay Wi-Fi park with wake-on-unlock and exit/sleep/power-off sync, plus Vivado 2025.2 RA-enabled `gameboy.bit.hs` and `gba.bit.hs`.
+- **10-Language UI & Unicode Font System:** Native-script localization across English, German, Spanish, French, Italian, Portuguese, Simplified Chinese, Japanese, Korean, and Hindi in all 13 themes.
+- **PlayStation (`jeremy.PSX`), Global Box-Art Scraper & Zero-Wear Cheat Cache:** Optional-slot parity fixing `"Cannot open State 1"`, 4×8 KiB paged-window PNG decoder with Cloudflare `1.1.1.1` fallback DNS, 60 FPS Pip-Boy ROM browser art caching, and persistent pre-launch SD cheat catalogs (`/sdcard/system/cht_cache/`).
 
 ---
 

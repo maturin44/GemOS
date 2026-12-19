@@ -1040,6 +1040,245 @@ static std::vector<std::string> split_csv(const std::string& arg) {
     return out;
 }
 
+static int run_ingame_overlay_tests() {
+    using namespace gamebub;
+    using namespace gamebub::ui;
+
+    int checks = 0;
+    int fails  = 0;
+    auto expect = [&](bool cond, const char* msg) {
+        ++checks;
+        if (!cond) {
+            ++fails;
+            std::cerr << "[overlay_test] FAIL: " << msg << "\n";
+        }
+    };
+
+    auto band_slice = [](const hal::FpgaBus& fpga, int y0, int y1) {
+        const size_t start = static_cast<size_t>(y0) * MenuRenderer::WIDTH;
+        const size_t end   = static_cast<size_t>(y1) * MenuRenderer::WIDTH;
+        return std::vector<uint16_t>(fpga.framebuffer() + start, fpga.framebuffer() + end);
+    };
+    auto band_all_zero = [](const hal::FpgaBus& fpga, int y0, int y1) {
+        const uint16_t* fb = fpga.framebuffer();
+        for (int y = y0; y < y1; ++y) {
+            for (int x = 0; x < MenuRenderer::WIDTH; ++x) {
+                if (fb[static_cast<size_t>(y) * MenuRenderer::WIDTH + x] != 0u) return false;
+            }
+        }
+        return true;
+    };
+    auto band_has_nonzero = [&](const hal::FpgaBus& fpga, int y0, int y1) {
+        return !band_all_zero(fpga, y0, y1);
+    };
+
+    PerfOsdSnapshot snap{};
+    snap.fps_x10       = 599;
+    snap.cpu0_pct      = 15;
+    snap.cpu1_pct      = 32;
+    snap.free_ram_kb   = 180;
+    snap.batt_pct      = 88;
+    snap.batt_volts    = 4.05f;
+    snap.batt_ma       = -280;
+    snap.batt_mw       = -1134;
+    snap.batt_charging = false;
+    snap.stall_pct_x10 = 1;
+    std::snprintf(snap.clock_str, sizeof(snap.clock_str), "12:34");
+
+    net::RaToast unlock_toast{};
+    unlock_toast.kind        = net::RaToastKind::Unlock;
+    unlock_toast.title       = "Weaponized Balls";
+    unlock_toast.subtitle    = "Defeat 10 enemies with Superballs in World 1-1";
+    unlock_toast.points      = 10;
+    unlock_toast.duration_ms = 5000;
+
+    // 1. Test ALL 4 Perf HUD corners x 3 styles x 2 RA Toast positions (24 full scenarios)
+    const PerfOsdPosition all_pos[4] = {
+        PerfOsdPosition::TopLeft, PerfOsdPosition::TopRight,
+        PerfOsdPosition::BottomLeft, PerfOsdPosition::BottomRight,
+    };
+    const PerfOsdStyle all_styles[3] = {
+        PerfOsdStyle::MinimalBar, PerfOsdStyle::CompactBox, PerfOsdStyle::TextOnly,
+    };
+    const net::RaToastPosition toast_positions[2] = {
+        net::RaToastPosition::Top, net::RaToastPosition::Bottom,
+    };
+
+    for (auto tpos : toast_positions) {
+        const int ty0 = (tpos == net::RaToastPosition::Top) ? 0 : 192;
+        const int ty1 = (tpos == net::RaToastPosition::Top) ? 48 : 240;
+
+        // Capture golden standalone toast pixels
+        MenuRenderer ref_ui;
+        hal::FpgaBus ref_fpga;
+        ref_ui.init();
+        ref_fpga.clear(0);
+        expect(ref_ui.render_ra_toast_ingame(ref_fpga, unlock_toast, tpos), "golden toast render succeeded");
+        const auto golden_toast = band_slice(ref_fpga, ty0, ty1);
+        expect(band_has_nonzero(ref_fpga, ty0, ty1), "golden toast has non-zero pixels");
+
+        for (auto hpos : all_pos) {
+            const bool hud_bottom   = (hpos == PerfOsdPosition::BottomLeft || hpos == PerfOsdPosition::BottomRight);
+            const bool toast_bottom = (tpos == net::RaToastPosition::Bottom);
+            const bool same_edge    = (hud_bottom == toast_bottom);
+
+            for (auto hsty : all_styles) {
+                MenuRenderer ui;
+                hal::FpgaBus fpga;
+                ui.init();
+                fpga.clear(0);
+
+                PerfOsdConfig cfg{};
+                cfg.enabled  = true;
+                cfg.position = hpos;
+                cfg.style    = hsty;
+                cfg.metrics  = perf_metric::FPS | perf_metric::CPU | perf_metric::RAM |
+                               perf_metric::BATTERY | perf_metric::POWER | perf_metric::CLOCK;
+
+                // Step A: Perf HUD renders first
+                ui.render_perf_osd_ingame(fpga, cfg, snap);
+
+                // Step B: RA unlock toast triggers
+                expect(ui.render_ra_toast_ingame(fpga, unlock_toast, tpos), "RA toast render over HUD");
+                expect(band_slice(fpga, ty0, ty1) == golden_toast, "RA toast matches golden pixels after HUD");
+
+                // If same edge (including tall 6-line CompactBox!), verify ZERO overhanging HUD pixels outside toast band
+                if (same_edge) {
+                    if (tpos == net::RaToastPosition::Top) {
+                        expect(band_all_zero(fpga, 48, 128), "No dangling Top CompactBox pixels below Top RA toast");
+                    } else {
+                        expect(band_all_zero(fpga, 112, 192), "No dangling Bottom CompactBox pixels above Bottom RA toast");
+                    }
+                }
+
+                // Step C: Periodic Perf HUD ticks while RA toast is active must NEVER touch a single toast pixel
+                for (int tick = 0; tick < 5; ++tick) {
+                    snap.fps_x10 = 580 + tick * 5;
+                    snap.free_ram_kb = 170 + static_cast<uint32_t>(tick);
+                    ui.render_perf_osd_ingame(fpga, cfg, snap);
+                    expect(band_slice(fpga, ty0, ty1) == golden_toast, "RA toast intact after Perf HUD tick");
+                    if (same_edge) {
+                        if (tpos == net::RaToastPosition::Top) {
+                            expect(band_all_zero(fpga, 48, 128), "No dangling Top HUD after tick during RA toast");
+                        } else {
+                            expect(band_all_zero(fpga, 112, 192), "No dangling Bottom HUD after tick during RA toast");
+                        }
+                    }
+                }
+
+                // Step D: RA toast expires -> band clears cleanly, then Perf HUD returns
+                ui.clear_ra_toast_ingame(fpga);
+                expect(band_all_zero(fpga, ty0, ty1), "RA toast band fully transparent after clear");
+                ui.render_perf_osd_ingame(fpga, cfg, snap);
+                if (same_edge) {
+                    expect(band_has_nonzero(fpga, ty0, ty1), "Same-edge Perf HUD restores after RA toast clears");
+                }
+            }
+        }
+    }
+
+    // 2. Volume & Brightness OSD during Top RA Toast (must shift to y=48..80, 0 pixels touched in 0..48)
+    {
+        MenuRenderer ui;
+        hal::FpgaBus fpga;
+        ui.init();
+        fpga.clear(0);
+
+        expect(ui.render_ra_toast_ingame(fpga, unlock_toast, net::RaToastPosition::Top), "Top RA toast for Vol OSD test");
+        const auto golden_top = band_slice(fpga, 0, 48);
+
+        // Press Vol+ 3 times while toast is active
+        for (uint8_t v : {150u, 170u, 190u}) {
+            ui.set_volume_osd(true, v, false);
+            ui.render_volume_osd_ingame(fpga, v, false, false);
+            expect(band_slice(fpga, 0, 48) == golden_top, "Volume OSD must not alter Top RA toast");
+            expect(band_has_nonzero(fpga, 48, 80), "Volume OSD shifts cleanly below Top RA toast (y=48..80)");
+        }
+        // Volume OSD expires while Top RA toast is still active
+        ui.set_volume_osd(false, 190, false);
+        ui.render_volume_osd_ingame(fpga, 0, false, true);
+        expect(band_slice(fpga, 0, 48) == golden_top, "Volume OSD clear must not alter Top RA toast");
+        expect(band_all_zero(fpga, 48, 80), "Shifted Volume OSD clears cleanly at y=48..80");
+
+        // Brightness OSD during Top RA toast
+        ui.set_brightness_osd(true, 0.80f);
+        ui.render_brightness_osd_ingame(fpga, 0.80f, false);
+        expect(band_slice(fpga, 0, 48) == golden_top, "Brightness OSD must not alter Top RA toast");
+        expect(band_has_nonzero(fpga, 48, 80), "Brightness OSD shifts cleanly below Top RA toast");
+        ui.set_brightness_osd(false, 0.80f);
+        ui.render_brightness_osd_ingame(fpga, 0.80f, true);
+        expect(band_slice(fpga, 0, 48) == golden_top, "Brightness OSD clear must not alter Top RA toast");
+        expect(band_all_zero(fpga, 48, 80), "Shifted Brightness OSD clears cleanly");
+
+        // Reverse order: Volume OSD visible FIRST at y=8..32, then Top RA toast pops
+        ui.clear_ra_toast_ingame(fpga);
+        expect(band_all_zero(fpga, 0, 240), "Screen clean before reverse Vol->RA test");
+        ui.set_volume_osd(true, 180, false);
+        ui.render_volume_osd_ingame(fpga, 180, false, false);
+        expect(band_has_nonzero(fpga, 0, 32), "Volume OSD renders at y=0..32 when no RA toast");
+        expect(ui.render_ra_toast_ingame(fpga, unlock_toast, net::RaToastPosition::Top), "Top RA toast pops over active Vol OSD");
+        expect(band_slice(fpga, 0, 48) == golden_top, "Top RA toast renders cleanly unoccluded when Vol OSD was active");
+        expect(band_has_nonzero(fpga, 48, 80), "Previously active Vol OSD relocates to y=48..80");
+        ui.clear_ra_toast_ingame(fpga);
+        expect(band_all_zero(fpga, 0, 48), "Top RA toast clears 0..48 cleanly");
+        expect(band_has_nonzero(fpga, 48, 80), "Relocated Vol OSD remains intact after RA toast clears");
+        ui.set_volume_osd(false, 180, false);
+        ui.render_volume_osd_ingame(fpga, 0, false, true);
+        expect(band_all_zero(fpga, 0, 80), "Relocated Vol OSD clears completely on timeout");
+    }
+
+    // 3. System Toast during Bottom RA Toast (must never overwrite Bottom RA toast strips 192..240)
+    {
+        MenuRenderer ui;
+        hal::FpgaBus fpga;
+        ui.init();
+        fpga.clear(0);
+
+        expect(ui.render_ra_toast_ingame(fpga, unlock_toast, net::RaToastPosition::Bottom), "Bottom RA toast render");
+        const auto golden_bot = band_slice(fpga, 192, 240);
+        ui.set_toast(true, "Screenshot saved");
+        ui.render_toast_ingame(fpga, false);
+        expect(band_slice(fpga, 192, 240) == golden_bot, "System toast must not overwrite Bottom RA toast");
+        ui.set_toast(false);
+        ui.render_toast_ingame(fpga, true);
+        expect(band_slice(fpga, 192, 240) == golden_bot, "System toast clear must not overwrite Bottom RA toast");
+    }
+
+    // 4. RA Progress/Challenge Indicator + Perf HUD + RA Toast
+    {
+        MenuRenderer ui;
+        hal::FpgaBus fpga;
+        ui.init();
+        fpga.clear(0);
+
+        PerfOsdConfig cfg{};
+        cfg.enabled  = true;
+        cfg.position = PerfOsdPosition::BottomLeft;
+        cfg.style    = PerfOsdStyle::MinimalBar;
+        cfg.metrics  = perf_metric::FPS | perf_metric::RAM;
+
+        net::RaProgressState prog{};
+        prog.visible       = true;
+        prog.progress_text = "2/15";
+        net::RaChallengeState chal{};
+
+        ui.render_perf_osd_ingame(fpga, cfg, snap);
+        ui.render_ra_indicator_ingame(fpga, prog, chal, net::RaToastPosition::Top);
+        ui.render_perf_osd_ingame(fpga, cfg, snap);
+
+        expect(ui.render_ra_toast_ingame(fpga, unlock_toast, net::RaToastPosition::Top), "Top RA toast with indicator + bottom HUD");
+        const auto golden_top = band_slice(fpga, 0, 48);
+        ui.clear_ra_indicator_ingame(fpga);
+        ui.render_perf_osd_ingame(fpga, cfg, snap);
+        expect(band_slice(fpga, 0, 48) == golden_top, "Clearing indicator & ticking opposite HUD preserves Top RA toast");
+    }
+
+    std::cout << "[overlay_test] " << (checks - fails) << "/" << checks << " pixel assertions passed";
+    if (fails > 0) std::cout << " (" << fails << " FAILED)";
+    std::cout << "\n";
+    return fails == 0 ? 0 : 1;
+}
+
 static void print_usage(const char* prog) {
     std::cout
         << "GEM OS Host-Side UI Screenshot & Pixel-Layout Verification Harness\n"
@@ -1051,6 +1290,7 @@ static void print_usage(const char* prog) {
         << "  --no-png                                      Audit-only fast mode (skip writing PNGs)\n"
         << "  --out     <dir>                               Output directory (default: tools/ui_harness/out)\n"
         << "  --strict                                      Exit with code 1 if any layout issue is detected\n"
+        << "  --test-overlays                               Run pixel-level in-game RA toast & OSD regression tests\n"
         << "  --list                                        List all languages, themes, and screens\n"
         << "  --help                                        Show this help\n";
 }
@@ -1063,6 +1303,7 @@ int main(int argc, char** argv) {
     bool no_png = false;
     bool strict = false;
     bool list_only = false;
+    bool test_overlays = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -1078,6 +1319,8 @@ int main(int argc, char** argv) {
             return 0;
         } else if (a == "--list") {
             list_only = true;
+        } else if (a == "--test-overlays") {
+            test_overlays = true;
         } else if (a == "--langs") {
             langs_arg = need_val("--langs");
         } else if (a == "--themes") {
@@ -1095,6 +1338,10 @@ int main(int argc, char** argv) {
             print_usage(argv[0]);
             return 2;
         }
+    }
+
+    if (test_overlays) {
+        return run_ingame_overlay_tests();
     }
 
     const auto all_screens = build_screen_registry();
