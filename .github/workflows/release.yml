@@ -5,9 +5,8 @@ on:
     branches:
       - main
     paths:
-      - "gem_os.uf2"
+      - "gem_os*.uf2"
       - "VERSION"
-      - ".github/workflows/release.yml"
   workflow_dispatch:
 
 permissions:
@@ -24,34 +23,42 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Verify root gem_os.uf2 and VERSION
+      - name: Verify root versioned UF2 and VERSION
         run: |
-          if [ ! -f "gem_os.uf2" ]; then
-            echo "Expected gem_os.uf2 at repository root." >&2
-            exit 1
-          fi
           if [ ! -f "VERSION" ]; then
             echo "Expected VERSION file at repository root." >&2
             exit 1
           fi
-          ls -lh gem_os.uf2
-          sha256sum gem_os.uf2
-          echo "VERSION=$(tr -d '[:space:]' < VERSION)"
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          UF2_FILE="gem_os_v${VERSION}.uf2"
+          if [ ! -f "$UF2_FILE" ]; then
+            echo "Expected ${UF2_FILE} at repository root." >&2
+            exit 1
+          fi
+          ls -lh "$UF2_FILE"
+          sha256sum "$UF2_FILE"
+          echo "VERSION=${VERSION}"
+          echo "UF2_FILE=${UF2_FILE}"
 
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           VERSION="$(tr -d '[:space:]' < VERSION)"
+          UF2_FILE="gem_os_v${VERSION}.uf2"
           SHORT_SHA="${GITHUB_SHA:0:7}"
           TAG="v${VERSION}"
           if gh release view "$TAG" >/dev/null 2>&1; then
+            if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+              echo "Release ${TAG} already exists; skipping automatic release creation."
+              exit 0
+            fi
             TAG="v${VERSION}-${SHORT_SHA}"
             if gh release view "$TAG" >/dev/null 2>&1; then
               TAG="${TAG}-r${GITHUB_RUN_NUMBER}"
             fi
           fi
-          gh release create "$TAG" "gem_os.uf2" \
+          gh release create "$TAG" "$UF2_FILE" \
             --target "$GITHUB_SHA" \
             --title "GemOS ${TAG}" \
             --generate-notes \
