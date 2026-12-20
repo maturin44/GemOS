@@ -4120,7 +4120,7 @@ static void ui_task(void*) {
                     browser_window_valid = true;
                     browser_window_start = window_start;
                 }
-                uint32_t rel = cursor - window_start;
+                uint32_t rel = (cursor >= window_start) ? (cursor - window_start) : 0;
                 if (rel < window.size() && !(window[rel].flags & 0x01)) {
                     auto sys = static_cast<gamebub::core::SystemType>(window[rel].system);
                     if (gamebub::net::BoxArtScraper::is_supported(sys)) {
@@ -4231,9 +4231,43 @@ static void ui_task(void*) {
                 browser_art_showing_waking  = showing_waking;
             }
 
-            const char* footer = (!g_ui_classic && dir_stack.empty())
-                                     ? TRW("A:Play X:Opts B:Home START:Set", 34)
-                                     : TRW("A:Play X:Opts B:Back START:Set", 34);
+            const bool at_home_root = (!g_ui_classic && dir_stack.empty());
+            const bool show_hid     = g_index.show_hidden();
+            const uint32_t total_vis = g_index.count();
+            const uint32_t sel_rel   = (cursor >= window_start) ? (cursor - window_start) : 0;
+            const bool sel_valid     = (total_vis > 0 && sel_rel < window.size());
+            const bool sel_is_dir    = sel_valid && ((window[sel_rel].flags & 0x01) != 0);
+            const bool sel_is_hid    = sel_valid && ((window[sel_rel].flags & 0x02) != 0);
+
+            const char* footer = nullptr;
+            if (total_vis == 0) {
+                if (show_hid) {
+                    footer = at_home_root ? TRW("Y:Hide Hidden B:Home START:Set", 36)
+                                          : TRW("Y:Hide Hidden B:Back START:Set", 36);
+                } else {
+                    footer = at_home_root ? TRW("Y:Show Hidden B:Home START:Set", 36)
+                                          : TRW("Y:Show Hidden B:Back START:Set", 36);
+                }
+            } else if (sel_is_dir && sel_is_hid) {
+                footer = at_home_root ? TRW("X:Unhide Y:HideHid B:Home", 30)
+                                      : TRW("X:Unhide Y:HideHid B:Back", 30);
+            } else if (sel_is_dir) {
+                if (show_hid) {
+                    footer = at_home_root ? TRW("A:Open X:Hide Y:HideHid B:Home", 30)
+                                          : TRW("A:Open X:Hide Y:HideHid B:Back", 30);
+                } else {
+                    footer = at_home_root ? TRW("A:Open X:Hide Y:ShowHid B:Home", 30)
+                                          : TRW("A:Open X:Hide Y:ShowHid B:Back", 30);
+                }
+            } else {
+                if (show_hid) {
+                    footer = at_home_root ? TRW("A:Play X:Opts Y:HideHid B:Home", 30)
+                                          : TRW("A:Play X:Opts Y:HideHid B:Back", 30);
+                } else {
+                    footer = at_home_root ? TRW("A:Play X:Opts Y:ShowHid B:Home", 30)
+                                          : TRW("A:Play X:Opts Y:ShowHid B:Back", 30);
+                }
+            }
             std::string clk_str = format_clock_hhmm(last_clock_min);
             std::string hdr;
             if (cur_dir == "/sdcard/roms" || cur_dir == "/sdcard") {
@@ -4246,11 +4280,11 @@ static void ui_task(void*) {
                 hdr = cur_dir;
             }
             g_ui.render_menu(g_fpga, hdr, footer,
-                             wifi_st, window, cursor - window_start,
+                             wifi_st, window, sel_rel,
                              show_art_panel, art, clk_str,
-                             cursor, g_index.count(), g_batt_pct, g_batt_charging,
+                             cursor, total_vis, g_batt_pct, g_batt_charging,
                              dock_snap.dock.docked, dock_snap.gamepad_count,
-                             art_placeholder);
+                             art_placeholder, show_hid);
         } else if (screen == UiScreen::RomOptions) {
             if (rom_opt_is_cart) {
                 cart_info_view.wifi_off = (wifi_st == gamebub::net::WifiState::Off);
@@ -4557,6 +4591,10 @@ static void ui_task(void*) {
                 }
                 fm_clip_path.clear();
                 fm_clip_name.clear();
+            }
+            if (src_path == "/sdcard/.gbhidden" || dst == "/sdcard/.gbhidden") {
+                g_index.reload_hidden_list();
+                g_index.invalidate_all_dirs();
             }
             rom_index_dirty = true;
             load_file_manager_dir(fm_dir, fm_entries);
@@ -6615,6 +6653,22 @@ static void ui_task(void*) {
                 settings_return_scr = UiScreen::Browser;
                 screen = UiScreen::Settings;
                 needs_redraw = true;
+            } else if (edge(cur.y, prev.y)) {
+                const bool now_show = !g_index.show_hidden();
+                g_index.set_show_hidden(now_show);
+                open_rom_dir(cur_dir, true);
+                uint32_t new_total = g_index.count();
+                if (now_show || new_total == 0) {
+                    cursor       = 0;
+                    window_start = 0;
+                } else if (cursor >= new_total) {
+                    cursor = new_total - 1;
+                }
+                browser_sel_art_hash     = 0;
+                browser_sel_art_cached   = false;
+                browser_sel_art_enqueued = false;
+                show_toast(now_show ? TRW("Showing hidden items", 38)
+                                    : TRW("Hidden items off", 38), needs_redraw);
             } else if (total > 0) {
                 if (edge(cur.down, prev.down)) {
                     cursor = (cursor + 1 < total) ? cursor + 1 : 0;
@@ -6640,12 +6694,20 @@ static void ui_task(void*) {
                         std::string full_item = cur_dir + "/" + sel[0].filename;
                         if (sel[0].flags & 0x01) {
                             // Folder: quick hide/unhide
-                            g_index.toggle_hidden(full_item);
+                            const bool now_hidden = g_index.toggle_hidden(full_item);
                             open_rom_dir(cur_dir, true);
                             uint32_t new_total = g_index.count();
-                            if (new_total == 0) cursor = 0;
-                            else if (cursor >= new_total) cursor = new_total - 1;
-                            needs_redraw = true;
+                            if (new_total == 0) {
+                                cursor       = 0;
+                                window_start = 0;
+                            } else if (cursor >= new_total) {
+                                cursor = new_total - 1;
+                            }
+                            browser_sel_art_hash     = 0;
+                            browser_sel_art_cached   = false;
+                            browser_sel_art_enqueued = false;
+                            show_toast(now_hidden ? TRW("Folder hidden (Y to show)", 38)
+                                                  : TRW("Folder unhidden", 38), needs_redraw);
                         } else {
                             // ROM: open ROM Options (Cheats download/delete, RTC, Core, Hide)
                             rom_opt_is_cart    = false;
@@ -6679,13 +6741,6 @@ static void ui_task(void*) {
                             needs_redraw = true;
                         }
                     }
-                } else if (edge(cur.y, prev.y)) {
-                    g_index.set_show_hidden(!g_index.show_hidden());
-                    open_rom_dir(cur_dir, true);
-                    uint32_t new_total = g_index.count();
-                    if (new_total == 0) cursor = 0;
-                    else if (cursor >= new_total) cursor = new_total - 1;
-                    needs_redraw = true;
                 } else if (edge(cur.a, prev.a)) {
                     std::vector<gamebub::core::RomEntry> sel;
                     if (g_index.read_window(cursor, 1, sel) == ESP_OK && !sel.empty()) {
@@ -6955,8 +7010,13 @@ static void ui_task(void*) {
                     rom_opt_hidden = !rom_opt_hidden;
                     open_rom_dir(cur_dir, true, /*show_ui_status=*/false);
                     uint32_t nt = g_index.count();
-                    if (nt == 0) cursor = 0;
-                    else if (cursor >= nt) cursor = nt - 1;
+                    if (nt == 0) {
+                        cursor       = 0;
+                        window_start = 0;
+                    } else {
+                        if (cursor >= nt) cursor = nt - 1;
+                        if (cursor < window_start) window_start = cursor;
+                    }
                     refresh_rom_options();
                     show_toast(rom_opt_hidden ? TRW("ROM hidden", 38) : TRW("ROM unhidden", 38), needs_redraw);
                 }
@@ -7237,6 +7297,10 @@ static void ui_task(void*) {
                         ok = (unlink(fm_del_path.c_str()) == 0);
                     }
                     g_index.invalidate_dir(fm_dir);
+                    if (fm_del_path == "/sdcard/.gbhidden") {
+                        g_index.reload_hidden_list();
+                        g_index.invalidate_all_dirs();
+                    }
                     if (fm_clip_path == fm_del_path) {
                         fm_clip_path.clear();
                         fm_clip_name.clear();
@@ -8749,6 +8813,10 @@ static void ui_task(void*) {
                             bool ok = (std::rename(src.c_str(), dst.c_str()) == 0);
                             if (ok) {
                                 g_index.invalidate_dir(fm_dir);
+                                if (src == "/sdcard/.gbhidden" || dst == "/sdcard/.gbhidden") {
+                                    g_index.reload_hidden_list();
+                                    g_index.invalidate_all_dirs();
+                                }
                                 if (fm_clip_path == src) {
                                     fm_clip_path = dst;
                                     fm_clip_name = osk_text;

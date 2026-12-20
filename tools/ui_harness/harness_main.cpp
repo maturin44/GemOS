@@ -472,12 +472,13 @@ static_assert(sizeof(kAllThemes) / sizeof(kAllThemes[0]) == static_cast<size_t>(
 // -----------------------------------------------------------------------------
 
 static core::RomEntry make_rom_entry(const char* filename, const char* display_name,
-                                     core::SystemType sys, bool is_dir = false, uint32_t sz = 0) {
+                                     core::SystemType sys, bool is_dir = false, uint32_t sz = 0,
+                                     bool is_hidden = false) {
     core::RomEntry e{};
     std::snprintf(e.filename, sizeof(e.filename), "%s", filename);
     std::snprintf(e.display_name, sizeof(e.display_name), "%s", display_name);
     e.system    = static_cast<uint8_t>(sys);
-    e.flags     = is_dir ? 0x01u : 0x00u;
+    e.flags     = (is_dir ? 0x01u : 0x00u) | (is_hidden ? 0x02u : 0x00u);
     e.file_size = sz;
     return e;
 }
@@ -579,7 +580,7 @@ static std::vector<ScreenEntry> build_screen_registry() {
         ui.render_power_dialog(fpga, 1, /*in_game=*/true, 62, true, false);
     }});
 
-    // 3. ROM Browser (handheld & docked)
+    // 3. ROM Browser (handheld, docked, hidden-mode, and empty-folder states)
     s.push_back({"browser", [](MenuRenderer& ui, hal::FpgaBus& fpga, UiTheme, i18n::Lang) {
         std::vector<core::RomEntry> rows = {
             make_rom_entry("Favorites", "Favorites", core::SystemType::Folder, true),
@@ -592,9 +593,9 @@ static std::vector<ScreenEntry> build_screen_registry() {
             make_rom_entry("Sonic the Hedgehog 2 (World).md", "Sonic the Hedgehog 2", core::SystemType::MegaDrive, false, 1024 * 1024),
             make_rom_entry("Super Mario 64 (USA).z64", "Super Mario 64", core::SystemType::N64, false, 8 * 1024 * 1024),
         };
-        ui.render_menu(fpga, "GEM OS " GEM_OS_VERSION, TR("A:Play X:Opts B:Home START:Set"),
+        ui.render_menu(fpga, "GEM OS " GEM_OS_VERSION, TR("A:Play X:Opts Y:ShowHid B:Home"),
                        net::WifiState::Active, rows, 2, true, "", "14:35",
-                       2, 128, 84, false, false, 0, TR("LOADING..."));
+                       2, 128, 84, false, false, 0, TR("LOADING..."), false);
     }});
     s.push_back({"browser_docked", [](MenuRenderer& ui, hal::FpgaBus& fpga, UiTheme, i18n::Lang) {
         std::vector<core::RomEntry> rows = {
@@ -603,9 +604,25 @@ static std::vector<ScreenEntry> build_screen_registry() {
             make_rom_entry("Streets of Rage 2 (USA).md", "Streets of Rage 2", core::SystemType::MegaDrive, false, 2 * 1024 * 1024),
             make_rom_entry("Metroid Fusion (USA).gba", "Metroid Fusion", core::SystemType::GBA, false, 8 * 1024 * 1024),
         };
-        ui.render_menu(fpga, "GEM OS", TR("A:Play X:Opts B:Back START:Set"),
+        ui.render_menu(fpga, "GEM OS", TR("A:Play X:Opts Y:ShowHid B:Back"),
                        net::WifiState::Idle, rows, 0, true, "", "14:35",
-                       0, 42, 100, true, true, 2, nullptr);
+                       0, 42, 100, true, true, 2, nullptr, false);
+    }});
+    s.push_back({"browser_hidden_mode", [](MenuRenderer& ui, hal::FpgaBus& fpga, UiTheme, i18n::Lang) {
+        std::vector<core::RomEntry> rows = {
+            make_rom_entry("BIOS", "BIOS", core::SystemType::Folder, true, 0, true),
+            make_rom_entry("Favorites", "Favorites", core::SystemType::Folder, true, 0, false),
+            make_rom_entry("Super Mario World (USA).sfc", "Super Mario World", core::SystemType::SNES, false, 512 * 1024, false),
+        };
+        ui.render_menu(fpga, "GEM OS " GEM_OS_VERSION, TR("X:Unhide Y:HideHid B:Back"),
+                       net::WifiState::Active, rows, 0, false, "", "14:35",
+                       0, 128, 84, false, false, 0, nullptr, true);
+    }});
+    s.push_back({"browser_empty", [](MenuRenderer& ui, hal::FpgaBus& fpga, UiTheme, i18n::Lang) {
+        std::vector<core::RomEntry> rows;
+        ui.render_menu(fpga, "NES", TR("Y:Show Hidden B:Back START:Set"),
+                       net::WifiState::Idle, rows, 0, false, "", "14:35",
+                       0, 0, 84, false, false, 0, nullptr, false);
     }});
 
     // 4. Settings Hub, All 5 Categories, and Legacy Settings

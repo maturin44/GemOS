@@ -4522,7 +4522,8 @@ void MenuRenderer::render_menu(hal::FpgaBus& fpga,
                                bool batt_charging,
                                bool docked,
                                uint32_t dock_gamepads,
-                               const char* art_placeholder) {
+                               const char* art_placeholder,
+                               bool show_hidden) {
     if (!ensure_strip()) return;
     const auto& p = pal();
 
@@ -4599,7 +4600,19 @@ void MenuRenderer::render_menu(hal::FpgaBus& fpga,
                       static_cast<unsigned long>(total_items));
         count_px = measure_text_px(count_buf);
     }
-    const int footer_max_px = WIDTH - 16 - (count_px > 0 ? (count_px + 8) : 0);
+    constexpr int HID_PILL_W = 28;
+    int right_x = WIDTH - 8;
+    int count_x = 0;
+    if (count_px > 0) {
+        count_x = right_x - count_px;
+        right_x = count_x - 6;
+    }
+    int hid_pill_x = -1;
+    if (show_hidden) {
+        hid_pill_x = right_x - HID_PILL_W;
+        right_x = hid_pill_x - 6;
+    }
+    const int footer_max_px = std::max(80, right_x - 8);
 
     // Layout geometry: full-width clean list when selected item has no scraper support
     const int list_w      = show_art_panel ? 192 : 342;
@@ -4686,6 +4699,15 @@ void MenuRenderer::render_menu(hal::FpgaBus& fpga,
         draw_text_px_in_strip(sy, wifi_px + 10, 7, wifi_txt, wifi_col, wifi_tpx + 2);
 
         // ROM / Folder list
+        if (clean_names.empty()) {
+            const char* empty_title = TRW("Folder is empty", 34);
+            const char* empty_hint  = show_hidden ? TRW("No ROMs or folders found", 38)
+                                                  : TRW("Press Y to show hidden items", 38);
+            const int et_px = std::min(measure_text_px(empty_title), WIDTH - 32);
+            const int eh_px = std::min(measure_text_px(empty_hint),  WIDTH - 32);
+            draw_text_px_in_strip(sy, (WIDTH - et_px) / 2, 96,  empty_title, p.text, et_px + 2);
+            draw_text_px_in_strip(sy, (WIDTH - eh_px) / 2, 114, empty_hint,  p.dim,  eh_px + 2);
+        }
         for (uint32_t i = 0; i < clean_names.size(); ++i) {
             int row_y = 28 + static_cast<int>(i) * 14;
             bool is_sel = (i == selected_in_window);
@@ -4742,8 +4764,10 @@ void MenuRenderer::render_menu(hal::FpgaBus& fpga,
         }
 
         // Slim vertical scrollbar
-        fill_rect_in_strip(sy, scrollbar_x, SB_TOP, 3, SB_H, p.track_d);
-        fill_rect_in_strip(sy, scrollbar_x, thumb_y, 3, thumb_h, p.accent);
+        if (!clean_names.empty()) {
+            fill_rect_in_strip(sy, scrollbar_x, SB_TOP, 3, SB_H, p.track_d);
+            fill_rect_in_strip(sy, scrollbar_x, thumb_y, 3, thumb_h, p.accent);
+        }
 
         // Framed box-art card (only rendered for scraper-supported systems)
         if (show_art_panel) {
@@ -4887,13 +4911,18 @@ void MenuRenderer::render_menu(hal::FpgaBus& fpga,
             }
         }
 
-        // Bottom footer bar with item counter
+        // Bottom footer bar with optional HID mode badge and item counter
         fill_rect_in_strip(sy, 0, 218, WIDTH, 22, p.bar_dk);
         fill_rect_in_strip(sy, 0, 218, WIDTH, 1, p.border);
         draw_text_px_in_strip(sy, 8, 225, footer_status.c_str(), p.dim, footer_max_px);
+        if (hid_pill_x >= 0) {
+            fill_rect_in_strip(sy, hid_pill_x, 223, HID_PILL_W, 12, p.track_d);
+            fill_rect_in_strip(sy, hid_pill_x, 223, HID_PILL_W, 1,  p.accent2);
+            fill_rect_in_strip(sy, hid_pill_x, 234, HID_PILL_W, 1,  p.accent2);
+            draw_text_in_strip(sy, hid_pill_x + 2, 225, "HID", p.accent2, 3);
+        }
         if (count_px > 0) {
-            int cx = WIDTH - count_px - 8;
-            draw_text_px_in_strip(sy, cx, 225, count_buf, p.accent, count_px + 4);
+            draw_text_px_in_strip(sy, count_x, 225, count_buf, p.accent, count_px + 4);
         }
 
         draw_overlays_in_strip(sy);

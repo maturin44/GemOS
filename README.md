@@ -1,4 +1,4 @@
-# GEM OS v1.2.6
+# GEM OS v1.2.7
 
 Custom C++20 / ESP-IDF firmware for the **Game Bub (Rev 4)** open-source FPGA handheld (ESP32-S3 + Xilinx XC7A35T).
 
@@ -18,10 +18,11 @@ Custom C++20 / ESP-IDF firmware for the **Game Bub (Rev 4)** open-source FPGA ha
 
 ---
 
-## Highlights (New in v1.2.6)
+## Highlights (New in v1.2.7)
 
-- **Rock-Solid 5-Second RetroAchievements Unlock Banners with OSD & Overlay HUD Enabled:** Fixed remaining overlay collisions that could dismiss or clip active RetroAchievements unlock toasts early while the in-game **Overlay HUD** or **Volume / Brightness OSD** is active. Same-edge Overlay HUDs (including tall multi-line **Compact Box** layouts) now cleanly yield and pause redraws for the full 5-second unlock banner—and automatically return as soon as the banner expires—while **Volume / Brightness** bars smoothly shift below a Top unlock banner instead of overwriting it.
-- **Built on v1.2.5's Major Feature Drop:** Includes full softcore **RetroAchievements** (`GB`, `GBC`, `GBA`, `NES`, `SNES`, `Mega Drive`, `PSX`, `N64` + physical cartridges), **10-language native-script UI**, **PlayStation (PSX)** core compatibility, global box-art scraping reliability with 60 FPS Pip-Boy browsing, and pre-launch zero-wear cheat caching.
+- **Fixed Hidden Folders Getting Stuck Invisible:** Pressing **`Y`** in the ROM Browser now works even when every folder or ROM in the current directory is hidden (previously `Y` was ignored in empty views), automatically jumps to the top of the list so revealed folders appear immediately, and pops a confirmation toast when toggling hidden items or hiding/unhiding a folder.
+- **Clear Hide / Unhide / Show Hidden Indicators Everywhere:** The ROM Browser footer now dynamically reflects what is highlighted (**`X:Hide`** on folders, **`X:Unhide`** on hidden folders, **`X:Opts`** on ROMs, and **`Y:ShowHid` / `Y:HideHid`**), displays a persistent **`HID`** badge in the footer whenever Show Hidden mode is active, and shows a centered **`Folder is empty / Press Y to show hidden items`** prompt in empty directories—fully localized across all **10 languages** and **13 themes** (including Pip-Boy CRT).
+- **Instant `.gbhidden` Sync in File Manager:** Deleting, renaming, or moving `/sdcard/.gbhidden` in the built-in File Manager now immediately refreshes the ROM Browser's hidden list without requiring a reboot.
 
 ---
 
@@ -34,7 +35,7 @@ Custom C++20 / ESP-IDF firmware for the **Game Bub (Rev 4)** open-source FPGA ha
 - **13 Built-In UI Themes & Curved Pip-Boy CRT Mode:** Live-preview **Theme Picker** spanning Modern and Classic modes with custom Home hero artwork, plus a dedicated **Pip-Boy CRT** experience offering 5 phosphor colors, 7 selectable hero banners (including customizable Vault Door numbers), 60 FPS animated scanline sweeps even while displaying ROM box art, optional monochrome phosphor box-art filtering, tube sleep/wake animations, and optional FPGA-synthesized CRT menu sound effects.
 - **Pre-Launch & Live Cheat Engine (6 Systems + Physical Cartridges):** Download and configure GameShark, Action Replay, and Game Genie cheats from **ROM / Cartridge Options** for **GB, GBC, GBA, NES, SNES, and Mega Drive / Genesis**—plus physical GBA and opt-in GB/GBC cartridges—backed by full-ROM CRC32/No-Intro matching, a **Cheat Source Picker**, on-screen manual search, persistent zero-rewrite SD catalog caching, and strictly offline in-game toggling (auto-hidden when no `.cht` exists).
 - **Modern Home Dashboard (+ Classic Mode):** Clean 5-tile dashboard (**Play Games**, **Launch Core**, **File Manager**, **Settings**, **Power & Cartridge**), categorized Settings submenus, floating **Power Menu**, smooth ping-pong marquee + smart truncation, debounced controls, and a **Classic Mode** toggle to boot straight into the ROM browser.
-- **Fast ROM Indexing & Built-In SD File Manager:** Single-pass in-RAM indexing with instant session folder caching, plus on-device **Move**, **Copy**, **Rename**, **Delete**, and **New Folder** tools.
+- **Fast ROM Indexing & Built-In SD File Manager:** Single-pass in-RAM indexing with instant session folder caching, quick folder/ROM hiding with live `HID` mode indicators, plus on-device **Move**, **Copy**, **Rename**, **Delete**, and **New Folder** tools.
 - **Smart Dual-Source Box Art (`GB`, `GBC`, `GBA`, `NES`, `SNES`, `MD`):** Automatically wakes parked Wi-Fi when browsing titles missing box art, scrapes `libretro-thumbnails` with an indexed **LaunchBox Games DB** fallback for ROM hacks, homebrews, and ModRetro titles, and supports per-ROM refresh, batch scraping, paged-window PNG decoding, and optional Pip-Boy phosphor color-matching.
 - **Customizable In-Game Performance & Power HUD:** Minimal toggleable 2-bit monochrome overlay displaying real-time **FPS**, **Power Draw (mA)**, **Battery %**, **CPU %**, **Free SRAM**, **FPGA Stall %**, and **Clock** in your chosen corner, style, and refresh rate—cleanly composited with RetroAchievements unlock toasts, challenge/progress pills, and Volume/Brightness bars.
 - **Display, Audio & Hardware Utilities:** mGBA DMG palettes & Pokefan531/hunterk color correction profiles (live-adjustable in-game), exact 5%-snapped volume & brightness, zero-buffer PNG screenshots (`SELECT` or docked `Capture`), built-in **FlashGBX** USB cartridge dump/flash utility, USB SD Mass Storage, per-ROM RTC overrides, auto-timezone + SNTP clock sync, mechanical 5V/3.3V cartridge interlocks, BQ27427 battery thermal/voltage protection, and **System Diagnostics**.
@@ -43,25 +44,25 @@ Custom C++20 / ESP-IDF firmware for the **Game Bub (Rev 4)** open-source FPGA ha
 
 ---
 
-## What's New in v1.2.6 (Technical Recap vs. v1.2.5)
+## What's New in v1.2.7 (Technical Recap vs. v1.2.6)
 
-- **Unified In-Game Overlay Compositor (`main/ui/menu_renderer.hpp`, `main/ui/menu_renderer.cpp`):**
-  - Added full-HUD yielding when an active RetroAchievements toast shares a vertical edge with the **Overlay HUD** (including clearing overhanging strips from multi-line **Compact Box** HUDs before rendering the toast and suppressing same-edge HUD redraws until the toast expires, while continuing background FPS/CPU/stall sampling).
-  - Relocated in-game **Volume / Brightness OSD** bars dynamically to `y = 48..72` whenever a Top RA toast occupies `y = 0..48` (and protected Bottom RA toasts from `render_toast_ingame`), preventing volume/brightness adjustments or OSD auto-hide timeouts from wiping or obscuring active unlock banners.
-  - Added `MenuRenderer::reset_ingame_overlays()` across launch, resume, restart, sleep-wake, Power Menu, and in-game menu transitions to eliminate stale overlay strip-bound state.
-- **Exact Post-Render RA Toast Timing & OOM Retry (`main/main.cpp`):**
-  - Changed `render_ra_toast_ingame()` to return `bool` with pending-toast retry (`ra_toast_pending`) so transient strip-allocation contention during Wi-Fi wake never drops a toast or desynchronizes `last_ra_toast_y0_`, and stamped `ra_toast_until_us` from a fresh post-render `esp_timer_get_time()` so every unlock banner stays visible for its full 5.0 seconds.
-  - Released the 11.5 KiB DMA UI strip immediately after in-game Volume/Brightness/System toast flushes.
-- **Automated Pixel-Level Overlay Regression Suite (`tools/ui_harness/harness_main.cpp`):**
-  - Added `--test-overlays` verifying **306/306** framebuffer assertions across all 4 Overlay HUD corners × 3 styles × Top/Bottom RA toasts, Volume/Brightness OSD shifting and clearing, System Toasts, and RA progress/challenge indicators.
+- **Hidden Folder Toggle & Cursor Safety (`main/main.cpp`):**
+  - Moved the `Y` Show Hidden toggle out of the `else if (total > 0)` guard in `UiScreen::Browser` so users can always reveal hidden folders even when all entries in a directory are hidden.
+  - Reset `cursor = 0` and `window_start = 0` when enabling Show Hidden (bringing top-sorted hidden folders straight into view) and added safe `window_start` / relative-cursor clamping after hiding folders in `Browser` or ROMs in `RomOptions`, with toast feedback for every hide/unhide/toggle action.
+  - Added immediate `g_index.reload_hidden_list()` + `g_index.invalidate_all_dirs()` hooks whenever `/sdcard/.gbhidden` is deleted, moved, or renamed via the File Manager.
+- **Context-Aware Browser Indicators & Empty-Folder Prompt (`main/ui/menu_renderer.hpp`, `main/ui/menu_renderer.cpp`, `main/main.cpp`):**
+  - Added `bool show_hidden` to `MenuRenderer::render_menu()` to draw a bordered accent **`HID`** pill in the footer (dynamically shrinking `footer_max_px` so labels never collide with the pill or item counter), render centered empty-directory guidance (`Folder is empty` / `Press Y to show hidden items` or `No ROMs or folders found`), and suppress the scrollbar on empty views.
+  - Switched the Browser footer to context-sensitive prompts across empty, hidden-folder, visible-folder, and ROM selections (`X:Unhide`, `X:Hide`, `X:Opts`, `Y:ShowHid` / `Y:HideHid`).
+- **10-Language Localization & Host UI Verification (`tools/i18n/*.json`, `main/ui/i18n_table.inc`, `main/ui/font_unicode.inc`, `tools/ui_harness/harness_main.cpp`):**
+  - Translated all 20 new hidden-item/footer strings plus 6 previously untranslated strings across all 9 non-English catalogs (`957/957` ok, `0` missing/invalid in `gen_i18n.py --check`).
+  - Added `browser_hidden_mode` and `browser_empty` audit screens to the host UI harness, verified with `0` layout/truncation/overlap/glyph issues across all 10 languages in Synthwave & Pip-Boy plus `306/306` passing overlay pixel assertions.
 
 ---
 
-### Previous Release Summary — v1.2.5
+### Previous Release Summaries
 
-- **Softcore RetroAchievements (`rcheevos` v12.5.0):** SD-paged metadata (`RC_CLIENT_SLIM`, `0 B` text in gameplay RAM), compact 20-byte conditions (`RC_COMPACT_CONDITIONS`), pre-launch set loading, 0 mA gameplay Wi-Fi park with wake-on-unlock and exit/sleep/power-off sync, plus Vivado 2025.2 RA-enabled `gameboy.bit.hs` and `gba.bit.hs`.
-- **10-Language UI & Unicode Font System:** Native-script localization across English, German, Spanish, French, Italian, Portuguese, Simplified Chinese, Japanese, Korean, and Hindi in all 13 themes.
-- **PlayStation (`jeremy.PSX`), Global Box-Art Scraper & Zero-Wear Cheat Cache:** Optional-slot parity fixing `"Cannot open State 1"`, 4×8 KiB paged-window PNG decoder with Cloudflare `1.1.1.1` fallback DNS, 60 FPS Pip-Boy ROM browser art caching, and persistent pre-launch SD cheat catalogs (`/sdcard/system/cht_cache/`).
+- **v1.2.6:** Unified in-game overlay compositor so RetroAchievements 5-second unlock banners never collide with or get dismissed early by the **Overlay HUD** (including multi-line **Compact Box** layouts) or **Volume / Brightness OSD** bars, exact post-render toast timing with OOM retry, and a 306-assertion pixel overlay test suite.
+- **v1.2.5:** Softcore **RetroAchievements** (`rcheevos` v12.5.0 with SD-paged metadata, compact 20-byte conditions, pre-launch set loading, 0 mA gameplay Wi-Fi park, and RA-enabled `gameboy.bit.hs`/`gba.bit.hs`), **10-language Unicode UI**, **PlayStation (`jeremy.PSX`)** optional-slot parity, paged-window PNG box-art scraping with Cloudflare `1.1.1.1` fallback DNS, 60 FPS Pip-Boy browsing, and persistent zero-wear SD cheat caches.
 
 ---
 
