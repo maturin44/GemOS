@@ -313,7 +313,8 @@ public:
                      bool batt_charging,
                      bool docked = false,
                      uint32_t dock_gamepads = 0,
-                     const char* art_placeholder = nullptr);
+                     const char* art_placeholder = nullptr,
+                     bool show_hidden = false);
 
     void render_splash(hal::FpgaBus& fpga);
     void render_about(hal::FpgaBus& fpga, int scroll_offset, int& out_max_scroll);
