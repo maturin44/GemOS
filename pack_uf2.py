@@ -135,8 +135,20 @@ def build_uf2(
     print(f"Wrote {out_path} ({len(out)} bytes, blocks={num_blocks}, segments=[{seg_desc}])")
 
 
+def get_uf2_filename(version: str | None = None) -> str:
+    return f"gem_os_v{version or get_version()}.uf2"
+
+
 if __name__ == "__main__":
-    build_uf2(Path("build/gem_os.bin"), Path("partitions.csv"), Path("build/gem_os.uf2"))
-    root_uf2 = Path("gem_os.uf2")
-    root_uf2.write_bytes(Path("build/gem_os.uf2").read_bytes())
-    print(f"Copied build/gem_os.uf2 -> {root_uf2}")
+    uf2_name = get_uf2_filename()
+    build_uf2_path = Path("build") / uf2_name
+    build_uf2(Path("build/gem_os.bin"), Path("partitions.csv"), build_uf2_path)
+    for old_uf2 in Path("build").glob("gem_os*.uf2"):
+        if old_uf2.name != uf2_name:
+            old_uf2.unlink()
+    for old_uf2 in Path(".").glob("gem_os*.uf2"):
+        if old_uf2.name != uf2_name:
+            old_uf2.unlink()
+    root_uf2 = Path(uf2_name)
+    root_uf2.write_bytes(build_uf2_path.read_bytes())
+    print(f"Copied {build_uf2_path} -> {root_uf2}")
