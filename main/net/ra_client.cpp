@@ -1314,7 +1314,17 @@ void RetroAchievementsClient::reset_game() {
     }
 }
 
+void RetroAchievementsClient::discard_held_game_set() {
+    hold_game_set_ = false;
+    if (!held_set_) return;
+    if (!held_set_->tmp_file.empty()) std::remove(held_set_->tmp_file.c_str());
+    if (in_flight_http_ > 0) --in_flight_http_;
+    delete held_set_;
+    held_set_ = nullptr;
+}
+
 void RetroAchievementsClient::end_game_session() {
+    discard_held_game_set();
     if (!session_active_ && !game_loading_) return;
     ++http_gen_;
     ++game_gen_;
@@ -1599,10 +1609,35 @@ void RetroAchievementsClient::poll_responses() {
         CompletedHttpResp* item = nullptr;
         while (xQueueReceive(resp_queue_, &item, 0) == pdTRUE) {
             if (item) {
+                if (hold_game_set_ && item->is_game_sets && !item->tmp_file.empty() &&
+                    item->http_status == 200 && session_active_ && item->generation == http_gen_) {
+                    // Park the downloaded set on SD; parse it after the core has booted so the
+                    // ROM/bitstream load sees the full heap. in_flight_http_ stays counted so
+                    // Wi-Fi and ra_http are not released while it is pending.
+                    if (held_set_) {
+                        dispatch_one(*held_set_);
+                        delete held_set_;
+                    }
+                    held_set_ = item;
+                    RA_LOGI("RA game set (%s) held on SD until the core has booted (free=%u, largest=%u)",
+                            item->tmp_file.c_str(),
+                            static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                            static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+                    continue;
+                }
                 dispatch_one(*item);
                 delete item;
             }
         }
+    }
+    if (held_set_ && !hold_game_set_) {
+        CompletedHttpResp* parked = held_set_;
+        held_set_ = nullptr;
+        RA_LOGI("RA parsing held game set (free=%u, largest=%u)",
+                static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+        dispatch_one(*parked);
+        delete parked;
     }
     if (!session_active_ && !game_loading_ &&
         auth_state_ != RaAuthState::SigningIn &&

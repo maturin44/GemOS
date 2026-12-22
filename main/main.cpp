@@ -1552,7 +1552,7 @@ static void sync_ra_before_power_event(bool unload_game_first, uint32_t timeout_
                                 title ? TR(title) : TRW("SYNCING ACHIEVEMENTS...", 40),
                                 sub ? TR(sub) : TRW("Please wait... (B:Skip)", 40));
         }
-        // Release the 28.8 KiB UI strip immediately while the static banner stays in FPGA VRAM
+        // Release the 11.5 KiB UI strip immediately while the static banner stays in FPGA VRAM
         // so Wi-Fi wake + mbedTLS have maximum contiguous SRAM (especially during Sleep sync!).
         g_ui.release_strip();
     };
@@ -3580,7 +3580,7 @@ static void ui_task(void*) {
         // Reclaim ALL menu/art/browser RAM FIRST so RA loading runs with ~215-235 KiB free SRAM!
         reclaim_menu_ram_for_gameplay(ret_scr);
         g_ui.render_message(g_fpga, TRW("RETROACHIEVEMENTS", 40), TRW("Loading set... (B:Skip)", 40));
-        // Release the 28.8 KiB UI strip immediately while the static message stays in FPGA VRAM!
+        // Release the 11.5 KiB UI strip immediately while the static message stays in FPGA VRAM!
         g_ui.release_strip();
 
         g_wifi.clear_auto_wake_cooldown();
@@ -3593,6 +3593,10 @@ static void ui_task(void*) {
             g_wifi.park_now();
             return;
         }
+        // A large achievement set is parsed into ~100+ KiB of resident internal SRAM. Park the
+        // downloaded set on SD and parse it once the core has booted, so the bitstream/ROM load
+        // below runs with the full heap instead of whatever the parsed set leaves behind.
+        g_ra.set_hold_game_set(true);
 
         // Wait up to 18 seconds for cold Wi-Fi wake + login + gameid + achievementsets + startsession
         // BEFORE booting the FPGA core. Pressing B skips immediately into the game.
@@ -3600,6 +3604,7 @@ static void ui_task(void*) {
         bool prev_b = true;
         while (g_ra.is_loading() || g_ra.in_flight_http() > 0) {
             g_ra.poll_responses();
+            if (g_ra.has_held_game_set()) break;
             if (!g_ra.is_loading() && g_ra.in_flight_http() == 0) break;
             if (esp_timer_get_time() >= deadline_us) {
                 ESP_LOGW(TAG, "RA pre-launch load timed out; continuing launch");
@@ -3665,6 +3670,9 @@ static void ui_task(void*) {
         if (g_ra.is_session_active()) {
             // Pre-launch RA load already completed! Attach live FPGA bus reader & reset triggers for frame 0.
             g_ra.attach_bus_reader(ra_bus_cb, ra_yield_cb);
+            // Core has booted: if a large achievement set was parked on SD during pre-launch,
+            // parse it now (the main loop's poll_responses() does the work).
+            g_ra.set_hold_game_set(false);
         } else if (g_ra.config().enabled && !ra_prelaunch_skipped) {
             // Fallback for unprobed physical cartridges (MD5 scanned during launch_physical_cart)
             g_ra.begin_game_session(
@@ -3679,6 +3687,7 @@ static void ui_task(void*) {
                 g_launcher->active_ra_rom_hash(),
                 g_launcher->active_ra_rom_hash_fallback());
         }
+        g_ra.set_hold_game_set(false);
         ra_prelaunch_skipped = false;
         if ((!ra_wants_network() || !g_ra.needs_live_network()) && g_wifi.is_radio_awake()) {
             g_ra.release_idle_worker();

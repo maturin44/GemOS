@@ -239,6 +239,14 @@ public:
     // (automatically respawns on next unlock/ping). Safe to call from Core 1.
     void release_idle_worker();
 
+    // Large achievement sets are downloaded to SD and then parsed into ~100+ KiB of internal
+    // SRAM that stays resident for the whole session. While `hold` is true the downloaded
+    // set is parked on SD (RAM untouched) instead of being parsed, so the FPGA core / ROM
+    // can be loaded with the maximum free heap. Clearing the hold parses the parked set on
+    // the next poll_responses(). Ending the session discards it.
+    void set_hold_game_set(bool hold) { hold_game_set_ = hold; }
+    bool has_held_game_set() const { return held_set_ != nullptr; }
+
     // Direct access for unit testing / diagnostics
     bool     is_session_active() const { return session_active_; }
     bool     is_loading() const { return game_loading_; }
@@ -296,6 +304,7 @@ private:
     bool                waiting_login_for_game_{false};
     bool                pending_fallback_load_{false};
     bool                defer_http_dispatch_{false};
+    bool                hold_game_set_{false};
     std::string         pending_game_hash_;
     std::string         active_rom_hash_;
     std::string         fallback_rom_hash_;
@@ -309,6 +318,8 @@ private:
     uint32_t            in_flight_http_{0};
     uint32_t            in_flight_awards_{0};
     std::vector<PendingHttpReq*> deferred_reqs_;
+    CompletedHttpResp*  held_set_{nullptr}; // spilled r=achievementsets parked while hold_game_set_
+    void                discard_held_game_set();
 
     std::deque<RaToast> toast_queue_;
     RaProgressState     progress_state_{};
