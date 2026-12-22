@@ -65,9 +65,11 @@ struct CrashBreadcrumb {
     uint32_t free_sram;
     uint32_t largest_sram;
     uint32_t stack_hwm;
+    uint32_t last_fail_size; // size of the most recent failed heap allocation since the phase was set
+    uint32_t fail_count;     // number of failed heap allocations since the phase was set
     char     phase[32];
 };
-static constexpr uint32_t kCrashCrumbMagic = 0x47454D31u; // "GEM1"
+static constexpr uint32_t kCrashCrumbMagic = 0x47454D32u; // "GEM2"
 static RTC_NOINIT_ATTR CrashBreadcrumb g_crash_crumb;
 
 static void set_crash_crumb(const char* phase) {
@@ -75,6 +77,8 @@ static void set_crash_crumb(const char* phase) {
     g_crash_crumb.free_sram    = static_cast<uint32_t>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     g_crash_crumb.largest_sram = static_cast<uint32_t>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     g_crash_crumb.stack_hwm    = static_cast<uint32_t>(uxTaskGetStackHighWaterMark(nullptr)) * sizeof(StackType_t);
+    g_crash_crumb.last_fail_size = 0;
+    g_crash_crumb.fail_count     = 0;
     std::snprintf(g_crash_crumb.phase, sizeof(g_crash_crumb.phase), "%s", phase ? phase : "");
 }
 
@@ -9061,6 +9065,12 @@ static void ui_task(void*) {
 
 static void heap_alloc_failed_hook(size_t requested_size, uint32_t caps, const char* function_name) {
     if (xPortInIsrContext()) return;
+    // Record the failure in the RTC breadcrumb (cheap, no allocation) so a following panic reset can be
+    // attributed to an out-of-memory abort even when the throttled log line below never gets printed.
+    if (g_crash_crumb.magic == kCrashCrumbMagic) {
+        g_crash_crumb.last_fail_size = static_cast<uint32_t>(requested_size);
+        ++g_crash_crumb.fail_count;
+    }
     static std::atomic<bool> s_in_hook{false};
     if (s_in_hook.exchange(true, std::memory_order_acq_rel)) return;
     static std::atomic<int64_t> s_last_log_us{0};
@@ -9148,11 +9158,13 @@ extern "C" void app_main(void) {
         char note[200];
         if (g_crash_crumb.magic == kCrashCrumbMagic) {
             g_crash_crumb.phase[sizeof(g_crash_crumb.phase) - 1] = '\0';
-            std::snprintf(note, sizeof(note), "reset=%s last_phase='%s' free=%lu largest=%lu stack_hwm=%lu",
+            std::snprintf(note, sizeof(note), "reset=%s last_phase='%s' free=%lu largest=%lu stack_hwm=%lu failed_allocs=%lu last_fail=%luB",
                           reset_reason_name(rst_reason), g_crash_crumb.phase,
                           static_cast<unsigned long>(g_crash_crumb.free_sram),
                           static_cast<unsigned long>(g_crash_crumb.largest_sram),
-                          static_cast<unsigned long>(g_crash_crumb.stack_hwm));
+                          static_cast<unsigned long>(g_crash_crumb.stack_hwm),
+                          static_cast<unsigned long>(g_crash_crumb.fail_count),
+                          static_cast<unsigned long>(g_crash_crumb.last_fail_size));
         } else {
             std::snprintf(note, sizeof(note), "reset=%s (no breadcrumb)", reset_reason_name(rst_reason));
         }

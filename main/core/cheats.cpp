@@ -5055,6 +5055,21 @@ bool CheatEngine::load_for_rom(SystemType sys,
     }
 
     // Cold path: build persistent cache ONCE into buffered temp files, then atomically rename.
+    // Building the catalog opens two temp files and grows std::string / std::vector buffers; with C++
+    // exceptions disabled a failed operator new aborts the whole device (panic reset). When internal RAM is
+    // too fragmented/low (e.g. big ROMs that leave the heap with only ~10 KB contiguous), skip cheats for
+    // this session instead of crashing the launch. The cache will be built on a later, roomier launch.
+    {
+        const size_t free_now    = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+        const size_t largest_now = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+        if (free_now < 32 * 1024u || largest_now < 16 * 1024u) {
+            ESP_LOGW(TAG, "Low RAM (free=%u largest=%u): skipping cheat catalog build for this session",
+                     static_cast<unsigned>(free_now), static_cast<unsigned>(largest_now));
+            detach_cache_paths();
+            cht_path_.clear();
+            return false;
+        }
+    }
     ensure_cheat_cache_dir();
     const std::string idx_tmp = idx_path_ + ".tmp";
     const std::string dat_tmp = dat_path_ + ".tmp";
