@@ -884,6 +884,7 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
         uint32_t total = 0;
         uint32_t next_yield_bytes = 4 * 1024 * 1024;
         bool used_async = false;
+        size_t used_chunk_sz = 0;
 
         // For large files (>= 128 KiB), overlap Core 0 SDMMC reads with Core 1 QSPI writes
         // via a double-buffered ping-pong DMA pipeline (matching stock background_io).
@@ -893,20 +894,23 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
 
             AsyncReadState ast{};
             ast.fd        = fd.fd;
-            ast.chunk_sz  = chunk_sz;
             ast.max_bytes = max_bytes;
-            ast.buf[0]    = static_cast<uint8_t*>(heap_caps_malloc(chunk_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
-            ast.buf[1]    = static_cast<uint8_t*>(heap_caps_malloc(chunk_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
-            if (!ast.buf[0] || !ast.buf[1]) {
+            // Step the ping-pong chunk size down (32 -> 16 -> 8 KiB) until both buffers fit so a
+            // fragmented internal heap degrades gracefully instead of dropping to the sync path.
+            for (; chunk_sz >= 8 * 1024; chunk_sz /= 2) {
+                ast.chunk_sz = chunk_sz;
+                ast.buf[0]   = static_cast<uint8_t*>(heap_caps_malloc(chunk_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+                ast.buf[1]   = static_cast<uint8_t*>(heap_caps_malloc(chunk_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+                if (ast.buf[0] && ast.buf[1]) break;
                 heap_caps_free(ast.buf[0]);
                 heap_caps_free(ast.buf[1]);
                 ast.buf[0] = ast.buf[1] = nullptr;
-                if (chunk_sz > 16 * 1024) {
-                    chunk_sz = 16 * 1024;
-                    ast.chunk_sz = chunk_sz;
-                    ast.buf[0] = static_cast<uint8_t*>(heap_caps_malloc(chunk_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
-                    ast.buf[1] = static_cast<uint8_t*>(heap_caps_malloc(chunk_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
-                }
+            }
+            if (ast.buf[0] && ast.buf[1]) {
+                used_chunk_sz = ast.chunk_sz;
+            } else {
+                ESP_LOGW(TAG, "Async ROM buffers unavailable (largest DMA block=%u B); using sync path",
+                         static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL)));
             }
 
             if (ast.buf[0] && ast.buf[1]) {
@@ -975,7 +979,7 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
         if (!used_async) {
             size_t chunk_sz = (expected_total >= 32 * 1024) ? (32 * 1024) : (16 * 1024);
             uint8_t* buf = nullptr;
-            for (size_t try_sz : {chunk_sz, size_t{16 * 1024}, size_t{8 * 1024}}) {
+            for (size_t try_sz : {chunk_sz, size_t{16 * 1024}, size_t{8 * 1024}, size_t{4 * 1024}}) {
                 if (try_sz > chunk_sz) continue;
                 buf = static_cast<uint8_t*>(heap_caps_malloc(try_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
                 if (buf) {
@@ -983,7 +987,13 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
                     break;
                 }
             }
-            if (!buf) return ESP_ERR_NO_MEM;
+            if (!buf) {
+                ESP_LOGE(TAG, "No DMA buffer for file %u (free=%u, largest=%u)", file_id,
+                         static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL)),
+                         static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL)));
+                return ESP_ERR_NO_MEM;
+            }
+            used_chunk_sz = chunk_sz;
 
             const size_t word_align = (ws == hal::WordSize::Bits64) ? 8u
                                     : (ws == hal::WordSize::Bits32) ? 4u
@@ -1042,9 +1052,10 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
         if (out_size) *out_size = total;
         const int64_t ms = std::max<int64_t>(1, (esp_timer_get_time() - t_start) / 1000);
         const float mbps = (static_cast<float>(total) / (1024.0f * 1024.0f)) / (static_cast<float>(ms) / 1000.0f);
-        ESP_LOGI(TAG, "Loaded file %u (%lu bytes) from %s in %lld ms (%.1f MB/s%s)",
+        ESP_LOGI(TAG, "Loaded file %u (%lu bytes) from %s in %lld ms (%.1f MB/s%s, %u KiB chunks)",
                  file_id, static_cast<unsigned long>(total), path.c_str(),
-                 static_cast<long long>(ms), mbps, used_async ? ", async" : "");
+                 static_cast<long long>(ms), mbps, used_async ? ", async" : "",
+                 static_cast<unsigned>(used_chunk_sz / 1024));
         return ESP_OK;
     }
     return ESP_FAIL;
@@ -2119,11 +2130,20 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core, const
     return launch_external_core(core, selected_files, rom_path.empty() ? core.name : make_rom_title(rom_path));
 }
 
+static void log_launch_heap(const char* what) {
+    ESP_LOGI(TAG, "Heap before %s: internal free=%u largest=%u, DMA largest=%u",
+             what,
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL)));
+}
+
 esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core,
                                              const std::vector<std::string>& selected_files,
                                              const std::string& display_title) {
     last_launch_error_.clear();
     if (running_) exit_game();
+    log_launch_heap("external core launch");
 
     auto fail_launch = [&](esp_err_t err, const std::string& msg) -> esp_err_t {
         last_launch_error_ = msg;
@@ -2518,6 +2538,7 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core,
 esp_err_t CoreLauncher::launch_rom(SystemType sys, const std::string& rom_path) {
     if (running_) exit_game();
     ESP_LOGI(TAG, "Launching ROM: %s", rom_path.c_str());
+    log_launch_heap("ROM launch");
     active_phys_cart_     = {};
     active_ext_core_id_.clear();
     active_ext_files_.clear();

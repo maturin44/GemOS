@@ -3527,6 +3527,25 @@ static void ui_task(void*) {
         g_ui.release_strip();
     };
 
+    // Frees the UI-owned buffers (CRT frame buffers, box-art cache, 28.8 KiB DMA strip, marquee
+    // text and the open index handle) right BEFORE a core is programmed/loaded. Menu themes keep
+    // these allocated while browsing, which previously left only ~43 KiB internal SRAM with a
+    // 12.8 KiB largest block during large ROM loads (e.g. 8 MiB GBA), forcing slow/fragile
+    // fallback DMA buffers. Call after the static "LOADING..." message has been drawn; the strip is
+    // re-allocated on demand by the loading progress bar once the ROM buffers are in place.
+    auto reclaim_ui_ram_for_launch = [&]() __attribute__((noinline)) {
+        const size_t free_before    = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+        const size_t largest_before = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+        g_ui.clear_marquee();
+        g_ui.release_strip();
+        g_index.close_index_file();
+        ESP_LOGI(TAG, "Pre-launch UI RAM reclaim: free %u -> %u B, largest %u -> %u B",
+                 static_cast<unsigned>(free_before),
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(largest_before),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+    };
+
     bool ra_prelaunch_skipped = false;
 
     auto ra_preload_before_launch = [&](gamebub::core::SystemType sys,
@@ -3962,6 +3981,7 @@ static void ui_task(void*) {
             g_wifi.park_now();
         }
         g_ui.render_message(g_fpga, TRW("LOADING CORE...", 40), show_title);
+        reclaim_ui_ram_for_launch();
         stage_pending_cheats(cheat_key);
 
         g_launcher->set_progress_callback([show_title](uint8_t pct, bool bar_only) {
@@ -3996,6 +4016,7 @@ static void ui_task(void*) {
                 g_wifi.park_now();
             }
             g_ui.render_message(g_fpga, TRW("LOADING GAME...", 40), rom_title);
+            reclaim_ui_ram_for_launch();
             stage_pending_cheats(full_path);
             g_launcher->set_progress_callback([rom_title](uint8_t pct, bool bar_only) {
                 g_ui.render_loading_progress(g_fpga, TRW("LOADING GAME...", 40), rom_title, pct, bar_only);
