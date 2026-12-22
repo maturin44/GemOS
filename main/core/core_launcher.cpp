@@ -841,7 +841,7 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
     };
 
     uint32_t cur_hz = max_hz;
-    for (int attempt = 0; attempt < 2; ++attempt) {
+    for (int attempt = 0; attempt < 3; ++attempt) {
         if (attempt > 0) {
             if (::lseek(fd.fd, 0, SEEK_SET) < 0) return ESP_FAIL;
             cur_hz = std::max<uint32_t>(2'000'000u, cur_hz / 2u);
@@ -1041,18 +1041,28 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
 
         if (err != ESP_OK) return err;
 
-        uint32_t end_req[4] = {cmd::FILE_WRITE_END, file_id, total, 0};
-        err = run_cmd(end_req, {}, 1000);
-        if (err != ESP_OK) return err;
-
+        // Check for dropped SPI requests BEFORE FILE_WRITE_END: cores that validate the stream
+        // (e.g. CRC/size) reject END after an overflow, which used to abort without a retry.
         uint32_t irq_pending = 0;
-        if (fpga_.read_u32(reg::CTRL_IRQ_PENDING, irq_pending) == ESP_OK &&
-            (irq_pending & reg::irq::SPI_REQ_OVERFLOW)) {
+        const bool overflowed = fpga_.read_u32(reg::CTRL_IRQ_PENDING, irq_pending) == ESP_OK &&
+                                (irq_pending & reg::irq::SPI_REQ_OVERFLOW);
+        if (overflowed) {
             ESP_LOGE(TAG, "FPGA SPI request FIFO overflow on file %u @ %lu Hz (IRQ=0x%08lX)",
                      file_id, static_cast<unsigned long>(cur_hz), static_cast<unsigned long>(irq_pending));
             fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_REQ_OVERFLOW);
-            if (attempt == 0) continue;
+            if (attempt < 2) continue;
             return ESP_FAIL;
+        }
+
+        uint32_t end_req[4] = {cmd::FILE_WRITE_END, file_id, total, 0};
+        err = run_cmd(end_req, {}, 1000);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "File %u END rejected after %lu B @ %lu Hz (attempt %d, IRQ=0x%08lX, %s, %u KiB chunks)",
+                     file_id, static_cast<unsigned long>(total), static_cast<unsigned long>(cur_hz),
+                     attempt, static_cast<unsigned long>(irq_pending), used_async ? "async" : "sync",
+                     static_cast<unsigned>(used_chunk_sz / 1024));
+            if (attempt < 2) continue; // restart the upload slower; START resets the core's state
+            return err;
         }
 
         if (out_size) *out_size = total;
