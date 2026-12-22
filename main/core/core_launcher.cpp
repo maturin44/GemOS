@@ -806,6 +806,48 @@ void async_reader_task(void* arg) {
     vTaskDelete(nullptr);
 }
 
+// Per-core/per-file QSPI upload speed that actually worked, learned automatically when the
+// default (files.json max_transfer_speed, or 10 MHz) was too fast for the core's memory bus to
+// drain (CRC/size rejection or FPGA SPI FIFO flags). Persisted so later launches start at a
+// known-good speed instead of failing once first. Delete the file to reset.
+static constexpr const char* kXferSpeedFile = "/sdcard/.gemos/xfer_speed.txt";
+
+static std::vector<std::pair<std::string, uint32_t>>& learned_xfer_speeds() {
+    static std::vector<std::pair<std::string, uint32_t>> v;
+    static bool loaded = false;
+    if (!loaded) {
+        loaded = true;
+        if (FILE* f = std::fopen(kXferSpeedFile, "r")) {
+            char key[96];
+            unsigned hz = 0;
+            while (std::fscanf(f, "%95s %u", key, &hz) == 2) {
+                if (hz >= 500'000u) v.emplace_back(key, hz);
+            }
+            std::fclose(f);
+        }
+    }
+    return v;
+}
+
+static uint32_t learned_xfer_speed(const std::string& key) {
+    for (const auto& e : learned_xfer_speeds()) if (e.first == key) return e.second;
+    return 0;
+}
+
+static void remember_xfer_speed(const std::string& key, uint32_t hz) {
+    auto& v = learned_xfer_speeds();
+    bool found = false;
+    for (auto& e : v) {
+        if (e.first == key) { if (e.second == hz) return; e.second = hz; found = true; }
+    }
+    if (!found) v.emplace_back(key, hz);
+    ::mkdir("/sdcard/.gemos", 0777);
+    if (FILE* f = std::fopen(kXferSpeedFile, "w")) {
+        for (const auto& e : v) std::fprintf(f, "%s %u\n", e.first.c_str(), static_cast<unsigned>(e.second));
+        std::fclose(f);
+    }
+}
+
 } // namespace
 
 esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& path,
@@ -840,6 +882,20 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
         }
     };
 
+    // External cores only: start from the speed that worked last time for this core + file slot.
+    const std::string speed_key = active_ext_core_id_.empty()
+                                      ? std::string()
+                                      : (active_ext_core_id_ + "/" + std::to_string(file_id));
+    const uint32_t requested_hz = max_hz;
+    if (!speed_key.empty()) {
+        const uint32_t learned = learned_xfer_speed(speed_key);
+        if (learned != 0 && learned < max_hz) {
+            ESP_LOGI(TAG, "File %u: using learned upload speed %lu Hz for %s (default %lu Hz)",
+                     file_id, static_cast<unsigned long>(learned), speed_key.c_str(),
+                     static_cast<unsigned long>(max_hz));
+            max_hz = learned;
+        }
+    }
     uint32_t cur_hz = max_hz;
     for (int attempt = 0; attempt < 3; ++attempt) {
         if (attempt > 0) {
@@ -1065,6 +1121,9 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
             return err;
         }
 
+        if (!speed_key.empty() && cur_hz < requested_hz) {
+            remember_xfer_speed(speed_key, cur_hz);
+        }
         if (out_size) *out_size = total;
         const int64_t ms = std::max<int64_t>(1, (esp_timer_get_time() - t_start) / 1000);
         const float mbps = (static_cast<float>(total) / (1024.0f * 1024.0f)) / (static_cast<float>(ms) / 1000.0f);
