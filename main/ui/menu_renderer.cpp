@@ -4993,8 +4993,9 @@ void MenuRenderer::draw_settings_row_in_strip(int sy, int ry, SettingsItem item,
         case SettingsItem::HomeStyle:
             draw_text_in_strip(sy, 18, ry + 1, TRW("Home UI Style", 18), c_text, 18);
             draw_text_in_strip(sy, 166, ry + 1,
-                               st.ui_classic ? TRW("< Classic >", 22) : TRW("< Modern >", 22),
-                               st.ui_classic ? c_amber : c_accent, 22);
+                               st.ui_minimal ? TRW("< Minimal >", 22)
+                                             : st.ui_classic ? TRW("< Classic >", 22) : TRW("< Modern >", 22),
+                               st.ui_minimal ? c_good : st.ui_classic ? c_amber : c_accent, 22);
             break;
         case SettingsItem::UiTheme:
             draw_text_in_strip(sy, 18, ry + 1, TRW("UI Theme...", 18), c_accent, 18);
@@ -5481,7 +5482,8 @@ void MenuRenderer::render_settings_hub(hal::FpgaBus& fpga, int selected_cat, con
     const std::string disp_sub = TRF("Vol %d%%  Bri %d%%  %s  %s",
                                      (static_cast<int>(st.volume) * 100 + 127) / 255,
                                      static_cast<int>(st.brightness * 100.0f + 0.5f),
-                                     st.ui_classic ? TRW("Classic", 12) : TRW("Modern", 12),
+                                     st.ui_minimal ? TRW("Minimal", 12)
+                                                   : st.ui_classic ? TRW("Classic", 12) : TRW("Modern", 12),
                                      ui_theme_short_label(st.ui_theme));
     std::string dock_sub;
     if (st.docked) {
@@ -5608,7 +5610,7 @@ void MenuRenderer::render_settings_category(hal::FpgaBus& fpga,
         } else if (cur_item == SettingsItem::PipBoyOptions) {
             info_line = TRW("Pip-Boy color, CRT sound & box-art filter", 41);
         } else {
-            info_line = TRW("Home Style switches Modern / Classic UI", 41);
+            info_line = TRW("Home Style: Modern / Classic / Minimal", 41);
         }
     } else if (cat == SettingsCategory::System) {
         const SettingsItem cur_item =

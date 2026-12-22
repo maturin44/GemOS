@@ -163,6 +163,7 @@ static bool  g_dock_use_builtin = false;// false: TV (HDMI), true: Built-in scre
 static bool  g_dock_swap_abxy  = false; // Swap A/B & X/Y on docked controllers
 static bool  g_power_on_hold   = false; // 1-second power-on hold (deep sleep wake stub)
 static bool  g_ui_classic      = false; // false: Modern Home, true: Classic direct ROM Browser
+static bool  g_ui_minimal      = false; // true: Modern Home, but ROM Browser is a full-width text list (no box art)
 static gamebub::ui::UiTheme g_ui_theme = gamebub::ui::UiTheme::Synthwave;
 static gamebub::i18n::Lang  g_ui_lang  = gamebub::i18n::Lang::English;
 static gamebub::ui::PipBoyColor  g_pipboy_color      = gamebub::ui::PipBoyColor::Green;
@@ -1128,6 +1129,7 @@ static void save_sys_settings(uint8_t volume, float brightness) {
     nvs_set_u8(nvs.handle, "auto_dim", static_cast<uint8_t>(std::clamp(g_auto_dim_mode, 0, 3)));
     nvs_set_u8(nvs.handle, "pwr_hold", g_power_on_hold ? 1 : 0);
     nvs_set_u8(nvs.handle, "ui_cls",   g_ui_classic ? 1 : 0);
+    nvs_set_u8(nvs.handle, "ui_min",   g_ui_minimal ? 1 : 0);
     nvs_set_u8(nvs.handle, "ui_thm",   static_cast<uint8_t>(g_ui_theme));
     nvs_set_u8(nvs.handle, "pb_col",   static_cast<uint8_t>(g_pipboy_color));
     nvs_set_u8(nvs.handle, "pb_ban",   static_cast<uint8_t>(g_pipboy_banner));
@@ -1155,6 +1157,7 @@ static void load_sys_settings(uint8_t& volume, float& brightness) {
     g_auto_dim_mode     = 1;
     g_power_on_hold     = false;
     g_ui_classic        = false;
+    g_ui_minimal        = false;
     g_ui_theme          = gamebub::ui::UiTheme::Synthwave;
     g_ui_lang           = gamebub::i18n::Lang::English;
     g_pipboy_color      = gamebub::ui::PipBoyColor::Green;
@@ -1180,6 +1183,10 @@ static void load_sys_settings(uint8_t& volume, float& brightness) {
         if (nvs_get_u8(nvs.handle, "auto_dim", &ad)  == ESP_OK) g_auto_dim_mode = std::clamp<int>(ad, 0, 3);
         if (nvs_get_u8(nvs.handle, "pwr_hold", &ph)  == ESP_OK) g_power_on_hold = (ph != 0);
         if (nvs_get_u8(nvs.handle, "ui_cls",   &uc)  == ESP_OK) g_ui_classic = (uc != 0);
+        {
+            uint8_t um = 0;
+            if (nvs_get_u8(nvs.handle, "ui_min", &um) == ESP_OK) g_ui_minimal = (um != 0) && !g_ui_classic;
+        }
         if (nvs_get_u8(nvs.handle, "ui_thm",   &ut)  == ESP_OK &&
             ut < static_cast<uint8_t>(gamebub::ui::UiTheme::Count)) {
             g_ui_theme = static_cast<gamebub::ui::UiTheme>(ut);
@@ -2452,6 +2459,7 @@ static void ui_task(void*) {
         st.power_on_hold    = g_power_on_hold;
         st.usb_jtag_mode    = (g_usb.mode() == gamebub::hal::UsbMode::SerialJtag);
         st.ui_classic          = g_ui_classic;
+        st.ui_minimal          = g_ui_minimal;
         st.ui_theme            = g_ui_theme;
         st.pipboy_opts_summary = format_pipboy_opts_summary();
         st.perf_osd_enabled    = g_perf_osd.enabled;
@@ -4163,7 +4171,8 @@ static void ui_task(void*) {
                 uint32_t rel = (cursor >= window_start) ? (cursor - window_start) : 0;
                 if (rel < window.size() && !(window[rel].flags & 0x01)) {
                     auto sys = static_cast<gamebub::core::SystemType>(window[rel].system);
-                    if (gamebub::net::BoxArtScraper::is_supported(sys)) {
+                    // Minimal style: plain full-width ROM list, no box art panel and no art downloads.
+                    if (!g_ui_minimal && gamebub::net::BoxArtScraper::is_supported(sys)) {
                         show_art_panel = true;
                         std::string stem = gamebub::net::BoxArtScraper::strip_extension(window[rel].filename);
                         art = gamebub::net::BoxArtScraper::art_path_for(sys, stem.c_str());
@@ -4242,7 +4251,7 @@ static void ui_task(void*) {
                     browser_sel_art_enqueued = false;
                 }
                 // Prefetch next 2 visible supported ROMs only while Wi-Fi is already active (never wakes parked radio)
-                if (allow_scrape_enqueue && wifi_active) {
+                if (!g_ui_minimal && allow_scrape_enqueue && wifi_active) {
                     for (uint32_t pf = 1; pf <= 2 && (rel + pf) < window.size(); ++pf) {
                         const auto& entry = window[rel + pf];
                         if (!(entry.flags & 0x01)) {
@@ -7428,10 +7437,21 @@ static void ui_task(void*) {
                         break;
                     case SI::HomeStyle:
                         if (edge(cur.a, prev.a) || edge(cur.left, prev.left) || edge(cur.right, prev.right)) {
-                            g_ui_classic = !g_ui_classic;
+                            // Cycle Modern -> Classic -> Minimal -> Modern
+                            const bool fwd = !edge(cur.left, prev.left);
+                            if (!g_ui_classic && !g_ui_minimal) {
+                                if (fwd) g_ui_classic = true; else g_ui_minimal = true;
+                            } else if (g_ui_classic) {
+                                g_ui_classic = false;
+                                g_ui_minimal = !fwd;
+                            } else {
+                                g_ui_minimal = false;
+                                g_ui_classic = !fwd;
+                            }
                             save_sys_settings(g_dac.get_volume(), g_user_brightness);
-                            show_toast(g_ui_classic ? TRW("Classic ROM Browser enabled", 38)
-                                                    : TRW("Modern Home Screen enabled", 38), needs_redraw);
+                            show_toast(g_ui_minimal ? TRW("Minimal ROM List enabled", 38)
+                                                    : g_ui_classic ? TRW("Classic ROM Browser enabled", 38)
+                                                                   : TRW("Modern Home Screen enabled", 38), needs_redraw);
                         }
                         break;
                     case SI::UiTheme:
