@@ -2533,6 +2533,33 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core,
         if ((err = load_file_to_fpga(slot.id, load_path, slot.address, max_hz, slot.word_size,
                                      &loaded_sz, nullptr, nullptr, 0, show_prog,
                                      rom_overrides.empty() ? nullptr : &rom_overrides)) != ESP_OK) {
+            if (core.id == "alanswx.MCR" && slot.id == 0) {
+                // The MCR host rejects FILE_WRITE_END when the CRC32 it computed over the received
+                // bytes is not a known game, the byte count is wrong, or a write errored. Log what
+                // the SD file looks like and what the FPGA actually received so the cause is clear.
+                uint32_t sd_crc = 0, sd_len = 0;
+                if (FILE* df = std::fopen(load_path.c_str(), "rb")) {
+                    uint8_t tmp[512];
+                    size_t  n;
+                    while ((n = std::fread(tmp, 1, sizeof(tmp), df)) > 0) {
+                        sd_crc = esp_rom_crc32_le(sd_crc, tmp, n);
+                        sd_len += static_cast<uint32_t>(n);
+                    }
+                    std::fclose(df);
+                }
+                uint32_t r_magic = 0, r_dbg = 0, r_size = 0, r_crc = 0, r_flags = 0;
+                fpga_.read_u32(0x800, r_magic);
+                fpga_.read_u32(0x804, r_dbg);
+                fpga_.read_u32(0x810, r_size);
+                fpga_.read_u32(0x818, r_crc);
+                fpga_.read_u32(0x81c, r_flags);
+                ESP_LOGE(TAG, "MCR ROM rejected: SD file %lu B crc32=%08lX | FPGA magic=%08lX status=%08lX "
+                              "file0_size=%lu rx_crc=%08lX flags=%lX (bit1=game_known; status bit7=load_error)",
+                         static_cast<unsigned long>(sd_len), static_cast<unsigned long>(sd_crc),
+                         static_cast<unsigned long>(r_magic), static_cast<unsigned long>(r_dbg),
+                         static_cast<unsigned long>(r_size), static_cast<unsigned long>(r_crc),
+                         static_cast<unsigned long>(r_flags));
+            }
             return fail_launch(err, TRF("Failed loading %s", slot.label.c_str()));
         }
         if (is_cheat_rom_slot) {
