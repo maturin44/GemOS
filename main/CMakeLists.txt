@@ -2,6 +2,7 @@ idf_component_register(
     SRCS
         "main.cpp"
         "panic_capture.cpp"
+        "nothrow_new.cpp"
         "hal/fpga_bus.cpp"
         "hal/lcd_ili9806e.cpp"
         "hal/backlight.cpp"

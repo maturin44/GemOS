@@ -3209,11 +3209,22 @@ GbaBiosHookInfo CheatEngine::inspect_gba_bios(const std::string& bios_path) {
     ScopedFile f(std::fopen(bios_path.c_str(), "rb"));
     if (!f) return info;
 
-    std::unique_ptr<uint32_t[]> words(new (std::nothrow) uint32_t[4096]);
-    if (!words) return info;
-    if (std::fread(words.get(), 4, 4096, f.get()) != 4096) return info;
+    // Stream the 16 KiB BIOS through a small stack buffer: only word 6 (IRQ vector) and the index of the last
+    // non-zero word are needed, so there is no reason to demand a contiguous 16 KiB heap block at launch time.
+    constexpr size_t kWords      = 4096;
+    constexpr size_t kChunkWords = 64;
+    uint32_t chunk[kChunkWords];
+    uint32_t vec6_w   = 0;
+    uint32_t last_nz_w = 0; // 1 + index of the last non-zero word (0 if the BIOS is all zeros)
+    for (size_t base = 0; base < kWords; base += kChunkWords) {
+        if (std::fread(chunk, 4, kChunkWords, f.get()) != kChunkWords) return info;
+        if (base == 0) vec6_w = chunk[6];
+        for (size_t i = 0; i < kChunkWords; ++i) {
+            if (chunk[i] != 0u) last_nz_w = static_cast<uint32_t>(base + i + 1u);
+        }
+    }
 
-    const uint32_t vec6 = words[6]; // Offset 0x0018 (ARM IRQ vector)
+    const uint32_t vec6 = vec6_w; // Offset 0x0018 (ARM IRQ vector)
     if ((vec6 & 0xFF00'0000u) != 0xEA00'0000u) return info;
 
     int32_t off24 = static_cast<int32_t>(vec6 & 0x00FF'FFFFu);
@@ -3222,10 +3233,7 @@ GbaBiosHookInfo CheatEngine::inspect_gba_bios(const std::string& bios_path) {
     if (target >= 0x3E00u || (target & 3u) != 0u) return info;
 
     // Scan backwards from 0x4000 for trailing all-zero padding words (leave 1 guard word)
-    uint32_t last_nz = 4096;
-    while (last_nz > 0 && words[last_nz - 1] == 0u) {
-        --last_nz;
-    }
+    const uint32_t last_nz = last_nz_w;
     const uint32_t cave_word_idx = last_nz + 1u; // 4-byte guard after last used word
     if (cave_word_idx + 20u > 4096u) return info; // Need at least 20 words (80 bytes)
 
