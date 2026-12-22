@@ -1,4 +1,4 @@
-# GEM OS v1.2.7
+# GEM OS v1.2.8
 
 Custom C++20 / ESP-IDF firmware for the **Game Bub (Rev 4)** open-source FPGA handheld (ESP32-S3 + Xilinx XC7A35T).
 
@@ -18,11 +18,9 @@ Custom C++20 / ESP-IDF firmware for the **Game Bub (Rev 4)** open-source FPGA ha
 
 ---
 
-## Highlights (New in v1.2.7)
+## Highlights (New in v1.2.8)
 
-- **Fixed Hidden Folders Getting Stuck Invisible:** Pressing **`Y`** in the ROM Browser now works even when every folder or ROM in the current directory is hidden (previously `Y` was ignored in empty views), automatically jumps to the top of the list so revealed folders appear immediately, and pops a confirmation toast when toggling hidden items or hiding/unhiding a folder.
-- **Clear Hide / Unhide / Show Hidden Indicators Everywhere:** The ROM Browser footer now dynamically reflects what is highlighted (**`X:Hide`** on folders, **`X:Unhide`** on hidden folders, **`X:Opts`** on ROMs, and **`Y:ShowHid` / `Y:HideHid`**), displays a persistent **`HID`** badge in the footer whenever Show Hidden mode is active, and shows a centered **`Folder is empty / Press Y to show hidden items`** prompt in empty directories—fully localized across all **10 languages** and **13 themes** (including Pip-Boy CRT).
-- **Instant `.gbhidden` Sync in File Manager:** Deleting, renaming, or moving `/sdcard/.gbhidden` in the built-in File Manager now immediately refreshes the ROM Browser's hidden list without requiring a reboot.
+- **Large GBA ROMs Like Tactics Ogre Load Reliably:** GEM OS now frees the menu's themed-screen and box-art memory right before launching any GB / GBC / GBA game or external core, so big ROMs (such as the 8 MiB *Tactics Ogre*) no longer start with a nearly full, fragmented RAM. ROM loading also adapts to whatever memory is available instead of silently falling back to a slower mode. Every core benefits, not just GBA.
 
 ---
 
@@ -44,23 +42,17 @@ Custom C++20 / ESP-IDF firmware for the **Game Bub (Rev 4)** open-source FPGA ha
 
 ---
 
-## What's New in v1.2.7 (Technical Recap vs. v1.2.6)
+## What's New in v1.2.8 (Technical Recap vs. v1.2.7)
 
-- **Hidden Folder Toggle & Cursor Safety (`main/main.cpp`):**
-  - Moved the `Y` Show Hidden toggle out of the `else if (total > 0)` guard in `UiScreen::Browser` so users can always reveal hidden folders even when all entries in a directory are hidden.
-  - Reset `cursor = 0` and `window_start = 0` when enabling Show Hidden (bringing top-sorted hidden folders straight into view) and added safe `window_start` / relative-cursor clamping after hiding folders in `Browser` or ROMs in `RomOptions`, with toast feedback for every hide/unhide/toggle action.
-  - Added immediate `g_index.reload_hidden_list()` + `g_index.invalidate_all_dirs()` hooks whenever `/sdcard/.gbhidden` is deleted, moved, or renamed via the File Manager.
-- **Context-Aware Browser Indicators & Empty-Folder Prompt (`main/ui/menu_renderer.hpp`, `main/ui/menu_renderer.cpp`, `main/main.cpp`):**
-  - Added `bool show_hidden` to `MenuRenderer::render_menu()` to draw a bordered accent **`HID`** pill in the footer (dynamically shrinking `footer_max_px` so labels never collide with the pill or item counter), render centered empty-directory guidance (`Folder is empty` / `Press Y to show hidden items` or `No ROMs or folders found`), and suppress the scrollbar on empty views.
-  - Switched the Browser footer to context-sensitive prompts across empty, hidden-folder, visible-folder, and ROM selections (`X:Unhide`, `X:Hide`, `X:Opts`, `Y:ShowHid` / `Y:HideHid`).
-- **10-Language Localization & Host UI Verification (`tools/i18n/*.json`, `main/ui/i18n_table.inc`, `main/ui/font_unicode.inc`, `tools/ui_harness/harness_main.cpp`):**
-  - Translated all 20 new hidden-item/footer strings plus 6 previously untranslated strings across all 9 non-English catalogs (`957/957` ok, `0` missing/invalid in `gen_i18n.py --check`).
-  - Added `browser_hidden_mode` and `browser_empty` audit screens to the host UI harness, verified with `0` layout/truncation/overlap/glyph issues across all 10 languages in Synthwave & Pip-Boy plus `306/306` passing overlay pixel assertions.
+- **Pre-Launch UI RAM Reclaim (`main/main.cpp`):** Added `reclaim_ui_ram_for_launch()`, called right after the static "LOADING GAME..." / "LOADING CORE..." message in `launch_rom_unified` (GB/GBC/GBA) and `launch_external_with_slots` (all external cores). It releases the CRT frame buffers, box-art cache and 28.8 KiB DMA strip (`MenuRenderer::release_strip()`), the marquee text and the open index file handle. Previously these were only freed after launch, which left ~43 KiB internal SRAM with a 12.8 KiB largest block during an 8 MiB GBA load. The loading progress bar re-allocates the strip on demand.
+- **Adaptive ROM DMA Buffers (`main/core/core_launcher.cpp`):** `load_file_to_fpga()` now steps the async ping-pong chunk size 32 -> 16 -> 8 KiB until both buffers fit (instead of 32/16 then the sync path), adds a 4 KiB floor to the sync path, and logs the chosen chunk size plus free / largest-block sizes when a buffer cannot be allocated.
+- **Launch Heap Diagnostics:** `launch_rom()` and `launch_external_core()` log internal free / largest block and DMA largest block, and the reclaim logs before/after sizes, to make future memory reports easy to diagnose.
 
 ---
 
 ### Previous Release Summaries
 
+- **v1.2.7:** Fixed the `Y` Show Hidden toggle in fully-hidden folders, added context-aware Hide / Unhide / Show Hidden footer hints with a `HID` badge and empty-folder prompt (10 languages, 13 themes), and instant `.gbhidden` sync from the File Manager.
 - **v1.2.6:** Unified in-game overlay compositor so RetroAchievements 5-second unlock banners never collide with or get dismissed early by the **Overlay HUD** (including multi-line **Compact Box** layouts) or **Volume / Brightness OSD** bars, exact post-render toast timing with OOM retry, and a 306-assertion pixel overlay test suite.
 - **v1.2.5:** Softcore **RetroAchievements** (`rcheevos` v12.5.0 with SD-paged metadata, compact 20-byte conditions, pre-launch set loading, 0 mA gameplay Wi-Fi park, and RA-enabled `gameboy.bit.hs`/`gba.bit.hs`), **10-language Unicode UI**, **PlayStation (`jeremy.PSX`)** optional-slot parity, paged-window PNG box-art scraping with Cloudflare `1.1.1.1` fallback DNS, 60 FPS Pip-Boy browsing, and persistent zero-wear SD cheat caches.
 
@@ -74,7 +66,7 @@ idf.py build
 python3 pack_uf2.py
 ```
 
-Copy `gem_os_v1.2.7.uf2` (standalone prebuilt UF2 at the repository root, attached to each [GitHub Release](../../releases), and also written to `build/gem_os_v<VERSION>.uf2`) onto the Game Bub `GAME BUB` DFU UF2 drive.
+Copy `gem_os_v1.2.8.uf2` (standalone prebuilt UF2 at the repository root, attached to each [GitHub Release](../../releases), and also written to `build/gem_os_v<VERSION>.uf2`) onto the Game Bub `GAME BUB` DFU UF2 drive.
 
 ---
 
