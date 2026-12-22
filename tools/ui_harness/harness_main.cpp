@@ -637,6 +637,21 @@ static std::vector<ScreenEntry> build_screen_registry() {
         };
         ui.render_settings_category(fpga, SettingsCategory::DisplayAudio, items, 5, make_settings_view(theme, false));
     }});
+    s.push_back({"settings_cat_display_minimal", [](MenuRenderer& ui, hal::FpgaBus& fpga, UiTheme theme, i18n::Lang) {
+        using SI = SettingsItem;
+        std::vector<SI> items = {
+            SI::Volume, SI::Brightness, SI::AutoDim, SI::PerfHudConfig,
+            SI::HomeStyle, SI::UiTheme, SI::PipBoyOptions
+        };
+        SettingsViewState st = make_settings_view(theme, false);
+        st.ui_minimal = true;
+        ui.render_settings_category(fpga, SettingsCategory::DisplayAudio, items, 4, st);
+    }});
+    s.push_back({"settings_hub_minimal", [](MenuRenderer& ui, hal::FpgaBus& fpga, UiTheme theme, i18n::Lang) {
+        SettingsViewState st = make_settings_view(theme, false);
+        st.ui_minimal = true;
+        ui.render_settings_hub(fpga, 0, st);
+    }});
     s.push_back({"settings_cat_emulation", [](MenuRenderer& ui, hal::FpgaBus& fpga, UiTheme theme, i18n::Lang) {
         using SI = SettingsItem;
         std::vector<SI> items = {

@@ -1,6 +1,8 @@
 idf_component_register(
     SRCS
         "main.cpp"
+        "panic_capture.cpp"
+        "nothrow_new.cpp"
         "hal/fpga_bus.cpp"
         "hal/lcd_ili9806e.cpp"
         "hal/backlight.cpp"
@@ -58,3 +60,6 @@ idf_component_register(
 
 target_compile_options(${COMPONENT_LIB} PRIVATE -std=gnu++20 -Wall -Wextra -Wno-missing-field-initializers)
 target_compile_definitions(${COMPONENT_LIB} PRIVATE GEM_OS_VERSION="${PROJECT_VER}")
+
+# Capture the crash site (PC / cause / backtrace) in RTC memory on panic; shown in the next boot banner.
+target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_panic_handler")

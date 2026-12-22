@@ -3209,11 +3209,22 @@ GbaBiosHookInfo CheatEngine::inspect_gba_bios(const std::string& bios_path) {
     ScopedFile f(std::fopen(bios_path.c_str(), "rb"));
     if (!f) return info;
 
-    std::unique_ptr<uint32_t[]> words(new (std::nothrow) uint32_t[4096]);
-    if (!words) return info;
-    if (std::fread(words.get(), 4, 4096, f.get()) != 4096) return info;
+    // Stream the 16 KiB BIOS through a small stack buffer: only word 6 (IRQ vector) and the index of the last
+    // non-zero word are needed, so there is no reason to demand a contiguous 16 KiB heap block at launch time.
+    constexpr size_t kWords      = 4096;
+    constexpr size_t kChunkWords = 64;
+    uint32_t chunk[kChunkWords];
+    uint32_t vec6_w   = 0;
+    uint32_t last_nz_w = 0; // 1 + index of the last non-zero word (0 if the BIOS is all zeros)
+    for (size_t base = 0; base < kWords; base += kChunkWords) {
+        if (std::fread(chunk, 4, kChunkWords, f.get()) != kChunkWords) return info;
+        if (base == 0) vec6_w = chunk[6];
+        for (size_t i = 0; i < kChunkWords; ++i) {
+            if (chunk[i] != 0u) last_nz_w = static_cast<uint32_t>(base + i + 1u);
+        }
+    }
 
-    const uint32_t vec6 = words[6]; // Offset 0x0018 (ARM IRQ vector)
+    const uint32_t vec6 = vec6_w; // Offset 0x0018 (ARM IRQ vector)
     if ((vec6 & 0xFF00'0000u) != 0xEA00'0000u) return info;
 
     int32_t off24 = static_cast<int32_t>(vec6 & 0x00FF'FFFFu);
@@ -3222,10 +3233,7 @@ GbaBiosHookInfo CheatEngine::inspect_gba_bios(const std::string& bios_path) {
     if (target >= 0x3E00u || (target & 3u) != 0u) return info;
 
     // Scan backwards from 0x4000 for trailing all-zero padding words (leave 1 guard word)
-    uint32_t last_nz = 4096;
-    while (last_nz > 0 && words[last_nz - 1] == 0u) {
-        --last_nz;
-    }
+    const uint32_t last_nz = last_nz_w;
     const uint32_t cave_word_idx = last_nz + 1u; // 4-byte guard after last used word
     if (cave_word_idx + 20u > 4096u) return info; // Need at least 20 words (80 bytes)
 
@@ -3996,6 +4004,26 @@ std::string CheatEngine::resolve_cheat_file(SystemType sys, const std::string& r
 
 bool CheatEngine::has_cheat_file(SystemType sys, const std::string& rom_path) {
     return !resolve_cheat_file(sys, rom_path).empty();
+}
+
+bool CheatEngine::catalog_cache_cold(SystemType sys, const std::string& rom_path,
+                                     const std::string& explicit_cht_path) {
+    std::string cht = explicit_cht_path;
+    if (cht.empty()) cht = resolve_cheat_file(infer_system(sys, rom_path), rom_path);
+    if (cht.empty()) return false; // no cheat file -> nothing to build
+    struct stat cst{};
+    if (stat(cht.c_str(), &cst) != 0 || cst.st_size <= 0) return false;
+    std::string idx, dat;
+    cheat_cache_paths(cht, idx, dat);
+    struct stat ist{};
+    if (idx.empty() || stat(idx.c_str(), &ist) != 0 || stat(dat.c_str(), &ist) != 0) return true;
+    ScopedFile f(std::fopen(idx.c_str(), "rb"));
+    CheatCacheHeader hdr{};
+    if (!f || std::fread(&hdr, sizeof(hdr), 1, f.get()) != 1) return true;
+    return !(hdr.magic == kCheatCacheMagic && hdr.version == kCheatCacheVer &&
+             hdr.record_size == sizeof(CheatCatalogRecord) &&
+             hdr.cht_size == static_cast<uint32_t>(cst.st_size) &&
+             hdr.cht_mtime == static_cast<int64_t>(cst.st_mtime));
 }
 
 bool CheatEngine::delete_cheat_file(SystemType sys, const std::string& rom_path) {
@@ -5055,6 +5083,21 @@ bool CheatEngine::load_for_rom(SystemType sys,
     }
 
     // Cold path: build persistent cache ONCE into buffered temp files, then atomically rename.
+    // Building the catalog opens two temp files and grows std::string / std::vector buffers; with C++
+    // exceptions disabled a failed operator new aborts the whole device (panic reset). When internal RAM is
+    // too fragmented/low (e.g. big ROMs that leave the heap with only ~10 KB contiguous), skip cheats for
+    // this session instead of crashing the launch. The cache will be built on a later, roomier launch.
+    {
+        const size_t free_now    = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+        const size_t largest_now = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+        if (free_now < 32 * 1024u || largest_now < 16 * 1024u) {
+            ESP_LOGW(TAG, "Low RAM (free=%u largest=%u): skipping cheat catalog build for this session",
+                     static_cast<unsigned>(free_now), static_cast<unsigned>(largest_now));
+            detach_cache_paths();
+            cht_path_.clear();
+            return false;
+        }
+    }
     ensure_cheat_cache_dir();
     const std::string idx_tmp = idx_path_ + ".tmp";
     const std::string dat_tmp = dat_path_ + ".tmp";

@@ -84,6 +84,7 @@ struct SettingsViewState {
     bool        power_on_hold{false};
     bool        usb_jtag_mode{false};
     bool        ui_classic{false};
+    bool        ui_minimal{false};
     UiTheme     ui_theme{UiTheme::Synthwave};
     std::string pipboy_opts_summary;
     bool        perf_osd_enabled{false};

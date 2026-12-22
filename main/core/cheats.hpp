@@ -170,6 +170,10 @@ public:
     static bool        delete_physical_cart_cheat_file(const PhysicalCartInfo& cart);
     static std::string resolve_cheat_file(SystemType sys, const std::string& rom_path);
     static bool        has_cheat_file(SystemType sys, const std::string& rom_path);
+    // True when a .cht exists for this ROM but its persistent SD catalog cache is absent/stale, i.e. the next
+    // load_for_rom() would take the RAM-hungry cold build path. Cheap: two stat() calls + one header read.
+    static bool        catalog_cache_cold(SystemType sys, const std::string& rom_path,
+                                          const std::string& explicit_cht_path = {});
     static bool        delete_cheat_file(SystemType sys, const std::string& rom_path);
     static size_t      count_cheats_in_file(const std::string& cht_path);
 

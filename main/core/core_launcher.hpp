@@ -317,6 +317,12 @@ private:
     std::string           pending_cheat_rom_;
     std::vector<uint16_t> pending_cheat_indices_;
     void                  apply_pending_cheats_before_start(const std::string& rom_path);
+    // Builds the persistent SD cheat catalog (cold path of CheatEngine::load_for_rom) BEFORE the core bitstream
+    // and ROM are loaded, while internal RAM is still at its most contiguous. The later load_for_rom() call then
+    // only has to read the small cache. No-op when no .cht exists or the cache is already valid.
+    void                  prewarm_cheat_catalog(SystemType sys, const std::string& rom_path, uint32_t sav_size,
+                                                bool is_cgb, const GbaBiosHookInfo* gba_bios,
+                                                bool snes_wram_direct, const std::string* explicit_cht = nullptr);
     void                  prepare_stream_rom_cheats(SystemType eff_sys,
                                                     const std::string& rom_path,
                                                     uint32_t rom_sdram_base,

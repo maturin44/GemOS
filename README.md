@@ -1,4 +1,4 @@
-# GEM OS v1.2.7
+# GEM OS v1.2.8
 
 Custom C++20 / ESP-IDF firmware for the **Game Bub (Rev 4)** open-source FPGA handheld (ESP32-S3 + Xilinx XC7A35T).
 
@@ -18,11 +18,13 @@ Custom C++20 / ESP-IDF firmware for the **Game Bub (Rev 4)** open-source FPGA ha
 
 ---
 
-## Highlights (New in v1.2.7)
+## Highlights (New in v1.2.8)
 
-- **Fixed Hidden Folders Getting Stuck Invisible:** Pressing **`Y`** in the ROM Browser now works even when every folder or ROM in the current directory is hidden (previously `Y` was ignored in empty views), automatically jumps to the top of the list so revealed folders appear immediately, and pops a confirmation toast when toggling hidden items or hiding/unhiding a folder.
-- **Clear Hide / Unhide / Show Hidden Indicators Everywhere:** The ROM Browser footer now dynamically reflects what is highlighted (**`X:Hide`** on folders, **`X:Unhide`** on hidden folders, **`X:Opts`** on ROMs, and **`Y:ShowHid` / `Y:HideHid`**), displays a persistent **`HID`** badge in the footer whenever Show Hidden mode is active, and shows a centered **`Folder is empty / Press Y to show hidden items`** prompt in empty directories—fully localized across all **10 languages** and **13 themes** (including Pip-Boy CRT).
-- **Instant `.gbhidden` Sync in File Manager:** Deleting, renaming, or moving `/sdcard/.gbhidden` in the built-in File Manager now immediately refreshes the ROM Browser's hidden list without requiring a reboot.
+- **Fixed Crash / Reboot When Launching Big Games (e.g. Tactics Ogre):** Launching large-memory games with RetroAchievements enabled could crash and reboot the console (USB disconnect). The root cause was a toolchain quirk where "allocate or return null" requests aborted the firmware instead of failing gracefully; every system and external core benefits from the fix.
+- **Bally Midway MCR Arcade Cores Now Load:** MCR3 and MCR3 Mono games (Tapper, Timber, Journey, Discs of Tron, Rampage, Power Drive, Star Guards, Sarge, Max RPM, Demolition Derby…) previously failed with *Failed loading MCR ROM*. GEM OS now detects a rejected upload, automatically retries at a lower transfer speed, and remembers the speed that worked for that core—no core-author changes required.
+- **New "Minimal" Home Style:** **Settings › Display & Audio › Home UI Style** now cycles **Modern → Classic → Minimal**. Minimal keeps the Modern Home dashboard, but **Play Game** opens a plain full-width, old-school ROM list with no box art and no art downloads. Themes and all 10 languages still apply.
+- **Achievements Load After the Game Boots:** Large RetroAchievements sets are downloaded before launch but only parsed once the core is running, leaving roughly 100 KB more memory free while the ROM loads. Cheats are never skipped: the cheat catalog is built before the core loads.
+- **Friendlier Diagnostics:** The boot banner and Monitor now report the last launch phase, the reset reason, and the PC/backtrace of any crash, and expected low-memory probes no longer spam the log.
 
 ---
 
@@ -34,7 +36,7 @@ Custom C++20 / ESP-IDF firmware for the **Game Bub (Rev 4)** open-source FPGA ha
 - **Official Game Bub Dock Support:** Plug-and-play HDMI TV output with live hot-dock/undock switching (plus an optional **Dock Display** setting to keep the built-in LCD active while docked), up to 4 USB/Bluetooth controllers, and automatic USB HID mouse/keyboard/lightgun routing when supported by dock firmware.
 - **13 Built-In UI Themes & Curved Pip-Boy CRT Mode:** Live-preview **Theme Picker** spanning Modern and Classic modes with custom Home hero artwork, plus a dedicated **Pip-Boy CRT** experience offering 5 phosphor colors, 7 selectable hero banners (including customizable Vault Door numbers), 60 FPS animated scanline sweeps even while displaying ROM box art, optional monochrome phosphor box-art filtering, tube sleep/wake animations, and optional FPGA-synthesized CRT menu sound effects.
 - **Pre-Launch & Live Cheat Engine (6 Systems + Physical Cartridges):** Download and configure GameShark, Action Replay, and Game Genie cheats from **ROM / Cartridge Options** for **GB, GBC, GBA, NES, SNES, and Mega Drive / Genesis**—plus physical GBA and opt-in GB/GBC cartridges—backed by full-ROM CRC32/No-Intro matching, a **Cheat Source Picker**, on-screen manual search, persistent zero-rewrite SD catalog caching, and strictly offline in-game toggling (auto-hidden when no `.cht` exists).
-- **Modern Home Dashboard (+ Classic Mode):** Clean 5-tile dashboard (**Play Games**, **Launch Core**, **File Manager**, **Settings**, **Power & Cartridge**), categorized Settings submenus, floating **Power Menu**, smooth ping-pong marquee + smart truncation, debounced controls, and a **Classic Mode** toggle to boot straight into the ROM browser.
+- **Modern Home Dashboard (+ Classic & Minimal Styles):** Clean 5-tile dashboard (**Play Games**, **Launch Core**, **File Manager**, **Settings**, **Power & Cartridge**), categorized Settings submenus, floating **Power Menu**, smooth ping-pong marquee + smart truncation, debounced controls, a **Classic** style that boots straight into the ROM browser, and a **Minimal** style with a plain full-width ROM list (no box art).
 - **Fast ROM Indexing & Built-In SD File Manager:** Single-pass in-RAM indexing with instant session folder caching, quick folder/ROM hiding with live `HID` mode indicators, plus on-device **Move**, **Copy**, **Rename**, **Delete**, and **New Folder** tools.
 - **Smart Dual-Source Box Art (`GB`, `GBC`, `GBA`, `NES`, `SNES`, `MD`):** Automatically wakes parked Wi-Fi when browsing titles missing box art, scrapes `libretro-thumbnails` with an indexed **LaunchBox Games DB** fallback for ROM hacks, homebrews, and ModRetro titles, and supports per-ROM refresh, batch scraping, paged-window PNG decoding, and optional Pip-Boy phosphor color-matching.
 - **Customizable In-Game Performance & Power HUD:** Minimal toggleable 2-bit monochrome overlay displaying real-time **FPS**, **Power Draw (mA)**, **Battery %**, **CPU %**, **Free SRAM**, **FPGA Stall %**, and **Clock** in your chosen corner, style, and refresh rate—cleanly composited with RetroAchievements unlock toasts, challenge/progress pills, and Volume/Brightness bars.
@@ -44,23 +46,28 @@ Custom C++20 / ESP-IDF firmware for the **Game Bub (Rev 4)** open-source FPGA ha
 
 ---
 
-## What's New in v1.2.7 (Technical Recap vs. v1.2.6)
+## What's New in v1.2.8 (Technical Recap vs. v1.2.7)
 
-- **Hidden Folder Toggle & Cursor Safety (`main/main.cpp`):**
-  - Moved the `Y` Show Hidden toggle out of the `else if (total > 0)` guard in `UiScreen::Browser` so users can always reveal hidden folders even when all entries in a directory are hidden.
-  - Reset `cursor = 0` and `window_start = 0` when enabling Show Hidden (bringing top-sorted hidden folders straight into view) and added safe `window_start` / relative-cursor clamping after hiding folders in `Browser` or ROMs in `RomOptions`, with toast feedback for every hide/unhide/toggle action.
-  - Added immediate `g_index.reload_hidden_list()` + `g_index.invalidate_all_dirs()` hooks whenever `/sdcard/.gbhidden` is deleted, moved, or renamed via the File Manager.
-- **Context-Aware Browser Indicators & Empty-Folder Prompt (`main/ui/menu_renderer.hpp`, `main/ui/menu_renderer.cpp`, `main/main.cpp`):**
-  - Added `bool show_hidden` to `MenuRenderer::render_menu()` to draw a bordered accent **`HID`** pill in the footer (dynamically shrinking `footer_max_px` so labels never collide with the pill or item counter), render centered empty-directory guidance (`Folder is empty` / `Press Y to show hidden items` or `No ROMs or folders found`), and suppress the scrollbar on empty views.
-  - Switched the Browser footer to context-sensitive prompts across empty, hidden-folder, visible-folder, and ROM selections (`X:Unhide`, `X:Hide`, `X:Opts`, `Y:ShowHid` / `Y:HideHid`).
-- **10-Language Localization & Host UI Verification (`tools/i18n/*.json`, `main/ui/i18n_table.inc`, `main/ui/font_unicode.inc`, `tools/ui_harness/harness_main.cpp`):**
-  - Translated all 20 new hidden-item/footer strings plus 6 previously untranslated strings across all 9 non-English catalogs (`957/957` ok, `0` missing/invalid in `gen_i18n.py --check`).
-  - Added `browser_hidden_mode` and `browser_empty` audit screens to the host UI harness, verified with `0` layout/truncation/overlap/glyph issues across all 10 languages in Synthwave & Pip-Boy plus `306/306` passing overlay pixel assertions.
+- **Root-Cause Fix for the Tactics Ogre Panic (`main/nothrow_new.cpp`, `main/CMakeLists.txt`, `main/core/cheats.cpp`):**
+  - With `CONFIG_COMPILER_CXX_EXCEPTIONS=n` the toolchain's `operator new(size_t, std::nothrow_t)` calls the throwing `operator new`, which `abort()`s on out-of-memory. Every `new (std::nothrow)` guard in the firmware (~60 sites in 10 files) was therefore dead code. Decoded from the new panic banner: `abort ← operator new[](nothrow) ← CheatEngine::inspect_gba_bios (16 KiB BIOS buffer)`.
+  - Replaced the nothrow `operator new` / `new[]` with `malloc`-backed versions that return `nullptr`, and made `inspect_gba_bios` stream the BIOS through a 256 B stack buffer.
+  - Why that ROM: RetroAchievements keeps the parsed set in internal SRAM (no PSRAM). Tactics Ogre's set is ~110 KB, which left ~62 KB free (largest block ~24 KB) at launch.
+- **Launch-Time RAM (`main/net/ra_client.*`, `main/main.cpp`, `main/core/core_launcher.cpp`):**
+  - **Deferred set parse:** a spilled `r=achievementsets` response is parked on SD (`hold_game_set_` / `held_set_`) during pre-launch and parsed by `poll_responses()` after `on_game_launched` attaches the bus reader. Skipping with **B**, ending the session, or a failed launch discards it; Wi-Fi and the HTTP worker stay up while it is held. A Metroid Fusion trace shows the ROM loading with ~182 KB free before the parse.
+  - Transient UI RAM (marquee, UI strip, index file) is released before core launch; ROM DMA buffers step down 32 → 16 → 8 KiB (sync path floors at 4 KiB) instead of failing; expected allocation probes (`AllocProbeScope`) no longer log warnings.
+  - `CoreLauncher::prewarm_cheat_catalog` builds the cheat catalog before the bitstream/ROM load (GB/GBC/GBA/NES/SNES/external cores) so cheats are never skipped; a last-resort low-RAM gate remains only to prevent crashes.
+- **Crash & Boot Diagnostics (`main/panic_capture.*`, `main/main.cpp`):** `-Wl,--wrap=esp_panic_handler` stores the panic reason, PC, exception cause, fault address, task and a 12-frame backtrace in RTC memory, and the boot banner prints `Boot: reset=… last_phase=… free= largest= stack_hwm=` plus the previous panic. Crash breadcrumbs record launch phases and the last failed allocation.
+- **Adaptive External-Core File Upload (`main/core/core_launcher.cpp`):**
+  - MCR3/MCR3 Mono ROMs (232–512 KB) were rejected by the core at `FILE_WRITE_END` (CRC/size mismatch, SPI response-underflow flag) at the default 10 MHz QSPI clock, although the ROM on SD was byte-exact. The loader now checks the FPGA SPI flags before `FILE_WRITE_END` and, if the core rejects the upload, restarts it at ½ then ¼ speed (START resets the core's state).
+  - The speed that worked is saved per core/file slot in `/sdcard/.gemos/xfer_speed.txt` and used on later launches (delete the file to reset).
+  - External cores only use the overlapped SD-read pipeline for files ≥ 512 KiB, matching stock Game Bub firmware (`core/files.rs`); built-in cores keep the 128 KiB threshold.
+- **Minimal Home Style (`main/main.cpp`, `main/ui/menu_renderer.*`, `tools/i18n/*.json`, `tools/ui_harness/harness_main.cpp`):** new `ui_min` NVS flag, three-way Modern → Classic → Minimal cycle, `show_art_panel` forced off with all art scraping/prefetch skipped in Minimal, and Minimal labels/toasts/hints translated in all 9 non-English catalogs (`960/960` ok in `gen_i18n.py --check`); two new UI-harness screens verify the Minimal labels in all 10 languages (0 layout, truncation, overlap or glyph issues).
 
 ---
 
 ### Previous Release Summaries
 
+- **v1.2.7:** Fixed Hidden Folders getting stuck invisible (`Y` now works in fully hidden directories), context-aware `X:Hide` / `X:Unhide` / `Y:ShowHid` footer prompts with a persistent `HID` badge and empty-folder guidance across 10 languages, and instant `.gbhidden` sync from the File Manager.
 - **v1.2.6:** Unified in-game overlay compositor so RetroAchievements 5-second unlock banners never collide with or get dismissed early by the **Overlay HUD** (including multi-line **Compact Box** layouts) or **Volume / Brightness OSD** bars, exact post-render toast timing with OOM retry, and a 306-assertion pixel overlay test suite.
 - **v1.2.5:** Softcore **RetroAchievements** (`rcheevos` v12.5.0 with SD-paged metadata, compact 20-byte conditions, pre-launch set loading, 0 mA gameplay Wi-Fi park, and RA-enabled `gameboy.bit.hs`/`gba.bit.hs`), **10-language Unicode UI**, **PlayStation (`jeremy.PSX`)** optional-slot parity, paged-window PNG box-art scraping with Cloudflare `1.1.1.1` fallback DNS, 60 FPS Pip-Boy browsing, and persistent zero-wear SD cheat caches.
 
@@ -74,7 +81,7 @@ idf.py build
 python3 pack_uf2.py
 ```
 
-Copy `gem_os_v1.2.7.uf2` (standalone prebuilt UF2 at the repository root, attached to each [GitHub Release](../../releases), and also written to `build/gem_os_v<VERSION>.uf2`) onto the Game Bub `GAME BUB` DFU UF2 drive.
+Copy `gem_os_v1.2.8.uf2` (standalone prebuilt UF2 at the repository root, attached to each [GitHub Release](../../releases), and also written to `build/gem_os_v<VERSION>.uf2`) onto the Game Bub `GAME BUB` DFU UF2 drive.
 
 ---
 

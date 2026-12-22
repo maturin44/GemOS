@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <memory>
 #include <new>
 #include <vector>
 #include <dirent.h>
@@ -29,6 +30,9 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
+
+// Defined in main.cpp: records a phase + heap snapshot in RTC memory that survives panic resets.
+void gemos_set_crash_crumb(const char* phase);
 
 namespace gamebub::core {
 
@@ -802,6 +806,48 @@ void async_reader_task(void* arg) {
     vTaskDelete(nullptr);
 }
 
+// Per-core/per-file QSPI upload speed that actually worked, learned automatically when the
+// default (files.json max_transfer_speed, or 10 MHz) was too fast for the core's memory bus to
+// drain (CRC/size rejection or FPGA SPI FIFO flags). Persisted so later launches start at a
+// known-good speed instead of failing once first. Delete the file to reset.
+static constexpr const char* kXferSpeedFile = "/sdcard/.gemos/xfer_speed.txt";
+
+static std::vector<std::pair<std::string, uint32_t>>& learned_xfer_speeds() {
+    static std::vector<std::pair<std::string, uint32_t>> v;
+    static bool loaded = false;
+    if (!loaded) {
+        loaded = true;
+        if (FILE* f = std::fopen(kXferSpeedFile, "r")) {
+            char key[96];
+            unsigned hz = 0;
+            while (std::fscanf(f, "%95s %u", key, &hz) == 2) {
+                if (hz >= 500'000u) v.emplace_back(key, hz);
+            }
+            std::fclose(f);
+        }
+    }
+    return v;
+}
+
+static uint32_t learned_xfer_speed(const std::string& key) {
+    for (const auto& e : learned_xfer_speeds()) if (e.first == key) return e.second;
+    return 0;
+}
+
+static void remember_xfer_speed(const std::string& key, uint32_t hz) {
+    auto& v = learned_xfer_speeds();
+    bool found = false;
+    for (auto& e : v) {
+        if (e.first == key) { if (e.second == hz) return; e.second = hz; found = true; }
+    }
+    if (!found) v.emplace_back(key, hz);
+    ::mkdir("/sdcard/.gemos", 0777);
+    if (FILE* f = std::fopen(kXferSpeedFile, "w")) {
+        for (const auto& e : v) std::fprintf(f, "%s %u\n", e.first.c_str(), static_cast<unsigned>(e.second));
+        std::fclose(f);
+    }
+}
+
 } // namespace
 
 esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& path,
@@ -836,8 +882,22 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
         }
     };
 
+    // External cores only: start from the speed that worked last time for this core + file slot.
+    const std::string speed_key = active_ext_core_id_.empty()
+                                      ? std::string()
+                                      : (active_ext_core_id_ + "/" + std::to_string(file_id));
+    const uint32_t requested_hz = max_hz;
+    if (!speed_key.empty()) {
+        const uint32_t learned = learned_xfer_speed(speed_key);
+        if (learned != 0 && learned < max_hz) {
+            ESP_LOGI(TAG, "File %u: using learned upload speed %lu Hz for %s (default %lu Hz)",
+                     file_id, static_cast<unsigned long>(learned), speed_key.c_str(),
+                     static_cast<unsigned long>(max_hz));
+            max_hz = learned;
+        }
+    }
     uint32_t cur_hz = max_hz;
-    for (int attempt = 0; attempt < 2; ++attempt) {
+    for (int attempt = 0; attempt < 3; ++attempt) {
         if (attempt > 0) {
             if (::lseek(fd.fd, 0, SEEK_SET) < 0) return ESP_FAIL;
             cur_hz = std::max<uint32_t>(2'000'000u, cur_hz / 2u);
@@ -884,29 +944,38 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
         uint32_t total = 0;
         uint32_t next_yield_bytes = 4 * 1024 * 1024;
         bool used_async = false;
+        size_t used_chunk_sz = 0;
 
         // For large files (>= 128 KiB), overlap Core 0 SDMMC reads with Core 1 QSPI writes
         // via a double-buffered ping-pong DMA pipeline (matching stock background_io).
-        if (expected_total >= 128 * 1024) {
+        // External cores follow stock Game Bub firmware (core/files.rs): only files >= 512 KiB use
+        // the overlapped SD-read pipeline. Smaller files are read and then written strictly in
+        // sequence, so SD DMA never competes with the QSPI transfer to a core's slow memory bus.
+        const uint32_t async_min_bytes = active_ext_core_id_.empty() ? 128u * 1024u : 512u * 1024u;
+        if (expected_total >= async_min_bytes) {
             const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
             size_t chunk_sz = (largest >= 96 * 1024) ? (32 * 1024) : (16 * 1024);
 
             AsyncReadState ast{};
             ast.fd        = fd.fd;
-            ast.chunk_sz  = chunk_sz;
             ast.max_bytes = max_bytes;
-            ast.buf[0]    = static_cast<uint8_t*>(heap_caps_malloc(chunk_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
-            ast.buf[1]    = static_cast<uint8_t*>(heap_caps_malloc(chunk_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
-            if (!ast.buf[0] || !ast.buf[1]) {
+            // Step the ping-pong chunk size down (32 -> 16 -> 8 KiB) until both buffers fit so a
+            // fragmented internal heap degrades gracefully instead of dropping to the sync path.
+            AllocProbeScope probe_quiet;
+            for (; chunk_sz >= 8 * 1024; chunk_sz /= 2) {
+                ast.chunk_sz = chunk_sz;
+                ast.buf[0]   = static_cast<uint8_t*>(heap_caps_malloc(chunk_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+                ast.buf[1]   = static_cast<uint8_t*>(heap_caps_malloc(chunk_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+                if (ast.buf[0] && ast.buf[1]) break;
                 heap_caps_free(ast.buf[0]);
                 heap_caps_free(ast.buf[1]);
                 ast.buf[0] = ast.buf[1] = nullptr;
-                if (chunk_sz > 16 * 1024) {
-                    chunk_sz = 16 * 1024;
-                    ast.chunk_sz = chunk_sz;
-                    ast.buf[0] = static_cast<uint8_t*>(heap_caps_malloc(chunk_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
-                    ast.buf[1] = static_cast<uint8_t*>(heap_caps_malloc(chunk_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
-                }
+            }
+            if (ast.buf[0] && ast.buf[1]) {
+                used_chunk_sz = ast.chunk_sz;
+            } else {
+                ESP_LOGW(TAG, "Async ROM buffers unavailable (largest DMA block=%u B); using sync path",
+                         static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL)));
             }
 
             if (ast.buf[0] && ast.buf[1]) {
@@ -975,7 +1044,8 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
         if (!used_async) {
             size_t chunk_sz = (expected_total >= 32 * 1024) ? (32 * 1024) : (16 * 1024);
             uint8_t* buf = nullptr;
-            for (size_t try_sz : {chunk_sz, size_t{16 * 1024}, size_t{8 * 1024}}) {
+            AllocProbeScope probe_quiet;
+            for (size_t try_sz : {chunk_sz, size_t{16 * 1024}, size_t{8 * 1024}, size_t{4 * 1024}}) {
                 if (try_sz > chunk_sz) continue;
                 buf = static_cast<uint8_t*>(heap_caps_malloc(try_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
                 if (buf) {
@@ -983,7 +1053,13 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
                     break;
                 }
             }
-            if (!buf) return ESP_ERR_NO_MEM;
+            if (!buf) {
+                ESP_LOGE(TAG, "No DMA buffer for file %u (free=%u, largest=%u)", file_id,
+                         static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL)),
+                         static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL)));
+                return ESP_ERR_NO_MEM;
+            }
+            used_chunk_sz = chunk_sz;
 
             const size_t word_align = (ws == hal::WordSize::Bits64) ? 8u
                                     : (ws == hal::WordSize::Bits32) ? 4u
@@ -1025,26 +1101,40 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
 
         if (err != ESP_OK) return err;
 
-        uint32_t end_req[4] = {cmd::FILE_WRITE_END, file_id, total, 0};
-        err = run_cmd(end_req, {}, 1000);
-        if (err != ESP_OK) return err;
-
+        // Check for dropped SPI requests BEFORE FILE_WRITE_END: cores that validate the stream
+        // (e.g. CRC/size) reject END after an overflow, which used to abort without a retry.
         uint32_t irq_pending = 0;
-        if (fpga_.read_u32(reg::CTRL_IRQ_PENDING, irq_pending) == ESP_OK &&
-            (irq_pending & reg::irq::SPI_REQ_OVERFLOW)) {
+        const bool overflowed = fpga_.read_u32(reg::CTRL_IRQ_PENDING, irq_pending) == ESP_OK &&
+                                (irq_pending & reg::irq::SPI_REQ_OVERFLOW);
+        if (overflowed) {
             ESP_LOGE(TAG, "FPGA SPI request FIFO overflow on file %u @ %lu Hz (IRQ=0x%08lX)",
                      file_id, static_cast<unsigned long>(cur_hz), static_cast<unsigned long>(irq_pending));
             fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_REQ_OVERFLOW);
-            if (attempt == 0) continue;
+            if (attempt < 2) continue;
             return ESP_FAIL;
         }
 
+        uint32_t end_req[4] = {cmd::FILE_WRITE_END, file_id, total, 0};
+        err = run_cmd(end_req, {}, 1000);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "File %u END rejected after %lu B @ %lu Hz (attempt %d, IRQ=0x%08lX, %s, %u KiB chunks)",
+                     file_id, static_cast<unsigned long>(total), static_cast<unsigned long>(cur_hz),
+                     attempt, static_cast<unsigned long>(irq_pending), used_async ? "async" : "sync",
+                     static_cast<unsigned>(used_chunk_sz / 1024));
+            if (attempt < 2) continue; // restart the upload slower; START resets the core's state
+            return err;
+        }
+
+        if (!speed_key.empty() && cur_hz < requested_hz) {
+            remember_xfer_speed(speed_key, cur_hz);
+        }
         if (out_size) *out_size = total;
         const int64_t ms = std::max<int64_t>(1, (esp_timer_get_time() - t_start) / 1000);
         const float mbps = (static_cast<float>(total) / (1024.0f * 1024.0f)) / (static_cast<float>(ms) / 1000.0f);
-        ESP_LOGI(TAG, "Loaded file %u (%lu bytes) from %s in %lld ms (%.1f MB/s%s)",
+        ESP_LOGI(TAG, "Loaded file %u (%lu bytes) from %s in %lld ms (%.1f MB/s%s, %u KiB chunks)",
                  file_id, static_cast<unsigned long>(total), path.c_str(),
-                 static_cast<long long>(ms), mbps, used_async ? ", async" : "");
+                 static_cast<long long>(ms), mbps, used_async ? ", async" : "",
+                 static_cast<unsigned>(used_chunk_sz / 1024));
         return ESP_OK;
     }
     return ESP_FAIL;
@@ -1653,6 +1743,11 @@ esp_err_t CoreLauncher::launch_gb(const std::string& rom_path,
         }
     }
 
+    if (explicit_cht_path == nullptr || !explicit_cht_path->empty()) {
+        prewarm_cheat_catalog(is_dmg ? SystemType::GB : SystemType::GBC, rom_path, ram_size, !is_dmg, nullptr,
+                              false, explicit_cht_path);
+    }
+
     esp_err_t err = reprogram_with_lcd_guard(resolve_system_file("gameboy.bit.hs"), 8 * 1024 * 1024, true);
     if (err != ESP_OK) return err;
     if ((err = poll_status(cmd::STATUS_SETUP, 500)) != ESP_OK) return err;
@@ -1810,10 +1905,36 @@ esp_err_t CoreLauncher::launch_gba(const std::string& rom_path) {
     }
     const GbaDbEntry* db = has_json ? nullptr : lookup_gba_db(gba_hdr + 0xAC);
 
+    // Build the cheat catalog first (after RetroAchievements pre-load + UI RAM reclaim, before the bitstream and
+    // 8+ MiB ROM are loaded) so it never has to run against the fragmented heap left behind by the ROM load.
+    if (CheatEngine::catalog_cache_cold(SystemType::GBA, rom_path)) {
+        uint32_t pre_save_size = has_json ? json_cfg.save_size : (db ? db->save_size : 0u);
+        if (has_json ? json_cfg.save_autodetect : (db == nullptr)) {
+            // Save type is normally discovered while the ROM streams to the FPGA; the catalog needs it up front,
+            // so run the same scan over the file once (only when a cheat catalog actually has to be built).
+            ::gemos_set_crash_crumb("gba_cheat_prescan");
+            GbaSaveDetect pre_det{};
+            std::unique_ptr<uint8_t[]> sbuf(new (std::nothrow) uint8_t[4096]);
+            if (ScopedFile sf(std::fopen(rom_path.c_str(), "rb")); sf && sbuf) {
+                size_t n = 0;
+                uint32_t blocks = 0;
+                while (pre_det.save_code == 0 && (n = std::fread(sbuf.get(), 1, 4096, sf.get())) > 0) {
+                    gba_scan_chunk(&pre_det, sbuf.get(), n);
+                    if ((++blocks & 255u) == 0) vTaskDelay(1);
+                }
+            }
+            pre_save_size = pre_det.save_size;
+        }
+        const GbaBiosHookInfo pre_bios = CheatEngine::inspect_gba_bios(resolve_system_file("gba.bios.bin"));
+        prewarm_cheat_catalog(SystemType::GBA, rom_path, pre_save_size, false, &pre_bios, false);
+    }
+
+    ::gemos_set_crash_crumb("gba_program");
     esp_err_t err = reprogram_with_lcd_guard(resolve_system_file("gba.bit.hs"), 16 * 1024 * 1024, true);
     if (err != ESP_OK) return err;
     if ((err = poll_status(cmd::STATUS_SETUP, 500)) != ESP_OK) return err;
     sync_hw_sysclk_and_runtime_info();
+    ::gemos_set_crash_crumb("gba_load_rom");
 
     const bool need_save_scan = has_json ? json_cfg.save_autodetect : (db == nullptr);
     GbaSaveDetect det{};
@@ -1908,6 +2029,7 @@ esp_err_t CoreLauncher::launch_gba(const std::string& rom_path) {
              has_rtc ? 1 : 0, static_cast<int>(rtc_ov), gba_gbp_ ? 1 : 0,
              static_cast<unsigned long>(expected_cfg));
 
+    ::gemos_set_crash_crumb("gba_color");
     active_color_profile_ = color_profile_;
     write_color_correction(0x5000'0000, active_color_profile_);
     if (imu_) {
@@ -1915,11 +2037,16 @@ esp_err_t CoreLauncher::launch_gba(const std::string& rom_path) {
         if (has_gyro)  imu_->enable_gyro(true);
     }
 
+    ::gemos_set_crash_crumb("gba_cheats_load");
     clear_cheats_state();
+    ::gemos_set_crash_crumb("gba_cheats_bios");
     const GbaBiosHookInfo gba_bios_info = CheatEngine::inspect_gba_bios(gba_bios_path);
+    ::gemos_set_crash_crumb("gba_cheats_rom");
     cheats_.load_for_rom(SystemType::GBA, rom_path, active_rom_sdram_base_, active_rom_size_, save_size, false, &gba_bios_info);
+    ::gemos_set_crash_crumb("gba_cheats_apply");
     apply_pending_cheats_before_start(rom_path);
 
+    ::gemos_set_crash_crumb("gba_start");
     if ((err = start_core_execution(500)) != ESP_OK) return err;
 
     running_ = true;
@@ -1950,6 +2077,7 @@ esp_err_t CoreLauncher::launch_nes(const std::string& rom_path) {
         ESP_LOGE(TAG, "NES core not found in /sdcard/cores/");
         return ESP_ERR_NOT_FOUND;
     }
+    prewarm_cheat_catalog(SystemType::NES, rom_path, 0, false, nullptr, false);
     err = reprogram_with_lcd_guard(bit, 10 * 1024 * 1024, true);
     if (err != ESP_OK) return err;
     if ((err = poll_status(cmd::STATUS_SETUP, 2000)) != ESP_OK) return err;
@@ -2021,6 +2149,7 @@ esp_err_t CoreLauncher::launch_snes(const std::string& rom_path) {
         ESP_LOGE(TAG, "SNES core not found in /sdcard/cores/");
         return ESP_ERR_NOT_FOUND;
     }
+    prewarm_cheat_catalog(SystemType::SNES, rom_path, 0, false, nullptr, /*snes_wram_direct=*/true);
     err = reprogram_with_lcd_guard(bit, 10 * 1024 * 1024, true);
     if (err != ESP_OK) return err;
     if ((err = poll_status(cmd::STATUS_SETUP, 2000)) != ESP_OK) return err;
@@ -2119,11 +2248,20 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core, const
     return launch_external_core(core, selected_files, rom_path.empty() ? core.name : make_rom_title(rom_path));
 }
 
+static void log_launch_heap(const char* what) {
+    ESP_LOGI(TAG, "Heap before %s: internal free=%u largest=%u, DMA largest=%u",
+             what,
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL)));
+}
+
 esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core,
                                              const std::vector<std::string>& selected_files,
                                              const std::string& display_title) {
     last_launch_error_.clear();
     if (running_) exit_game();
+    log_launch_heap("external core launch");
 
     auto fail_launch = [&](esp_err_t err, const std::string& msg) -> esp_err_t {
         last_launch_error_ = msg;
@@ -2164,25 +2302,6 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core,
         return ESP_ERR_NOT_FOUND;
     }
 
-    esp_err_t err = reprogram_with_lcd_guard(core.bitstream_path, 10 * 1024 * 1024, true);
-    if (err != ESP_OK) {
-        return fail_launch(err, err == ESP_ERR_NOT_SUPPORTED
-                                    ? TRW("Incompatible bitstream (not Rev 4)", 40)
-                                    : TRW("FPGA program failed", 40));
-    }
-    if ((err = poll_status(cmd::STATUS_SETUP, 2000)) != ESP_OK) {
-        return fail_launch(err, TRW("Core setup timeout", 40));
-    }
-    sync_hw_sysclk_and_runtime_info();
-
-    auto stat_size_u64 = [](const struct stat& st) -> uint64_t {
-        if constexpr (sizeof(st.st_size) == 4) {
-            return static_cast<uint64_t>(static_cast<uint32_t>(st.st_size));
-        } else {
-            return (st.st_size >= 0) ? static_cast<uint64_t>(st.st_size) : 0ULL;
-        }
-    };
-
     // Locate file id=0 regardless of array index (e.g. MacLC lists id=0 at index 4)
     const int file_0_idx = core.find_file_0_index();
     std::string file_0_path;
@@ -2205,6 +2324,50 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core,
             }
         }
     }
+
+    const std::string primary_ext = CoreRegistry::extract_ext_lower(primary_rom_path);
+    const bool is_md_rom_ext = (primary_ext == ".md" || primary_ext == ".gen" ||
+                                primary_ext == ".bin" || primary_ext == ".smd");
+    const bool is_md_core    = is_megadrive_ext_core(core) && (primary_rom_path.empty() || is_md_rom_ext);
+    const SystemType eff_sys = primary_rom_path.empty()
+                                   ? SystemType::External
+                                   : CheatEngine::infer_system(
+                                         is_md_core ? SystemType::MegaDrive : SystemType::External,
+                                         primary_rom_path);
+    const bool       snes_wram   = (core.id == "jeremy.SNES");
+    uint32_t         est_sav_sz  = 0;
+    for (const auto& s : core.files) {
+        if (!s.on_demand && s.dependent_on_0 && !s.read_only && !s.extensions.empty()) {
+            est_sav_sz = std::max(s.max_size, s.exact_size);
+            break;
+        }
+    }
+
+    // Build the user ROM's cheat catalog before the bitstream/ROM load (heap is at its most contiguous now).
+    if (file_0_idx >= 0 && core.files[static_cast<size_t>(file_0_idx)].user_selected &&
+        !core.files[static_cast<size_t>(file_0_idx)].on_demand && !primary_rom_path.empty() &&
+        CheatEngine::is_system_supported(eff_sys, primary_rom_path)) {
+        prewarm_cheat_catalog(eff_sys, primary_rom_path, est_sav_sz, false, nullptr, snes_wram);
+    }
+
+    esp_err_t err = reprogram_with_lcd_guard(core.bitstream_path, 10 * 1024 * 1024, true);
+    if (err != ESP_OK) {
+        return fail_launch(err, err == ESP_ERR_NOT_SUPPORTED
+                                    ? TRW("Incompatible bitstream (not Rev 4)", 40)
+                                    : TRW("FPGA program failed", 40));
+    }
+    if ((err = poll_status(cmd::STATUS_SETUP, 2000)) != ESP_OK) {
+        return fail_launch(err, TRW("Core setup timeout", 40));
+    }
+    sync_hw_sysclk_and_runtime_info();
+
+    auto stat_size_u64 = [](const struct stat& st) -> uint64_t {
+        if constexpr (sizeof(st.st_size) == 4) {
+            return static_cast<uint64_t>(static_cast<uint32_t>(st.st_size));
+        } else {
+            return (st.st_size >= 0) ? static_cast<uint64_t>(st.st_size) : 0ULL;
+        }
+    };
 
     // Cartridge slot power: Yes always energizes, IfSelected energizes when launched without a ROM
     const bool enable_cart = (core.cartridge_enable == CoreCartridgeMode::Yes) ||
@@ -2235,24 +2398,6 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core,
     active_ext_core_ver_   = core.version;
     active_phys_cart_      = {};
     clear_cheats_state();
-
-    const std::string primary_ext = CoreRegistry::extract_ext_lower(primary_rom_path);
-    const bool is_md_rom_ext = (primary_ext == ".md" || primary_ext == ".gen" ||
-                                primary_ext == ".bin" || primary_ext == ".smd");
-    const bool is_md_core    = is_megadrive_ext_core(core) && (primary_rom_path.empty() || is_md_rom_ext);
-    const SystemType eff_sys = primary_rom_path.empty()
-                                   ? SystemType::External
-                                   : CheatEngine::infer_system(
-                                         is_md_core ? SystemType::MegaDrive : SystemType::External,
-                                         primary_rom_path);
-    const bool       snes_wram   = (core.id == "jeremy.SNES");
-    uint32_t         est_sav_sz  = 0;
-    for (const auto& s : core.files) {
-        if (!s.on_demand && s.dependent_on_0 && !s.read_only && !s.extensions.empty()) {
-            est_sav_sz = std::max(s.max_size, s.exact_size);
-            break;
-        }
-    }
 
     // Feature bits for cores that ask (core.json "firmware_features"), written before any file loads.
     // Bit 0: a FILE_READ_START answer of 0 bytes leaves the existing file untouched (see
@@ -2461,6 +2606,33 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core,
         if ((err = load_file_to_fpga(slot.id, load_path, slot.address, max_hz, slot.word_size,
                                      &loaded_sz, nullptr, nullptr, 0, show_prog,
                                      rom_overrides.empty() ? nullptr : &rom_overrides)) != ESP_OK) {
+            if (core.id == "alanswx.MCR" && slot.id == 0) {
+                // The MCR host rejects FILE_WRITE_END when the CRC32 it computed over the received
+                // bytes is not a known game, the byte count is wrong, or a write errored. Log what
+                // the SD file looks like and what the FPGA actually received so the cause is clear.
+                uint32_t sd_crc = 0, sd_len = 0;
+                if (FILE* df = std::fopen(load_path.c_str(), "rb")) {
+                    uint8_t tmp[512];
+                    size_t  n;
+                    while ((n = std::fread(tmp, 1, sizeof(tmp), df)) > 0) {
+                        sd_crc = esp_rom_crc32_le(sd_crc, tmp, n);
+                        sd_len += static_cast<uint32_t>(n);
+                    }
+                    std::fclose(df);
+                }
+                uint32_t r_magic = 0, r_dbg = 0, r_size = 0, r_crc = 0, r_flags = 0;
+                fpga_.read_u32(0x800, r_magic);
+                fpga_.read_u32(0x804, r_dbg);
+                fpga_.read_u32(0x810, r_size);
+                fpga_.read_u32(0x818, r_crc);
+                fpga_.read_u32(0x81c, r_flags);
+                ESP_LOGE(TAG, "MCR ROM rejected: SD file %lu B crc32=%08lX | FPGA magic=%08lX status=%08lX "
+                              "file0_size=%lu rx_crc=%08lX flags=%lX (bit1=game_known; status bit7=load_error)",
+                         static_cast<unsigned long>(sd_len), static_cast<unsigned long>(sd_crc),
+                         static_cast<unsigned long>(r_magic), static_cast<unsigned long>(r_dbg),
+                         static_cast<unsigned long>(r_size), static_cast<unsigned long>(r_crc),
+                         static_cast<unsigned long>(r_flags));
+            }
             return fail_launch(err, TRF("Failed loading %s", slot.label.c_str()));
         }
         if (is_cheat_rom_slot) {
@@ -2518,6 +2690,7 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core,
 esp_err_t CoreLauncher::launch_rom(SystemType sys, const std::string& rom_path) {
     if (running_) exit_game();
     ESP_LOGI(TAG, "Launching ROM: %s", rom_path.c_str());
+    log_launch_heap("ROM launch");
     active_phys_cart_     = {};
     active_ext_core_id_.clear();
     active_ext_files_.clear();
@@ -4247,6 +4420,25 @@ bool CoreLauncher::active_rom_writes_supported_live() const {
     return true;
 }
 
+void CoreLauncher::prewarm_cheat_catalog(SystemType sys, const std::string& rom_path, uint32_t sav_size,
+                                         bool is_cgb, const GbaBiosHookInfo* gba_bios,
+                                         bool snes_wram_direct, const std::string* explicit_cht) {
+    const std::string explicit_path = explicit_cht ? *explicit_cht : std::string();
+    if (rom_path.empty() || !CheatEngine::catalog_cache_cold(sys, rom_path, explicit_path)) return;
+    struct stat rst{};
+    if (stat(rom_path.c_str(), &rst) != 0 || rst.st_size <= 0) return;
+
+    ::gemos_set_crash_crumb("cheat_prewarm");
+    ESP_LOGI(TAG, "Building cheat catalog before core load (free=%u, largest=%u)",
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+    clear_cheats_state();
+    cheats_.load_for_rom(sys, rom_path, 0x3000'0000u, static_cast<uint32_t>(rst.st_size), sav_size,
+                         is_cgb, gba_bios, snes_wram_direct, explicit_path);
+    // Only the on-SD cache matters here; release all in-RAM catalog state so it cannot fragment the heap.
+    clear_cheats_state();
+}
+
 void CoreLauncher::prepare_stream_rom_cheats(SystemType eff_sys,
                                              const std::string& rom_path,
                                              uint32_t rom_sdram_base,
@@ -4269,6 +4461,17 @@ void CoreLauncher::prepare_stream_rom_cheats(SystemType eff_sys,
     }
     pending_cheat_rom_.clear();
     pending_cheat_indices_.clear();
+    if (!rom_path.empty()) {
+        if (cheats_.has_cheats()) {
+            ESP_LOGI(TAG, "Cheats ready: %u in catalog", static_cast<unsigned>(cheats_.supported_count()));
+        } else if (!CheatEngine::has_cheat_file(active_sys_, rom_path)) {
+            ESP_LOGI(TAG, "Cheats: no .cht file for this ROM (use ROM Options > Download cheats)");
+        } else {
+            ESP_LOGW(TAG, "Cheats: .cht file found but no usable cheats were loaded (free=%u, largest=%u)",
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                     static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+        }
+    }
     compact_cheats();
 }
 

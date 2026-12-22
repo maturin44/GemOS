@@ -336,6 +336,8 @@ int usb_log_vprintf(const char* fmt, va_list args) {
     return n;
 }
 
+char s_boot_note[480]{};
+
 void replay_log_ring(bool to_usj, const char* serial_str, bool docked) {
     auto* snap = static_cast<char*>(std::malloc(kLogRingSize));
     if (!snap) {
@@ -405,15 +407,17 @@ void replay_log_ring(bool to_usj, const char* serial_str, bool docked) {
         s_cdc_tx_backoff_until_us.store(0, std::memory_order_release);
     }
 
-    char hdr[160];
+    char hdr[760];
     const int hlen = std::snprintf(
         hdr, sizeof(hdr),
         "\r\n--- GemOS v%s %s Console (SN=%s, Docked=%s) ---\r\n"
+        "--- Boot: %s ---\r\n"
         "--- Buffered boot/recent logs (%u B) ---\r\n",
         GEM_OS_VERSION,
         to_usj ? "USB Serial/JTAG" : "USB CDC (Dock+Serial)",
         serial_str ? serial_str : "00000000",
         docked ? "yes" : "no",
+        s_boot_note[0] ? s_boot_note : "n/a",
         static_cast<unsigned>(len - begin));
     if (hlen > 0) {
         if (!emit(hdr, std::min<size_t>(static_cast<size_t>(hlen), sizeof(hdr) - 1))) {
@@ -659,6 +663,10 @@ esp_err_t run_tusb_op_core0(const tinyusb_config_t* cfg) {
 }
 
 } // namespace
+
+void UsbDock::set_boot_note(const char* note) {
+    std::snprintf(s_boot_note, sizeof(s_boot_note), "%s", note ? note : "");
+}
 
 void UsbDock::install_log_hook() {
     if (s_log_hook_installed.exchange(true, std::memory_order_acq_rel)) {

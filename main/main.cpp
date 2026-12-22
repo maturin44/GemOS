@@ -53,6 +53,7 @@
 #include <ff.h>
 #include <nvs.h>
 #include <nvs_flash.h>
+#include "panic_capture.hpp"
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
@@ -65,9 +66,11 @@ struct CrashBreadcrumb {
     uint32_t free_sram;
     uint32_t largest_sram;
     uint32_t stack_hwm;
+    uint32_t last_fail_size; // size of the most recent failed heap allocation since the phase was set
+    uint32_t fail_count;     // number of failed heap allocations since the phase was set
     char     phase[32];
 };
-static constexpr uint32_t kCrashCrumbMagic = 0x47454D31u; // "GEM1"
+static constexpr uint32_t kCrashCrumbMagic = 0x47454D32u; // "GEM2"
 static RTC_NOINIT_ATTR CrashBreadcrumb g_crash_crumb;
 
 static void set_crash_crumb(const char* phase) {
@@ -75,8 +78,13 @@ static void set_crash_crumb(const char* phase) {
     g_crash_crumb.free_sram    = static_cast<uint32_t>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     g_crash_crumb.largest_sram = static_cast<uint32_t>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     g_crash_crumb.stack_hwm    = static_cast<uint32_t>(uxTaskGetStackHighWaterMark(nullptr)) * sizeof(StackType_t);
+    g_crash_crumb.last_fail_size = 0;
+    g_crash_crumb.fail_count     = 0;
     std::snprintf(g_crash_crumb.phase, sizeof(g_crash_crumb.phase), "%s", phase ? phase : "");
 }
+
+// Non-static hook so other translation units (CoreLauncher) can drop breadcrumbs that survive a panic reset.
+void gemos_set_crash_crumb(const char* phase) { set_crash_crumb(phase); }
 
 static const char* reset_reason_name(esp_reset_reason_t r) {
     switch (r) {
@@ -155,6 +163,7 @@ static bool  g_dock_use_builtin = false;// false: TV (HDMI), true: Built-in scre
 static bool  g_dock_swap_abxy  = false; // Swap A/B & X/Y on docked controllers
 static bool  g_power_on_hold   = false; // 1-second power-on hold (deep sleep wake stub)
 static bool  g_ui_classic      = false; // false: Modern Home, true: Classic direct ROM Browser
+static bool  g_ui_minimal      = false; // true: Modern Home, but ROM Browser is a full-width text list (no box art)
 static gamebub::ui::UiTheme g_ui_theme = gamebub::ui::UiTheme::Synthwave;
 static gamebub::i18n::Lang  g_ui_lang  = gamebub::i18n::Lang::English;
 static gamebub::ui::PipBoyColor  g_pipboy_color      = gamebub::ui::PipBoyColor::Green;
@@ -1120,6 +1129,7 @@ static void save_sys_settings(uint8_t volume, float brightness) {
     nvs_set_u8(nvs.handle, "auto_dim", static_cast<uint8_t>(std::clamp(g_auto_dim_mode, 0, 3)));
     nvs_set_u8(nvs.handle, "pwr_hold", g_power_on_hold ? 1 : 0);
     nvs_set_u8(nvs.handle, "ui_cls",   g_ui_classic ? 1 : 0);
+    nvs_set_u8(nvs.handle, "ui_min",   g_ui_minimal ? 1 : 0);
     nvs_set_u8(nvs.handle, "ui_thm",   static_cast<uint8_t>(g_ui_theme));
     nvs_set_u8(nvs.handle, "pb_col",   static_cast<uint8_t>(g_pipboy_color));
     nvs_set_u8(nvs.handle, "pb_ban",   static_cast<uint8_t>(g_pipboy_banner));
@@ -1147,6 +1157,7 @@ static void load_sys_settings(uint8_t& volume, float& brightness) {
     g_auto_dim_mode     = 1;
     g_power_on_hold     = false;
     g_ui_classic        = false;
+    g_ui_minimal        = false;
     g_ui_theme          = gamebub::ui::UiTheme::Synthwave;
     g_ui_lang           = gamebub::i18n::Lang::English;
     g_pipboy_color      = gamebub::ui::PipBoyColor::Green;
@@ -1172,6 +1183,10 @@ static void load_sys_settings(uint8_t& volume, float& brightness) {
         if (nvs_get_u8(nvs.handle, "auto_dim", &ad)  == ESP_OK) g_auto_dim_mode = std::clamp<int>(ad, 0, 3);
         if (nvs_get_u8(nvs.handle, "pwr_hold", &ph)  == ESP_OK) g_power_on_hold = (ph != 0);
         if (nvs_get_u8(nvs.handle, "ui_cls",   &uc)  == ESP_OK) g_ui_classic = (uc != 0);
+        {
+            uint8_t um = 0;
+            if (nvs_get_u8(nvs.handle, "ui_min", &um) == ESP_OK) g_ui_minimal = (um != 0) && !g_ui_classic;
+        }
         if (nvs_get_u8(nvs.handle, "ui_thm",   &ut)  == ESP_OK &&
             ut < static_cast<uint8_t>(gamebub::ui::UiTheme::Count)) {
             g_ui_theme = static_cast<gamebub::ui::UiTheme>(ut);
@@ -1544,7 +1559,7 @@ static void sync_ra_before_power_event(bool unload_game_first, uint32_t timeout_
                                 title ? TR(title) : TRW("SYNCING ACHIEVEMENTS...", 40),
                                 sub ? TR(sub) : TRW("Please wait... (B:Skip)", 40));
         }
-        // Release the 28.8 KiB UI strip immediately while the static banner stays in FPGA VRAM
+        // Release the 11.5 KiB UI strip immediately while the static banner stays in FPGA VRAM
         // so Wi-Fi wake + mbedTLS have maximum contiguous SRAM (especially during Sleep sync!).
         g_ui.release_strip();
     };
@@ -2444,6 +2459,7 @@ static void ui_task(void*) {
         st.power_on_hold    = g_power_on_hold;
         st.usb_jtag_mode    = (g_usb.mode() == gamebub::hal::UsbMode::SerialJtag);
         st.ui_classic          = g_ui_classic;
+        st.ui_minimal          = g_ui_minimal;
         st.ui_theme            = g_ui_theme;
         st.pipboy_opts_summary = format_pipboy_opts_summary();
         st.perf_osd_enabled    = g_perf_osd.enabled;
@@ -3527,6 +3543,25 @@ static void ui_task(void*) {
         g_ui.release_strip();
     };
 
+    // Frees the UI-owned buffers (CRT frame buffers, box-art cache, 28.8 KiB DMA strip, marquee
+    // text and the open index handle) right BEFORE a core is programmed/loaded. Menu themes keep
+    // these allocated while browsing, which previously left only ~43 KiB internal SRAM with a
+    // 12.8 KiB largest block during large ROM loads (e.g. 8 MiB GBA), forcing slow/fragile
+    // fallback DMA buffers. Call after the static "LOADING..." message has been drawn; the strip is
+    // re-allocated on demand by the loading progress bar once the ROM buffers are in place.
+    auto reclaim_ui_ram_for_launch = [&]() __attribute__((noinline)) {
+        const size_t free_before    = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+        const size_t largest_before = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+        g_ui.clear_marquee();
+        g_ui.release_strip();
+        g_index.close_index_file();
+        ESP_LOGI(TAG, "Pre-launch UI RAM reclaim: free %u -> %u B, largest %u -> %u B",
+                 static_cast<unsigned>(free_before),
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(largest_before),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+    };
+
     bool ra_prelaunch_skipped = false;
 
     auto ra_preload_before_launch = [&](gamebub::core::SystemType sys,
@@ -3553,7 +3588,7 @@ static void ui_task(void*) {
         // Reclaim ALL menu/art/browser RAM FIRST so RA loading runs with ~215-235 KiB free SRAM!
         reclaim_menu_ram_for_gameplay(ret_scr);
         g_ui.render_message(g_fpga, TRW("RETROACHIEVEMENTS", 40), TRW("Loading set... (B:Skip)", 40));
-        // Release the 28.8 KiB UI strip immediately while the static message stays in FPGA VRAM!
+        // Release the 11.5 KiB UI strip immediately while the static message stays in FPGA VRAM!
         g_ui.release_strip();
 
         g_wifi.clear_auto_wake_cooldown();
@@ -3566,6 +3601,10 @@ static void ui_task(void*) {
             g_wifi.park_now();
             return;
         }
+        // A large achievement set is parsed into ~100+ KiB of resident internal SRAM. Park the
+        // downloaded set on SD and parse it once the core has booted, so the bitstream/ROM load
+        // below runs with the full heap instead of whatever the parsed set leaves behind.
+        g_ra.set_hold_game_set(true);
 
         // Wait up to 18 seconds for cold Wi-Fi wake + login + gameid + achievementsets + startsession
         // BEFORE booting the FPGA core. Pressing B skips immediately into the game.
@@ -3573,6 +3612,7 @@ static void ui_task(void*) {
         bool prev_b = true;
         while (g_ra.is_loading() || g_ra.in_flight_http() > 0) {
             g_ra.poll_responses();
+            if (g_ra.has_held_game_set()) break;
             if (!g_ra.is_loading() && g_ra.in_flight_http() == 0) break;
             if (esp_timer_get_time() >= deadline_us) {
                 ESP_LOGW(TAG, "RA pre-launch load timed out; continuing launch");
@@ -3599,7 +3639,9 @@ static void ui_task(void*) {
 
     auto on_game_launched = [&](const gamebub::hal::InputState& cur_in, UiScreen ret_scr) {
         game_return_scr = ret_scr;
+        set_crash_crumb("game_launched");
         reclaim_menu_ram_for_gameplay(ret_scr);
+        set_crash_crumb("game_reclaimed");
         g_usb.clear_mouse_deltas();
         g_usb.get_snapshot(dock_snap);
         g_input.reset_dock_hid();
@@ -3636,6 +3678,9 @@ static void ui_task(void*) {
         if (g_ra.is_session_active()) {
             // Pre-launch RA load already completed! Attach live FPGA bus reader & reset triggers for frame 0.
             g_ra.attach_bus_reader(ra_bus_cb, ra_yield_cb);
+            // Core has booted: if a large achievement set was parked on SD during pre-launch,
+            // parse it now (the main loop's poll_responses() does the work).
+            g_ra.set_hold_game_set(false);
         } else if (g_ra.config().enabled && !ra_prelaunch_skipped) {
             // Fallback for unprobed physical cartridges (MD5 scanned during launch_physical_cart)
             g_ra.begin_game_session(
@@ -3650,6 +3695,7 @@ static void ui_task(void*) {
                 g_launcher->active_ra_rom_hash(),
                 g_launcher->active_ra_rom_hash_fallback());
         }
+        g_ra.set_hold_game_set(false);
         ra_prelaunch_skipped = false;
         if ((!ra_wants_network() || !g_ra.needs_live_network()) && g_wifi.is_radio_awake()) {
             g_ra.release_idle_worker();
@@ -3962,6 +4008,7 @@ static void ui_task(void*) {
             g_wifi.park_now();
         }
         g_ui.render_message(g_fpga, TRW("LOADING CORE...", 40), show_title);
+        reclaim_ui_ram_for_launch();
         stage_pending_cheats(cheat_key);
 
         g_launcher->set_progress_callback([show_title](uint8_t pct, bool bar_only) {
@@ -3996,6 +4043,7 @@ static void ui_task(void*) {
                 g_wifi.park_now();
             }
             g_ui.render_message(g_fpga, TRW("LOADING GAME...", 40), rom_title);
+            reclaim_ui_ram_for_launch();
             stage_pending_cheats(full_path);
             g_launcher->set_progress_callback([rom_title](uint8_t pct, bool bar_only) {
                 g_ui.render_loading_progress(g_fpga, TRW("LOADING GAME...", 40), rom_title, pct, bar_only);
@@ -4123,7 +4171,8 @@ static void ui_task(void*) {
                 uint32_t rel = (cursor >= window_start) ? (cursor - window_start) : 0;
                 if (rel < window.size() && !(window[rel].flags & 0x01)) {
                     auto sys = static_cast<gamebub::core::SystemType>(window[rel].system);
-                    if (gamebub::net::BoxArtScraper::is_supported(sys)) {
+                    // Minimal style: plain full-width ROM list, no box art panel and no art downloads.
+                    if (!g_ui_minimal && gamebub::net::BoxArtScraper::is_supported(sys)) {
                         show_art_panel = true;
                         std::string stem = gamebub::net::BoxArtScraper::strip_extension(window[rel].filename);
                         art = gamebub::net::BoxArtScraper::art_path_for(sys, stem.c_str());
@@ -4202,7 +4251,7 @@ static void ui_task(void*) {
                     browser_sel_art_enqueued = false;
                 }
                 // Prefetch next 2 visible supported ROMs only while Wi-Fi is already active (never wakes parked radio)
-                if (allow_scrape_enqueue && wifi_active) {
+                if (!g_ui_minimal && allow_scrape_enqueue && wifi_active) {
                     for (uint32_t pf = 1; pf <= 2 && (rel + pf) < window.size(); ++pf) {
                         const auto& entry = window[rel + pf];
                         if (!(entry.flags & 0x01)) {
@@ -7388,10 +7437,16 @@ static void ui_task(void*) {
                         break;
                     case SI::HomeStyle:
                         if (edge(cur.a, prev.a) || edge(cur.left, prev.left) || edge(cur.right, prev.right)) {
-                            g_ui_classic = !g_ui_classic;
+                            // Cycle Modern -> Classic -> Minimal -> Modern (Left goes backwards)
+                            const bool fwd = !edge(cur.left, prev.left);
+                            int style_idx = g_ui_minimal ? 2 : (g_ui_classic ? 1 : 0);
+                            style_idx = (style_idx + (fwd ? 1 : 2)) % 3;
+                            g_ui_classic = (style_idx == 1);
+                            g_ui_minimal = (style_idx == 2);
                             save_sys_settings(g_dac.get_volume(), g_user_brightness);
-                            show_toast(g_ui_classic ? TRW("Classic ROM Browser enabled", 38)
-                                                    : TRW("Modern Home Screen enabled", 38), needs_redraw);
+                            show_toast(g_ui_minimal ? TRW("Minimal ROM List enabled", 38)
+                                                    : g_ui_classic ? TRW("Classic ROM Browser enabled", 38)
+                                                                   : TRW("Modern Home Screen enabled", 38), needs_redraw);
                         }
                         break;
                     case SI::UiTheme:
@@ -9033,8 +9088,17 @@ static void ui_task(void*) {
     }
 }
 
+std::atomic<int> gemos_alloc_probe_depth{0};
+
 static void heap_alloc_failed_hook(size_t requested_size, uint32_t caps, const char* function_name) {
     if (xPortInIsrContext()) return;
+    if (gemos_alloc_probe_depth.load(std::memory_order_relaxed) > 0) return; // expected fallback probe
+    // Record the failure in the RTC breadcrumb (cheap, no allocation) so a following panic reset can be
+    // attributed to an out-of-memory abort even when the throttled log line below never gets printed.
+    if (g_crash_crumb.magic == kCrashCrumbMagic) {
+        g_crash_crumb.last_fail_size = static_cast<uint32_t>(requested_size);
+        ++g_crash_crumb.fail_count;
+    }
     static std::atomic<bool> s_in_hook{false};
     if (s_in_hook.exchange(true, std::memory_order_acq_rel)) return;
     static std::atomic<int64_t> s_last_log_us{0};
@@ -9118,6 +9182,33 @@ extern "C" void app_main(void) {
     const esp_reset_reason_t rst_reason = esp_reset_reason();
     ESP_LOGI(TAG, "Booting GEM OS v" GEM_OS_VERSION " (Rev 4, C++20 / ESP-IDF 6.1, SN=%s, reset=%s)",
              g_usb.serial_string(), reset_reason_name(rst_reason));
+    {
+        char note[480];
+        if (g_crash_crumb.magic == kCrashCrumbMagic) {
+            g_crash_crumb.phase[sizeof(g_crash_crumb.phase) - 1] = '\0';
+            std::snprintf(note, sizeof(note), "reset=%s last_phase='%s' free=%lu largest=%lu stack_hwm=%lu failed_allocs=%lu last_fail=%luB",
+                          reset_reason_name(rst_reason), g_crash_crumb.phase,
+                          static_cast<unsigned long>(g_crash_crumb.free_sram),
+                          static_cast<unsigned long>(g_crash_crumb.largest_sram),
+                          static_cast<unsigned long>(g_crash_crumb.stack_hwm),
+                          static_cast<unsigned long>(g_crash_crumb.fail_count),
+                          static_cast<unsigned long>(g_crash_crumb.last_fail_size));
+        } else {
+            std::snprintf(note, sizeof(note), "reset=%s (no breadcrumb)", reset_reason_name(rst_reason));
+        }
+        if (const PanicCapture* pc = panic_capture_take()) {
+            size_t len = std::strlen(note);
+            len += static_cast<size_t>(std::snprintf(note + len, sizeof(note) - len,
+                " | panic: '%s' cause=%lu pc=0x%08lx vaddr=0x%08lx task=%s bt=",
+                pc->reason, static_cast<unsigned long>(pc->exccause), static_cast<unsigned long>(pc->pc),
+                static_cast<unsigned long>(pc->excvaddr), pc->task));
+            for (uint32_t i = 0; i < pc->depth && len + 12 < sizeof(note); ++i) {
+                len += static_cast<size_t>(std::snprintf(note + len, sizeof(note) - len, "%s%lx",
+                                                         i ? ":" : "", static_cast<unsigned long>(pc->bt[i])));
+            }
+        }
+        gamebub::hal::UsbDock::set_boot_note(note);
+    }
     const bool abnormal_rst = (rst_reason == ESP_RST_PANIC || rst_reason == ESP_RST_INT_WDT ||
                                rst_reason == ESP_RST_TASK_WDT || rst_reason == ESP_RST_WDT ||
                                rst_reason == ESP_RST_BROWNOUT);

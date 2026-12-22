@@ -1,10 +1,21 @@
 #pragma once
 
+#include <atomic>
 #include <cstdio>
 #include <dirent.h>
 #include <nvs.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+
+// Allocation-probe scope: while alive, failed heap allocations are expected (the caller steps down to a smaller
+// buffer) so the global "Alloc failed" warning and the crash-breadcrumb failure counter ignore them.
+extern std::atomic<int> gemos_alloc_probe_depth;
+struct AllocProbeScope {
+    AllocProbeScope() { gemos_alloc_probe_depth.fetch_add(1, std::memory_order_relaxed); }
+    ~AllocProbeScope() { gemos_alloc_probe_depth.fetch_sub(1, std::memory_order_relaxed); }
+    AllocProbeScope(const AllocProbeScope&) = delete;
+    AllocProbeScope& operator=(const AllocProbeScope&) = delete;
+};
 
 namespace gamebub::core {
 

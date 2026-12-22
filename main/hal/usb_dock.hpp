@@ -134,6 +134,9 @@ public:
     uint32_t    serial_number() const { return efuse_serial_; }
     uint32_t    hardware_version() const { return efuse_hw_ver_; }
     const char* serial_string() const { return serial_str_; }
+    // One-line note (e.g. last reset reason + crash breadcrumb) printed in every console banner so it
+    // survives the small boot-log ring being flushed by later Wi-Fi/driver messages.
+    static void set_boot_note(const char* note);
 
     // Called from ui_task to check physical VBUS loss and fetch latest dock/gamepad state
     void              poll_vbus_undock();
