@@ -948,7 +948,11 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
 
         // For large files (>= 128 KiB), overlap Core 0 SDMMC reads with Core 1 QSPI writes
         // via a double-buffered ping-pong DMA pipeline (matching stock background_io).
-        if (expected_total >= 128 * 1024) {
+        // External cores follow stock Game Bub firmware (core/files.rs): only files >= 512 KiB use
+        // the overlapped SD-read pipeline. Smaller files are read and then written strictly in
+        // sequence, so SD DMA never competes with the QSPI transfer to a core's slow memory bus.
+        const uint32_t async_min_bytes = active_ext_core_id_.empty() ? 128u * 1024u : 512u * 1024u;
+        if (expected_total >= async_min_bytes) {
             const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
             size_t chunk_sz = (largest >= 96 * 1024) ? (32 * 1024) : (16 * 1024);
 
