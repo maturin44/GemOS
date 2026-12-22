@@ -3998,6 +3998,26 @@ bool CheatEngine::has_cheat_file(SystemType sys, const std::string& rom_path) {
     return !resolve_cheat_file(sys, rom_path).empty();
 }
 
+bool CheatEngine::catalog_cache_cold(SystemType sys, const std::string& rom_path,
+                                     const std::string& explicit_cht_path) {
+    std::string cht = explicit_cht_path;
+    if (cht.empty()) cht = resolve_cheat_file(infer_system(sys, rom_path), rom_path);
+    if (cht.empty()) return false; // no cheat file -> nothing to build
+    struct stat cst{};
+    if (stat(cht.c_str(), &cst) != 0 || cst.st_size <= 0) return false;
+    std::string idx, dat;
+    cheat_cache_paths(cht, idx, dat);
+    struct stat ist{};
+    if (idx.empty() || stat(idx.c_str(), &ist) != 0 || stat(dat.c_str(), &ist) != 0) return true;
+    ScopedFile f(std::fopen(idx.c_str(), "rb"));
+    CheatCacheHeader hdr{};
+    if (!f || std::fread(&hdr, sizeof(hdr), 1, f.get()) != 1) return true;
+    return !(hdr.magic == kCheatCacheMagic && hdr.version == kCheatCacheVer &&
+             hdr.record_size == sizeof(CheatCatalogRecord) &&
+             hdr.cht_size == static_cast<uint32_t>(cst.st_size) &&
+             hdr.cht_mtime == static_cast<int64_t>(cst.st_mtime));
+}
+
 bool CheatEngine::delete_cheat_file(SystemType sys, const std::string& rom_path) {
     bool removed = false;
     const std::string primary = canonical_cheat_path(sys, rom_path);

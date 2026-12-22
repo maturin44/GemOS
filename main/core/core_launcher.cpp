@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <memory>
 #include <new>
 #include <vector>
 #include <dirent.h>
@@ -1667,6 +1668,11 @@ esp_err_t CoreLauncher::launch_gb(const std::string& rom_path,
         }
     }
 
+    if (explicit_cht_path == nullptr || !explicit_cht_path->empty()) {
+        prewarm_cheat_catalog(is_dmg ? SystemType::GB : SystemType::GBC, rom_path, ram_size, !is_dmg, nullptr,
+                              false, explicit_cht_path);
+    }
+
     esp_err_t err = reprogram_with_lcd_guard(resolve_system_file("gameboy.bit.hs"), 8 * 1024 * 1024, true);
     if (err != ESP_OK) return err;
     if ((err = poll_status(cmd::STATUS_SETUP, 500)) != ESP_OK) return err;
@@ -1824,6 +1830,30 @@ esp_err_t CoreLauncher::launch_gba(const std::string& rom_path) {
     }
     const GbaDbEntry* db = has_json ? nullptr : lookup_gba_db(gba_hdr + 0xAC);
 
+    // Build the cheat catalog first (after RetroAchievements pre-load + UI RAM reclaim, before the bitstream and
+    // 8+ MiB ROM are loaded) so it never has to run against the fragmented heap left behind by the ROM load.
+    if (CheatEngine::catalog_cache_cold(SystemType::GBA, rom_path)) {
+        uint32_t pre_save_size = has_json ? json_cfg.save_size : (db ? db->save_size : 0u);
+        if (has_json ? json_cfg.save_autodetect : (db == nullptr)) {
+            // Save type is normally discovered while the ROM streams to the FPGA; the catalog needs it up front,
+            // so run the same scan over the file once (only when a cheat catalog actually has to be built).
+            ::gemos_set_crash_crumb("gba_cheat_prescan");
+            GbaSaveDetect pre_det{};
+            std::unique_ptr<uint8_t[]> sbuf(new (std::nothrow) uint8_t[4096]);
+            if (ScopedFile sf(std::fopen(rom_path.c_str(), "rb")); sf && sbuf) {
+                size_t n = 0;
+                uint32_t blocks = 0;
+                while (pre_det.save_code == 0 && (n = std::fread(sbuf.get(), 1, 4096, sf.get())) > 0) {
+                    gba_scan_chunk(&pre_det, sbuf.get(), n);
+                    if ((++blocks & 255u) == 0) vTaskDelay(1);
+                }
+            }
+            pre_save_size = pre_det.save_size;
+        }
+        const GbaBiosHookInfo pre_bios = CheatEngine::inspect_gba_bios(resolve_system_file("gba.bios.bin"));
+        prewarm_cheat_catalog(SystemType::GBA, rom_path, pre_save_size, false, &pre_bios, false);
+    }
+
     ::gemos_set_crash_crumb("gba_program");
     esp_err_t err = reprogram_with_lcd_guard(resolve_system_file("gba.bit.hs"), 16 * 1024 * 1024, true);
     if (err != ESP_OK) return err;
@@ -1970,6 +2000,7 @@ esp_err_t CoreLauncher::launch_nes(const std::string& rom_path) {
         ESP_LOGE(TAG, "NES core not found in /sdcard/cores/");
         return ESP_ERR_NOT_FOUND;
     }
+    prewarm_cheat_catalog(SystemType::NES, rom_path, 0, false, nullptr, false);
     err = reprogram_with_lcd_guard(bit, 10 * 1024 * 1024, true);
     if (err != ESP_OK) return err;
     if ((err = poll_status(cmd::STATUS_SETUP, 2000)) != ESP_OK) return err;
@@ -2041,6 +2072,7 @@ esp_err_t CoreLauncher::launch_snes(const std::string& rom_path) {
         ESP_LOGE(TAG, "SNES core not found in /sdcard/cores/");
         return ESP_ERR_NOT_FOUND;
     }
+    prewarm_cheat_catalog(SystemType::SNES, rom_path, 0, false, nullptr, /*snes_wram_direct=*/true);
     err = reprogram_with_lcd_guard(bit, 10 * 1024 * 1024, true);
     if (err != ESP_OK) return err;
     if ((err = poll_status(cmd::STATUS_SETUP, 2000)) != ESP_OK) return err;
@@ -2193,25 +2225,6 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core,
         return ESP_ERR_NOT_FOUND;
     }
 
-    esp_err_t err = reprogram_with_lcd_guard(core.bitstream_path, 10 * 1024 * 1024, true);
-    if (err != ESP_OK) {
-        return fail_launch(err, err == ESP_ERR_NOT_SUPPORTED
-                                    ? TRW("Incompatible bitstream (not Rev 4)", 40)
-                                    : TRW("FPGA program failed", 40));
-    }
-    if ((err = poll_status(cmd::STATUS_SETUP, 2000)) != ESP_OK) {
-        return fail_launch(err, TRW("Core setup timeout", 40));
-    }
-    sync_hw_sysclk_and_runtime_info();
-
-    auto stat_size_u64 = [](const struct stat& st) -> uint64_t {
-        if constexpr (sizeof(st.st_size) == 4) {
-            return static_cast<uint64_t>(static_cast<uint32_t>(st.st_size));
-        } else {
-            return (st.st_size >= 0) ? static_cast<uint64_t>(st.st_size) : 0ULL;
-        }
-    };
-
     // Locate file id=0 regardless of array index (e.g. MacLC lists id=0 at index 4)
     const int file_0_idx = core.find_file_0_index();
     std::string file_0_path;
@@ -2234,6 +2247,50 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core,
             }
         }
     }
+
+    const std::string primary_ext = CoreRegistry::extract_ext_lower(primary_rom_path);
+    const bool is_md_rom_ext = (primary_ext == ".md" || primary_ext == ".gen" ||
+                                primary_ext == ".bin" || primary_ext == ".smd");
+    const bool is_md_core    = is_megadrive_ext_core(core) && (primary_rom_path.empty() || is_md_rom_ext);
+    const SystemType eff_sys = primary_rom_path.empty()
+                                   ? SystemType::External
+                                   : CheatEngine::infer_system(
+                                         is_md_core ? SystemType::MegaDrive : SystemType::External,
+                                         primary_rom_path);
+    const bool       snes_wram   = (core.id == "jeremy.SNES");
+    uint32_t         est_sav_sz  = 0;
+    for (const auto& s : core.files) {
+        if (!s.on_demand && s.dependent_on_0 && !s.read_only && !s.extensions.empty()) {
+            est_sav_sz = std::max(s.max_size, s.exact_size);
+            break;
+        }
+    }
+
+    // Build the user ROM's cheat catalog before the bitstream/ROM load (heap is at its most contiguous now).
+    if (file_0_idx >= 0 && core.files[static_cast<size_t>(file_0_idx)].user_selected &&
+        !core.files[static_cast<size_t>(file_0_idx)].on_demand && !primary_rom_path.empty() &&
+        CheatEngine::is_system_supported(eff_sys, primary_rom_path)) {
+        prewarm_cheat_catalog(eff_sys, primary_rom_path, est_sav_sz, false, nullptr, snes_wram);
+    }
+
+    esp_err_t err = reprogram_with_lcd_guard(core.bitstream_path, 10 * 1024 * 1024, true);
+    if (err != ESP_OK) {
+        return fail_launch(err, err == ESP_ERR_NOT_SUPPORTED
+                                    ? TRW("Incompatible bitstream (not Rev 4)", 40)
+                                    : TRW("FPGA program failed", 40));
+    }
+    if ((err = poll_status(cmd::STATUS_SETUP, 2000)) != ESP_OK) {
+        return fail_launch(err, TRW("Core setup timeout", 40));
+    }
+    sync_hw_sysclk_and_runtime_info();
+
+    auto stat_size_u64 = [](const struct stat& st) -> uint64_t {
+        if constexpr (sizeof(st.st_size) == 4) {
+            return static_cast<uint64_t>(static_cast<uint32_t>(st.st_size));
+        } else {
+            return (st.st_size >= 0) ? static_cast<uint64_t>(st.st_size) : 0ULL;
+        }
+    };
 
     // Cartridge slot power: Yes always energizes, IfSelected energizes when launched without a ROM
     const bool enable_cart = (core.cartridge_enable == CoreCartridgeMode::Yes) ||
@@ -2264,24 +2321,6 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core,
     active_ext_core_ver_   = core.version;
     active_phys_cart_      = {};
     clear_cheats_state();
-
-    const std::string primary_ext = CoreRegistry::extract_ext_lower(primary_rom_path);
-    const bool is_md_rom_ext = (primary_ext == ".md" || primary_ext == ".gen" ||
-                                primary_ext == ".bin" || primary_ext == ".smd");
-    const bool is_md_core    = is_megadrive_ext_core(core) && (primary_rom_path.empty() || is_md_rom_ext);
-    const SystemType eff_sys = primary_rom_path.empty()
-                                   ? SystemType::External
-                                   : CheatEngine::infer_system(
-                                         is_md_core ? SystemType::MegaDrive : SystemType::External,
-                                         primary_rom_path);
-    const bool       snes_wram   = (core.id == "jeremy.SNES");
-    uint32_t         est_sav_sz  = 0;
-    for (const auto& s : core.files) {
-        if (!s.on_demand && s.dependent_on_0 && !s.read_only && !s.extensions.empty()) {
-            est_sav_sz = std::max(s.max_size, s.exact_size);
-            break;
-        }
-    }
 
     // Feature bits for cores that ask (core.json "firmware_features"), written before any file loads.
     // Bit 0: a FILE_READ_START answer of 0 bytes leaves the existing file untouched (see
@@ -4275,6 +4314,25 @@ bool CoreLauncher::active_rom_writes_supported_live() const {
         return false;
     }
     return true;
+}
+
+void CoreLauncher::prewarm_cheat_catalog(SystemType sys, const std::string& rom_path, uint32_t sav_size,
+                                         bool is_cgb, const GbaBiosHookInfo* gba_bios,
+                                         bool snes_wram_direct, const std::string* explicit_cht) {
+    const std::string explicit_path = explicit_cht ? *explicit_cht : std::string();
+    if (rom_path.empty() || !CheatEngine::catalog_cache_cold(sys, rom_path, explicit_path)) return;
+    struct stat rst{};
+    if (stat(rom_path.c_str(), &rst) != 0 || rst.st_size <= 0) return;
+
+    ::gemos_set_crash_crumb("cheat_prewarm");
+    ESP_LOGI(TAG, "Building cheat catalog before core load (free=%u, largest=%u)",
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+    clear_cheats_state();
+    cheats_.load_for_rom(sys, rom_path, 0x3000'0000u, static_cast<uint32_t>(rst.st_size), sav_size,
+                         is_cgb, gba_bios, snes_wram_direct, explicit_path);
+    // Only the on-SD cache matters here; release all in-RAM catalog state so it cannot fragment the heap.
+    clear_cheats_state();
 }
 
 void CoreLauncher::prepare_stream_rom_cheats(SystemType eff_sys,
