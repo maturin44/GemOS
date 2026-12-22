@@ -1964,7 +1964,9 @@ esp_err_t CoreLauncher::launch_gba(const std::string& rom_path) {
 
     ::gemos_set_crash_crumb("gba_cheats_load");
     clear_cheats_state();
+    ::gemos_set_crash_crumb("gba_cheats_bios");
     const GbaBiosHookInfo gba_bios_info = CheatEngine::inspect_gba_bios(gba_bios_path);
+    ::gemos_set_crash_crumb("gba_cheats_rom");
     cheats_.load_for_rom(SystemType::GBA, rom_path, active_rom_sdram_base_, active_rom_size_, save_size, false, &gba_bios_info);
     ::gemos_set_crash_crumb("gba_cheats_apply");
     apply_pending_cheats_before_start(rom_path);

@@ -53,6 +53,7 @@
 #include <ff.h>
 #include <nvs.h>
 #include <nvs_flash.h>
+#include "panic_capture.hpp"
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
@@ -9155,7 +9156,7 @@ extern "C" void app_main(void) {
     ESP_LOGI(TAG, "Booting GEM OS v" GEM_OS_VERSION " (Rev 4, C++20 / ESP-IDF 6.1, SN=%s, reset=%s)",
              g_usb.serial_string(), reset_reason_name(rst_reason));
     {
-        char note[200];
+        char note[480];
         if (g_crash_crumb.magic == kCrashCrumbMagic) {
             g_crash_crumb.phase[sizeof(g_crash_crumb.phase) - 1] = '\0';
             std::snprintf(note, sizeof(note), "reset=%s last_phase='%s' free=%lu largest=%lu stack_hwm=%lu failed_allocs=%lu last_fail=%luB",
@@ -9167,6 +9168,17 @@ extern "C" void app_main(void) {
                           static_cast<unsigned long>(g_crash_crumb.last_fail_size));
         } else {
             std::snprintf(note, sizeof(note), "reset=%s (no breadcrumb)", reset_reason_name(rst_reason));
+        }
+        if (const PanicCapture* pc = panic_capture_take()) {
+            size_t len = std::strlen(note);
+            len += static_cast<size_t>(std::snprintf(note + len, sizeof(note) - len,
+                " | panic: '%s' cause=%lu pc=0x%08lx vaddr=0x%08lx task=%s bt=",
+                pc->reason, static_cast<unsigned long>(pc->exccause), static_cast<unsigned long>(pc->pc),
+                static_cast<unsigned long>(pc->excvaddr), pc->task));
+            for (uint32_t i = 0; i < pc->depth && len + 12 < sizeof(note); ++i) {
+                len += static_cast<size_t>(std::snprintf(note + len, sizeof(note) - len, "%s%lx",
+                                                         i ? ":" : "", static_cast<unsigned long>(pc->bt[i])));
+            }
         }
         gamebub::hal::UsbDock::set_boot_note(note);
     }

@@ -336,7 +336,7 @@ int usb_log_vprintf(const char* fmt, va_list args) {
     return n;
 }
 
-char s_boot_note[200]{};
+char s_boot_note[480]{};
 
 void replay_log_ring(bool to_usj, const char* serial_str, bool docked) {
     auto* snap = static_cast<char*>(std::malloc(kLogRingSize));
@@ -407,7 +407,7 @@ void replay_log_ring(bool to_usj, const char* serial_str, bool docked) {
         s_cdc_tx_backoff_until_us.store(0, std::memory_order_release);
     }
 
-    char hdr[400];
+    char hdr[760];
     const int hlen = std::snprintf(
         hdr, sizeof(hdr),
         "\r\n--- GemOS v%s %s Console (SN=%s, Docked=%s) ---\r\n"
