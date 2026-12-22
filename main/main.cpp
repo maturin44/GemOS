@@ -78,6 +78,9 @@ static void set_crash_crumb(const char* phase) {
     std::snprintf(g_crash_crumb.phase, sizeof(g_crash_crumb.phase), "%s", phase ? phase : "");
 }
 
+// Non-static hook so other translation units (CoreLauncher) can drop breadcrumbs that survive a panic reset.
+void gemos_set_crash_crumb(const char* phase) { set_crash_crumb(phase); }
+
 static const char* reset_reason_name(esp_reset_reason_t r) {
     switch (r) {
         case ESP_RST_POWERON:   return "POWERON";
@@ -3618,7 +3621,9 @@ static void ui_task(void*) {
 
     auto on_game_launched = [&](const gamebub::hal::InputState& cur_in, UiScreen ret_scr) {
         game_return_scr = ret_scr;
+        set_crash_crumb("game_launched");
         reclaim_menu_ram_for_gameplay(ret_scr);
+        set_crash_crumb("game_reclaimed");
         g_usb.clear_mouse_deltas();
         g_usb.get_snapshot(dock_snap);
         g_input.reset_dock_hid();
@@ -9139,6 +9144,20 @@ extern "C" void app_main(void) {
     const esp_reset_reason_t rst_reason = esp_reset_reason();
     ESP_LOGI(TAG, "Booting GEM OS v" GEM_OS_VERSION " (Rev 4, C++20 / ESP-IDF 6.1, SN=%s, reset=%s)",
              g_usb.serial_string(), reset_reason_name(rst_reason));
+    {
+        char note[200];
+        if (g_crash_crumb.magic == kCrashCrumbMagic) {
+            g_crash_crumb.phase[sizeof(g_crash_crumb.phase) - 1] = '\0';
+            std::snprintf(note, sizeof(note), "reset=%s last_phase='%s' free=%lu largest=%lu stack_hwm=%lu",
+                          reset_reason_name(rst_reason), g_crash_crumb.phase,
+                          static_cast<unsigned long>(g_crash_crumb.free_sram),
+                          static_cast<unsigned long>(g_crash_crumb.largest_sram),
+                          static_cast<unsigned long>(g_crash_crumb.stack_hwm));
+        } else {
+            std::snprintf(note, sizeof(note), "reset=%s (no breadcrumb)", reset_reason_name(rst_reason));
+        }
+        gamebub::hal::UsbDock::set_boot_note(note);
+    }
     const bool abnormal_rst = (rst_reason == ESP_RST_PANIC || rst_reason == ESP_RST_INT_WDT ||
                                rst_reason == ESP_RST_TASK_WDT || rst_reason == ESP_RST_WDT ||
                                rst_reason == ESP_RST_BROWNOUT);

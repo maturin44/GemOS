@@ -30,6 +30,9 @@
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 
+// Defined in main.cpp: records a phase + heap snapshot in RTC memory that survives panic resets.
+void gemos_set_crash_crumb(const char* phase);
+
 namespace gamebub::core {
 
 using namespace gamebub::rev4;
@@ -1821,10 +1824,12 @@ esp_err_t CoreLauncher::launch_gba(const std::string& rom_path) {
     }
     const GbaDbEntry* db = has_json ? nullptr : lookup_gba_db(gba_hdr + 0xAC);
 
+    ::gemos_set_crash_crumb("gba_program");
     esp_err_t err = reprogram_with_lcd_guard(resolve_system_file("gba.bit.hs"), 16 * 1024 * 1024, true);
     if (err != ESP_OK) return err;
     if ((err = poll_status(cmd::STATUS_SETUP, 500)) != ESP_OK) return err;
     sync_hw_sysclk_and_runtime_info();
+    ::gemos_set_crash_crumb("gba_load_rom");
 
     const bool need_save_scan = has_json ? json_cfg.save_autodetect : (db == nullptr);
     GbaSaveDetect det{};
@@ -1919,6 +1924,7 @@ esp_err_t CoreLauncher::launch_gba(const std::string& rom_path) {
              has_rtc ? 1 : 0, static_cast<int>(rtc_ov), gba_gbp_ ? 1 : 0,
              static_cast<unsigned long>(expected_cfg));
 
+    ::gemos_set_crash_crumb("gba_color");
     active_color_profile_ = color_profile_;
     write_color_correction(0x5000'0000, active_color_profile_);
     if (imu_) {
@@ -1926,11 +1932,14 @@ esp_err_t CoreLauncher::launch_gba(const std::string& rom_path) {
         if (has_gyro)  imu_->enable_gyro(true);
     }
 
+    ::gemos_set_crash_crumb("gba_cheats_load");
     clear_cheats_state();
     const GbaBiosHookInfo gba_bios_info = CheatEngine::inspect_gba_bios(gba_bios_path);
     cheats_.load_for_rom(SystemType::GBA, rom_path, active_rom_sdram_base_, active_rom_size_, save_size, false, &gba_bios_info);
+    ::gemos_set_crash_crumb("gba_cheats_apply");
     apply_pending_cheats_before_start(rom_path);
 
+    ::gemos_set_crash_crumb("gba_start");
     if ((err = start_core_execution(500)) != ESP_OK) return err;
 
     running_ = true;
