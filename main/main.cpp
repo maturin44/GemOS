@@ -7437,17 +7437,12 @@ static void ui_task(void*) {
                         break;
                     case SI::HomeStyle:
                         if (edge(cur.a, prev.a) || edge(cur.left, prev.left) || edge(cur.right, prev.right)) {
-                            // Cycle Modern -> Classic -> Minimal -> Modern
+                            // Cycle Modern -> Classic -> Minimal -> Modern (Left goes backwards)
                             const bool fwd = !edge(cur.left, prev.left);
-                            if (!g_ui_classic && !g_ui_minimal) {
-                                if (fwd) g_ui_classic = true; else g_ui_minimal = true;
-                            } else if (g_ui_classic) {
-                                g_ui_classic = false;
-                                g_ui_minimal = !fwd;
-                            } else {
-                                g_ui_minimal = false;
-                                g_ui_classic = !fwd;
-                            }
+                            int style_idx = g_ui_minimal ? 2 : (g_ui_classic ? 1 : 0);
+                            style_idx = (style_idx + (fwd ? 1 : 2)) % 3;
+                            g_ui_classic = (style_idx == 1);
+                            g_ui_minimal = (style_idx == 2);
                             save_sys_settings(g_dac.get_volume(), g_user_brightness);
                             show_toast(g_ui_minimal ? TRW("Minimal ROM List enabled", 38)
                                                     : g_ui_classic ? TRW("Classic ROM Browser enabled", 38)
