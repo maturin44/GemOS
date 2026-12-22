@@ -9064,8 +9064,11 @@ static void ui_task(void*) {
     }
 }
 
+std::atomic<int> gemos_alloc_probe_depth{0};
+
 static void heap_alloc_failed_hook(size_t requested_size, uint32_t caps, const char* function_name) {
     if (xPortInIsrContext()) return;
+    if (gemos_alloc_probe_depth.load(std::memory_order_relaxed) > 0) return; // expected fallback probe
     // Record the failure in the RTC breadcrumb (cheap, no allocation) so a following panic reset can be
     // attributed to an out-of-memory abort even when the throttled log line below never gets printed.
     if (g_crash_crumb.magic == kCrashCrumbMagic) {

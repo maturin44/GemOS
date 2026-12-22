@@ -901,6 +901,7 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
             ast.max_bytes = max_bytes;
             // Step the ping-pong chunk size down (32 -> 16 -> 8 KiB) until both buffers fit so a
             // fragmented internal heap degrades gracefully instead of dropping to the sync path.
+            AllocProbeScope probe_quiet;
             for (; chunk_sz >= 8 * 1024; chunk_sz /= 2) {
                 ast.chunk_sz = chunk_sz;
                 ast.buf[0]   = static_cast<uint8_t*>(heap_caps_malloc(chunk_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
@@ -983,6 +984,7 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
         if (!used_async) {
             size_t chunk_sz = (expected_total >= 32 * 1024) ? (32 * 1024) : (16 * 1024);
             uint8_t* buf = nullptr;
+            AllocProbeScope probe_quiet;
             for (size_t try_sz : {chunk_sz, size_t{16 * 1024}, size_t{8 * 1024}, size_t{4 * 1024}}) {
                 if (try_sz > chunk_sz) continue;
                 buf = static_cast<uint8_t*>(heap_caps_malloc(try_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
@@ -4359,6 +4361,17 @@ void CoreLauncher::prepare_stream_rom_cheats(SystemType eff_sys,
     }
     pending_cheat_rom_.clear();
     pending_cheat_indices_.clear();
+    if (!rom_path.empty()) {
+        if (cheats_.has_cheats()) {
+            ESP_LOGI(TAG, "Cheats ready: %u in catalog", static_cast<unsigned>(cheats_.supported_count()));
+        } else if (!CheatEngine::has_cheat_file(active_sys_, rom_path)) {
+            ESP_LOGI(TAG, "Cheats: no .cht file for this ROM (use ROM Options > Download cheats)");
+        } else {
+            ESP_LOGW(TAG, "Cheats: .cht file found but no usable cheats were loaded (free=%u, largest=%u)",
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                     static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+        }
+    }
     compact_cheats();
 }
 

@@ -63,6 +63,19 @@ MenuRenderer::~MenuRenderer() {
 
 bool MenuRenderer::ensure_strip() {
     if (strip_) return true;
+    // Probe first: during a game launch the heap can be too fragmented for the strip. That only costs the loading
+    // progress bar, so report it once per outage instead of failing (and logging) an allocation on every redraw.
+    const size_t strip_bytes = static_cast<size_t>(WIDTH) * STRIP_H * sizeof(uint16_t);
+    if (heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL) < strip_bytes) {
+        static bool s_warned = false;
+        if (!s_warned) {
+            s_warned = true;
+            ESP_LOGW(TAG, "UI strip unavailable (need %u B, largest DMA block=%u); skipping on-screen progress",
+                     static_cast<unsigned>(strip_bytes),
+                     static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL)));
+        }
+        return false;
+    }
     strip_ = static_cast<uint16_t*>(
         heap_caps_calloc(static_cast<size_t>(WIDTH) * STRIP_H, sizeof(uint16_t),
                          MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
