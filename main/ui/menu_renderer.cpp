@@ -3527,6 +3527,10 @@ void MenuRenderer::render_about(hal::FpgaBus& fpga, int scroll_offset, int& out_
         { TRW("by Eli Lipsitz (github.com/elipsitz/gamebub)", 44),              p.dim },
         { TRW("Hardware bring-up, FPGA bus, GB/GBA cores", 43),                 p.dim },
         { "",                                                                   p.dim },
+        { "DISPLAY TUNING [GHogan42]",                                          p.green },
+        { "Panel gamma, white point & pixel FX",                                p.text },
+        { "by ghogan42 (github.com/ghogan42/gamebub)",                          p.dim },
+        { "",                                                                   p.dim },
         { TRW("LIBRARIES & LICENSES", 43),                                      p.green },
         { TRW("SameBoy Boot ROMs & Cult-of-GBA-BIOS - MIT", 43),                p.dim },
         { TRW("ESP-IDF (Espressif Systems) - Apache-2.0", 43),                  p.dim },
@@ -5105,6 +5109,11 @@ void MenuRenderer::draw_settings_row_in_strip(int sy, int ry, SettingsItem item,
         case SettingsItem::FactoryReset:
             draw_text_in_strip(sy, 18, ry + 1, TRW("Factory Reset...", 41), c_warn, 41);
             break;
+        case SettingsItem::GhDisplay:
+            // [GHogan42] Proper-noun tag, intentionally not translated.
+            draw_text_in_strip(sy, 18, ry + 1, "Display Tuning [GHogan42]...", c_accent, 41);
+            draw_text_in_strip(sy, 336, ry + 1, ">", c_dim, 1);
+            break;
         case SettingsItem::Language:
             draw_text_in_strip(sy, 18, ry + 1, TRW("Language...", 18), c_accent, 18);
             draw_text_in_strip(sy, 166, ry + 1, i18n::language_native_name(i18n::language()), c_text, 20);
@@ -5605,7 +5614,9 @@ void MenuRenderer::render_settings_category(hal::FpgaBus& fpga,
             (selected_row >= 0 && selected_row < static_cast<int>(items.size()))
                 ? items[static_cast<size_t>(selected_row)]
                 : SettingsItem::Volume;
-        if (cur_item == SettingsItem::UiTheme) {
+        if (cur_item == SettingsItem::GhDisplay) {
+            info_line = "Panel color temp, white point, pixel FX";
+        } else if (cur_item == SettingsItem::UiTheme) {
             info_line = TRW("Press A to browse 13 themes & preview", 41);
         } else if (cur_item == SettingsItem::PipBoyOptions) {
             info_line = TRW("Pip-Boy color, CRT sound & box-art filter", 41);
@@ -5700,6 +5711,67 @@ void MenuRenderer::render_hud_config(hal::FpgaBus& fpga, const PerfOsdConfig& cf
                 : ((i >= 1 && i <= 3) ? p.accent : (rows[i].is_on ? p.fill : p.dim));
             draw_text_in_strip(sy, 184, ry + 1, rows[i].value.c_str(), vcol, 20);
         }
+
+        draw_footer_bar(sy, ftr_txt);
+        draw_overlays_in_strip(sy);
+        flush_strip(fpga, sy);
+    }
+}
+
+// [GHogan42] Display Tuning: panel color temperature, FPGA white-point fix and GB/GBA pixel effects.
+// Ideas, panel-gamma research and FPGA logic by ghogan42 (github.com/ghogan42/gamebub). These strings are
+// proper nouns / technical terms and are deliberately not run through the i18n tables.
+void MenuRenderer::render_gh_display(hal::FpgaBus& fpga, const GhDisplayView& view, int selected_row) {
+    if (!ensure_strip()) return;
+    const auto& p = pal();
+
+    struct Row { const char* label; std::string value; };
+    const Row rows[4] = {
+        { "Color Temp [GHogan42]",   "< " + view.temp_label   + " >" },
+        { "Color Fix [GHogan42]",    "< " + view.fix_label    + " >" },
+        { "GB Pixel FX [GHogan42]",  "< " + view.fx_gb_label  + " >" },
+        { "GBA Pixel FX [GHogan42]", "< " + view.fx_gba_label + " >" },
+    };
+    const char* hdr_txt = "SETTINGS > DISPLAY TUNING [GHogan42]";
+    const char* ftr_txt = "L/R:Adjust  SEL:Shot  B:Back";
+
+    const char* info = "";
+    switch (selected_row) {
+        case 0: info = "Panel gamma (rev4). Live; all cores + UI."; break;
+        case 1: info = "White point (rev4 LCD). Needs FPGA patch."; break;
+        case 2: info = "GB/GBC FX; needs FPGA patch."; break;
+        case 3: info = "GBA FX; needs FPGA patch."; break;
+        default: break;
+    }
+    const char* fpga_txt = (view.fpga_support == 1) ? "FPGA patch: detected"
+                         : (view.fpga_support == 0) ? "FPGA patch: not found (stock bitstream)"
+                                                    : "FPGA patch: unknown (launch a core 1st)";
+    const uint16_t fpga_col = (view.fpga_support == 1) ? p.fill : (view.fpga_support == 0) ? p.amber : p.dim;
+
+    for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg_dark);
+        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, p.bar_dk);
+        draw_header_divider(sy, 21, p.accent, p.accent2);
+        draw_text_in_strip(sy, 8, 7, hdr_txt, p.accent, 40);
+        draw_header_theme_badge_right(sy);
+
+        for (int i = 0; i < 4; ++i) {
+            const int ry = 32 + i * 20;
+            const bool sel = (i == selected_row);
+            if (sel) {
+                fill_rect_in_strip(sy, 10, ry - 2, 340, 14, p.sel_dk);
+                fill_rect_in_strip(sy, 10, ry - 2, 3, 14, p.sel_bar);
+            }
+            draw_text_in_strip(sy, 18, ry + 1, rows[i].label, sel ? p.sel_text : p.text, 23);
+            draw_text_in_strip(sy, 206, ry + 1, rows[i].value.c_str(), sel ? p.sel_accent : p.accent, 18);
+        }
+
+        draw_text_in_strip(sy, 18, 124, fpga_txt, fpga_col, 44);
+        draw_text_in_strip(sy, 18, 140, "Tuning by ghogan42 (github.com/ghogan42)", p.dim, 41);
+
+        fill_rect_in_strip(sy, 10, 194, 340, 20, p.panel);
+        fill_rect_in_strip(sy, 10, 194, 340, 1, p.border);
+        draw_text_in_strip(sy, 18, 200, info, p.dim, 41);
 
         draw_footer_bar(sy, ftr_txt);
         draw_overlays_in_strip(sy);

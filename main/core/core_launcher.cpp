@@ -725,6 +725,7 @@ esp_err_t CoreLauncher::start_core_execution(uint32_t setup_timeout_ms, bool alr
 
     fpga_.write_u32(reg::CTRL_VIDEO_FILTER, 0);
     fpga_.write_u32(reg::CTRL_VIBRATE, 1);
+    apply_gh_display(); // [GHogan42] display tuning (no-op on stock bitstreams)
 
     if (!already_running) {
         uint32_t run_req[1] = {cmd::CORE_RUN};
@@ -3033,6 +3034,7 @@ esp_err_t CoreLauncher::launch_physical_cart(
         } else {
             active_sys_ = SystemType::GBA;
         }
+        apply_gh_display(); // [GHogan42] active_sys_ is only known here for physical cartridges
         return ESP_OK;
     }
 
@@ -5067,11 +5069,44 @@ esp_err_t CoreLauncher::apply_color_profile_live(int profile_idx) {
     return write_color_correction(0x5000'0000, clamped);
 }
 
+esp_err_t CoreLauncher::apply_gh_display() {
+    // Probe: the patched framework exposes an rw register at 0x1020; stock bitstreams drop the write and read 0.
+    uint32_t rb = 0;
+    fpga_.write_u32(reg::CTRL_GH_COLOR_FIX, 2u);
+    gh_fpga_support_ = (fpga_.read_u32(reg::CTRL_GH_COLOR_FIX, rb) == ESP_OK && (rb & 3u) == 2u) ? 1 : 0;
+    if (gh_fpga_support_ != 1) return ESP_ERR_NOT_SUPPORTED;
+
+    esp_err_t err = fpga_.write_u32(reg::CTRL_GH_COLOR_FIX, static_cast<uint32_t>(gh_color_fix_));
+
+    // Pixel effects are tuned for the 3x integer scale of GB (160x144) / GBA (240x160) on the rev4 panel.
+    // Setting-list index -> shared hardware mode (GBA-only Scanlines = 4/5, DMG Shadow = 6-8, CGB Shadow = 9-11).
+    static constexpr uint8_t kHwDmg[7] = {0, 1, 2, 3, 6, 7, 8};
+    static constexpr uint8_t kHwCgb[7] = {0, 1, 2, 3, 9, 10, 11};
+    uint32_t hw_mode = 0;
+    uint32_t shadow_bg = 0x00FF'FFFFu; // CGB: unused by hardware; keep it white/consistent
+    if (active_sys_ == SystemType::GB) {
+        hw_mode = kHwDmg[std::clamp(gh_fx_gb_, 0, 6)];
+        static constexpr uint16_t kDmgBg[3] = {0x7FFF, 0x4689, 0x52D4}; // bg[3] of each DMG palette (RGB555)
+        const uint16_t c = kDmgBg[std::clamp(dmg_palette_, 0, 2)];
+        auto expand = [](uint32_t v5) -> uint32_t { return ((v5 << 3) | (v5 >> 2)) & 0xFFu; };
+        shadow_bg = (expand((c >> 10) & 0x1Fu) << 16) | (expand((c >> 5) & 0x1Fu) << 8) | expand(c & 0x1Fu);
+    } else if (active_sys_ == SystemType::GBC) {
+        hw_mode = kHwCgb[std::clamp(gh_fx_gb_, 0, 6)];
+    } else if (active_sys_ == SystemType::GBA) {
+        hw_mode = static_cast<uint32_t>(std::clamp(gh_fx_gba_, 0, 5));
+    }
+    if (err == ESP_OK) err = fpga_.write_u32(reg::CTRL_GH_DMG_SHADOW_BG, shadow_bg);
+    if (err == ESP_OK) err = fpga_.write_u32(reg::CTRL_GH_PIXEL_EFFECT, hw_mode);
+    return err;
+}
+
 esp_err_t CoreLauncher::apply_dmg_palette_live(int palette_idx) {
     if (!running_ || !supports_dmg_palette()) return ESP_ERR_NOT_SUPPORTED;
     const int clamped = std::clamp(palette_idx, 0, 2);
     dmg_palette_ = clamped;
-    return write_dmg_palette(clamped);
+    const esp_err_t err = write_dmg_palette(clamped);
+    if (gh_fpga_support_ == 1) apply_gh_display(); // [GHogan42] Shadow effects blend against the palette background
+    return err;
 }
 
 esp_err_t CoreLauncher::apply_gb_cart_dmg_mode_live(bool dmg) {
@@ -5087,6 +5122,7 @@ esp_err_t CoreLauncher::apply_gb_cart_dmg_mode_live(bool dmg) {
     }
     fpga_.write_u32(0x0000'2000, 1u); // REG_RESET_ONCE (resets core into new mode on resume)
     write_dmg_palette(dmg_palette_);
+    if (gh_fpga_support_ == 1) apply_gh_display(); // [GHogan42] DMG <-> CGB changes which hardware effect mode applies
     return write_color_correction(0x5000'0000, active_color_profile_);
 }
 

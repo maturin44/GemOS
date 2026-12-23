@@ -55,6 +55,7 @@ enum class SettingsItem : int {
     About,
     FactoryReset,
     Language,
+    GhDisplay,   // [GHogan42] Display Tuning submenu (Display & Audio)
     Count
 };
 
@@ -99,6 +100,15 @@ struct SettingsViewState {
     std::string    ip;
     bool           ra_enabled{false};
     std::string    ra_summary;
+};
+
+// [GHogan42] Display Tuning screen: pre-formatted labels so the renderer stays dumb.
+struct GhDisplayView {
+    std::string temp_label;
+    std::string fix_label;
+    std::string fx_gb_label;
+    std::string fx_gba_label;
+    int         fpga_support{-1}; // -1 unknown (no core started yet), 0 stock bitstream, 1 patched bitstream
 };
 
 struct HomeViewState {
@@ -432,6 +442,9 @@ public:
                                   const SettingsViewState& st);
     void render_hud_config(hal::FpgaBus& fpga,
                            const PerfOsdConfig& cfg,
+                           int selected_row);
+    void render_gh_display(hal::FpgaBus& fpga,
+                           const GhDisplayView& view,
                            int selected_row);
     void render_ra_settings(hal::FpgaBus& fpga,
                             const RaSettingsView& view,

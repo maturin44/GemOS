@@ -11,6 +11,7 @@
 #include "hal/lcd_ili9806e.hpp"
 #include "hal/lk_cart_client.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <span>
@@ -123,6 +124,26 @@ public:
     esp_err_t apply_dmg_palette_live(int palette_idx);
     esp_err_t apply_gb_cart_dmg_mode_live(bool dmg);
     esp_err_t apply_gba_gbp_live(bool enabled);
+
+    // [GHogan42] FPGA display tuning (post-scale pixel effects + white-point "Extra Color Fix").
+    // Needs GB/GBA bitstreams built with fpga/ghogan42_display/ (stock framework ignores the registers).
+    // Settings may be changed any time; they are (re)written on every core start and on live change.
+    void set_gh_color_fix(int mode)    { gh_color_fix_ = std::clamp(mode, 0, 3); }
+    void set_gh_pixel_fx_gb(int mode)  { gh_fx_gb_  = std::clamp(mode, 0, 6); }
+    void set_gh_pixel_fx_gba(int mode) { gh_fx_gba_ = std::clamp(mode, 0, 5); }
+    int  gh_color_fix() const          { return gh_color_fix_; }
+    int  gh_pixel_fx_gb() const        { return gh_fx_gb_; }
+    int  gh_pixel_fx_gba() const       { return gh_fx_gba_; }
+    // -1 = not probed yet (no core started since boot), 0 = stock bitstream, 1 = patched bitstream.
+    int  gh_display_support() const    { return gh_fpga_support_; }
+    // True when the running core is a GB/GBC/GBA core on a patched bitstream (pixel effects usable).
+    bool supports_gh_pixel_fx() const {
+        return running_ && gh_fpga_support_ == 1 &&
+               (active_sys_ == SystemType::GB || active_sys_ == SystemType::GBC || active_sys_ == SystemType::GBA);
+    }
+    bool supports_gh_color_fix() const { return running_ && gh_fpga_support_ == 1; }
+    // Probes for the patched registers (write/read-back) and writes the current settings. Safe on stock bitstreams.
+    esp_err_t apply_gh_display();
     esp_err_t set_active_rtc_override(RtcOverride mode);
     void      reload_overrides() { overrides_.load(); }
 
@@ -304,6 +325,10 @@ private:
     int           color_profile_{1};
     int           active_color_profile_{1};
     bool          gba_gbp_{true};
+    int           gh_color_fix_{0};
+    int           gh_fx_gb_{0};
+    int           gh_fx_gba_{0};
+    int           gh_fpga_support_{-1};
 
     // Active ROM SDRAM geometry, VBlank IRQ telemetry, FPGA stall delta, and session cheats
     uint32_t      active_rom_sdram_base_{0x3000'0000};

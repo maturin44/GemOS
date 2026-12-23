@@ -68,6 +68,11 @@ namespace reg {
     constexpr uint32_t CTRL_FOCUS         = 0xF100'1010;
     constexpr uint32_t CTRL_VIBRATE       = 0xF100'1014;
     constexpr uint32_t CTRL_VIDEO_FILTER  = 0xF100'1018;
+    // [GHogan42] Display registers. Only present in bitstreams built with fpga/ghogan42_display/ patch
+    // (stock framework bitstreams ignore writes and read back 0).
+    constexpr uint32_t CTRL_GH_COLOR_FIX    = 0xF100'1020; // 0=None 1=D75 2=Custom1 3=Custom2
+    constexpr uint32_t CTRL_GH_PIXEL_EFFECT = 0xF100'1024; // hw mode 0..11 (see core_launcher)
+    constexpr uint32_t CTRL_GH_DMG_SHADOW_BG= 0xF100'1028; // 0x00RRGGBB DMG shadow background
 
     constexpr uint32_t CTRL_CMD_HOST      = 0xF100'1100;
     constexpr uint32_t CTRL_CMD_CORE      = 0xF100'1104;

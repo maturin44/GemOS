@@ -161,7 +161,55 @@ esp_err_t LcdIli9806e::init() {
     ESP_ERROR_CHECK(c1(0x3A, 0x70));
 
     ESP_LOGI(TAG, "ILI9806E initialized");
+    // [GHogan42] Re-apply the cached color temperature preset after a panel reset.
+    if (color_temp_ != 0) set_color_temperature(color_temp_);
     return ESP_OK;
+}
+
+esp_err_t LcdIli9806e::select_page(uint8_t page) {
+    const uint8_t p[] = {0xFF, 0x98, 0x06, 0x04, page};
+    return write_cmd(0xFF, p);
+}
+
+// [GHogan42] Writes a "Digital Gamma Control" macro table (page 2, regs 0x00..=last_reg) as a linear ramp.
+// The nibble is sign-magnitude (bit 3 = cut, bits 2:0 = magnitude), and acts as a ~constant code offset per
+// step, so a linear ramp of the magnitude over register index keeps the output ratio (and thus gray ramp
+// neutrality) roughly constant. Per the datasheet, writing 0x00..=last_reg in order latches the table.
+// Ported from ghogan42/gamebub `ili9806e.rs::write_gamma_ramp`.
+esp_err_t LcdIli9806e::write_gamma_ramp(uint8_t page, uint8_t last_reg, uint8_t r_mag, uint8_t b_mag) {
+    esp_err_t err = select_page(page);
+    if (err != ESP_OK) return err;
+    auto scale = [last_reg](uint8_t mag, uint8_t reg) -> uint8_t {
+        const uint16_t n = static_cast<uint16_t>(((mag & 0x7u) * reg + last_reg / 2) / last_reg);
+        return static_cast<uint8_t>(0x8u | (n & 0x7u));
+    };
+    for (uint16_t reg = 0; reg <= last_reg; ++reg) {
+        const uint8_t v[1] = {static_cast<uint8_t>((scale(r_mag, static_cast<uint8_t>(reg)) << 4) |
+                                                   scale(b_mag, static_cast<uint8_t>(reg)))};
+        err = write_cmd(static_cast<uint8_t>(reg), v);
+        if (err != ESP_OK) return err;
+    }
+    return ESP_OK;
+}
+
+esp_err_t LcdIli9806e::set_color_temperature(int preset) {
+    if (preset < 0 || preset > 2) preset = 0;
+    color_temp_ = preset;
+    if (!spi_) return ESP_ERR_INVALID_STATE; // applied by init() once the panel is up
+
+    uint8_t r = 0, b = 0;
+    bool enable = false;
+    if (preset == 1)      { enable = true; r = 0; b = 7; } // Warm: cut blue only
+    else if (preset == 2) { enable = true; r = 7; b = 0; } // Cool: cut red only (unverified upstream)
+
+    esp_err_t err = write_gamma_ramp(0x02, 0x3F, r, b);
+    if (err == ESP_OK) {
+        const uint8_t d3ge[1] = {static_cast<uint8_t>(enable ? 1 : 0)};
+        err = write_cmd(0x40, d3ge); // Digital 3 Gamma Enable, still page 2
+    }
+    // Always return to page 0 (matches init()'s convention).
+    const esp_err_t err2 = select_page(0x00);
+    return (err != ESP_OK) ? err : err2;
 }
 
 esp_err_t LcdIli9806e::exit_sleep() {

@@ -158,6 +158,11 @@ static bool                            g_toast_visible    = false;
 static int   g_dmg_palette     = 0;     // 0:Grayscale, 1:DMG Green, 2:GB Pocket
 static bool  g_gb_cart_dmg     = false; // Physical GB/GBC cart mode: false:GBC/Auto (stock), true:DMG
 static int   g_color_profile   = 1;     // 0:Off, 1:GBC/GBA, 2:AGS-101, 3:NDS, 4:DS Lite, 5:NSO GBA
+// [GHogan42] Display tuning (ghogan42/gamebub). Kept separate from the stock color profiles above.
+static int   g_gh_color_temp   = 0;     // 0:Normal, 1:Warm, 2:Cool (ILI9806E panel gamma, rev4)
+static int   g_gh_color_fix    = 0;     // 0:None, 1:D75, 2:Custom 1, 3:Custom 2 (FPGA white point; patched bitstream)
+static int   g_gh_fx_gb        = 0;     // 0:None 1:Grid 2:Stripe 3:RGB Grid 4-6:Shadow 1-3 (patched bitstream)
+static int   g_gh_fx_gba       = 0;     // 0:None 1:Grid 2:Stripe 3:RGB Grid 4:Scanline Light 5:Scanline Dark
 static bool  g_gba_gbp         = true;  // GBA Game Boy Player support (v1.1.0 default ON)
 static bool  g_dock_use_builtin = false;// false: TV (HDMI), true: Built-in screen while docked
 static bool  g_dock_swap_abxy  = false; // Swap A/B & X/Y on docked controllers
@@ -279,6 +284,7 @@ enum class UiScreen {
     Settings,
     SettingsCategory,
     HudConfig,
+    GhDisplay,
     RaSettings,
     ThemePicker,
     LanguagePicker,
@@ -1010,9 +1016,9 @@ static std::vector<gamebub::ui::SettingsItem> settings_items_for_category(gamebu
     switch (cat) {
         case gamebub::ui::SettingsCategory::DisplayAudio:
             if (g_ui_theme == gamebub::ui::UiTheme::PipBoy) {
-                return { SI::Volume, SI::Brightness, SI::AutoDim, SI::PerfHudConfig, SI::HomeStyle, SI::UiTheme, SI::PipBoyOptions };
+                return { SI::Volume, SI::Brightness, SI::AutoDim, SI::PerfHudConfig, SI::HomeStyle, SI::UiTheme, SI::PipBoyOptions, SI::GhDisplay };
             }
-            return { SI::Volume, SI::Brightness, SI::AutoDim, SI::PerfHudConfig, SI::HomeStyle, SI::UiTheme };
+            return { SI::Volume, SI::Brightness, SI::AutoDim, SI::PerfHudConfig, SI::HomeStyle, SI::UiTheme, SI::GhDisplay };
         case gamebub::ui::SettingsCategory::Emulation:
             if (g_ui_classic) {
                 return { SI::LaunchCore, SI::DmgPalette, SI::ColorProfile, SI::GbaGbp, SI::BootCart, SI::CartOptions, SI::FlashGbx, SI::BatchScrape };
@@ -1054,6 +1060,24 @@ static const char* color_profile_label(int idx) {
         TRNW("Off (Identity)", 14), "GBC / GBA", "GBA AGS-101", "Nintendo DS", "DS Lite", "NSO GBA"
     };
     return TR(kNames[std::clamp(idx, 0, 5)]);
+}
+
+// [GHogan42] Display tuning labels (proper nouns / technical terms: intentionally not translated).
+static const char* gh_color_temp_label(int idx) {
+    static constexpr const char* kNames[3] = {"Normal", "Warm", "Cool"};
+    return kNames[std::clamp(idx, 0, 2)];
+}
+static const char* gh_color_fix_label(int idx) {
+    static constexpr const char* kNames[4] = {"None", "D75", "Custom 1", "Custom 2"};
+    return kNames[std::clamp(idx, 0, 3)];
+}
+static const char* gh_fx_gb_label(int idx) {
+    static constexpr const char* kNames[7] = {"None", "Grid", "Stripe", "RGB Grid", "Shadow 1", "Shadow 2", "Shadow 3"};
+    return kNames[std::clamp(idx, 0, 6)];
+}
+static const char* gh_fx_gba_label(int idx) {
+    static constexpr const char* kNames[6] = {"None", "Grid", "Stripe", "RGB Grid", "Scanline Light", "Scanline Dark"};
+    return kNames[std::clamp(idx, 0, 5)];
 }
 
 static std::string format_pipboy_opts_summary() {
@@ -1123,6 +1147,10 @@ static void save_sys_settings(uint8_t volume, float brightness) {
     nvs_set_u8(nvs.handle, "dmg_pal",  static_cast<uint8_t>(std::clamp(g_dmg_palette, 0, 2)));
     nvs_set_u8(nvs.handle, "gb_cdmg",  g_gb_cart_dmg ? 1 : 0);
     nvs_set_u8(nvs.handle, "col_prf",  static_cast<uint8_t>(std::clamp(g_color_profile, 0, 5)));
+    nvs_set_u8(nvs.handle, "gh_temp",  static_cast<uint8_t>(std::clamp(g_gh_color_temp, 0, 2)));
+    nvs_set_u8(nvs.handle, "gh_cfix",  static_cast<uint8_t>(std::clamp(g_gh_color_fix, 0, 3)));
+    nvs_set_u8(nvs.handle, "gh_fxgb",  static_cast<uint8_t>(std::clamp(g_gh_fx_gb, 0, 6)));
+    nvs_set_u8(nvs.handle, "gh_fxgba", static_cast<uint8_t>(std::clamp(g_gh_fx_gba, 0, 5)));
     nvs_set_u8(nvs.handle, "gba_gbp",  g_gba_gbp ? 1 : 0);
     nvs_set_u8(nvs.handle, "dk_lcd",   g_dock_use_builtin ? 1 : 0);
     nvs_set_u8(nvs.handle, "dk_swap",  g_dock_swap_abxy ? 1 : 0);
@@ -1151,6 +1179,10 @@ static void load_sys_settings(uint8_t& volume, float& brightness) {
     g_dmg_palette       = 0;
     g_gb_cart_dmg       = false;
     g_color_profile     = 1;
+    g_gh_color_temp     = 0;
+    g_gh_color_fix      = 0;
+    g_gh_fx_gb          = 0;
+    g_gh_fx_gba         = 0;
     g_gba_gbp           = true;
     g_dock_use_builtin  = false;
     g_dock_swap_abxy    = false;
@@ -1177,6 +1209,13 @@ static void load_sys_settings(uint8_t& volume, float& brightness) {
         if (nvs_get_u8(nvs.handle, "dmg_pal",  &dp)  == ESP_OK) g_dmg_palette = std::clamp<int>(dp, 0, 2);
         if (nvs_get_u8(nvs.handle, "gb_cdmg",  &gd)  == ESP_OK) g_gb_cart_dmg = (gd != 0);
         if (nvs_get_u8(nvs.handle, "col_prf",  &cp)  == ESP_OK) g_color_profile = std::clamp<int>(cp, 0, 5);
+        {
+            uint8_t gt = 0, gf = 0, gg = 0, ga = 0;
+            if (nvs_get_u8(nvs.handle, "gh_temp",  &gt) == ESP_OK) g_gh_color_temp = std::clamp<int>(gt, 0, 2);
+            if (nvs_get_u8(nvs.handle, "gh_cfix",  &gf) == ESP_OK) g_gh_color_fix  = std::clamp<int>(gf, 0, 3);
+            if (nvs_get_u8(nvs.handle, "gh_fxgb",  &gg) == ESP_OK) g_gh_fx_gb      = std::clamp<int>(gg, 0, 6);
+            if (nvs_get_u8(nvs.handle, "gh_fxgba", &ga) == ESP_OK) g_gh_fx_gba     = std::clamp<int>(ga, 0, 5);
+        }
         if (nvs_get_u8(nvs.handle, "gba_gbp",  &gbp) == ESP_OK) g_gba_gbp = (gbp != 0);
         if (nvs_get_u8(nvs.handle, "dk_lcd",   &dl)  == ESP_OK) g_dock_use_builtin = (dl != 0);
         if (nvs_get_u8(nvs.handle, "dk_swap",  &ds)  == ESP_OK) g_dock_swap_abxy = (ds != 0);
@@ -2157,6 +2196,7 @@ static void ui_task(void*) {
     int settings_cat              = 0;
     int settings_sub_row          = 0;
     int hud_cfg_row               = 0;
+    int gh_cfg_row                = 0;
     int theme_picker_row          = 0;
     int lang_picker_row           = 0;
     bool pipboy_confirm_sel       = true;
@@ -2399,6 +2439,8 @@ static void ui_task(void*) {
         GbCartMode,
         DmgPalette,
         ColorProfile,
+        GhColorFix,
+        GhPixelFx,
         GbaGbp,
         RtcOverride,
         ExtSetting,
@@ -4388,6 +4430,14 @@ static void ui_task(void*) {
                                           settings_sub_row, build_settings_view(wifi_st));
         } else if (screen == UiScreen::HudConfig) {
             g_ui.render_hud_config(g_fpga, g_perf_osd, hud_cfg_row);
+        } else if (screen == UiScreen::GhDisplay) {
+            gamebub::ui::GhDisplayView gv{};
+            gv.temp_label   = gh_color_temp_label(g_gh_color_temp);
+            gv.fix_label    = gh_color_fix_label(g_gh_color_fix);
+            gv.fx_gb_label  = gh_fx_gb_label(g_gh_fx_gb);
+            gv.fx_gba_label = gh_fx_gba_label(g_gh_fx_gba);
+            gv.fpga_support = g_launcher ? g_launcher->gh_display_support() : -1;
+            g_ui.render_gh_display(g_fpga, gv, gh_cfg_row);
         } else if (screen == UiScreen::RaSettings) {
             g_ui.render_ra_settings(g_fpga, build_ra_settings_view(), ra_settings_row);
         } else if (screen == UiScreen::ThemePicker) {
@@ -5657,6 +5707,17 @@ static void ui_task(void*) {
                         actions.push_back({InGameAction::ColorProfile, 0});
                         rows.push_back({TRW("Color Profile", 15), std::string("< ") + color_profile_label(g_launcher->active_color_profile()) + " >", false, false});
                     }
+                    if (g_launcher->supports_gh_color_fix()) {
+                        actions.push_back({InGameAction::GhColorFix, 0});
+                        rows.push_back({"Fix [GHogan42]", std::string("< ") + gh_color_fix_label(g_gh_color_fix) + " >", false, false});
+                    }
+                    if (g_launcher->supports_gh_pixel_fx()) {
+                        actions.push_back({InGameAction::GhPixelFx, 0});
+                        const bool is_gba = g_launcher->active_system() == gamebub::core::SystemType::GBA;
+                        rows.push_back({"FX [GHogan42]",
+                                        std::string("< ") + (is_gba ? gh_fx_gba_label(g_gh_fx_gba) : gh_fx_gb_label(g_gh_fx_gb)) + " >",
+                                        false, false});
+                    }
                     if (g_launcher->supports_gba_gbp()) {
                         actions.push_back({InGameAction::GbaGbp, 0});
                         rows.push_back({TRW("GB Player", 21),
@@ -6294,6 +6355,28 @@ static void ui_task(void*) {
                         g_launcher->set_color_profile(g_color_profile);
                         save_sys_settings(g_dac.get_volume(), g_user_brightness);
                     }
+                    rebuild_ingame_rows();
+                    ingame_needs_redraw = true;
+                } else if (entry.action == InGameAction::GhColorFix &&
+                           (edge(cur.right, prev.right) || edge(cur.a, prev.a) || edge(cur.left, prev.left))) {
+                    g_gh_color_fix = (g_gh_color_fix + (edge(cur.left, prev.left) ? 3 : 1)) % 4;
+                    g_launcher->set_gh_color_fix(g_gh_color_fix);
+                    g_launcher->apply_gh_display();
+                    save_sys_settings(g_dac.get_volume(), g_user_brightness);
+                    rebuild_ingame_rows();
+                    ingame_needs_redraw = true;
+                } else if (entry.action == InGameAction::GhPixelFx &&
+                           (edge(cur.right, prev.right) || edge(cur.a, prev.a) || edge(cur.left, prev.left))) {
+                    const bool back = edge(cur.left, prev.left);
+                    if (g_launcher->active_system() == gamebub::core::SystemType::GBA) {
+                        g_gh_fx_gba = (g_gh_fx_gba + (back ? 5 : 1)) % 6;
+                        g_launcher->set_gh_pixel_fx_gba(g_gh_fx_gba);
+                    } else {
+                        g_gh_fx_gb = (g_gh_fx_gb + (back ? 6 : 1)) % 7;
+                        g_launcher->set_gh_pixel_fx_gb(g_gh_fx_gb);
+                    }
+                    g_launcher->apply_gh_display();
+                    save_sys_settings(g_dac.get_volume(), g_user_brightness);
                     rebuild_ingame_rows();
                     ingame_needs_redraw = true;
                 } else if (entry.action == InGameAction::GbaGbp &&
@@ -7424,6 +7507,13 @@ static void ui_task(void*) {
                             needs_redraw = true;
                         }
                         break;
+                    case SI::GhDisplay:
+                        if (edge(cur.a, prev.a) || edge(cur.right, prev.right)) {
+                            gh_cfg_row = 0;
+                            screen = UiScreen::GhDisplay;
+                            needs_redraw = true;
+                        }
+                        break;
                     case SI::PerfHudConfig:
                         if (edge(cur.a, prev.a)) {
                             hud_cfg_row = 0;
@@ -7755,6 +7845,43 @@ static void ui_task(void*) {
                     save_sys_settings(g_dac.get_volume(), g_user_brightness);
                     needs_redraw = true;
                 }
+            }
+        }
+        else if (screen == UiScreen::GhDisplay) {
+            constexpr int kGhRows = 4;
+            if (edge(cur.b, prev.b)) {
+                screen = UiScreen::SettingsCategory;
+                needs_redraw = true;
+            } else if (edge(cur.down, prev.down)) {
+                gh_cfg_row = (gh_cfg_row + 1) % kGhRows;
+                needs_redraw = true;
+            } else if (edge(cur.up, prev.up)) {
+                gh_cfg_row = (gh_cfg_row + kGhRows - 1) % kGhRows;
+                needs_redraw = true;
+            } else if (edge(cur.a, prev.a) || edge(cur.left, prev.left) || edge(cur.right, prev.right)) {
+                const int dir = edge(cur.left, prev.left) ? -1 : +1;
+                auto cycle = [dir](int v, int n) { return (v + (dir < 0 ? n - 1 : 1)) % n; };
+                switch (gh_cfg_row) {
+                    case 0:
+                        g_gh_color_temp = cycle(g_gh_color_temp, 3);
+                        g_lcd.set_color_temperature(g_gh_color_temp); // live, panel-level, every core + UI
+                        break;
+                    case 1:
+                        g_gh_color_fix = cycle(g_gh_color_fix, 4);
+                        if (g_launcher) g_launcher->set_gh_color_fix(g_gh_color_fix);
+                        break;
+                    case 2:
+                        g_gh_fx_gb = cycle(g_gh_fx_gb, 7);
+                        if (g_launcher) g_launcher->set_gh_pixel_fx_gb(g_gh_fx_gb);
+                        break;
+                    case 3:
+                        g_gh_fx_gba = cycle(g_gh_fx_gba, 6);
+                        if (g_launcher) g_launcher->set_gh_pixel_fx_gba(g_gh_fx_gba);
+                        break;
+                    default: break;
+                }
+                save_sys_settings(g_dac.get_volume(), g_user_brightness);
+                needs_redraw = true;
             }
         }
         else if (screen == UiScreen::RaSettings) {
@@ -9238,6 +9365,7 @@ extern "C" void app_main(void) {
     // 3. Init backlight PWM & ILI9806E LCD (after FPGA power rail is up)
     ESP_ERROR_CHECK(g_backlight.init());
     g_backlight.set_brightness(saved_bri);
+    g_lcd.set_color_temperature(g_gh_color_temp); // [GHogan42] cached; init() applies it once the panel is up
     ESP_ERROR_CHECK(g_lcd.init());
 
     // 4. Init I2C0, PCF8563 RTC & TLV320DAC3101 Audio DAC
@@ -9281,6 +9409,9 @@ extern "C" void app_main(void) {
     g_launcher->set_gb_cart_dmg_mode(g_gb_cart_dmg);
     g_launcher->set_color_profile(g_color_profile);
     g_launcher->set_gba_gbp(g_gba_gbp);
+    g_launcher->set_gh_color_fix(g_gh_color_fix);
+    g_launcher->set_gh_pixel_fx_gb(g_gh_fx_gb);
+    g_launcher->set_gh_pixel_fx_gba(g_gh_fx_gba);
     g_launcher->set_use_crt_boot(want_crt_boot_bitstream());
     g_launcher->load_boot_menu();
 
