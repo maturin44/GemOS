@@ -59,7 +59,7 @@ public:
     // Resolves /sdcard/system/<name> first, then internal flash /system/<name>
     static std::string resolve_system_file(const char* filename);
 
-    // Programs unified boot.bit.hs (with CRT1+PCM1 audio; falls back to embedded boot_crt.bit.hs if needed)
+    // Programs unified Vivado boot.bit.hs (with CRT1+PCM1 audio; falls back to internal /system/boot.bit.hs)
     void      set_use_crt_boot(bool enable) { use_crt_boot_ = enable; }
     bool      use_crt_boot() const { return use_crt_boot_; }
     bool      is_crt_boot_active() const { return crt_boot_active_; }
@@ -337,6 +337,7 @@ private:
     int           gh_fx_gb_{0};
     int           gh_fx_gba_{0};
     int           gh_fpga_support_{-1};
+    bool          gh_matrix_wp_active_{false};
 
     // Active ROM SDRAM geometry, VBlank IRQ telemetry, FPGA stall delta, and session cheats
     uint32_t      active_rom_sdram_base_{0x3000'0000};
@@ -406,9 +407,6 @@ private:
                                             bool defer_backlight = false);
     esp_err_t reprogram_with_lcd_guard(const std::string& bit_path, uint32_t sysclk_hz,
                                        bool defer_backlight = false);
-    esp_err_t reprogram_with_lcd_guard_mem(const uint8_t* data, size_t size, bool is_hs,
-                                           const char* label, bool is_boot_core,
-                                           uint32_t sysclk_hz, bool defer_backlight = false);
     void      apply_dock_fpga_reg();
     void      ensure_lcd_backlight_ready();
     void      clear_overlay_fast();

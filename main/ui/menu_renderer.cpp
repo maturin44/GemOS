@@ -5758,13 +5758,13 @@ void MenuRenderer::render_gh_display(hal::FpgaBus& fpga, const GhDisplayView& vi
     switch (selected_row) {
         case 0: info = "Panel gamma (rev4). Live; all cores + UI."; break;
         case 1: info = "Rev4 LCD white point (live on GB/GBA!)."; break;
-        case 2: info = "GB/GBC FX; needs patched FPGA bitstream."; break;
-        case 3: info = "GBA FX; needs patched FPGA bitstream."; break;
+        case 2: info = "GB/GBC LCD grid, interlace & shadow FX."; break;
+        case 3: info = "GBA LCD grid, interlace & scanline FX."; break;
         default: break;
     }
     const char* fpga_txt = (view.fpga_support == 1) ? "Temp + Fix + Pixel FX: ALL ACTIVE"
                          : (view.fpga_support == 0) ? "Temp + GB/GBA Fix: LIVE | FX: no patch"
-                                                    : "Temp + GB/GBA Fix: LIVE | FX: unprobed";
+                                                    : "Built-in Vivado FX ready (live in GB/GBA)";
     const uint16_t fpga_col = (view.fpga_support == 1) ? p.fill : p.accent;
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {

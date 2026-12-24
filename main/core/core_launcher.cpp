@@ -419,15 +419,11 @@ void CoreLauncher::set_dock_state(bool docked, bool use_builtin_screen) {
     }
 
     // [GHogan42] Keep HDMI neutral D65 and re-apply Rev 4 LCD white-point fix when switching displays
-    if (running_ && gh_fpga_support_ != 1 && gh_color_fix_ != 0 &&
+    const bool uses_matrix_wp = (gh_color_fix_ != 0) && (gh_fpga_support_ != 1 || gh_color_fix_ == 4);
+    if (running_ && uses_matrix_wp &&
         (active_sys_ == SystemType::GB || active_sys_ == SystemType::GBC || active_sys_ == SystemType::GBA)) {
         write_color_correction(0x5000'0000, active_color_profile_);
     }
-}
-
-extern "C" {
-extern const uint8_t _binary_boot_crt_bit_hs_start[];
-extern const uint8_t _binary_boot_crt_bit_hs_end[];
 }
 
 esp_err_t CoreLauncher::reprogram_with_lcd_guard_impl(const std::function<esp_err_t()>& prog_fn,
@@ -442,6 +438,7 @@ esp_err_t CoreLauncher::reprogram_with_lcd_guard_impl(const std::function<esp_er
     crt_boot_active_ = false;
     pcm_boot_active_ = false;
     gh_fpga_support_ = -1;
+    gh_matrix_wp_active_ = false;
 
     if (display_mode_ == DisplayMode::None) {
         display_mode_ = (docked_ && !dock_use_builtin_screen_)
@@ -501,14 +498,6 @@ esp_err_t CoreLauncher::reprogram_with_lcd_guard(const std::string& bit_path, ui
     return reprogram_with_lcd_guard_impl(
         [&]() { return fpga_.program_from_file(bit_path.c_str()); },
         is_boot, sysclk_hz, defer_backlight);
-}
-
-esp_err_t CoreLauncher::reprogram_with_lcd_guard_mem(const uint8_t* data, size_t size, bool is_hs,
-                                                     const char* label, bool is_boot_core,
-                                                     uint32_t sysclk_hz, bool defer_backlight) {
-    return reprogram_with_lcd_guard_impl(
-        [&]() { return fpga_.program_from_memory(data, size, is_hs, label); },
-        is_boot_core, sysclk_hz, defer_backlight);
 }
 
 void CoreLauncher::ensure_lcd_backlight_ready() {
@@ -609,27 +598,28 @@ esp_err_t CoreLauncher::load_boot_menu() {
         return false;
     };
 
-    // Load main launcher bitstream (unified CRT1+PCM1 boot.bit.hs from /sdcard/system or /system)
-    esp_err_t err = reprogram_with_lcd_guard(resolve_system_file("boot.bit.hs"), 8 * 1024 * 1024, false);
+    // Load main launcher bitstream (unified Vivado CRT1+PCM1 boot.bit.hs from /sdcard/system or /system)
+    const std::string boot_path = resolve_system_file("boot.bit.hs");
+    esp_err_t err = reprogram_with_lcd_guard(boot_path, 8 * 1024 * 1024, false);
     if (err == ESP_OK) {
         sync_hw_sysclk_and_runtime_info();
         if (probe_boot_audio() || !use_crt_boot_) {
             return ESP_OK;
         }
-        ESP_LOGW(TAG, "boot.bit.hs lacks CRT1/PCM1 audio; falling back to embedded boot_crt.bit.hs");
+        ESP_LOGW(TAG, "%s lacks CRT1/PCM1 audio; falling back to internal /system/boot.bit.hs", boot_path.c_str());
     }
 
-    // Fallback to embedded unified audio boot bitstream (e.g. if user placed a legacy stock /sdcard/system/boot.bit.hs)
-    const size_t crt_sz = static_cast<size_t>(_binary_boot_crt_bit_hs_end - _binary_boot_crt_bit_hs_start);
-    esp_err_t crt_err = reprogram_with_lcd_guard_mem(
-        _binary_boot_crt_bit_hs_start, crt_sz, true, "boot_crt.bit.hs",
-        /*is_boot_core=*/true, 8 * 1024 * 1024, false);
-    if (crt_err == ESP_OK) {
-        sync_hw_sysclk_and_runtime_info();
-        probe_boot_audio();
-        return ESP_OK;
+    // Fallback to internal flash /system/boot.bit.hs (e.g. if a stale stock boot.bit.hs is on /sdcard/system/)
+    static constexpr const char* kInternalBoot = "/system/boot.bit.hs";
+    if (boot_path != kInternalBoot) {
+        esp_err_t fb_err = reprogram_with_lcd_guard(kInternalBoot, 8 * 1024 * 1024, false);
+        if (fb_err == ESP_OK) {
+            sync_hw_sysclk_and_runtime_info();
+            probe_boot_audio();
+            return ESP_OK;
+        }
+        ESP_LOGW(TAG, "Internal %s fallback failed (%s)", kInternalBoot, esp_err_to_name(fb_err));
     }
-    ESP_LOGW(TAG, "Embedded boot_crt.bit.hs fallback failed (%s)", esp_err_to_name(crt_err));
     return err;
 }
 
@@ -1719,13 +1709,19 @@ esp_err_t CoreLauncher::write_color_correction(uint32_t base_addr, int profile_i
     esp_err_t err = ESP_OK;
 
     // 1. 3x3 color matrix @ +0x0000
-    // [GHogan42] On stock / RA-taps GB & GBA bitstreams (no hardware WhitePointFix register),
-    // compose the Rev 4 LCD white-point gain directly into the 3x3 color matrix rows:
-    // scaling row c by gain_c^(out_gamma) produces outputTable(gain_c^out_gamma * lin_c) = gain_c * orig_out_c,
+    // [GHogan42] Compose Rev 4 LCD white-point gain directly into the 3x3 color matrix rows when:
+    //   - Running a stock bitstream without hardware WhitePointFix (modes 1..4), OR
+    //   - Running the patched Vivado bitstream with mode 4 (D65, ~6844K), since the 2-bit FPGA
+    //     WhitePointFix register only encodes modes 0..3 (None / D75 / Custom 1 / Custom 2).
+    // Scaling row c by gain_c^(out_gamma) produces outputTable(gain_c^out_gamma * lin_c) = gain_c * orig_out_c,
     // which is mathematically identical to WhitePointFix and stacks cleanly with any Color Profile.
-    // Automatically bypassed on HDMI (External display) and deferred when hardware WhitePointFix is active.
+    // Automatically bypassed on HDMI (External display).
     float row_scale[3] = { 1.0f, 1.0f, 1.0f };
-    if (gh_fpga_support_ != 1 && gh_color_fix_ != 0 && display_mode_ != DisplayMode::External) {
+    const bool apply_matrix_wp = (gh_color_fix_ != 0) &&
+                                 (gh_fpga_support_ != 1 || gh_color_fix_ == 4) &&
+                                 (display_mode_ != DisplayMode::External);
+    gh_matrix_wp_active_ = apply_matrix_wp;
+    if (apply_matrix_wp) {
         static constexpr float kGhWpGains[5][3] = {
             { 1.0f, 1.0f,            1.0f            }, // 0: None
             { 1.0f, 196.0f / 256.0f, 180.0f / 256.0f }, // 1: D75 (~7878K on Rev 4 LCD)
@@ -5170,15 +5166,15 @@ esp_err_t CoreLauncher::apply_gh_display() {
         return ESP_ERR_NOT_SUPPORTED;
     }
 
-    // Patched bitstream: WhitePointFix runs in FPGA hardware. If write_color_correction() already ran
-    // before we probed gh_fpga_support_ == 1, refresh it once without matrix white-point so it is not double-applied.
-    if (prev_support != 1 && is_gb_gba && gh_color_fix_ != 0) {
+    // Patched Vivado bitstream: WhitePointFix (modes 1..3) runs natively in FPGA hardware, while mode 4
+    // (D65, ~6844K) bypasses hardware WhitePointFix (0) and uses exact 3x3 matrix row scaling instead.
+    const bool want_matrix_wp = (gh_color_fix_ == 4) && (display_mode_ != DisplayMode::External);
+    const uint32_t hw_fix = (gh_color_fix_ == 4) ? 0u : static_cast<uint32_t>(std::clamp(gh_color_fix_, 0, 3));
+    esp_err_t err = fpga_.write_u32(reg::CTRL_GH_COLOR_FIX, hw_fix);
+
+    if (is_gb_gba && (want_matrix_wp != gh_matrix_wp_active_ || (prev_support != 1 && gh_color_fix_ != 0))) {
         write_color_correction(0x5000'0000, active_color_profile_);
     }
-
-    // Hardware WhitePointFix register is 2-bit (0:None, 1:D75, 2:Custom 1, 3:Custom 2; map 4:D65 -> 1:D75).
-    const uint32_t hw_fix = (gh_color_fix_ == 4) ? 1u : static_cast<uint32_t>(std::clamp(gh_color_fix_, 0, 3));
-    esp_err_t err = fpga_.write_u32(reg::CTRL_GH_COLOR_FIX, hw_fix);
 
     // Pixel effects are tuned for the 3x integer scale of GB (160x144) / GBA (240x160) on the rev4 panel.
     // Setting-list index -> shared hardware mode (GBA-only Scanlines = 4/5, DMG Shadow = 6-8, CGB Shadow = 9-11).

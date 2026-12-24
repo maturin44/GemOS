@@ -33,8 +33,6 @@ idf_component_register(
         "ui/i18n.cpp"
         "ui/font_unicode.cpp"
     INCLUDE_DIRS "."
-    EMBED_FILES
-        "assets/boot_crt.bit.hs"
     REQUIRES
         efuse
         esp_driver_gpio
