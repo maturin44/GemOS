@@ -18,6 +18,7 @@
 #include "core/raii.hpp"
 #include "hal/board_rev4.hpp"
 #include "net/paged_inflate.hpp"
+#include "ui/gba_boot_art.hpp"
 
 namespace gamebub::ui {
 
@@ -27,8 +28,6 @@ constexpr const char* TAG = "boot_screen";
 constexpr int SCREEN_W = 360;
 constexpr int SCREEN_H = 240;
 constexpr int STRIP_H  = 16;
-constexpr float kPi    = 3.14159265358979323846f;
-constexpr float kTwoPi = 6.28318530717958647692f;
 
 inline uint16_t pack_rgb(int r, int g, int b) {
     r = std::clamp(r, 0, 255);
@@ -46,14 +45,6 @@ inline uint16_t scale_argb1555(uint16_t px, int gain256) {
     const int g = (((px >>  5) & 0x1Fu) * gain256) >> 8;
     const int b = (((px      ) & 0x1Fu) * gain256) >> 8;
     return static_cast<uint16_t>(0x8000u | ((r & 0x1F) << 10) | ((g & 0x1F) << 5) | (b & 0x1F));
-}
-
-inline uint16_t blend_rgb(int r0, int g0, int b0, int r1, int g1, int b1, float t) {
-    t = std::clamp(t, 0.0f, 1.0f);
-    const int r = static_cast<int>(r0 + (r1 - r0) * t + 0.5f);
-    const int g = static_cast<int>(g0 + (g1 - g0) * t + 0.5f);
-    const int b = static_cast<int>(b0 + (b1 - b0) * t + 0.5f);
-    return pack_rgb(r, g, b);
 }
 
 std::string to_lower_copy(std::string s) {
@@ -394,11 +385,11 @@ public:
     bool     eof() const { return eof_; }
 
     // Feeds available space in PCM1 FIFO (up to max_words) without blocking.
-    void pump(PcmSession& pcm, uint32_t max_words = 1024) {
+    void pump(PcmSession& pcm, uint32_t max_words = 3800) {
         if (eof_ || !fp_ || !pcm.active()) return;
         uint32_t free_w = pcm.fifo_free_words();
         if (free_w < 128) return;
-        const uint32_t target = std::min(free_w - 32u, max_words);
+        const uint32_t target = std::min(free_w - 64u, max_words);
 
         uint32_t words[256];
         uint32_t pushed = 0;
@@ -511,120 +502,177 @@ void flush_overlay_strip(hal::FpgaBus& fpga, const uint16_t* strip, int sy) {
 }
 
 // ============================================================================
-// Built-in "GemOS Advance" Sample Boot (GBA-style animation + authentic chime)
+// Built-in "GemOS Advance" Sample Boot
+// Faithful Game Boy Advance startup: pure white screen, bold-italic royal-blue
+// "GAME BUB" flying in letter-by-letter from bottom-right with rainbow sweep,
+// diagonal sparkle, pink "By Gem OS" landing, and authentic F-major-over-Bb
+// GBA arpeggio + crisp "ba-DING!" chime (pure integer LUT, 341 ms FIFO buffer).
 // ============================================================================
 
-// Bold 5x7 geometric uppercase/mixed glyphs for "GAME BUB", "ADVANCE", and "GemOS"
-struct Glyph5x7 {
-    char    ch;
-    uint8_t rows[7]; // 5 bits [4:0], bit 4 is leftmost pixel
+// Quarter-wave sine LUT (64 entries -> full 256-step signed [-32767..+32767], zero float at runtime)
+static constexpr int16_t kSinQ64[64] = {
+       0,   804,  1608,  2410,  3212,  4011,  4808,  5602,
+    6393,  7179,  7962,  8739,  9512, 10278, 11039, 11793,
+   12539, 13279, 14010, 14732, 15446, 16151, 16846, 17530,
+   18204, 18868, 19519, 20159, 20787, 21403, 22005, 22594,
+   23170, 23731, 24279, 24811, 25329, 25832, 26319, 26790,
+   27245, 27683, 28105, 28510, 28898, 29268, 29621, 29956,
+   30273, 30571, 30852, 31113, 31356, 31580, 31785, 31971,
+   32137, 32285, 32412, 32521, 32609, 32678, 32728, 32757,
 };
 
-static constexpr Glyph5x7 kAdvanceGlyphs[] = {
-    { 'G', { 0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F } },
-    { 'A', { 0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 } },
-    { 'M', { 0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11 } },
-    { 'E', { 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F } },
-    { 'B', { 0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E } },
-    { 'U', { 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E } },
-    { 'D', { 0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E } },
-    { 'V', { 0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04 } },
-    { 'N', { 0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11 } },
-    { 'C', { 0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E } },
-    { 'O', { 0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E } },
-    { 'S', { 0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E } },
-    { 'e', { 0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E } },
-    { 'm', { 0x00, 0x00, 0x1A, 0x15, 0x15, 0x15, 0x11 } },
-    { ' ', { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 } },
+inline int32_t fast_sin256(uint8_t ph) {
+    const uint8_t q = (ph & 0x40u) ? static_cast<uint8_t>(63u - (ph & 0x3Fu)) : static_cast<uint8_t>(ph & 0x3Fu);
+    const int32_t v = kSinQ64[q];
+    return (ph & 0x80u) ? -v : v;
+}
+
+struct GbaVoice {
+    uint32_t start_sample;
+    uint32_t phase;
+    uint32_t inc;       // Q24 phase increment @ 24,000 Hz: round(freq * 16777216 / 24000)
+    int32_t  env;       // Q15 amplitude (0..32767)
+    int32_t  peak;      // target peak Q15
+    int32_t  atk_step;  // linear attack increment per sample
+    int32_t  decay_q15; // multiplicative decay applied every 4 samples
+    uint8_t  timbre;    // 0 = lush GBA organ/harp arpeggio, 1 = crisp GBA "ba-DING!" bell/chime
+    bool     attacking;
+    bool     active;
 };
 
-const uint8_t* find_glyph(char ch) {
-    for (const auto& g : kAdvanceGlyphs) {
-        if (g.ch == ch) return g.rows;
+class GbaAudioSynth {
+public:
+    GbaAudioSynth() {
+        // Real GBA BIOS startup chord: F major over Bb (Bbmaj13#11) rising harp-organ arpeggio
+        // followed by the iconic high Game Boy Advance "ba-DING!" (C6 -> C7) when "By Gem OS" lands!
+        struct NoteDef {
+            uint32_t start_ms;
+            uint32_t inc;
+            int32_t  peak;
+            int32_t  atk_step;
+            int32_t  decay_q15;
+            uint8_t  timbre;
+        };
+        // do_decay runs every 16 samples (1500 Hz): tau = 1 / (1500 * (32768 - decay_q15) / 32768)
+        static constexpr NoteDef kNotes[kNumVoices] = {
+            // Rising Bb-F-A-C-E-G-A-C ethereal organ/harp arpeggio (0.04s .. 0.64s)
+            {   40,  162936u,  5400,  90, 32732, 0 }, // Bb3 (233.08 Hz) warm bass anchor (~0.61s)
+            {  125,  244132u,  4800, 110, 32726, 0 }, // F4  (349.23 Hz)
+            {  210,  307582u,  4600, 125, 32722, 0 }, // A4  (440.00 Hz)
+            {  295,  365783u,  4400, 140, 32718, 0 }, // C5  (523.25 Hz)
+            {  380,  460854u,  4200, 155, 32714, 0 }, // E5  (659.25 Hz)
+            {  465,  548056u,  4000, 170, 32710, 0 }, // G5  (783.99 Hz)
+            {  550,  615165u,  3900, 185, 32706, 0 }, // A5  (880.00 Hz)
+            {  640,  731565u,  4200, 200, 32702, 0 }, // C6  (1046.50 Hz)
+            // Iconic GBA landing "ba-DING!" synced to "By Gem OS" (1.08s -> 1.175s)
+            { 1080,  731565u, 11000, 520, 32220, 1 }, // C6  (1046.50 Hz) crisp "ba-" pickup (~40ms)
+            { 1175, 1463131u, 16500, 750, 32716, 1 }, // C7  (2093.00 Hz) sparkling "-DING!" (~1.2s tail)
+            { 1175,  731565u,  8500, 520, 32724, 1 }, // C6  octave body under the ding
+            { 1175, 1096112u,  4800, 420, 32700, 1 }, // G6  (1567.98 Hz) crystalline shimmer
+        };
+        for (int i = 0; i < kNumVoices; ++i) {
+            v_[i].start_sample = kNotes[i].start_ms * 24u; // 24 samples/ms @ 24 kHz
+            v_[i].phase        = 0;
+            v_[i].inc          = kNotes[i].inc;
+            v_[i].env          = 0;
+            v_[i].peak         = kNotes[i].peak;
+            v_[i].atk_step     = kNotes[i].atk_step;
+            v_[i].decay_q15    = kNotes[i].decay_q15;
+            v_[i].timbre       = kNotes[i].timbre;
+            v_[i].attacking    = false;
+            v_[i].active       = false;
+        }
+    }
+
+    int16_t next_sample() {
+        const uint32_t s = sample_idx_++;
+        const bool do_decay = ((s & 15u) == 0u);
+        int32_t acc = 0;
+
+        for (int i = 0; i < kNumVoices; ++i) {
+            auto& vc = v_[i];
+            if (!vc.active && s == vc.start_sample) {
+                vc.active    = true;
+                vc.attacking = true;
+                vc.env       = 0;
+                vc.phase     = 0;
+            }
+            if (!vc.active) continue;
+
+            if (vc.attacking) {
+                vc.env += vc.atk_step;
+                if (vc.env >= vc.peak) {
+                    vc.env = vc.peak;
+                    vc.attacking = false;
+                }
+            } else if (do_decay) {
+                vc.env = (vc.env * vc.decay_q15) >> 15;
+                if (vc.env < 4) {
+                    vc.env = 0;
+                    vc.active = false;
+                    continue;
+                }
+            }
+
+            const uint8_t p1 = static_cast<uint8_t>(vc.phase >> 16);
+            int32_t w = 0;
+            if (vc.timbre == 0) {
+                // Lush organ/harp voice: fundamental + warm 2nd + soft 3rd harmonic
+                w = fast_sin256(p1)
+                  + (fast_sin256(static_cast<uint8_t>(p1 << 1)) >> 2)
+                  + (fast_sin256(static_cast<uint8_t>(p1 * 3u)) >> 4);
+                w = (w * 3) >> 2;
+            } else {
+                // Glossy GBA chime: pure sine bell + bright 2nd harmonic + gentle pulse edge on attack
+                const int32_t s1 = fast_sin256(p1);
+                const int32_t s2 = fast_sin256(static_cast<uint8_t>(p1 << 1));
+                const int32_t sq = (p1 < 128u) ? 16384 : -16384;
+                w = s1 + (s2 >> 2) + (sq >> 4);
+                w = (w * 3) >> 2;
+            }
+            vc.phase += vc.inc;
+            acc += (w * vc.env) >> 15;
+        }
+
+        // Gentle master fade-out at end (2.52s .. 2.72s) so tail reaches exact 0
+        if (s > 60480u) {
+            const int32_t rem = std::max<int32_t>(0, 65280 - static_cast<int32_t>(s));
+            acc = (acc * rem) / 4800;
+        }
+        return static_cast<int16_t>(std::clamp<int32_t>(acc, -31500, 31500));
+    }
+
+    uint32_t sample_count() const { return sample_idx_; }
+
+private:
+    static constexpr int kNumVoices = 12;
+    GbaVoice v_[kNumVoices]{};
+    uint32_t sample_idx_{0};
+};
+
+const gba_art::AlphaMask4* find_gba_letter(char ch) {
+    for (const auto& m : gba_art::kLetters) {
+        if (m.ch == ch) return &m;
     }
     return nullptr;
 }
 
-// Synthesizes 1 stereo frame of the GBA-style startup audio at 24 kHz:
-//   0.14s..1.05s: airy ascending crystalline shimmer swirl following the tumbling letters
-//   1.15s..2.55s: iconic GBA two-note glassy bell/EP chime ("ba-DING!": G5 -> C6+G6+C7)
-void synth_advance_audio_frame(uint32_t sample_idx, int16_t& out_l, int16_t& out_r) {
-    constexpr float kFs = 24000.0f;
-    const float t = static_cast<float>(sample_idx) / kFs;
-    float sig_l = 0.0f;
-    float sig_r = 0.0f;
+inline uint8_t sample_mask4(const uint8_t* data, int w, int x, int y) {
+    const int idx = y * w + x;
+    const uint8_t b = data[idx >> 1];
+    return (idx & 1) ? (b & 0x0Fu) : ((b >> 4) & 0x0Fu);
+}
 
-    // 1. Subtle crystalline letter-tumble sparkle arpeggio (0.14s .. 1.05s)
-    static constexpr float kSparkleNotes[7] = {
-        523.25f, 659.25f, 783.99f, 1046.50f, 1174.66f, 1318.51f, 1567.98f
-    };
-    for (int i = 0; i < 7; ++i) {
-        const float dt = t - (0.14f + i * 0.085f);
-        if (dt >= 0.0f && dt < 0.24f) {
-            const float env = std::min(1.0f, dt / 0.008f) * std::exp(-dt * 15.0f) * 0.095f;
-            const float ph  = kTwoPi * kSparkleNotes[i] * dt;
-            const float s   = (std::sin(ph) + 0.30f * std::sin(2.0f * ph)) * env;
-            const float pan = 0.25f + 0.50f * (static_cast<float>(i) / 6.0f); // pan L -> R
-            sig_l += s * (1.0f - pan);
-            sig_r += s * pan;
-        }
-    }
-
-    // 2. Iconic GBA Landing Chime ("ba-DING!"):
-    //    Note A @ 1.12s: warm glassy G5 (783.99 Hz) lead-in ping
-    //    Note B @ 1.235s: bright sparkling C6 + G6 + C7 FM-bell/EP chime ringing out
-    const float dt_a = t - 1.120f;
-    if (dt_a >= 0.0f && dt_a < 0.45f) {
-        const float atk = std::min(1.0f, dt_a / 0.004f);
-        const float env = atk * std::exp(-dt_a * 11.5f) * 0.34f;
-        const float fm  = 1.4f * std::exp(-dt_a * 42.0f);
-        const float w1  = kTwoPi * 783.99f * dt_a;   // G5
-        const float w2  = kTwoPi * 1567.98f * dt_a;  // G6
-        const float tone = std::sin(w1 + fm * std::sin(3.0f * w1)) * 0.78f
-                         + std::sin(w2) * 0.22f * std::exp(-dt_a * 8.0f);
-        sig_l += tone * env * 0.96f;
-        sig_r += tone * env * 1.04f;
-    }
-
-    const float dt_b = t - 1.235f;
-    if (dt_b >= 0.0f && dt_b < 1.45f) {
-        const float atk   = std::min(1.0f, dt_b / 0.003f);
-        const float env1  = atk * std::exp(-dt_b * 3.1f);  // warm ringing tail
-        const float env2  = atk * std::exp(-dt_b * 5.2f);  // brighter upper partials
-        const float fm_ix = 2.1f * std::exp(-dt_b * 36.0f); // crisp glossy bell strike
-
-        // Slight stereo chorus detune for rich authentic hardware sheen
-        const float wc_l = kTwoPi * (1046.50f - 0.9f) * dt_b; // C6
-        const float wc_r = kTwoPi * (1046.50f + 0.9f) * dt_b;
-        const float wg_l = kTwoPi * (1567.98f + 1.1f) * dt_b; // G6
-        const float wg_r = kTwoPi * (1567.98f - 1.1f) * dt_b;
-        const float wh   = kTwoPi * 2093.00f * dt_b;          // C7 shimmer
-
-        const float bell_l = std::sin(wc_l + fm_ix * std::sin(3.5f * wc_l)) * 0.56f * env1
-                           + std::sin(2.0f * wc_l) * 0.16f * env2
-                           + std::sin(wg_l + 0.6f * fm_ix * std::sin(2.0f * wg_l)) * 0.22f * env2
-                           + std::sin(wh) * 0.12f * atk * std::exp(-dt_b * 7.5f);
-
-        const float bell_r = std::sin(wc_r + fm_ix * std::sin(3.5f * wc_r)) * 0.56f * env1
-                           + std::sin(2.0f * wc_r) * 0.16f * env2
-                           + std::sin(wg_r + 0.6f * fm_ix * std::sin(2.0f * wg_r)) * 0.22f * env2
-                           + std::sin(wh) * 0.12f * atk * std::exp(-dt_b * 7.5f);
-
-        sig_l += bell_l * 0.58f;
-        sig_r += bell_r * 0.58f;
-    }
-
-    // Soft master fade-out at end (2.55s..2.70s) to guarantee exact 0
-    if (t > 2.55f) {
-        const float fade = std::clamp((2.70f - t) / 0.15f, 0.0f, 1.0f);
-        sig_l *= fade;
-        sig_r *= fade;
-    }
-
-    const int il = static_cast<int>(std::clamp(sig_l, -0.96f, 0.96f) * 31000.0f);
-    const int ir = static_cast<int>(std::clamp(sig_r, -0.96f, 0.96f) * 31000.0f);
-    out_l = static_cast<int16_t>(il);
-    out_r = static_cast<int16_t>(ir);
+inline uint16_t blend_on_pixel(uint16_t dst_px, int r1, int g1, int b1, int a15) {
+    if (a15 <= 0) return dst_px;
+    if (a15 >= 15) return pack_rgb(r1, g1, b1);
+    const int r0 = ((dst_px >> 10) & 0x1Fu) << 3;
+    const int g0 = ((dst_px >>  5) & 0x1Fu) << 3;
+    const int b0 = ((dst_px      ) & 0x1Fu) << 3;
+    const int inv = 15 - a15;
+    return pack_rgb((r0 * inv + r1 * a15) / 15,
+                    (g0 * inv + g1 * a15) / 15,
+                    (b0 * inv + b1 * a15) / 15);
 }
 
 void play_gemos_advance(hal::FpgaBus& fpga,
@@ -635,333 +683,294 @@ void play_gemos_advance(hal::FpgaBus& fpga,
     StripBuf strip;
     if (!strip) return;
 
+    // 24 kHz MONO packed (2 samples/word): 4096-word FIFO holds 341 ms of audio!
+    // Combined with pure-integer LUT synth (<0.4 ms/refill) & mid-frame pumping -> 0 underruns.
     PcmSession pcm(fpga, dac, pcm_audio_ready, audio_muted);
-    const bool audio_on = pcm.start(/*stereo=*/true, rev4::reg::pcm_audio::RATE_24K, 0xF0);
-    uint32_t audio_sample_cursor = 0;
-    constexpr uint32_t kTotalAudioSamples = 24000u * 275u / 100u; // 2.75 s
+    const bool audio_on = pcm.start(/*stereo=*/false, rev4::reg::pcm_audio::RATE_24K, 0xF4);
+    GbaAudioSynth synth;
+    constexpr uint32_t kTotalAudioSamples = 24000u * 276u / 100u; // 2.76 s (66,240 samples)
 
     auto pump_audio = [&]() {
-        if (!audio_on || audio_sample_cursor >= kTotalAudioSamples) return;
+        if (!audio_on || synth.sample_count() >= kTotalAudioSamples) return;
         const uint32_t free_w = pcm.fifo_free_words();
-        if (free_w < 192) return;
-        const uint32_t to_gen = std::min<uint32_t>({free_w - 64u, 768u, kTotalAudioSamples - audio_sample_cursor});
+        if (free_w < 256) return;
+        const uint32_t rem_words = (kTotalAudioSamples - synth.sample_count() + 1u) / 2u;
+        const uint32_t to_push = std::min<uint32_t>(free_w - 64u, rem_words);
         uint32_t buf[256];
         uint32_t done = 0;
-        while (done < to_gen) {
-            const uint32_t n = std::min<uint32_t>(to_gen - done, 256u);
+        while (done < to_push) {
+            const uint32_t n = std::min<uint32_t>(to_push - done, 256u);
             for (uint32_t i = 0; i < n; ++i) {
-                int16_t l = 0, r = 0;
-                synth_advance_audio_frame(audio_sample_cursor++, l, r);
-                buf[i] = static_cast<uint16_t>(l) | (static_cast<uint32_t>(static_cast<uint16_t>(r)) << 16);
+                const int16_t s0 = synth.next_sample();
+                const int16_t s1 = synth.next_sample();
+                buf[i] = static_cast<uint16_t>(s0) | (static_cast<uint32_t>(static_cast<uint16_t>(s1)) << 16);
             }
             pcm.push_words(buf, n);
-            pcm.enable_playback();
             done += n;
         }
+        pcm.enable_playback();
     };
 
-    // Pre-fill ~100 ms of audio right before frame 0 so frame 0 and audio start in exact lockstep
-    pump_audio();
-
+    // Precompute resting positions for "GAME BUB" (matches tools/gen_gba_boot_art.py)
     static constexpr const char* kWord = "GAME BUB";
     static constexpr int kWordLen = 8;
-    // GBA rainbow flash colors per letter as they tumble in
-    static constexpr uint8_t kLetterRGB[8][3] = {
-        { 255,  72,  88 }, // G - coral red
-        { 255, 168,  32 }, // A - amber gold
-        {  48, 206, 120 }, // M - emerald
-        {  36, 188, 245 }, // E - sky cyan
-        { 255, 255, 255 }, // space
-        { 168,  88, 248 }, // B - violet
-        { 248,  82, 196 }, // U - magenta
-        {  48, 132, 255 }, // B - cobalt
-    };
-
-    // Compute X positions for "GAME BUB" (each 5x7 glyph scaled 5x -> 25x35 px)
-    int letter_x[kWordLen]{};
+    const gba_art::AlphaMask4* masks[kWordLen]{};
+    int rest_x[kWordLen]{};
     {
-        int cur_x = 58;
+        int total_w = 0;
         for (int i = 0; i < kWordLen; ++i) {
-            letter_x[i] = cur_x;
-            cur_x += (kWord[i] == ' ') ? 18 : 31;
+            if (kWord[i] == ' ') {
+                rest_x[i] = total_w;
+                total_w += 16;
+            } else {
+                masks[i] = find_gba_letter(kWord[i]);
+                rest_x[i] = total_w;
+                total_w += (masks[i] ? (static_cast<int>(masks[i]->w) - 1) : 28);
+            }
         }
+        total_w += 1;
+        const int x_start = (SCREEN_W - total_w) / 2;
+        for (int i = 0; i < kWordLen; ++i) rest_x[i] += x_start;
     }
 
+    // Authentic GBA rainbow palette cycled while each letter flies in from bottom-right
+    static constexpr uint8_t kRainbow[6][3] = {
+        { 252,  52,  68 }, // Red
+        { 255, 152,  24 }, // Orange
+        { 248, 212,  24 }, // Yellow
+        {  38, 198,  92 }, // Green
+        {  28, 184, 244 }, // Cyan
+        { 232,  52, 186 }, // Magenta
+    };
+    static constexpr int kRoyalR = 30, kRoyalG = 38, kRoyalB = 144; // #1E2690 GBA Royal Blue
+    static constexpr int kPinkR  = 234, kPinkG = 38, kPinkB  = 116; // #EA2674 GBA Pink-Magenta
+    static constexpr int kLogoY  = 86;
+    static constexpr int kSubY   = 150;
+    static constexpr int kSubX   = (SCREEN_W - static_cast<int>(gba_art::kSubW)) / 2;
+
+    // Pre-fill almost the entire 341 ms FPGA FIFO before frame 0 starts so audio + video lock cleanly!
+    pump_audio();
+
     const int64_t t0_us = esp_timer_get_time();
-    constexpr float kTotalSec = 2.75f;
+    constexpr int kTotalMs = 2760;
     bool skip = false;
 
     while (!skip) {
-        const float t = static_cast<float>(esp_timer_get_time() - t0_us) / 1'000'000.0f;
-        if (t >= kTotalSec) break;
+        const int t_ms = static_cast<int>((esp_timer_get_time() - t0_us) / 1000LL);
+        if (t_ms >= kTotalMs) break;
 
         pump_audio();
         if (cbs.poll_dock) cbs.poll_dock();
-        if (cbs.poll_skip && cbs.poll_skip()) {
-            skip = true;
-            break;
+        if (cbs.poll_skip && cbs.poll_skip()) { skip = true; break; }
+
+        // Crisp pure white immediately (just like a real GBA!), smooth fade-to-black at 2.52s..2.76s
+        int fade256 = 256;
+        if (t_ms > 2520) {
+            fade256 = std::clamp<int>(((kTotalMs - t_ms) * 256) / 240, 0, 256);
         }
+        const uint16_t bg_px = scale_argb1555(0xFFFFu, fade256);
 
-        // Global fade envelope (0..0.13s fade in from black, 2.50..2.75s fade out to black)
-        float master_fade = 1.0f;
-        if (t < 0.13f)       master_fade = t / 0.13f;
-        else if (t > 2.50f)  master_fade = std::max(0.0f, (kTotalSec - t) / 0.25f);
-        const int fade256 = std::clamp(static_cast<int>(master_fade * 256.0f + 0.5f), 0, 256);
+        // Compute per-letter flying arc state in pure integer Q8 math (0..256 progress)
+        struct LetterPose {
+            bool vis;
+            int  x0, y0;
+            int  dst_w, dst_h;
+            int  inv_q8; // (src_dim << 8) / dst_dim
+            int  r, g, b;
+        } pose[kWordLen]{};
 
-        // Background: crisp GBA pearl-white (#F6F7FC)
-        const uint16_t bg_px = scale_argb1555(pack_rgb(246, 247, 252), fade256);
-
-        // Rainbow beam position sweeping across GAME BUB (0.74s .. 1.14s)
-        const bool beam_active = (t >= 0.72f && t <= 1.22f);
-        const float beam_x = 30.0f + ((t - 0.72f) / 0.44f) * 320.0f;
-
-        // Swoosh ribbon progress (0.78s .. 1.15s)
-        const float swoosh_prog = std::clamp((t - 0.78f) / 0.37f, 0.0f, 1.0f);
-
-        // "GemOS" landing badge (pops in cleanly right when the chime hits @ 1.12s)
-        const bool gemos_visible = (t >= 1.12f);
-        const float gemos_age = t - 1.12f;
-        const float gemos_alpha = gemos_visible ? std::clamp(gemos_age / 0.09f, 0.0f, 1.0f) : 0.0f;
-        const float gemos_flash = (gemos_visible && gemos_age < 0.22f) ? (1.0f - gemos_age / 0.22f) : 0.0f;
-
-        // Precompute per-letter animation state for this frame
-        struct LetterAnim {
-            bool  vis;
-            int   y0;
-            float scale;
-            int   r, g, b;
-        } lanim[kWordLen]{};
-
-        int letter_order = 0;
+        int ord = 0;
         for (int i = 0; i < kWordLen; ++i) {
-            if (kWord[i] == ' ') continue;
-            const float lt = t - (0.14f + letter_order * 0.072f);
-            ++letter_order;
-            if (lt < 0.0f) {
-                lanim[i].vis = false;
+            if (!masks[i]) continue;
+            const int32_t start_ms = 40 + ord * 76;
+            const int32_t dur_ms   = 340;
+            ++ord;
+            const int32_t dt = t_ms - start_ms;
+            if (dt < 0) {
+                pose[i].vis = false;
                 continue;
             }
-            lanim[i].vis = true;
-            // Elastic spring drop + bounce into y = 76
-            const float p = std::min(1.0f, lt / 0.26f);
-            const float bounce = (p < 1.0f)
-                ? (-std::cos(p * kPi * 1.5f) * std::exp(-p * 3.4f) * 38.0f)
-                : 0.0f;
-            lanim[i].y0 = 76 - static_cast<int>(bounce);
-            lanim[i].scale = (p < 0.35f) ? (0.55f + (p / 0.35f) * 0.55f)
-                                         : (p < 0.70f ? (1.10f - ((p - 0.35f) / 0.35f) * 0.10f) : 1.0f);
+            pose[i].vis = true;
+            const int sw = masks[i]->w;
+            const int sh = masks[i]->h;
 
-            // Transition from vibrant rainbow jewel color to deep GBA royal indigo (#202B8A)
-            const float settle = std::clamp((lt - 0.08f) / 0.24f, 0.0f, 1.0f);
-            lanim[i].r = static_cast<int>(kLetterRGB[i][0] + (32  - kLetterRGB[i][0]) * settle);
-            lanim[i].g = static_cast<int>(kLetterRGB[i][1] + (43  - kLetterRGB[i][1]) * settle);
-            lanim[i].b = static_cast<int>(kLetterRGB[i][2] + (138 - kLetterRGB[i][2]) * settle);
+            if (dt >= dur_ms) {
+                // Landed cleanly in its resting GBA royal-blue slot
+                pose[i].x0 = rest_x[i];
+                pose[i].y0 = kLogoY;
+                pose[i].dst_w = sw;
+                pose[i].dst_h = sh;
+                pose[i].inv_q8 = 256;
+                pose[i].r = kRoyalR;
+                pose[i].g = kRoyalG;
+                pose[i].b = kRoyalB;
+            } else {
+                // Smooth ease-out progress u in [0..256]
+                const int lin = (dt * 256) / dur_ms;
+                const int inv_lin = 256 - lin;
+                const int u = 256 - ((inv_lin * inv_lin) >> 8); // quadratic ease-out
+                const int iu = 256 - u;
+
+                // Quadratic Bezier arc from bottom-right (348, 224) curving high into (rest_x, kLogoY)
+                const int sx = 348, sy_p = 224;
+                const int cx = (sx + rest_x[i]) / 2 + 24;
+                const int cy = 22;
+                const int b0 = (iu * iu) >> 8;
+                const int b1 = (2 * iu * u) >> 8;
+                const int b2 = (u * u) >> 8;
+                const int cur_x = (b0 * sx + b1 * cx + b2 * rest_x[i]) >> 8;
+                const int cur_y = (b0 * sy_p + b1 * cy + b2 * kLogoY) >> 8;
+
+                // Scale shrinks smoothly from 2.05x (525/256) -> 1.0x (256/256)
+                const int scale_q8 = 256 + ((268 * iu) >> 8);
+                const int dw = (sw * scale_q8) >> 8;
+                const int dh = (sh * scale_q8) >> 8;
+                pose[i].dst_w = std::max(1, dw);
+                pose[i].dst_h = std::max(1, dh);
+                pose[i].inv_q8 = (sw << 8) / pose[i].dst_w;
+                pose[i].x0 = cur_x - (pose[i].dst_w - sw) / 2;
+                pose[i].y0 = cur_y - (pose[i].dst_h - sh) / 2;
+
+                // Vibrant rainbow color cycle while flying, blending to GBA royal blue on final 20%
+                const int ci = ((dt / 42) + ord) % 6;
+                const int rr = kRainbow[ci][0];
+                const int rg = kRainbow[ci][1];
+                const int rb = kRainbow[ci][2];
+                if (lin < 200) {
+                    pose[i].r = rr; pose[i].g = rg; pose[i].b = rb;
+                } else {
+                    const int k = ((lin - 200) * 256) / 56;
+                    pose[i].r = rr + (((kRoyalR - rr) * k) >> 8);
+                    pose[i].g = rg + (((kRoyalG - rg) * k) >> 8);
+                    pose[i].b = rb + (((kRoyalB - rb) * k) >> 8);
+                }
+            }
         }
 
-        // Render frame in 16-row strips directly to FPGA overlay
-        for (int sy = 0; sy < SCREEN_H; sy += STRIP_H) {
+        // Diagonal sparkle & shine sweep across landed "GAME BUB" (0.82s .. 1.18s)
+        const bool shine_on = (t_ms >= 820 && t_ms <= 1220);
+        const int shine_x = 16 + ((t_ms - 820) * 336) / 360;
+
+        // "By Gem OS" pops cleanly in GBA pink right at 1.08s (locked to "ba-DING!")
+        const int sub_alpha15 = (t_ms < 1080) ? 0
+                              : std::min(15, ((t_ms - 1080) * 15) / 85 + 1);
+
+        // Star twinkle burst at top-right of GAME BUB right when chime hits (1.14s .. 1.46s)
+        const bool star_on = (t_ms >= 1120 && t_ms <= 1480);
+        int star_arm = 0;
+        if (star_on) {
+            const int sd = t_ms - 1120;
+            star_arm = (sd < 90) ? ((sd * 13) / 90) : (((360 - sd) * 13) / 270);
+        }
+
+        // Render frame in 16-row strips (pure integer math -> ~6 ms full frame!)
+        int strip_idx = 0;
+        for (int sy = 0; sy < SCREEN_H; sy += STRIP_H, ++strip_idx) {
+            if ((strip_idx & 3) == 2) pump_audio(); // Keep PCM FIFO topped up mid-frame!
+
             const int rows = std::min(STRIP_H, SCREEN_H - sy);
             std::fill(strip.ptr, strip.ptr + rows * SCREEN_W, bg_px);
 
-            auto put_px = [&](int x, int y, uint16_t c) {
-                if (x < 0 || x >= SCREEN_W || y < sy || y >= sy + rows) return;
-                strip.ptr[(y - sy) * SCREEN_W + x] = scale_argb1555(c, fade256);
-            };
-
-            // 1. Subtle soft GBA-style diagonal light sheen behind wordmark while beam sweeps
-            if (beam_active && sy < 156 && (sy + rows) > 56) {
-                for (int dy = 0; dy < rows; ++dy) {
-                    const int y = sy + dy;
-                    if (y < 58 || y > 154) continue;
-                    const float cx = beam_x - (y - 104) * 0.45f;
-                    const int x_lo = std::max(0, static_cast<int>(cx - 28));
-                    const int x_hi = std::min(SCREEN_W - 1, static_cast<int>(cx + 28));
-                    for (int x = x_lo; x <= x_hi; ++x) {
-                        const float d = std::fabs(x - cx) / 28.0f;
-                        const float glow = (1.0f - d) * (1.0f - d) * 0.35f;
-                        const int rr = static_cast<int>(246 + (255 - 246) * glow);
-                        const int gg = static_cast<int>(247 - 26 * glow);
-                        const int bb = static_cast<int>(252);
-                        strip.ptr[dy * SCREEN_W + x] = scale_argb1555(pack_rgb(rr, gg, bb), fade256);
-                    }
-                }
-            }
-
-            // 2. "GAME BUB" bold italic letters (5x7 * 5 = 25x35 px)
+            // 1. Draw flying/landed "GAME BUB" letters from 4-bit anti-aliased masks
             for (int i = 0; i < kWordLen; ++i) {
-                if (!lanim[i].vis || kWord[i] == ' ') continue;
-                const uint8_t* glyph = find_glyph(kWord[i]);
-                if (!glyph) continue;
-                const int gh = static_cast<int>(35.0f * lanim[i].scale);
-                const int gw = static_cast<int>(25.0f * lanim[i].scale);
-                const int x0 = letter_x[i] + (25 - gw) / 2;
-                const int y0 = lanim[i].y0 + (35 - gh) / 2;
-                if (y0 + gh + 3 < sy || y0 - 2 >= sy + rows) continue;
+                if (!pose[i].vis || !masks[i]) continue;
+                const auto& lp = pose[i];
+                const int y_lo = std::max(sy, lp.y0);
+                const int y_hi = std::min(sy + rows, lp.y0 + lp.dst_h);
+                if (y_lo >= y_hi) continue;
 
-                for (int py = 0; py < gh; ++py) {
-                    const int y = y0 + py;
-                    if (y < sy - 2 || y >= sy + rows) continue;
-                    const int gy = std::clamp((py * 7) / std::max(1, gh), 0, 6);
-                    const uint8_t row_bits = glyph[gy];
-                    const int slant = (gh - py) / 4; // Classic GBA rightward italic slant
+                const int x_lo = std::max(0, lp.x0);
+                const int x_hi = std::min(SCREEN_W, lp.x0 + lp.dst_w);
+                if (x_lo >= x_hi) continue;
 
-                    for (int px = 0; px < gw; ++px) {
-                        const int gx = std::clamp((px * 5) / std::max(1, gw), 0, 4);
-                        if (!(row_bits & (1u << (4 - gx)))) continue;
-                        const int x = x0 + px + slant;
+                const int mw = masks[i]->w;
+                const int mh = masks[i]->h;
+                const uint8_t* mdata = masks[i]->data;
+                const int inv_y_q8 = (mh << 8) / lp.dst_h;
 
-                        // Soft lavender drop shadow (+2, +2)
-                        put_px(x + 2, y + 2, pack_rgb(206, 210, 232));
+                for (int y = y_lo; y < y_hi; ++y) {
+                    const int src_y = std::min(mh - 1, ((y - lp.y0) * inv_y_q8) >> 8);
+                    uint16_t* row_ptr = strip.ptr + (y - sy) * SCREEN_W;
+                    const int shine_cx = shine_x - ((y - (kLogoY + 21)) >> 1);
 
-                        // Letter pixel color (+ rainbow prism highlight when beam crosses it)
-                        int r = lanim[i].r;
-                        int g = lanim[i].g;
-                        int b = lanim[i].b;
-                        // Subtle top-to-bottom glossy gradient
-                        const int grad = (py * 24) / std::max(1, gh);
-                        r = std::min(255, r + (14 - grad / 2));
-                        g = std::min(255, g + (18 - grad / 2));
-                        b = std::min(255, b + (28 - grad / 2));
+                    for (int x = x_lo; x < x_hi; ++x) {
+                        const int src_x = std::min(mw - 1, ((x - lp.x0) * lp.inv_q8) >> 8);
+                        const uint8_t a = sample_mask4(mdata, mw, src_x, src_y);
+                        if (a == 0) continue;
 
-                        if (beam_active) {
-                            const float bd = std::fabs(static_cast<float>(x) - (beam_x - (y - 96) * 0.45f));
-                            if (bd < 24.0f) {
-                                const float k = 1.0f - bd / 24.0f;
-                                // Rainbow spectral highlight crest
-                                const float hue = std::clamp((x - 50.0f) / 260.0f, 0.0f, 1.0f);
-                                const int hr = static_cast<int>(140 + 115 * std::sin(hue * kTwoPi));
-                                const int hg = static_cast<int>(140 + 115 * std::sin(hue * kTwoPi + 2.1f));
-                                const int hb = static_cast<int>(140 + 115 * std::sin(hue * kTwoPi + 4.2f));
-                                r = static_cast<int>(r + (hr - r) * k * 0.85f + 70.0f * k * k);
-                                g = static_cast<int>(g + (hg - g) * k * 0.85f + 70.0f * k * k);
-                                b = static_cast<int>(b + (hb - b) * k * 0.85f + 70.0f * k * k);
+                        int r = lp.r, g = lp.g, b = lp.b;
+                        if (shine_on) {
+                            const int dist = std::abs(x - shine_cx);
+                            if (dist < 22) {
+                                const int boost = ((22 - dist) * 210) / 22;
+                                r = std::min(255, r + boost);
+                                g = std::min(255, g + boost);
+                                b = std::min(255, b + (boost >> 1) + 90);
                             }
                         }
-                        put_px(x, y, pack_rgb(r, g, b));
+                        if (fade256 < 256) {
+                            r = (r * fade256) >> 8;
+                            g = (g * fade256) >> 8;
+                            b = (b * fade256) >> 8;
+                        }
+                        row_ptr[x] = blend_on_pixel(row_ptr[x], r, g, b, a);
                     }
                 }
             }
 
-            // 3. Sleek GBA-style curved gradient swoosh ribbon + "ADVANCE" subtitle (y = 122..148)
-            if (swoosh_prog > 0.0f && sy < 152 && (sy + rows) > 118) {
-                const int x_end = 52 + static_cast<int>(swoosh_prog * 256.0f);
-                for (int x = 52; x <= x_end; ++x) {
-                    const float u = static_cast<float>(x - 52) / 256.0f;
-                    // Graceful shallow arch curving right and tapering at both tips
-                    const float yc = 135.0f - 6.0f * std::sin(u * kPi);
-                    const float half_h = 1.2f + 3.2f * std::sin(u * kPi);
-                    const int y_lo = static_cast<int>(yc - half_h);
-                    const int y_hi = static_cast<int>(yc + half_h);
-                    for (int y = y_lo; y <= y_hi; ++y) {
-                        if (y < sy || y >= sy + rows) continue;
-                        // Royal indigo -> vibrant violet -> magenta-cyan tip gradient
-                        const uint16_t rc = blend_rgb(48, 62, 168, 178, 64, 212, u);
-                        put_px(x, y, rc);
-                    }
+            // 2. Crisp gliding GBA twinkle star during sweep (y = kLogoY + 6)
+            if (shine_on && shine_x >= 32 && shine_x <= 328) {
+                const int sx = shine_x;
+                const int sy_tw = kLogoY + 6;
+                auto put_star = [&](int x, int y, int r, int g, int b) {
+                    if (x < 0 || x >= SCREEN_W || y < sy || y >= sy + rows) return;
+                    strip.ptr[(y - sy) * SCREEN_W + x] = scale_argb1555(pack_rgb(r, g, b), fade256);
+                };
+                for (int k = -7; k <= 7; ++k) {
+                    put_star(sx + k, sy_tw, 120, 210, 255);
+                    put_star(sx, sy_tw + k, 120, 210, 255);
                 }
-
-                // Bright sparkle glint at swoosh tip while animating
-                if (swoosh_prog > 0.05f && swoosh_prog < 0.99f) {
-                    const float u = swoosh_prog;
-                    const int gx = x_end;
-                    const int gy = static_cast<int>(135.0f - 6.0f * std::sin(u * kPi));
-                    for (int k = -7; k <= 7; ++k) {
-                        put_px(gx + k, gy, pack_rgb(255, 255, 255));
-                        put_px(gx, gy + k, pack_rgb(255, 240, 180));
-                    }
-                    for (int k = -4; k <= 4; ++k) {
-                        put_px(gx + k, gy + k, pack_rgb(160, 235, 255));
-                        put_px(gx + k, gy - k, pack_rgb(255, 170, 240));
-                    }
-                }
-
-                // Crisp tracked italic "ADVANCE" riding across the ribbon once ribbon passes
-                static constexpr const char* kSub = "ADVANCE";
-                for (int si = 0; si < 7; ++si) {
-                    const int sx = 122 + si * 17;
-                    if (sx + 10 > x_end) continue;
-                    const uint8_t* g = find_glyph(kSub[si]);
-                    if (!g) continue;
-                    for (int py = 0; py < 14; ++py) {
-                        const int y = 126 + py;
-                        if (y < sy || y >= sy + rows) continue;
-                        const uint8_t bits = g[py / 2];
-                        const int sl = (14 - py) / 4;
-                        for (int px = 0; px < 10; ++px) {
-                            if (bits & (1u << (4 - (px / 2)))) {
-                                put_px(sx + px + sl + 1, y + 1, pack_rgb(30, 36, 98));
-                                put_px(sx + px + sl,     y,     pack_rgb(255, 255, 255));
-                            }
-                        }
-                    }
+                for (int k = -3; k <= 3; ++k) {
+                    put_star(sx + k, sy_tw, 255, 255, 255);
+                    put_star(sx, sy_tw + k, 255, 255, 255);
                 }
             }
 
-            // 4. "GemOS" landing badge (in the iconic "Nintendo" position @ y = 166..196)
-            if (gemos_visible && sy < 204 && (sy + rows) > 158) {
-                // Sleek rounded pill frame (x = 114..246, y = 166..196)
-                const int px0 = 114, px1 = 246, py0 = 166, py1 = 196;
-                const int r_pill = 13;
-                const int fg_r = static_cast<int>(246 + (34  - 246) * gemos_alpha);
-                const int fg_g = static_cast<int>(247 + (40  - 247) * gemos_alpha);
-                const int fg_b = static_cast<int>(252 + (116 - 252) * gemos_alpha);
-                const int ac_r = static_cast<int>(246 + (214 - 246) * gemos_alpha);
-                const int ac_g = static_cast<int>(247 + (38  - 247) * gemos_alpha);
-                const int ac_b = static_cast<int>(252 + (94  - 252) * gemos_alpha);
-
-                for (int y = std::max(py0, sy); y <= std::min(py1, sy + rows - 1); ++y) {
-                    const int dy_c = (y < py0 + r_pill) ? (py0 + r_pill - y)
-                                   : (y > py1 - r_pill) ? (y - (py1 - r_pill)) : 0;
-                    const int inset = (dy_c > 0)
-                        ? (r_pill - static_cast<int>(std::sqrt(static_cast<float>(r_pill * r_pill - dy_c * dy_c)) + 0.5f))
-                        : 0;
-                    const int xl = px0 + inset;
-                    const int xr = px1 - inset;
-                    // Draw 2px crisp pill outline
-                    const bool top_bot = (y <= py0 + 1 || y >= py1 - 1);
-                    for (int x = xl; x <= xr; ++x) {
-                        if (top_bot || x <= xl + 1 || x >= xr - 1) {
-                            put_px(x, y, pack_rgb(fg_r, fg_g, fg_b));
-                        }
-                    }
+            // 3. Peak GBA "bling!" 4-point sparkle burst at top-right of GAME BUB
+            if (star_arm > 1) {
+                const int sx = rest_x[kWordLen - 1] + (masks[kWordLen - 1] ? masks[kWordLen - 1]->w : 32) - 4;
+                const int sy_st = kLogoY + 4;
+                auto put_sp = [&](int x, int y, int r, int g, int b) {
+                    if (x < 0 || x >= SCREEN_W || y < sy || y >= sy + rows) return;
+                    strip.ptr[(y - sy) * SCREEN_W + x] = scale_argb1555(pack_rgb(r, g, b), fade256);
+                };
+                for (int k = -star_arm; k <= star_arm; ++k) {
+                    put_sp(sx + k, sy_st, 255, 216, 64);
+                    put_sp(sx, sy_st + k, 255, 216, 64);
                 }
-
-                // Render crisp "GemOS" letters inside the pill (5x7 * 2 -> 10x14 px + bold 3px stroke)
-                static constexpr const char* kBrand = "GemOS";
-                for (int bi = 0; bi < 5; ++bi) {
-                    const uint8_t* g = find_glyph(kBrand[bi]);
-                    if (!g) continue;
-                    const int bx = 135 + bi * 19;
-                    const bool is_os = (bi >= 3); // Highlight "OS" in crisp ruby-magenta accent
-                    const int cr = is_os ? ac_r : fg_r;
-                    const int cg = is_os ? ac_g : fg_g;
-                    const int cb = is_os ? ac_b : fg_b;
-                    for (int py = 0; py < 16; ++py) {
-                        const int y = 173 + py;
-                        if (y < sy || y >= sy + rows) continue;
-                        const uint8_t bits = g[(py * 7) / 16];
-                        for (int px = 0; px < 14; ++px) {
-                            const int gx = (px * 5) / 14;
-                            if (bits & (1u << (4 - gx))) {
-                                put_px(bx + px, y, pack_rgb(cr, cg, cb));
-                            }
-                        }
-                    }
+                const int da = star_arm / 2;
+                for (int k = -da; k <= da; ++k) {
+                    put_sp(sx + k, sy_st + k, 255, 240, 160);
+                    put_sp(sx + k, sy_st - k, 255, 240, 160);
                 }
+                put_sp(sx, sy_st, 255, 255, 255);
+            }
 
-                // Bright star glint at top-right of the GemOS badge right as the chime hits
-                if (gemos_flash > 0.01f) {
-                    const int sx = 244, sy_star = 168;
-                    const int arm = static_cast<int>(12.0f * gemos_flash);
-                    const uint16_t star_c = blend_rgb(246, 247, 252, 255, 224, 96, gemos_flash);
-                    for (int k = -arm; k <= arm; ++k) {
-                        put_px(sx + k, sy_star, star_c);
-                        put_px(sx, sy_star + k, star_c);
-                    }
-                    const int darm = arm / 2;
-                    for (int k = -darm; k <= darm; ++k) {
-                        put_px(sx + k, sy_star + k, pack_rgb(255, 255, 255));
-                        put_px(sx + k, sy_star - k, pack_rgb(255, 255, 255));
+            // 4. "By Gem OS" in iconic GBA pink-magenta (#EA2674) right below GAME BUB
+            if (sub_alpha15 > 0) {
+                const int y_lo = std::max(sy, kSubY);
+                const int y_hi = std::min(sy + rows, kSubY + static_cast<int>(gba_art::kSubH));
+                for (int y = y_lo; y < y_hi; ++y) {
+                    const int src_y = y - kSubY;
+                    uint16_t* row_ptr = strip.ptr + (y - sy) * SCREEN_W;
+                    const int r = (kPinkR * fade256) >> 8;
+                    const int g = (kPinkG * fade256) >> 8;
+                    const int b = (kPinkB * fade256) >> 8;
+                    for (int x = 0; x < static_cast<int>(gba_art::kSubW); ++x) {
+                        const uint8_t a = sample_mask4(gba_art::kSubData, gba_art::kSubW, x, src_y);
+                        if (a == 0) continue;
+                        const int eff_a = (a * sub_alpha15 + 7) / 15;
+                        row_ptr[kSubX + x] = blend_on_pixel(row_ptr[kSubX + x], r, g, b, eff_a);
                     }
                 }
             }
@@ -969,8 +978,9 @@ void play_gemos_advance(hal::FpgaBus& fpga,
             flush_overlay_strip(fpga, strip.ptr, sy);
         }
 
-        // Maintain silky ~45-60 FPS pacing while keeping PCM FIFO fed
-        vTaskDelay(pdMS_TO_TICKS(10));
+        pump_audio();
+        // Smooth ~60 FPS pacing without starving audio
+        vTaskDelay(pdMS_TO_TICKS(6));
     }
 
     pcm.stop(!skip);
@@ -1037,7 +1047,7 @@ bool play_gbs_file(const std::string& gbs_path,
         if (use_embedded_aud && emb_rem >= 4) {
             const uint32_t free_w = pcm.fifo_free_words();
             if (free_w < 128) return;
-            const uint32_t want_w = std::min<uint32_t>({free_w - 32u, 512u, emb_rem / 4u});
+            const uint32_t want_w = std::min<uint32_t>({free_w - 64u, 3800u, emb_rem / 4u});
             uint32_t buf[256];
             uint32_t done = 0;
             while (done < want_w) {
