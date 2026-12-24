@@ -232,22 +232,27 @@ bool LkCartClient::dmg_read_bytes(uint32_t addr, uint8_t* out, size_t len, bool 
         return false;
     }
 
+    bool ok = true;
     size_t pos = 0;
     while (pos < len) {
         const size_t chunk = std::min<size_t>(len - pos, FIFO_CAP);
         if (!set_var(4, lk::VAR32_ADDRESS, addr + static_cast<uint32_t>(pos), out_err) ||
             !set_var(2, lk::VAR16_TRANSFER_SIZE, static_cast<uint32_t>(chunk), out_err)) {
-            return false;
+            ok = false;
+            break;
         }
         const uint8_t cmd = lk::CMD_DMG_CART_READ;
-        if (!fifo_write(&cmd, 1, 1000, out_err)) return false;
-        if (!fifo_read(out + pos, chunk, 4000, out_err)) return false;
+        if (!fifo_write(&cmd, 1, 1000, out_err) ||
+            !fifo_read(out + pos, chunk, 4000, out_err)) {
+            ok = false;
+            break;
+        }
         pos += chunk;
     }
     if (sram_cs_pulse) {
         set_var(1, lk::VAR8_DMG_RD_CS_PULSE, 0u);
     }
-    return true;
+    return ok;
 }
 
 bool LkCartClient::dmg_write_sram_bytes(uint32_t addr, const uint8_t* data, size_t len, std::string* out_err) {

@@ -36,6 +36,11 @@ public:
     void set_system_clock_hz(uint32_t hz) { sysclk_hz_ = hz; }
     uint32_t system_clock_hz() const { return sysclk_hz_; }
 
+    // Quantize a requested QSPI clock down to the actual SPI2 hardware tier (20/16/10/4/2 MHz),
+    // and step strictly down one tier on overflow/rejection retry (returns 0 if already at 2 MHz).
+    static uint32_t quantize_clock_hz(uint32_t max_hz);
+    static uint32_t next_slower_hz(uint32_t cur_hz);
+
 private:
     static constexpr uint32_t MAX_READ_HZ    = 10'000'000;
     static constexpr size_t   PROG_DMA_CHUNK = 32 * 1024;

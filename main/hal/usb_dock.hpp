@@ -122,7 +122,7 @@ public:
     esp_err_t init();
     void      set_notify_task(TaskHandle_t task);
     esp_err_t set_mode(UsbMode mode);
-    UsbMode   mode() const { return mode_; }
+    UsbMode   mode() const { return mode_.load(std::memory_order_acquire); }
     bool      is_usb_connected() const;
     bool      is_usb_mounted() const;
 
@@ -171,13 +171,13 @@ private:
     void notify_ui();
     void build_descriptors(UsbMode mode);
 
-    UsbMode      mode_{UsbMode::Off};
-    uint32_t     efuse_serial_{0};
-    uint32_t     efuse_hw_ver_{0};
-    char         serial_str_[12]{"00000000"};
+    std::atomic<UsbMode>      mode_{UsbMode::Off};
+    uint32_t                  efuse_serial_{0};
+    uint32_t                  efuse_hw_ver_{0};
+    char                      serial_str_[12]{"00000000"};
     std::atomic<TaskHandle_t> notify_task_{nullptr};
-    bool         cdc_initialized_{false};
-    bool         cdc1_initialized_{false};
+    bool                      cdc_initialized_{false};
+    std::atomic<bool>         cdc1_initialized_{false};
 };
 
 } // namespace gamebub::hal

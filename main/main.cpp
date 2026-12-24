@@ -3645,7 +3645,7 @@ static void ui_task(void*) {
         }
     };
 
-    auto reclaim_menu_ram_for_gameplay = [&](UiScreen ret_scr) __attribute__((noinline)) {
+    auto reclaim_menu_ram_for_gameplay = [&](UiScreen ret_scr, bool keep_cslot = false) __attribute__((noinline)) {
         // Free transient menu lists that otherwise stay allocated while `screen` is unchanged during gameplay.
         shrink_clear_vec(window);
         shrink_clear_vec(fm_entries);
@@ -3659,7 +3659,7 @@ static void ui_task(void*) {
         shrink_clear_vec(cheat_src_rows);
         rom_cheats_engine.clear();
         shrink_clear_vec(lc_items);
-        if (ret_scr != UiScreen::CoreSlotSetup) {
+        if (!keep_cslot && ret_scr != UiScreen::CoreSlotSetup) {
             shrink_clear_vec(cslot_files);
             shrink_clear_vec(cslot_user_indices);
         }
@@ -3677,18 +3677,13 @@ static void ui_task(void*) {
         g_ui.release_strip();
     };
 
-    // Frees the UI-owned buffers (CRT frame buffers, box-art cache, 28.8 KiB DMA strip, marquee
-    // text and the open index handle) right BEFORE a core is programmed/loaded. Menu themes keep
-    // these allocated while browsing, which previously left only ~43 KiB internal SRAM with a
-    // 12.8 KiB largest block during large ROM loads (e.g. 8 MiB GBA), forcing slow/fragile
-    // fallback DMA buffers. Call after the static "LOADING..." message has been drawn; the strip is
-    // re-allocated on demand by the loading progress bar once the ROM buffers are in place.
-    auto reclaim_ui_ram_for_launch = [&]() __attribute__((noinline)) {
+    // Frees transient menu vectors, the 11.5 KiB DMA strip, marquee text, and the open index
+    // handle right BEFORE a core is programmed/loaded so large ROM DMA buffers see the maximum
+    // contiguous internal SRAM even when RetroAchievements pre-launch is disabled.
+    auto reclaim_ui_ram_for_launch = [&](UiScreen ret_scr, bool keep_cslot = false) __attribute__((noinline)) {
         const size_t free_before    = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
         const size_t largest_before = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
-        g_ui.clear_marquee();
-        g_ui.release_strip();
-        g_index.close_index_file();
+        reclaim_menu_ram_for_gameplay(ret_scr, keep_cslot);
         ESP_LOGI(TAG, "Pre-launch UI RAM reclaim: free %u -> %u B, largest %u -> %u B",
                  static_cast<unsigned>(free_before),
                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
@@ -3706,7 +3701,8 @@ static void ui_task(void*) {
                                         bool is_physical_cart,
                                         const std::string& precomputed_hash,
                                         const std::string& fallback_hash,
-                                        UiScreen ret_scr) __attribute__((noinline)) {
+                                        UiScreen ret_scr,
+                                        bool keep_cslot = false) __attribute__((noinline)) {
         ra_prelaunch_skipped = false;
         if (!g_ra.config().enabled || !g_ra.config().has_credentials()) return;
         if (!g_wifi.is_enabled() || !g_wifi.has_credentials()) return;
@@ -3720,7 +3716,7 @@ static void ui_task(void*) {
         }
 
         // Reclaim ALL menu/art/browser RAM FIRST so RA loading runs with ~215-235 KiB free SRAM!
-        reclaim_menu_ram_for_gameplay(ret_scr);
+        reclaim_menu_ram_for_gameplay(ret_scr, keep_cslot);
         g_ui.render_message(g_fpga, TRW("RETROACHIEVEMENTS", 40), TRW("Loading set... (B:Skip)", 40));
         // Release the 11.5 KiB UI strip immediately while the static message stays in FPGA VRAM!
         g_ui.release_strip();
@@ -4122,6 +4118,7 @@ static void ui_task(void*) {
         set_crash_crumb("launch_ext_core");
         rom_cheats_engine.clear();
         const std::string show_title = title.empty() ? core->name : title;
+        const bool keep_cslot = (&files == &cslot_files);
         g_scraper.disconnect_and_wait(1500);
 
         // Stage pre-enabled cheats for primary ROM slot (slot id 0) if present
@@ -4137,12 +4134,12 @@ static void ui_task(void*) {
         }
         ra_preload_before_launch(gamebub::core::SystemType::Unknown,
                                  core->id, core->dir_path, core->version,
-                                 ra_rom_path, /*is_physical_cart=*/false, "", "", ret_scr);
+                                 ra_rom_path, /*is_physical_cart=*/false, "", "", ret_scr, keep_cslot);
         if (!g_ra.needs_live_network()) {
             g_wifi.park_now();
         }
         g_ui.render_message(g_fpga, TRW("LOADING CORE...", 40), show_title);
-        reclaim_ui_ram_for_launch();
+        reclaim_ui_ram_for_launch(ret_scr, keep_cslot);
         stage_pending_cheats(cheat_key);
 
         g_launcher->set_progress_callback([show_title](uint8_t pct, bool bar_only) {
@@ -4162,12 +4159,14 @@ static void ui_task(void*) {
         return false;
     };
 
-    auto launch_rom_unified = [&](gamebub::core::SystemType sys, const std::string& full_path,
-                                  const std::string& rom_title, const std::string& folder_for_core_pref,
+    auto launch_rom_unified = [&](gamebub::core::SystemType sys, const std::string& full_path_in,
+                                  const std::string& rom_title_in, const std::string& folder_for_core_pref,
                                   const gamebub::hal::InputState& cur_in, UiScreen ret_scr) __attribute__((noinline)) -> bool {
         if (!g_launcher) return false;
         set_crash_crumb("launch_rom");
         rom_cheats_engine.clear();
+        const std::string full_path = full_path_in;
+        const std::string rom_title = rom_title_in;
         if (sys == gamebub::core::SystemType::GB ||
             sys == gamebub::core::SystemType::GBC ||
             sys == gamebub::core::SystemType::GBA) {
@@ -4177,7 +4176,7 @@ static void ui_task(void*) {
                 g_wifi.park_now();
             }
             g_ui.render_message(g_fpga, TRW("LOADING GAME...", 40), rom_title);
-            reclaim_ui_ram_for_launch();
+            reclaim_ui_ram_for_launch(ret_scr);
             stage_pending_cheats(full_path);
             g_launcher->set_progress_callback([rom_title](uint8_t pct, bool bar_only) {
                 g_ui.render_loading_progress(g_fpga, TRW("LOADING GAME...", 40), rom_title, pct, bar_only);
@@ -9464,13 +9463,20 @@ extern "C" void app_main(void) {
         }
         if (const PanicCapture* pc = panic_capture_take()) {
             size_t len = std::strlen(note);
-            len += static_cast<size_t>(std::snprintf(note + len, sizeof(note) - len,
-                " | panic: '%s' cause=%lu pc=0x%08lx vaddr=0x%08lx task=%s bt=",
-                pc->reason, static_cast<unsigned long>(pc->exccause), static_cast<unsigned long>(pc->pc),
-                static_cast<unsigned long>(pc->excvaddr), pc->task));
+            if (len < sizeof(note) - 1) {
+                const int w = std::snprintf(
+                    note + len, sizeof(note) - len,
+                    " | panic: '%s' cause=%lu pc=0x%08lx vaddr=0x%08lx task=%s bt=",
+                    pc->reason, static_cast<unsigned long>(pc->exccause), static_cast<unsigned long>(pc->pc),
+                    static_cast<unsigned long>(pc->excvaddr), pc->task);
+                if (w > 0) len = std::min<size_t>(sizeof(note) - 1, len + static_cast<size_t>(w));
+            }
             for (uint32_t i = 0; i < pc->depth && len + 12 < sizeof(note); ++i) {
-                len += static_cast<size_t>(std::snprintf(note + len, sizeof(note) - len, "%s%lx",
-                                                         i ? ":" : "", static_cast<unsigned long>(pc->bt[i])));
+                const int w = std::snprintf(
+                    note + len, sizeof(note) - len, "%s%lx",
+                    i ? ":" : "", static_cast<unsigned long>(pc->bt[i]));
+                if (w <= 0) break;
+                len = std::min<size_t>(sizeof(note) - 1, len + static_cast<size_t>(w));
             }
         }
         gamebub::hal::UsbDock::set_boot_note(note);

@@ -203,7 +203,6 @@ void ring_append_crlf(const char* src, size_t len, char* out, size_t out_cap, si
 bool cdc_write_bytes(const char* data, size_t len, bool allow_wait,
                      bool is_replay = false, int64_t timeout_us = 25'000) {
     if (!data || len == 0 || !s_cdc_ready_for_tx.load(std::memory_order_acquire)) return false;
-    if (!tud_cdc_n_ready(TINYUSB_CDC_ACM_0)) return false;
 
     const TaskHandle_t me = xTaskGetCurrentTaskHandle();
     if (s_tx_owner.load(std::memory_order_acquire) == me) return false;
@@ -319,9 +318,7 @@ int usb_log_vprintf(const char* fmt, va_list args) {
     if (cur == UsbMode::DockAndConsole) {
         const bool host_or_dock = s_cdc_host_active.load(std::memory_order_acquire) ||
                                   s_dock_active.load(std::memory_order_acquire);
-        if (host_or_dock &&
-            s_cdc_ready_for_tx.load(std::memory_order_acquire) &&
-            tud_cdc_n_ready(TINYUSB_CDC_ACM_0)) {
+        if (host_or_dock && s_cdc_ready_for_tx.load(std::memory_order_acquire)) {
             const int64_t backoff = s_cdc_tx_backoff_until_us.load(std::memory_order_acquire);
             const bool backoff_clear = (backoff == 0) || (esp_timer_get_time() >= backoff);
             if (backoff_clear) {
@@ -358,6 +355,55 @@ void replay_log_ring(bool to_usj, const char* serial_str, bool docked) {
         xSemaphoreGive(s_tx_mutex);
     }
 
+    auto emit = [&](const char* buf, size_t n) -> bool {
+        if (n == 0) return true;
+        if (to_usj) {
+            usj_write_bytes(buf, n);
+            return true;
+        }
+        return cdc_write_bytes(buf, n, /*allow_wait=*/true, /*is_replay=*/true, /*timeout_us=*/250'000);
+    };
+
+    auto can_emit = [&]() -> bool {
+        if (to_usj) return true;
+        return s_cdc_ready_for_tx.load(std::memory_order_acquire) &&
+               s_cdc_host_active.load(std::memory_order_acquire) &&
+               s_cdc_tx_backoff_until_us.load(std::memory_order_acquire) == 0;
+    };
+
+    if (!to_usj) {
+        s_cdc_tx_backoff_until_us.store(0, std::memory_order_release);
+    }
+
+    // Format and send the banner using `snap` first (zero 760 B stack buffer!), then reuse `snap`
+    // to snapshot the ring buffer.
+    size_t approx_ring_len = 0;
+    char* note_copy = snap + (kLogRingSize - sizeof(s_boot_note));
+    portENTER_CRITICAL(&s_ring_mux);
+    approx_ring_len = s_ring_len;
+    std::memcpy(note_copy, s_boot_note, sizeof(s_boot_note));
+    portEXIT_CRITICAL(&s_ring_mux);
+    note_copy[sizeof(s_boot_note) - 1] = '\0';
+
+    const size_t hdr_cap = kLogRingSize - sizeof(s_boot_note);
+    const int hlen = std::snprintf(
+        snap, hdr_cap,
+        "\r\n--- GemOS v%s %s Console (SN=%s, Docked=%s) ---\r\n"
+        "--- Boot: %s ---\r\n"
+        "--- Buffered boot/recent logs (%u B) ---\r\n",
+        GEM_OS_VERSION,
+        to_usj ? "USB Serial/JTAG" : "USB CDC (Dock+Serial)",
+        serial_str ? serial_str : "00000000",
+        docked ? "yes" : "no",
+        note_copy[0] ? note_copy : "n/a",
+        static_cast<unsigned>(approx_ring_len));
+    if (hlen > 0) {
+        if (!emit(snap, std::min<size_t>(static_cast<size_t>(hlen), hdr_cap - 1))) {
+            std::free(snap);
+            return;
+        }
+    }
+
     size_t   len        = 0;
     uint64_t snap_total = 0;
     bool     wrapped    = false;
@@ -383,46 +429,6 @@ void replay_log_ring(bool to_usj, const char* serial_str, bool docked) {
                 begin = i + 1;
                 break;
             }
-        }
-    }
-
-    auto emit = [&](const char* buf, size_t n) -> bool {
-        if (n == 0) return true;
-        if (to_usj) {
-            usj_write_bytes(buf, n);
-            return true;
-        }
-        return cdc_write_bytes(buf, n, /*allow_wait=*/true, /*is_replay=*/true, /*timeout_us=*/250'000);
-    };
-
-    auto can_emit = [&]() -> bool {
-        if (to_usj) return true;
-        return s_cdc_ready_for_tx.load(std::memory_order_acquire) &&
-               tud_cdc_n_ready(TINYUSB_CDC_ACM_0) &&
-               s_cdc_host_active.load(std::memory_order_acquire) &&
-               s_cdc_tx_backoff_until_us.load(std::memory_order_acquire) == 0;
-    };
-
-    if (!to_usj) {
-        s_cdc_tx_backoff_until_us.store(0, std::memory_order_release);
-    }
-
-    char hdr[760];
-    const int hlen = std::snprintf(
-        hdr, sizeof(hdr),
-        "\r\n--- GemOS v%s %s Console (SN=%s, Docked=%s) ---\r\n"
-        "--- Boot: %s ---\r\n"
-        "--- Buffered boot/recent logs (%u B) ---\r\n",
-        GEM_OS_VERSION,
-        to_usj ? "USB Serial/JTAG" : "USB CDC (Dock+Serial)",
-        serial_str ? serial_str : "00000000",
-        docked ? "yes" : "no",
-        s_boot_note[0] ? s_boot_note : "n/a",
-        static_cast<unsigned>(len - begin));
-    if (hlen > 0) {
-        if (!emit(hdr, std::min<size_t>(static_cast<size_t>(hlen), sizeof(hdr) - 1))) {
-            std::free(snap);
-            return;
         }
     }
 
@@ -665,7 +671,9 @@ esp_err_t run_tusb_op_core0(const tinyusb_config_t* cfg) {
 } // namespace
 
 void UsbDock::set_boot_note(const char* note) {
+    portENTER_CRITICAL(&s_ring_mux);
     std::snprintf(s_boot_note, sizeof(s_boot_note), "%s", note ? note : "");
+    portEXIT_CRITICAL(&s_ring_mux);
 }
 
 void UsbDock::install_log_hook() {
@@ -1317,8 +1325,6 @@ void UsbDock::get_snapshot(DockSnapshot& out) const {
     if (s_mutex && xSemaphoreTake(s_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
         out = s_snap;
         xSemaphoreGive(s_mutex);
-    } else {
-        out = DockSnapshot{};
     }
 }
 

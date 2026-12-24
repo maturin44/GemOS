@@ -325,10 +325,12 @@ public:
 
         bool got_fmt = false;
         bool got_data = false;
+        constexpr uint32_t kMaxChunkBytes = 64u * 1024u * 1024u;
         while (!got_data) {
             uint8_t ch[8]{};
             if (std::fread(ch, 1, 8, fp_) != 8) break;
             const uint32_t sz = rd32(ch + 4);
+            if (sz > kMaxChunkBytes) break;
             if (std::memcmp(ch, "fmt ", 4) == 0 && sz >= 16) {
                 uint8_t fmt[16]{};
                 if (std::fread(fmt, 1, 16, fp_) != 16) break;
@@ -336,7 +338,10 @@ public:
                 channels_   = rd16(fmt + 2);
                 src_rate_   = rd32(fmt + 4);
                 bits_       = rd16(fmt + 14);
-                if (sz > 16) std::fseek(fp_, static_cast<long>(sz - 16), SEEK_CUR);
+                if (sz > 16) {
+                    const uint32_t rem = (sz - 16u) + (sz & 1u);
+                    if (std::fseek(fp_, static_cast<long>(rem), SEEK_CUR) != 0) break;
+                }
                 if (audio_fmt == 1 && (channels_ == 1 || channels_ == 2) &&
                     (bits_ == 8 || bits_ == 16) && src_rate_ >= 8000 && src_rate_ <= 48000) {
                     got_fmt = true;
@@ -391,10 +396,10 @@ public:
         if (free_w < 128) return;
         const uint32_t target = std::min(free_w - 64u, max_words);
 
-        uint32_t words[256];
+        uint32_t words[64];
         uint32_t pushed = 0;
         while (pushed < target && !eof_) {
-            const uint32_t batch = std::min<uint32_t>(target - pushed, 256u);
+            const uint32_t batch = std::min<uint32_t>(target - pushed, 64u);
             uint32_t n = 0;
             if (is_stereo()) {
                 while (n < batch) {
@@ -696,10 +701,10 @@ void play_gemos_advance(hal::FpgaBus& fpga,
         if (free_w < 256) return;
         const uint32_t rem_words = (kTotalAudioSamples - synth.sample_count() + 1u) / 2u;
         const uint32_t to_push = std::min<uint32_t>(free_w - 64u, rem_words);
-        uint32_t buf[256];
+        uint32_t buf[64];
         uint32_t done = 0;
         while (done < to_push) {
-            const uint32_t n = std::min<uint32_t>(to_push - done, 256u);
+            const uint32_t n = std::min<uint32_t>(to_push - done, 64u);
             for (uint32_t i = 0; i < n; ++i) {
                 const int16_t s0 = synth.next_sample();
                 const int16_t s1 = synth.next_sample();
@@ -1005,9 +1010,10 @@ bool play_gbs_file(const std::string& gbs_path,
     core::ScopedFile vid_fp(std::fopen(gbs_path.c_str(), "rb"));
     if (!vid_fp) return false;
 
-    std::vector<GbsFrameEntry> frames(hdr.frame_count);
-    if (std::fseek(vid_fp.get(), static_cast<long>(hdr.frame_table_offset), SEEK_SET) != 0 ||
-        std::fread(frames.data(), sizeof(GbsFrameEntry), hdr.frame_count, vid_fp.get()) != hdr.frame_count) {
+    std::unique_ptr<GbsFrameEntry[]> frames(new (std::nothrow) GbsFrameEntry[hdr.frame_count]);
+    if (!frames ||
+        std::fseek(vid_fp.get(), static_cast<long>(hdr.frame_table_offset), SEEK_SET) != 0 ||
+        std::fread(frames.get(), sizeof(GbsFrameEntry), hdr.frame_count, vid_fp.get()) != hdr.frame_count) {
         ESP_LOGW(TAG, "Failed reading GBS1 frame table: %s", gbs_path.c_str());
         return false;
     }
@@ -1048,10 +1054,10 @@ bool play_gbs_file(const std::string& gbs_path,
             const uint32_t free_w = pcm.fifo_free_words();
             if (free_w < 128) return;
             const uint32_t want_w = std::min<uint32_t>({free_w - 64u, 3800u, emb_rem / 4u});
-            uint32_t buf[256];
+            uint32_t buf[64];
             uint32_t done = 0;
             while (done < want_w) {
-                const uint32_t n = std::min<uint32_t>(want_w - done, 256u);
+                const uint32_t n = std::min<uint32_t>(want_w - done, 64u);
                 const size_t got = std::fread(buf, 4, n, aud_fp.get());
                 if (got == 0) { emb_rem = 0; break; }
                 pcm.push_words(buf, got);
@@ -1221,8 +1227,22 @@ bool play_png_sequence_or_static(const std::vector<std::string>& pngs,
     ::mkdir("/sdcard/.gemos/tmp", 0755);
     const std::string tmp_raw = "/sdcard/.gemos/tmp/_boot_frame.raw";
 
+    if (pngs.size() == 1) {
+        // Static PNG splash: decode BEFORE allocating 13.5 KiB StripBuf + PcmSession DMA buffers!
+        uint16_t ow = 0, oh = 0;
+        bool oom = false;
+        if (!net::decode_png_to_raw_paged(pngs[0].c_str(), tmp_raw.c_str(), SCREEN_W, SCREEN_H, ow, oh, oom)) {
+            ESP_LOGW(TAG, "Failed decoding boot PNG: %s (oom=%d)", pngs[0].c_str(), oom ? 1 : 0);
+            std::remove(tmp_raw.c_str());
+            return false;
+        }
+    }
+
     StripBuf strip;
-    if (!strip) return false;
+    if (!strip) {
+        std::remove(tmp_raw.c_str());
+        return false;
+    }
 
     PcmSession pcm(fpga, dac, pcm_audio_ready, audio_muted);
     WavStreamer wav;
@@ -1244,15 +1264,7 @@ bool play_png_sequence_or_static(const std::vector<std::string>& pngs,
 
     bool skip = false;
     if (pngs.size() == 1) {
-        // Static PNG splash: decode once, smooth fade-in -> hold -> fade-out while streaming WAV
-        uint16_t ow = 0, oh = 0;
-        bool oom = false;
-        if (!net::decode_png_to_raw_paged(pngs[0].c_str(), tmp_raw.c_str(), SCREEN_W, SCREEN_H, ow, oh, oom)) {
-            ESP_LOGW(TAG, "Failed decoding boot PNG: %s (oom=%d)", pngs[0].c_str(), oom ? 1 : 0);
-            return false;
-        }
-
-        // Smooth 6-step fade-in (~180 ms)
+        // Smooth 6-step fade-in (~180 ms) while streaming WAV
         for (int step = 1; step <= 6 && !skip; ++step) {
             pump_wav();
             stream_gbar_frame(tmp_raw, fpga, strip.ptr, cfg.bg_color, (step * 256) / 6);

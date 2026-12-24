@@ -102,6 +102,22 @@ uint8_t FpgaBus::make_cmd(bool read, WordSize ws, bool swap, bool inc) {
          | QUAD_WIDTH_BITS;
 }
 
+uint32_t FpgaBus::quantize_clock_hz(uint32_t max_hz) {
+    if (max_hz >= 20'000'000u) return 20'000'000u;
+    if (max_hz >= 16'000'000u) return 16'000'000u;
+    if (max_hz >= 10'000'000u) return 10'000'000u;
+    if (max_hz >=  4'000'000u) return  4'000'000u;
+    return 2'000'000u;
+}
+
+uint32_t FpgaBus::next_slower_hz(uint32_t cur_hz) {
+    const uint32_t q = quantize_clock_hz(cur_hz);
+    if (q >= 16'000'000u) return 10'000'000u;
+    if (q >= 10'000'000u) return  4'000'000u;
+    if (q >=  4'000'000u) return  2'000'000u;
+    return 0u;
+}
+
 spi_device_handle_t FpgaBus::select_device(uint32_t max_hz) const {
     // Cap QSPI data clock at 20 MHz (80 MHz APB / 4 = clean 50% duty cycle).
     // Rev 4 routes SPI2 through the ESP32-S3 GPIO matrix into SpiReceiverFifo's

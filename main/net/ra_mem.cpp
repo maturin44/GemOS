@@ -679,7 +679,7 @@ uint32_t RaFrameReader::read_memory(uint32_t ra_addr, uint8_t* buffer, uint32_t 
     // Fast path: contiguous aligned/unaligned span within a single non-swapped FpgaBus region
     const RaMemRegion* r = find_region(ra_addr);
     if (r && r->source == RaRegionSource::FpgaBus && r->swap == RaSwapMode::None &&
-        (ra_addr - r->ra_start) + num_bytes <= r->ra_size) {
+        num_bytes <= r->ra_size - (ra_addr - r->ra_start)) {
         uint32_t rem = num_bytes;
         uint32_t fpga_cur = r->fpga_addr + (ra_addr - r->ra_start);
         uint8_t* dst = buffer;

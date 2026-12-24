@@ -67,13 +67,13 @@ bool MenuRenderer::ensure_strip() {
     // Probe first: during a game launch the heap can be too fragmented for the strip. That only costs the loading
     // progress bar, so report it once per outage instead of failing (and logging) an allocation on every redraw.
     const size_t strip_bytes = static_cast<size_t>(WIDTH) * STRIP_H * sizeof(uint16_t);
-    if (heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL) < strip_bytes) {
-        static bool s_warned = false;
-        if (!s_warned) {
-            s_warned = true;
+    const size_t largest_dma = heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    if (largest_dma < strip_bytes) {
+        if (!strip_warned_) {
+            strip_warned_ = true;
             ESP_LOGW(TAG, "UI strip unavailable (need %u B, largest DMA block=%u); skipping on-screen progress",
                      static_cast<unsigned>(strip_bytes),
-                     static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL)));
+                     static_cast<unsigned>(largest_dma));
         }
         return false;
     }
@@ -82,16 +82,18 @@ bool MenuRenderer::ensure_strip() {
                          MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
     if (!strip_) {
         ESP_LOGW(TAG, "UI strip alloc failed (%u B, free=%u, largest=%u)",
-                 static_cast<unsigned>(static_cast<size_t>(WIDTH) * STRIP_H * sizeof(uint16_t)),
+                 static_cast<unsigned>(strip_bytes),
                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
                  static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
         return false;
     }
+    strip_warned_ = false;
     return true;
 }
 
 void MenuRenderer::release_strip() {
     if (cap_fp_) return; // Do not release while streaming a screenshot
+    strip_warned_ = false;
     release_crt_frame_buffers();
     release_art_cache();
     if (strip_) {

@@ -833,44 +833,62 @@ void async_reader_task(void* arg) {
 }
 
 // Per-core/per-file QSPI upload speed that actually worked, learned automatically when the
-// default (files.json max_transfer_speed, or 10 MHz) was too fast for the core's memory bus to
-// drain (CRC/size rejection or FPGA SPI FIFO flags). Persisted so later launches start at a
-// known-good speed instead of failing once first. Delete the file to reset.
-static constexpr const char* kXferSpeedFile = "/sdcard/.gemos/xfer_speed.txt";
-
-static std::vector<std::pair<std::string, uint32_t>>& learned_xfer_speeds() {
-    static std::vector<std::pair<std::string, uint32_t>> v;
-    static bool loaded = false;
-    if (!loaded) {
-        loaded = true;
-        if (FILE* f = std::fopen(kXferSpeedFile, "r")) {
-            char key[96];
-            unsigned hz = 0;
-            while (std::fscanf(f, "%95s %u", key, &hz) == 2) {
-                if (hz >= 500'000u) v.emplace_back(key, hz);
-            }
-            std::fclose(f);
-        }
-    }
-    return v;
-}
+// default (files.json max_transfer_speed, or 10 MHz) outpaced the core's memory bus.
+// Stored directly on SD (no permanent internal-SRAM cache); delete the file to reset.
+static constexpr const char* kXferSpeedFile    = "/sdcard/.gemos/xfer_speed.txt";
+static constexpr size_t      kXferSpeedMaxEnt  = 32;
 
 static uint32_t learned_xfer_speed(const std::string& key) {
-    for (const auto& e : learned_xfer_speeds()) if (e.first == key) return e.second;
+    ScopedFile f(std::fopen(kXferSpeedFile, "r"));
+    if (!f) return 0;
+    char k[96];
+    unsigned hz = 0;
+    while (std::fscanf(f.get(), "%95s %u", k, &hz) == 2) {
+        if (key == k && hz >= 500'000u) return hal::FpgaBus::quantize_clock_hz(hz);
+    }
     return 0;
 }
 
 static void remember_xfer_speed(const std::string& key, uint32_t hz) {
-    auto& v = learned_xfer_speeds();
+    const uint32_t qhz = hal::FpgaBus::quantize_clock_hz(hz);
+    std::vector<std::pair<std::string, uint32_t>> entries;
     bool found = false;
-    for (auto& e : v) {
-        if (e.first == key) { if (e.second == hz) return; e.second = hz; found = true; }
+    if (ScopedFile f(std::fopen(kXferSpeedFile, "r")); f) {
+        char k[96];
+        unsigned old_hz = 0;
+        while (entries.size() < kXferSpeedMaxEnt && std::fscanf(f.get(), "%95s %u", k, &old_hz) == 2) {
+            if (old_hz < 500'000u) continue;
+            if (key == k) {
+                if (hal::FpgaBus::quantize_clock_hz(old_hz) == qhz) return; // unchanged
+                entries.emplace_back(key, qhz);
+                found = true;
+            } else {
+                entries.emplace_back(k, hal::FpgaBus::quantize_clock_hz(old_hz));
+            }
+        }
     }
-    if (!found) v.emplace_back(key, hz);
+    if (!found) {
+        if (entries.size() >= kXferSpeedMaxEnt) entries.erase(entries.begin());
+        entries.emplace_back(key, qhz);
+    }
     ::mkdir("/sdcard/.gemos", 0777);
-    if (FILE* f = std::fopen(kXferSpeedFile, "w")) {
-        for (const auto& e : v) std::fprintf(f, "%s %u\n", e.first.c_str(), static_cast<unsigned>(e.second));
-        std::fclose(f);
+    const std::string tmp = std::string(kXferSpeedFile) + ".tmp";
+    bool ok = false;
+    if (ScopedFile out(std::fopen(tmp.c_str(), "w")); out) {
+        ok = true;
+        for (const auto& e : entries) {
+            if (std::fprintf(out.get(), "%s %u\n", e.first.c_str(), static_cast<unsigned>(e.second)) < 0) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok && std::fflush(out.get()) != 0) ok = false;
+    }
+    if (ok) {
+        std::remove(kXferSpeedFile);
+        if (std::rename(tmp.c_str(), kXferSpeedFile) != 0) std::remove(tmp.c_str());
+    } else {
+        std::remove(tmp.c_str());
     }
 }
 
@@ -912,21 +930,23 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
     const std::string speed_key = active_ext_core_id_.empty()
                                       ? std::string()
                                       : (active_ext_core_id_ + "/" + std::to_string(file_id));
-    const uint32_t requested_hz = max_hz;
+    const uint32_t requested_hz = hal::FpgaBus::quantize_clock_hz(max_hz);
+    uint32_t cur_hz = requested_hz;
     if (!speed_key.empty()) {
         const uint32_t learned = learned_xfer_speed(speed_key);
-        if (learned != 0 && learned < max_hz) {
+        if (learned != 0 && learned < cur_hz) {
             ESP_LOGI(TAG, "File %u: using learned upload speed %lu Hz for %s (default %lu Hz)",
                      file_id, static_cast<unsigned long>(learned), speed_key.c_str(),
-                     static_cast<unsigned long>(max_hz));
-            max_hz = learned;
+                     static_cast<unsigned long>(requested_hz));
+            cur_hz = learned;
         }
     }
-    uint32_t cur_hz = max_hz;
-    for (int attempt = 0; attempt < 3; ++attempt) {
+    for (int attempt = 0; attempt < 4; ++attempt) {
         if (attempt > 0) {
+            const uint32_t next_hz = hal::FpgaBus::next_slower_hz(cur_hz);
+            if (next_hz == 0) break;
             if (::lseek(fd.fd, 0, SEEK_SET) < 0) return ESP_FAIL;
-            cur_hz = std::max<uint32_t>(2'000'000u, cur_hz / 2u);
+            cur_hz = next_hz;
             ESP_LOGW(TAG, "Retrying file %u load at %lu Hz", file_id, static_cast<unsigned long>(cur_hz));
         }
 
@@ -1128,7 +1148,7 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
         if (err != ESP_OK) return err;
 
         // Check for dropped SPI requests BEFORE FILE_WRITE_END: cores that validate the stream
-        // (e.g. CRC/size) reject END after an overflow, which used to abort without a retry.
+        // (e.g. CRC/size) reject END after an overflow, which would otherwise abort without a retry.
         uint32_t irq_pending = 0;
         const bool overflowed = fpga_.read_u32(reg::CTRL_IRQ_PENDING, irq_pending) == ESP_OK &&
                                 (irq_pending & reg::irq::SPI_REQ_OVERFLOW);
@@ -1136,7 +1156,7 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
             ESP_LOGE(TAG, "FPGA SPI request FIFO overflow on file %u @ %lu Hz (IRQ=0x%08lX)",
                      file_id, static_cast<unsigned long>(cur_hz), static_cast<unsigned long>(irq_pending));
             fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_REQ_OVERFLOW);
-            if (attempt < 2) continue;
+            if (hal::FpgaBus::next_slower_hz(cur_hz) != 0) continue;
             return ESP_FAIL;
         }
 
@@ -1147,7 +1167,7 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
                      file_id, static_cast<unsigned long>(total), static_cast<unsigned long>(cur_hz),
                      attempt, static_cast<unsigned long>(irq_pending), used_async ? "async" : "sync",
                      static_cast<unsigned>(used_chunk_sz / 1024));
-            if (attempt < 2) continue; // restart the upload slower; START resets the core's state
+            if (hal::FpgaBus::next_slower_hz(cur_hz) != 0) continue;
             return err;
         }
 
@@ -1170,11 +1190,14 @@ esp_err_t CoreLauncher::clear_file_slot(uint16_t file_id, uint32_t addr, uint32_
                                         uint32_t max_hz, hal::WordSize ws) {
     size_t chunk_sz = 8 * 1024;
     uint8_t* buf = nullptr;
-    for (size_t try_sz : {size_t{8 * 1024}, size_t{4 * 1024}, size_t{2 * 1024}}) {
-        buf = static_cast<uint8_t*>(heap_caps_malloc(try_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
-        if (buf) {
-            chunk_sz = try_sz;
-            break;
+    {
+        AllocProbeScope probe_quiet;
+        for (size_t try_sz : {size_t{8 * 1024}, size_t{4 * 1024}, size_t{2 * 1024}}) {
+            buf = static_cast<uint8_t*>(heap_caps_malloc(try_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+            if (buf) {
+                chunk_sz = try_sz;
+                break;
+            }
         }
     }
     if (!buf) return ESP_ERR_NO_MEM;
@@ -1184,13 +1207,15 @@ esp_err_t CoreLauncher::clear_file_slot(uint16_t file_id, uint32_t addr, uint32_
     const size_t word_align = (ws == hal::WordSize::Bits64) ? 8u
                             : (ws == hal::WordSize::Bits32) ? 4u
                             : (ws == hal::WordSize::Bits16) ? 2u : 1u;
-    uint32_t cur_hz = max_hz;
+    uint32_t cur_hz = hal::FpgaBus::quantize_clock_hz(max_hz);
     esp_err_t final_err = ESP_FAIL;
-    for (int attempt = 0; attempt < 2; ++attempt) {
+    for (int attempt = 0; attempt < 4; ++attempt) {
         if (attempt > 0) {
-            cur_hz = std::max<uint32_t>(2'000'000u, cur_hz / 2u);
+            const uint32_t next_hz = hal::FpgaBus::next_slower_hz(cur_hz);
+            if (next_hz == 0) break;
+            cur_hz = next_hz;
         }
-        fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_REQ_OVERFLOW);
+        fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_REQ_OVERFLOW | reg::irq::SPI_RESP_UNDERFLOW);
 
         uint32_t start_req[2] = {cmd::FILE_WRITE_START, file_id};
         esp_err_t err = run_cmd(start_req, {}, 1000);
@@ -1214,10 +1239,6 @@ esp_err_t CoreLauncher::clear_file_slot(uint16_t file_id, uint32_t addr, uint32_
         }
         if (err != ESP_OK) { final_err = err; break; }
 
-        uint32_t end_req[4] = {cmd::FILE_WRITE_END, file_id, len, 0};
-        err = run_cmd(end_req, {}, 1000);
-        if (err != ESP_OK) { final_err = err; break; }
-
         uint32_t irq_pending = 0;
         if (fpga_.read_u32(reg::CTRL_IRQ_PENDING, irq_pending) == ESP_OK &&
             (irq_pending & reg::irq::SPI_REQ_OVERFLOW)) {
@@ -1225,7 +1246,16 @@ esp_err_t CoreLauncher::clear_file_slot(uint16_t file_id, uint32_t addr, uint32_
                      file_id, static_cast<unsigned long>(cur_hz));
             fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_REQ_OVERFLOW);
             final_err = ESP_FAIL;
-            continue;
+            if (hal::FpgaBus::next_slower_hz(cur_hz) != 0) continue;
+            break;
+        }
+
+        uint32_t end_req[4] = {cmd::FILE_WRITE_END, file_id, len, 0};
+        err = run_cmd(end_req, {}, 1000);
+        if (err != ESP_OK) {
+            final_err = err;
+            if (hal::FpgaBus::next_slower_hz(cur_hz) != 0) continue;
+            break;
         }
         final_err = ESP_OK;
         break;
@@ -2657,14 +2687,13 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core,
                 // bytes is not a known game, the byte count is wrong, or a write errored. Log what
                 // the SD file looks like and what the FPGA actually received so the cause is clear.
                 uint32_t sd_crc = 0, sd_len = 0;
-                if (FILE* df = std::fopen(load_path.c_str(), "rb")) {
+                if (ScopedFile df(std::fopen(load_path.c_str(), "rb")); df) {
                     uint8_t tmp[512];
                     size_t  n;
-                    while ((n = std::fread(tmp, 1, sizeof(tmp), df)) > 0) {
+                    while ((n = std::fread(tmp, 1, sizeof(tmp), df.get())) > 0) {
                         sd_crc = esp_rom_crc32_le(sd_crc, tmp, n);
                         sd_len += static_cast<uint32_t>(n);
                     }
-                    std::fclose(df);
                 }
                 uint32_t r_magic = 0, r_dbg = 0, r_size = 0, r_crc = 0, r_flags = 0;
                 fpga_.read_u32(0x800, r_magic);
@@ -4012,11 +4041,15 @@ void CoreLauncher::handle_single_core_request() {
         h = ensure_on_demand_open(file_id, entry, err_st);
     }
 
-    // Checked FPGA block write with SPI_REQ_OVERFLOW guard + half-clock retry
+    // Checked FPGA block write with SPI_REQ_OVERFLOW guard + real hardware clock step-down
     auto checked_fpga_write = [&](uint32_t base_hz, uint32_t dst_addr, const uint8_t* data, size_t len) -> bool {
-        uint32_t cur_hz = base_hz;
-        for (int attempt = 0; attempt < 3; ++attempt) {
-            if (attempt > 0) cur_hz = std::max<uint32_t>(2'000'000u, cur_hz / 2u);
+        uint32_t cur_hz = hal::FpgaBus::quantize_clock_hz(base_hz);
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            if (attempt > 0) {
+                const uint32_t next_hz = hal::FpgaBus::next_slower_hz(cur_hz);
+                if (next_hz == 0) break;
+                cur_hz = next_hz;
+            }
             fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_REQ_OVERFLOW);
             if (fpga_.write_block(cur_hz, hal::WordSize::Bits32, dst_addr, {data, len}) != ESP_OK) {
                 continue;
@@ -4034,11 +4067,15 @@ void CoreLauncher::handle_single_core_request() {
         return false;
     };
 
-    // Checked FPGA block read with SPI_RESP_UNDERFLOW guard + half-clock retry BEFORE writing to SD
+    // Checked FPGA block read with SPI_RESP_UNDERFLOW guard + real hardware clock step-down BEFORE writing to SD
     auto checked_fpga_read = [&](uint32_t base_hz, uint32_t src_addr, uint8_t* dst, size_t len) -> bool {
-        uint32_t cur_hz = base_hz;
-        for (int attempt = 0; attempt < 3; ++attempt) {
-            if (attempt > 0) cur_hz = std::max<uint32_t>(2'000'000u, cur_hz / 2u);
+        uint32_t cur_hz = hal::FpgaBus::quantize_clock_hz(base_hz);
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            if (attempt > 0) {
+                const uint32_t next_hz = hal::FpgaBus::next_slower_hz(cur_hz);
+                if (next_hz == 0) break;
+                cur_hz = next_hz;
+            }
             fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_RESP_UNDERFLOW);
             if (fpga_.read_block(cur_hz, hal::WordSize::Bits32, src_addr, {dst, len}) != ESP_OK) {
                 continue;

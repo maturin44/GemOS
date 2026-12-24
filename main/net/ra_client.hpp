@@ -315,11 +315,12 @@ private:
     int64_t             last_idle_ms_{0};
     int64_t             last_queue_flush_ms_{0};
     int64_t             last_http_done_ms_{0};
-    uint32_t            in_flight_http_{0};
-    uint32_t            in_flight_awards_{0};
+    std::atomic<uint32_t> in_flight_http_{0};
+    std::atomic<uint32_t> in_flight_awards_{0};
     std::vector<PendingHttpReq*> deferred_reqs_;
     CompletedHttpResp*  held_set_{nullptr}; // spilled r=achievementsets parked while hold_game_set_
     void                discard_held_game_set();
+    void                dec_in_flight(bool track_award);
 
     std::deque<RaToast> toast_queue_;
     RaProgressState     progress_state_{};
@@ -331,7 +332,6 @@ private:
     std::atomic<TaskHandle_t> notify_task_{nullptr};
     QueueHandle_t             req_queue_{nullptr};
     QueueHandle_t             resp_queue_{nullptr};
-    SemaphoreHandle_t         queue_mtx_{nullptr};
     std::atomic<bool>         stop_worker_{false};
     std::atomic<bool>         ram_reclaim_requested_{false};
     static void               http_worker_entry(void* arg);
@@ -346,7 +346,7 @@ private:
     void save_config_nvs() const;
     bool ensure_client();
     bool ensure_http_worker();
-    void stop_http_worker();
+    void stop_http_worker(bool wait_forever = false);
     void enqueue_http_request(PendingHttpReq* req);
     void push_toast(RaToastKind kind, const std::string& title, const std::string& sub,
                     uint32_t points = 0, uint32_t duration_ms = 4200);

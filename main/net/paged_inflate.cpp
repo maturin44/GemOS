@@ -957,14 +957,14 @@ bool decode_png_to_raw_paged(const char* src_png, const char* dst_tmp_raw,
     };
 
     bool saw_iend = false;
-    while (!saw_iend && !decode_err && write_ok) {
+    while (!saw_iend && !decode_err && !out_oom && write_ok) {
         uint8_t chdr[8]{};
         if (std::fread(chdr, 1, 8, in_fp.get()) != 8) {
             decode_err = true;
             break;
         }
         const uint32_t clen = read_be32(chdr);
-        if (clen > 0x7FFFFFFFu) {
+        if (clen > 0x7FFFFFF0u) {
             decode_err = true;
             break;
         }

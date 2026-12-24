@@ -610,6 +610,7 @@ private:
 
     MarqueeState marquee_{};
     bool         marquee_frame_armed_{false};
+    bool         strip_warned_{false};
 
     // Track last in-game performance HUD, Volume/Brightness OSD & RetroAchievements overlay strip bounds
     int       last_hud_y0_{-1};
