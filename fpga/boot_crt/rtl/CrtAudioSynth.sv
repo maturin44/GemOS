@@ -7,11 +7,16 @@
 //   - Pip-Boy UI SFX: subtle mechanical dial nav tick, confirm chirp, and back click
 //
 // Register Map (base 0x0700_0000 in HandheldBootCrt):
-//   0x00 REG_MAGIC  (RO) : 0x43525431 ("CRT1")
-//   0x04 REG_CTRL   (RW) : [0] master_en, [1] hum_en, [2] sfx_en
-//   0x08 REG_VOL    (RW) : [7:0] hum_vol, [15:8] sfx_vol, [23:16] static_vol
-//   0x0C REG_TRIG   (WO) : 0=stop sfx, 1=power_on, 2=power_off, 3=nav_tick, 4=confirm, 5=back
-//   0x10 REG_STATUS (RO) : [0] sfx_busy, [3:1] active_sfx, [15:4] sample_tick_cnt
+//   0x0000 REG_MAGIC  (RO) : 0x43525431 ("CRT1")
+//   0x0004 REG_CTRL   (RW) : [0] master_en, [1] hum_en, [2] sfx_en
+//   0x0008 REG_VOL    (RW) : [7:0] hum_vol, [15:8] sfx_vol, [23:16] static_vol
+//   0x000C REG_TRIG   (WO) : 0=stop sfx, 1=power_on, 2=power_off, 3=nav_tick, 4=confirm, 5=back
+//   0x0010 REG_STATUS (RO) : [0] sfx_busy, [3:1] active_sfx, [15:4] sample_tick_cnt
+//   0x0020 PCM_MAGIC  (RO) : 0x50434D31 ("PCM1") - general-purpose PCM boot/menu audio FIFO
+//   0x0024 PCM_CTRL   (RW) : [0] pcm_en, [1] stereo(1)/mono-packed(0), [3:2] rate(0=48k,1=24k,2=16k,3=12k),
+//                            [4] clear_fifo(WO), [15:8] pcm_vol (0..255, 0xFF=unity)
+//   0x0028 PCM_STATUS (RO) : [12:0] fifo_level (0..4096 words), [28:16] fifo_free, [29] playing, [30] underrun
+//   0x1000..0x1FFF PCM_DATA (WO): 4 KiB burst-write window pushing 32-bit words into the 4096-word BRAM FIFO
 `default_nettype none
 
 module CrtAudioSynth #(
@@ -35,7 +40,8 @@ module CrtAudioSynth #(
     // -------------------------------------------------------------------------
     // Constants & 48 kHz sample clock divider
     // -------------------------------------------------------------------------
-    localparam [31:0] MAGIC_ID   = 32'h4352_5431; // "CRT1"
+    localparam [31:0] MAGIC_ID     = 32'h4352_5431; // "CRT1"
+    localparam [31:0] PCM_MAGIC_ID = 32'h5043_4D31; // "PCM1"
     localparam integer SAMPLE_DIV = (CLK_HZ + 24000) / 48000; // 350 @ 16.778 MHz -> 47,938 Hz
 
     localparam [2:0] SFX_NONE      = 3'd0;
@@ -69,12 +75,55 @@ module CrtAudioSynth #(
     // -------------------------------------------------------------------------
     // Host-writable control registers
     // -------------------------------------------------------------------------
+    reg        reg_busy       = 1'b0; // Guarantees strictly 1 execute per SpiReceiverFifo 2-cycle transfer
     reg        reg_master_en  = 1'b0;
     reg        reg_hum_en     = 1'b0;
     reg        reg_sfx_en     = 1'b1;
     reg [7:0]  reg_hum_vol    = 8'h68; // Cozy ambient CRT transformer buzz
     reg [7:0]  reg_sfx_vol    = 8'hC8; // Punchy CRT power on/off & UI SFX
     reg [7:0]  reg_static_vol = 8'h58; // Subtle electrostatic glass static/crackle
+
+    // PCM1 FIFO control & state (4096 x 32-bit BRAM = 4 RAMB36E1)
+    reg        reg_pcm_en     = 1'b0;
+    reg        reg_pcm_stereo = 1'b0;
+    reg [1:0]  reg_pcm_rate   = 2'd1; // Default 24 kHz
+    reg [7:0]  reg_pcm_vol    = 8'hFF;
+
+    (* ram_style = "block" *) reg [31:0] pcm_mem [0:4095];
+    reg [31:0] pcm_bram_dout  = 32'd0;
+    reg [12:0] pcm_wr_ptr     = 13'd0;
+    reg [12:0] pcm_rd_ptr     = 13'd0;
+    reg        pcm_rd_pending = 1'b0;
+    reg        pcm_mono_hi_valid = 1'b0;
+    reg signed [15:0] pcm_mono_hi = 16'sd0;
+    reg [1:0]  pcm_rate_cnt   = 2'd0;
+    reg        pcm_interp_mid = 1'b0;
+    reg        pcm_underrun   = 1'b0;
+    reg signed [15:0] pcm_prev_l = 16'sd0;
+    reg signed [15:0] pcm_prev_r = 16'sd0;
+    reg signed [15:0] pcm_cur_l  = 16'sd0;
+    reg signed [15:0] pcm_cur_r  = 16'sd0;
+    reg signed [15:0] r_crt_out_l = 16'sd0;
+    reg signed [15:0] r_crt_out_r = 16'sd0;
+
+    wire [12:0] pcm_level   = pcm_wr_ptr - pcm_rd_ptr;
+    wire [12:0] pcm_free    = 13'd4096 - pcm_level;
+    wire        pcm_full    = (pcm_level == 13'd4096);
+    wire        pcm_empty   = (pcm_level == 13'd0);
+    wire        pcm_playing = reg_pcm_en && (!pcm_empty || pcm_mono_hi_valid);
+
+    wire        bus_fire       = reg_enable && !reg_busy;
+    wire        pcm_clear_fire = bus_fire && reg_write && (reg_addr[15:8] == 8'h00) && (reg_addr[7:2] == 6'h09) && reg_wdata[4];
+    wire        pcm_fifo_wr_en = bus_fire && reg_write && reg_addr[12] && !pcm_full && !pcm_clear_fire;
+    wire        pcm_need_pop   = sample_tick && reg_pcm_en && (pcm_rate_cnt == 2'd0) && !(!reg_pcm_stereo && pcm_mono_hi_valid);
+    wire        pcm_fifo_rd_en = pcm_need_pop && !pcm_empty && !pcm_clear_fire;
+
+    always @(posedge clk) begin
+        if (pcm_fifo_wr_en)
+            pcm_mem[pcm_wr_ptr[11:0]] <= reg_wdata;
+        if (pcm_fifo_rd_en)
+            pcm_bram_dout <= pcm_mem[pcm_rd_ptr[11:0]];
+    end
 
     // Trigger latch (captured on host write, consumed on next sample_tick)
     reg        trig_pending   = 1'b0;
@@ -131,55 +180,87 @@ module CrtAudioSynth #(
     endfunction
 
     // -------------------------------------------------------------------------
-    // Register bus read/write (single-cycle MemoryInterface handshake)
+    // Register bus read/write (strictly single-execute MemoryInterface handshake)
     // -------------------------------------------------------------------------
     always @(posedge clk) begin
         if (reset) begin
             reg_rdata      <= 32'd0;
             reg_done       <= 1'b0;
+            reg_busy       <= 1'b0;
             reg_master_en  <= 1'b0;
             reg_hum_en     <= 1'b0;
             reg_sfx_en     <= 1'b1;
             reg_hum_vol    <= 8'h68;
             reg_sfx_vol    <= 8'hC8;
             reg_static_vol <= 8'h58;
+            reg_pcm_en     <= 1'b0;
+            reg_pcm_stereo <= 1'b0;
+            reg_pcm_rate   <= 2'd1;
+            reg_pcm_vol    <= 8'hFF;
+            pcm_wr_ptr     <= 13'd0;
             trig_pending   <= 1'b0;
             trig_cmd       <= SFX_NONE;
         end else begin
-            reg_done <= reg_enable;
-
             if (sample_tick && trig_pending) begin
                 trig_pending <= 1'b0;
             end
 
-            if (reg_enable) begin
+            if (pcm_clear_fire) begin
+                pcm_wr_ptr <= 13'd0;
+            end else if (pcm_fifo_wr_en) begin
+                pcm_wr_ptr <= pcm_wr_ptr + 13'd1;
+            end
+
+            if (reg_busy) begin
+                reg_busy <= 1'b0;
+                reg_done <= 1'b0;
+            end else if (reg_enable) begin
+                reg_busy <= 1'b1;
+                reg_done <= 1'b1;
                 if (reg_write) begin
-                    case (reg_addr[7:2])
-                        6'h01: begin // 0x04 REG_CTRL
-                            reg_master_en <= reg_wdata[0];
-                            reg_hum_en    <= reg_wdata[1];
-                            reg_sfx_en    <= reg_wdata[2];
-                        end
-                        6'h02: begin // 0x08 REG_VOL
-                            reg_hum_vol    <= reg_wdata[7:0];
-                            reg_sfx_vol    <= reg_wdata[15:8];
-                            reg_static_vol <= reg_wdata[23:16];
-                        end
-                        6'h03: begin // 0x0C REG_TRIG
-                            trig_pending <= 1'b1;
-                            trig_cmd     <= reg_wdata[2:0];
-                        end
-                        default: begin end
-                    endcase
+                    if (reg_addr[15:8] == 8'h00) begin
+                        case (reg_addr[7:2])
+                            6'h01: begin // 0x04 REG_CTRL
+                                reg_master_en <= reg_wdata[0];
+                                reg_hum_en    <= reg_wdata[1];
+                                reg_sfx_en    <= reg_wdata[2];
+                            end
+                            6'h02: begin // 0x08 REG_VOL
+                                reg_hum_vol    <= reg_wdata[7:0];
+                                reg_sfx_vol    <= reg_wdata[15:8];
+                                reg_static_vol <= reg_wdata[23:16];
+                            end
+                            6'h03: begin // 0x0C REG_TRIG
+                                trig_pending <= 1'b1;
+                                trig_cmd     <= reg_wdata[2:0];
+                            end
+                            6'h09: begin // 0x24 PCM_CTRL
+                                reg_pcm_en     <= reg_wdata[0];
+                                reg_pcm_stereo <= reg_wdata[1];
+                                reg_pcm_rate   <= reg_wdata[3:2];
+                                reg_pcm_vol    <= reg_wdata[15:8];
+                            end
+                            default: begin end
+                        endcase
+                    end
                 end else begin
-                    case (reg_addr[7:2])
-                        6'h00: reg_rdata <= MAGIC_ID;
-                        6'h01: reg_rdata <= {29'd0, reg_sfx_en, reg_hum_en, reg_master_en};
-                        6'h02: reg_rdata <= {8'd0, reg_static_vol, reg_sfx_vol, reg_hum_vol};
-                        6'h04: reg_rdata <= {16'd0, sample_tick_cnt, sfx_active, (sfx_active != SFX_NONE)};
-                        default: reg_rdata <= 32'd0;
-                    endcase
+                    if (reg_addr[15:8] == 8'h00) begin
+                        case (reg_addr[7:2])
+                            6'h00: reg_rdata <= MAGIC_ID;
+                            6'h01: reg_rdata <= {29'd0, reg_sfx_en, reg_hum_en, reg_master_en};
+                            6'h02: reg_rdata <= {8'd0, reg_static_vol, reg_sfx_vol, reg_hum_vol};
+                            6'h04: reg_rdata <= {16'd0, sample_tick_cnt, sfx_active, (sfx_active != SFX_NONE)};
+                            6'h08: reg_rdata <= PCM_MAGIC_ID;
+                            6'h09: reg_rdata <= {16'd0, reg_pcm_vol, 4'd0, reg_pcm_rate, reg_pcm_stereo, reg_pcm_en};
+                            6'h0A: reg_rdata <= {1'b0, pcm_underrun, pcm_playing, pcm_free, 3'd0, pcm_level};
+                            default: reg_rdata <= 32'd0;
+                        endcase
+                    end else begin
+                        reg_rdata <= 32'd0;
+                    end
                 end
+            end else begin
+                reg_done <= 1'b0;
             end
         end
     end
@@ -309,6 +390,13 @@ module CrtAudioSynth #(
     wire signed [13:0] w_thump_mix = w_thp1 + (w_thp2 >>> 1) + (w_thp3 >>> 2);
     wire signed [13:0] w_sweep_mix = (sfx_active == SFX_POWER_OFF) ? (w_swp1 + (w_swp2 >>> 2)) : w_swp1;
 
+    // PCM1 linear midpoint interpolation (24 kHz mode) and volume scaling (0xFF = exact 256/256 unity)
+    wire signed [16:0] w_pcm_sum_l  = {pcm_prev_l[15], pcm_prev_l} + {pcm_cur_l[15], pcm_cur_l};
+    wire signed [16:0] w_pcm_sum_r  = {pcm_prev_r[15], pcm_prev_r} + {pcm_cur_r[15], pcm_cur_r};
+    wire signed [15:0] w_pcm_out_l  = pcm_interp_mid ? $signed(w_pcm_sum_l[16:1]) : pcm_cur_l;
+    wire signed [15:0] w_pcm_out_r  = pcm_interp_mid ? $signed(w_pcm_sum_r[16:1]) : pcm_cur_r;
+    wire        [8:0]  w_pcm_vol_q8 = (reg_pcm_vol == 8'hFF) ? 9'd256 : {1'b0, reg_pcm_vol};
+
     // Single shared signed 18-bit x unsigned 9-bit multiplier
     reg  signed [17:0] mul_a;
     reg         [8:0]  mul_b;
@@ -335,6 +423,8 @@ module CrtAudioSynth #(
             5'd17: begin mul_a = {{4{t_sfx_r[13]}},     t_sfx_r};     mul_b = {1'b0, reg_sfx_vol};  end
             5'd18: begin mul_a = t_mix_l;                              mul_b = {1'b0, master_env};   end
             5'd19: begin mul_a = t_mix_r;                              mul_b = {1'b0, master_env};   end
+            5'd20: begin mul_a = {{2{w_pcm_out_l[15]}}, w_pcm_out_l};  mul_b = w_pcm_vol_q8;         end
+            5'd21: begin mul_a = {{2{w_pcm_out_r[15]}}, w_pcm_out_r};  mul_b = w_pcm_vol_q8;         end
             default: begin mul_a = 18'sd0; mul_b = 9'd0; end
         endcase
     end
@@ -348,47 +438,86 @@ module CrtAudioSynth #(
 
     always @(posedge clk) begin
         if (reset) begin
-            ph_60          <= 24'd0;
-            ph_lfo         <= 24'd0;
-            ph_sweep       <= 24'd0;
-            sweep_inc      <= 24'd0;
-            ph_thump       <= 24'd0;
-            thump_inc      <= 24'd0;
-            lfsr           <= 24'hACE123;
-            lp_fast        <= 12'sd0;
-            lp_slow        <= 12'sd0;
-            bp_prev        <= 12'sd0;
-            crackle_env    <= 8'd0;
-            crackle_div    <= 2'd0;
-            master_env     <= 8'd0;
-            master_div     <= 2'd0;
-            hum_env        <= 8'd0;
-            hum_div        <= 4'd0;
-            sfx_active     <= SFX_NONE;
-            sfx_sample_cnt <= 16'd0;
-            env_sweep      <= 8'd0;
-            env_thump      <= 8'd0;
-            env_noise      <= 8'd0;
-            mul_step       <= 5'd0;
-            r_hum_l        <= 14'sd0;
-            r_hum_r        <= 14'sd0;
-            r_bp_now       <= 14'sd0;
-            r_bp_prev      <= 14'sd0;
-            r_hp_now       <= 14'sd0;
-            r_sweep_mix    <= 14'sd0;
-            r_thump_mix    <= 14'sd0;
-            r_breath_q8    <= 9'd240;
-            t_sfx_tone     <= 14'sd0;
-            t_sfx_l        <= 14'sd0;
-            t_sfx_r        <= 14'sd0;
-            t_stat_l       <= 14'sd0;
-            t_stat_r       <= 14'sd0;
-            t_mix_l        <= 18'sd0;
-            t_mix_r        <= 18'sd0;
-            audio_left     <= 16'sd0;
-            audio_right    <= 16'sd0;
+            ph_60             <= 24'd0;
+            ph_lfo            <= 24'd0;
+            ph_sweep          <= 24'd0;
+            sweep_inc         <= 24'd0;
+            ph_thump          <= 24'd0;
+            thump_inc         <= 24'd0;
+            lfsr              <= 24'hACE123;
+            lp_fast           <= 12'sd0;
+            lp_slow           <= 12'sd0;
+            bp_prev           <= 12'sd0;
+            crackle_env       <= 8'd0;
+            crackle_div       <= 2'd0;
+            master_env        <= 8'd0;
+            master_div        <= 2'd0;
+            hum_env           <= 8'd0;
+            hum_div           <= 4'd0;
+            sfx_active        <= SFX_NONE;
+            sfx_sample_cnt    <= 16'd0;
+            env_sweep         <= 8'd0;
+            env_thump         <= 8'd0;
+            env_noise         <= 8'd0;
+            mul_step          <= 5'd0;
+            r_hum_l           <= 14'sd0;
+            r_hum_r           <= 14'sd0;
+            r_bp_now          <= 14'sd0;
+            r_bp_prev         <= 14'sd0;
+            r_hp_now          <= 14'sd0;
+            r_sweep_mix       <= 14'sd0;
+            r_thump_mix       <= 14'sd0;
+            r_breath_q8       <= 9'd240;
+            t_sfx_tone        <= 14'sd0;
+            t_sfx_l           <= 14'sd0;
+            t_sfx_r           <= 14'sd0;
+            t_stat_l          <= 14'sd0;
+            t_stat_r          <= 14'sd0;
+            t_mix_l           <= 18'sd0;
+            t_mix_r           <= 18'sd0;
+            r_crt_out_l       <= 16'sd0;
+            r_crt_out_r       <= 16'sd0;
+            pcm_rd_ptr        <= 13'd0;
+            pcm_rd_pending    <= 1'b0;
+            pcm_mono_hi_valid <= 1'b0;
+            pcm_mono_hi       <= 16'sd0;
+            pcm_rate_cnt      <= 2'd0;
+            pcm_interp_mid    <= 1'b0;
+            pcm_underrun      <= 1'b0;
+            pcm_prev_l        <= 16'sd0;
+            pcm_prev_r        <= 16'sd0;
+            pcm_cur_l         <= 16'sd0;
+            pcm_cur_r         <= 16'sd0;
+            audio_left        <= 16'sd0;
+            audio_right       <= 16'sd0;
         end else begin
-            // Execute 19-cycle shared-multiplier sequence per 48 kHz sample
+            // PCM1 FIFO clear (synchronized with pcm_wr_ptr reset)
+            if (pcm_clear_fire) begin
+                pcm_rd_ptr        <= 13'd0;
+                pcm_rd_pending    <= 1'b0;
+                pcm_mono_hi_valid <= 1'b0;
+                pcm_rate_cnt      <= 2'd0;
+                pcm_interp_mid    <= 1'b0;
+                pcm_underrun      <= 1'b0;
+                pcm_prev_l        <= 16'sd0;
+                pcm_prev_r        <= 16'sd0;
+                pcm_cur_l         <= 16'sd0;
+                pcm_cur_r         <= 16'sd0;
+            end else if (pcm_rd_pending) begin
+                // Capture 1-cycle BRAM read result (arrives well before mul_step 20/21)
+                pcm_rd_pending <= 1'b0;
+                if (reg_pcm_stereo) begin
+                    pcm_cur_l <= $signed(pcm_bram_dout[15:0]);
+                    pcm_cur_r <= $signed(pcm_bram_dout[31:16]);
+                end else begin
+                    pcm_cur_l         <= $signed(pcm_bram_dout[15:0]);
+                    pcm_cur_r         <= $signed(pcm_bram_dout[15:0]);
+                    pcm_mono_hi       <= $signed(pcm_bram_dout[31:16]);
+                    pcm_mono_hi_valid <= 1'b1;
+                end
+            end
+
+            // Execute 21-cycle shared-multiplier sequence per 48 kHz sample (CRT1 + PCM1 mix)
             if (mul_step != 5'd0) begin
                 case (mul_step)
                     5'd1:  r_hum_l    <= mul_shr8_14;
@@ -411,18 +540,20 @@ module CrtAudioSynth #(
                     5'd15: t_mix_r    <= t_mix_r + mul_shr5_18;
                     5'd16: t_mix_l    <= t_mix_l + mul_shr2_18;
                     5'd17: t_mix_r    <= t_mix_r + mul_shr2_18;
-                    5'd18: audio_left  <= clamp16(mul_shr8_24);
-                    5'd19: audio_right <= clamp16(mul_shr8_24);
+                    5'd18: r_crt_out_l <= clamp16(mul_shr8_24);
+                    5'd19: r_crt_out_r <= clamp16(mul_shr8_24);
+                    5'd20: audio_left  <= clamp16({{8{r_crt_out_l[15]}}, r_crt_out_l} + mul_shr8_24);
+                    5'd21: audio_right <= clamp16({{8{r_crt_out_r[15]}}, r_crt_out_r} + mul_shr8_24);
                     default: begin end
                 endcase
-                if (mul_step == 5'd19)
+                if (mul_step == 5'd21)
                     mul_step <= 5'd0;
                 else
                     mul_step <= mul_step + 5'd1;
             end
 
             if (sample_tick) begin
-                // Capture current oscillator/noise snapshot and kick off 19-cycle shared-mul pipeline
+                // Capture current oscillator/noise snapshot and kick off 21-cycle shared-mul pipeline
                 r_hum_l     <= w_hum_base;
                 r_hum_r     <= w_hum_base_r;
                 r_bp_now    <= w_bp_now14;
@@ -432,6 +563,40 @@ module CrtAudioSynth #(
                 r_thump_mix <= w_thump_mix;
                 r_breath_q8 <= w_breath_s[8:0];
                 mul_step    <= 5'd1;
+
+                // PCM1 FIFO sample advance (skipped on same cycle as explicit FIFO clear)
+                if (!pcm_clear_fire) begin
+                    if (reg_pcm_en) begin
+                        if (pcm_rate_cnt == 2'd0) begin
+                            pcm_prev_l     <= pcm_cur_l;
+                            pcm_prev_r     <= pcm_cur_r;
+                            pcm_interp_mid <= (reg_pcm_rate == 2'd1);
+                            if (!reg_pcm_stereo && pcm_mono_hi_valid) begin
+                                pcm_cur_l         <= pcm_mono_hi;
+                                pcm_cur_r         <= pcm_mono_hi;
+                                pcm_mono_hi_valid <= 1'b0;
+                            end else if (!pcm_empty) begin
+                                pcm_rd_ptr     <= pcm_rd_ptr + 13'd1;
+                                pcm_rd_pending <= 1'b1;
+                            end else begin
+                                pcm_underrun   <= 1'b1;
+                                pcm_interp_mid <= 1'b0;
+                                pcm_cur_l      <= (pcm_cur_l == -16'sd1) ? 16'sd0 : (pcm_cur_l >>> 1);
+                                pcm_cur_r      <= (pcm_cur_r == -16'sd1) ? 16'sd0 : (pcm_cur_r >>> 1);
+                            end
+                        end else begin
+                            pcm_interp_mid <= 1'b0;
+                        end
+                        pcm_rate_cnt <= (pcm_rate_cnt == reg_pcm_rate) ? 2'd0 : (pcm_rate_cnt + 2'd1);
+                    end else begin
+                        pcm_rate_cnt   <= 2'd0;
+                        pcm_interp_mid <= 1'b0;
+                        pcm_prev_l     <= 16'sd0;
+                        pcm_prev_r     <= 16'sd0;
+                        pcm_cur_l      <= (pcm_cur_l == -16'sd1) ? 16'sd0 : (pcm_cur_l >>> 1);
+                        pcm_cur_r      <= (pcm_cur_r == -16'sd1) ? 16'sd0 : (pcm_cur_r >>> 1);
+                    end
+                end
 
                 // Advance continuous oscillators & LFSR
                 ph_60  <= ph_60  + INC_60HZ;

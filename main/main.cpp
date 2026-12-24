@@ -24,6 +24,7 @@
 #include "ui/font_unicode.hpp"
 #include "ui/i18n.hpp"
 #include "ui/menu_renderer.hpp"
+#include "ui/boot_screen.hpp"
 #include "version.hpp"
 
 #include <algorithm>
@@ -163,6 +164,7 @@ static int   g_gh_color_temp   = 0;     // 0:Normal, 1:Warm, 2:Cool (ILI9806E pa
 static int   g_gh_color_fix    = 0;     // 0:None, 1:D75, 2:Custom 1, 3:Custom 2 (FPGA white point; patched bitstream)
 static int   g_gh_fx_gb        = 0;     // 0:None 1:Grid 2:Stripe 3:RGB Grid 4-6:Shadow 1-3 (patched bitstream)
 static int   g_gh_fx_gba       = 0;     // 0:None 1:Grid 2:Stripe 3:RGB Grid 4:Scanline Light 5:Scanline Dark
+static std::string g_boot_screen_id = "default"; // "default", "gemos_advance", "none", or "sd:<entry>"
 static bool  g_gba_gbp         = true;  // GBA Game Boy Player support (v1.1.0 default ON)
 static bool  g_dock_use_builtin = false;// false: TV (HDMI), true: Built-in screen while docked
 static bool  g_dock_swap_abxy  = false; // Swap A/B & X/Y on docked controllers
@@ -285,6 +287,7 @@ enum class UiScreen {
     SettingsCategory,
     HudConfig,
     GhDisplay,
+    BootScreenPicker,
     RaSettings,
     ThemePicker,
     LanguagePicker,
@@ -1016,9 +1019,9 @@ static std::vector<gamebub::ui::SettingsItem> settings_items_for_category(gamebu
     switch (cat) {
         case gamebub::ui::SettingsCategory::DisplayAudio:
             if (g_ui_theme == gamebub::ui::UiTheme::PipBoy) {
-                return { SI::Volume, SI::Brightness, SI::AutoDim, SI::PerfHudConfig, SI::HomeStyle, SI::UiTheme, SI::PipBoyOptions, SI::GhDisplay };
+                return { SI::Volume, SI::Brightness, SI::AutoDim, SI::PerfHudConfig, SI::HomeStyle, SI::UiTheme, SI::PipBoyOptions, SI::BootScreen, SI::GhDisplay };
             }
-            return { SI::Volume, SI::Brightness, SI::AutoDim, SI::PerfHudConfig, SI::HomeStyle, SI::UiTheme, SI::GhDisplay };
+            return { SI::Volume, SI::Brightness, SI::AutoDim, SI::PerfHudConfig, SI::HomeStyle, SI::UiTheme, SI::BootScreen, SI::GhDisplay };
         case gamebub::ui::SettingsCategory::Emulation:
             if (g_ui_classic) {
                 return { SI::LaunchCore, SI::DmgPalette, SI::ColorProfile, SI::GbaGbp, SI::BootCart, SI::CartOptions, SI::FlashGbx, SI::BatchScrape };
@@ -1068,8 +1071,8 @@ static const char* gh_color_temp_label(int idx) {
     return kNames[std::clamp(idx, 0, 2)];
 }
 static const char* gh_color_fix_label(int idx) {
-    static constexpr const char* kNames[4] = {"None", "D75", "Custom 1", "Custom 2"};
-    return kNames[std::clamp(idx, 0, 3)];
+    static constexpr const char* kNames[5] = {"None", "D75", "Custom 1", "Custom 2", "D65"};
+    return kNames[std::clamp(idx, 0, 4)];
 }
 static const char* gh_fx_gb_label(int idx) {
     static constexpr const char* kNames[7] = {"None", "Grid", "Stripe", "RGB Grid", "Shadow 1", "Shadow 2", "Shadow 3"};
@@ -1148,7 +1151,7 @@ static void save_sys_settings(uint8_t volume, float brightness) {
     nvs_set_u8(nvs.handle, "gb_cdmg",  g_gb_cart_dmg ? 1 : 0);
     nvs_set_u8(nvs.handle, "col_prf",  static_cast<uint8_t>(std::clamp(g_color_profile, 0, 5)));
     nvs_set_u8(nvs.handle, "gh_temp",  static_cast<uint8_t>(std::clamp(g_gh_color_temp, 0, 2)));
-    nvs_set_u8(nvs.handle, "gh_cfix",  static_cast<uint8_t>(std::clamp(g_gh_color_fix, 0, 3)));
+    nvs_set_u8(nvs.handle, "gh_cfix",  static_cast<uint8_t>(std::clamp(g_gh_color_fix, 0, 4)));
     nvs_set_u8(nvs.handle, "gh_fxgb",  static_cast<uint8_t>(std::clamp(g_gh_fx_gb, 0, 6)));
     nvs_set_u8(nvs.handle, "gh_fxgba", static_cast<uint8_t>(std::clamp(g_gh_fx_gba, 0, 5)));
     nvs_set_u8(nvs.handle, "gba_gbp",  g_gba_gbp ? 1 : 0);
@@ -1170,7 +1173,22 @@ static void save_sys_settings(uint8_t volume, float brightness) {
     nvs_set_u8(nvs.handle, "hud_met",  g_perf_osd.metrics);
     nvs_set_u8(nvs.handle, "hud_ref",  g_perf_osd.refresh_mode);
     nvs_set_u8(nvs.handle, "ui_lang",  static_cast<uint8_t>(g_ui_lang));
+    nvs_set_str(nvs.handle, "boot_scr", g_boot_screen_id.c_str());
     nvs_commit(nvs.handle);
+}
+
+static std::string boot_screen_short_name(const std::string& id) {
+    if (id.empty() || id == "default") return "Default (Theme)";
+    if (id == "gemos_advance") return "GemOS Advance";
+    if (id == "none") return "None (Fast)";
+    if (id.rfind("sd:", 0) == 0) {
+        std::string s = id.substr(3);
+        const size_t dot = s.rfind('.');
+        if (dot != std::string::npos && dot > 0) s.resize(dot);
+        if (s.size() > 18) s.resize(18);
+        return s;
+    }
+    return id.substr(0, 18);
 }
 
 static void load_sys_settings(uint8_t& volume, float& brightness) {
@@ -1183,6 +1201,7 @@ static void load_sys_settings(uint8_t& volume, float& brightness) {
     g_gh_color_fix      = 0;
     g_gh_fx_gb          = 0;
     g_gh_fx_gba         = 0;
+    g_boot_screen_id    = "default";
     g_gba_gbp           = true;
     g_dock_use_builtin  = false;
     g_dock_swap_abxy    = false;
@@ -1212,9 +1231,16 @@ static void load_sys_settings(uint8_t& volume, float& brightness) {
         {
             uint8_t gt = 0, gf = 0, gg = 0, ga = 0;
             if (nvs_get_u8(nvs.handle, "gh_temp",  &gt) == ESP_OK) g_gh_color_temp = std::clamp<int>(gt, 0, 2);
-            if (nvs_get_u8(nvs.handle, "gh_cfix",  &gf) == ESP_OK) g_gh_color_fix  = std::clamp<int>(gf, 0, 3);
+            if (nvs_get_u8(nvs.handle, "gh_cfix",  &gf) == ESP_OK) g_gh_color_fix  = std::clamp<int>(gf, 0, 4);
             if (nvs_get_u8(nvs.handle, "gh_fxgb",  &gg) == ESP_OK) g_gh_fx_gb      = std::clamp<int>(gg, 0, 6);
             if (nvs_get_u8(nvs.handle, "gh_fxgba", &ga) == ESP_OK) g_gh_fx_gba     = std::clamp<int>(ga, 0, 5);
+        }
+        {
+            char bs[64]{};
+            size_t bs_len = sizeof(bs);
+            if (nvs_get_str(nvs.handle, "boot_scr", bs, &bs_len) == ESP_OK && bs[0] != '\0') {
+                g_boot_screen_id = bs;
+            }
         }
         if (nvs_get_u8(nvs.handle, "gba_gbp",  &gbp) == ESP_OK) g_gba_gbp = (gbp != 0);
         if (nvs_get_u8(nvs.handle, "dk_lcd",   &dl)  == ESP_OK) g_dock_use_builtin = (dl != 0);
@@ -1427,22 +1453,14 @@ static void sync_theme_boot_bitstream(bool play_wake_anim) {
     if (!g_launcher || g_launcher->is_running()) return;
     const bool want_crt = want_crt_boot_bitstream();
     g_launcher->set_use_crt_boot(want_crt);
-    if (want_crt == g_launcher->is_crt_boot_active()) {
+    // Unified boot.bit.hs supports CRT1 + PCM1 across all themes; only reprogram if CRT audio
+    // is requested while a legacy stock boot.bit.hs without CRT1 is loaded.
+    if (!want_crt || g_launcher->is_crt_boot_active()) {
         sync_crt_menu_audio();
         if (play_wake_anim && g_ui_theme == gamebub::ui::UiTheme::PipBoy) {
             play_crt_wake_with_audio();
         }
         return;
-    }
-    if (g_launcher->is_crt_boot_active()) {
-        // Smooth fade before reprogramming back to stock boot.bit.hs
-        g_fpga.write_u32(gamebub::rev4::reg::crt_audio::CTRL, 0u);
-        g_crt_audio_last_ctrl = 0u;
-        if (g_crt_dac_menu_powered) {
-            vTaskDelay(pdMS_TO_TICKS(25));
-            g_dac.set_power_down(0, true);
-            g_crt_dac_menu_powered = false;
-        }
     }
     // Pause background Wi-Fi/TLS scraping before allocating the 64 KB FPGA DMA buffer
     g_scraper.disconnect_and_wait(1200);
@@ -1923,7 +1941,62 @@ static void poll_battery_if_due(int64_t& last_batt_us, UiScreen screen, bool& ne
     }
 }
 
-static void __attribute__((noinline)) run_boot_splash() {
+static bool __attribute__((noinline)) run_custom_boot_entry(const gamebub::ui::BootScreenEntry& entry) {
+    std::unique_ptr<gamebub::hal::DockSnapshot> snap_ptr(new (std::nothrow) gamebub::hal::DockSnapshot());
+    if (!snap_ptr) return false;
+    auto& snap = *snap_ptr;
+    g_usb.get_snapshot(snap);
+    auto prev_b = g_input.poll(g_fpga, &snap);
+
+    // Silence CRT menu audio while playing custom/PCM boot screen
+    const bool had_crt = g_crt_dac_menu_powered;
+    if (g_launcher && g_launcher->is_crt_boot_active()) {
+        g_fpga.write_u32(gamebub::rev4::reg::crt_audio::CTRL, 0u);
+        g_crt_audio_last_ctrl = 0u;
+    }
+
+    gamebub::ui::BootPlayCallbacks cbs{};
+    cbs.poll_skip = [&]() -> bool {
+        g_usb.get_snapshot(snap);
+        auto cur_b = g_input.poll(g_fpga, &snap);
+        const bool hit = (cur_b.a && !prev_b.a) || (cur_b.start && !prev_b.start);
+        prev_b = cur_b;
+        return hit;
+    };
+    cbs.poll_dock = [&]() -> bool {
+        g_usb.poll_vbus_undock();
+        auto act = g_usb.consume_pending_actions();
+        if (act.request_reboot || act.request_reboot_dfu) {
+            clean_reboot(act.request_reboot_dfu);
+        }
+        if (act.dock_changed && g_launcher) {
+            g_launcher->set_dock_state(act.now_docked, g_dock_use_builtin);
+            return true;
+        }
+        return false;
+    };
+
+    // Release UI strip briefly while decoding custom PNGs so internal SRAM stays maximally contiguous
+    g_ui.release_strip();
+    const bool pcm_ok = g_launcher && g_launcher->is_pcm_boot_active();
+    const bool muted  = (g_dac.get_volume() == 0);
+    const bool ok = gamebub::ui::play_boot_screen(entry, g_fpga, g_dac, pcm_ok, muted, cbs);
+    g_ui.init();
+
+    // Wait briefly for skip button release so menu doesn't immediately trigger A
+    const int64_t rel_end = esp_timer_get_time() + 220'000LL;
+    while (esp_timer_get_time() < rel_end) {
+        g_usb.get_snapshot(snap);
+        auto tmp = g_input.poll(g_fpga, &snap);
+        if (!tmp.a && !tmp.start && !tmp.x) break;
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+
+    if (had_crt) sync_crt_menu_audio();
+    return ok;
+}
+
+static void __attribute__((noinline)) run_boot_splash(bool force_theme_default = false) {
     // If the dock already completed its handshake during early boot, switch to HDMI before splash
     {
         g_usb.poll_vbus_undock();
@@ -1933,6 +2006,22 @@ static void __attribute__((noinline)) run_boot_splash() {
         }
         if (boot_act.dock_changed && g_launcher) {
             g_launcher->set_dock_state(boot_act.now_docked, g_dock_use_builtin);
+        }
+    }
+
+    if (!force_theme_default) {
+        if (g_boot_screen_id == "none") {
+            return;
+        }
+        if (!g_boot_screen_id.empty() && g_boot_screen_id != "default") {
+            auto entries = gamebub::ui::scan_boot_screens(/*create_dir_if_missing=*/false);
+            auto sel = gamebub::ui::resolve_boot_screen(g_boot_screen_id, entries);
+            if (sel.kind != gamebub::ui::BootScreenKind::BuiltinDefault &&
+                sel.kind != gamebub::ui::BootScreenKind::BuiltinNone) {
+                if (run_custom_boot_entry(sel)) {
+                    return;
+                }
+            }
         }
     }
 
@@ -2197,6 +2286,8 @@ static void ui_task(void*) {
     int settings_sub_row          = 0;
     int hud_cfg_row               = 0;
     int gh_cfg_row                = 0;
+    std::vector<gamebub::ui::BootScreenEntry> boot_picker_entries;
+    int boot_picker_row           = 0;
     int theme_picker_row          = 0;
     int lang_picker_row           = 0;
     bool pipboy_confirm_sel       = true;
@@ -2504,6 +2595,7 @@ static void ui_task(void*) {
         st.ui_minimal          = g_ui_minimal;
         st.ui_theme            = g_ui_theme;
         st.pipboy_opts_summary = format_pipboy_opts_summary();
+        st.boot_screen_name    = boot_screen_short_name(g_boot_screen_id);
         st.perf_osd_enabled    = g_perf_osd.enabled;
         st.perf_osd_summary = format_perf_osd_summary(g_perf_osd);
         st.docked           = dock_snap.dock.docked;
@@ -4438,6 +4530,9 @@ static void ui_task(void*) {
             gv.fx_gba_label = gh_fx_gba_label(g_gh_fx_gba);
             gv.fpga_support = g_launcher ? g_launcher->gh_display_support() : -1;
             g_ui.render_gh_display(g_fpga, gv, gh_cfg_row);
+        } else if (screen == UiScreen::BootScreenPicker) {
+            const bool pcm_ok = g_launcher && g_launcher->is_pcm_boot_active();
+            g_ui.render_boot_screen_picker(g_fpga, boot_picker_entries, boot_picker_row, g_boot_screen_id, pcm_ok);
         } else if (screen == UiScreen::RaSettings) {
             g_ui.render_ra_settings(g_fpga, build_ra_settings_view(), ra_settings_row);
         } else if (screen == UiScreen::ThemePicker) {
@@ -6359,7 +6454,7 @@ static void ui_task(void*) {
                     ingame_needs_redraw = true;
                 } else if (entry.action == InGameAction::GhColorFix &&
                            (edge(cur.right, prev.right) || edge(cur.a, prev.a) || edge(cur.left, prev.left))) {
-                    g_gh_color_fix = (g_gh_color_fix + (edge(cur.left, prev.left) ? 3 : 1)) % 4;
+                    g_gh_color_fix = (g_gh_color_fix + (edge(cur.left, prev.left) ? 4 : 1)) % 5;
                     g_launcher->set_gh_color_fix(g_gh_color_fix);
                     g_launcher->apply_gh_display();
                     save_sys_settings(g_dac.get_volume(), g_user_brightness);
@@ -7514,6 +7609,20 @@ static void ui_task(void*) {
                             needs_redraw = true;
                         }
                         break;
+                    case SI::BootScreen:
+                        if (edge(cur.a, prev.a) || edge(cur.right, prev.right)) {
+                            boot_picker_entries = gamebub::ui::scan_boot_screens(/*create_dir_if_missing=*/true);
+                            boot_picker_row = 0;
+                            for (size_t i = 0; i < boot_picker_entries.size(); ++i) {
+                                if (boot_picker_entries[i].id == g_boot_screen_id) {
+                                    boot_picker_row = static_cast<int>(i);
+                                    break;
+                                }
+                            }
+                            screen = UiScreen::BootScreenPicker;
+                            needs_redraw = true;
+                        }
+                        break;
                     case SI::PerfHudConfig:
                         if (edge(cur.a, prev.a)) {
                             hud_cfg_row = 0;
@@ -7867,7 +7976,7 @@ static void ui_task(void*) {
                         g_lcd.set_color_temperature(g_gh_color_temp); // live, panel-level, every core + UI
                         break;
                     case 1:
-                        g_gh_color_fix = cycle(g_gh_color_fix, 4);
+                        g_gh_color_fix = cycle(g_gh_color_fix, 5);
                         if (g_launcher) g_launcher->set_gh_color_fix(g_gh_color_fix);
                         break;
                     case 2:
@@ -7881,6 +7990,36 @@ static void ui_task(void*) {
                     default: break;
                 }
                 save_sys_settings(g_dac.get_volume(), g_user_brightness);
+                needs_redraw = true;
+            }
+        }
+        else if (screen == UiScreen::BootScreenPicker) {
+            const int cnt = static_cast<int>(boot_picker_entries.size());
+            if (edge(cur.b, prev.b)) {
+                screen = UiScreen::SettingsCategory;
+                needs_redraw = true;
+            } else if (cnt > 0 && edge(cur.down, prev.down)) {
+                boot_picker_row = (boot_picker_row + 1) % cnt;
+                needs_redraw = true;
+            } else if (cnt > 0 && edge(cur.up, prev.up)) {
+                boot_picker_row = (boot_picker_row + cnt - 1) % cnt;
+                needs_redraw = true;
+            } else if (cnt > 0 && edge(cur.a, prev.a)) {
+                g_boot_screen_id = boot_picker_entries[static_cast<size_t>(boot_picker_row)].id;
+                save_sys_settings(g_dac.get_volume(), g_user_brightness);
+                needs_redraw = true;
+            } else if (cnt > 0 && (edge(cur.x, prev.x) || edge(cur.start, prev.start))) {
+                const auto& entry = boot_picker_entries[static_cast<size_t>(boot_picker_row)];
+                if (entry.kind == gamebub::ui::BootScreenKind::BuiltinDefault) {
+                    run_boot_splash(/*force_theme_default=*/true);
+                } else if (entry.kind != gamebub::ui::BootScreenKind::BuiltinNone) {
+                    run_custom_boot_entry(entry);
+                }
+                needs_redraw = true;
+            } else if (edge(cur.y, prev.y)) {
+                boot_picker_entries = gamebub::ui::scan_boot_screens(/*create_dir_if_missing=*/true);
+                if (boot_picker_entries.empty()) boot_picker_row = 0;
+                else boot_picker_row = std::clamp(boot_picker_row, 0, static_cast<int>(boot_picker_entries.size()) - 1);
                 needs_redraw = true;
             }
         }

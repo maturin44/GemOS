@@ -629,6 +629,7 @@ write_json {json_path}
             dst_entry.symlink_to(entry)
 
     frm_path = build_dir / f"{TOP_MODULE}.frames"
+    raw_bit_path = build_dir / f"{BITSTREAM_NAME}.raw"
     bit_path = build_dir / BITSTREAM_NAME
     run(
         ["fasm2frames", "--db-root", str(overlay_db), "--part", PART, str(fasm_path), str(frm_path)],
@@ -640,29 +641,39 @@ write_json {json_path}
             f"--part_file={part_yaml}",
             f"--part_name={PART}",
             f"--frm_file={frm_path.name}",
-            f"--output_file={bit_path.name}",
+            f"--output_file={raw_bit_path.name}",
         ],
         cwd=build_dir,
     )
 
     # Inject Game Bub Rev 4 metadata into tag 'a'
-    bitstream = bytearray(bit_path.read_bytes())
+    bitstream = bytearray(raw_bit_path.read_bytes())
     git_rev = get_git_revision()
-    extra = ";UserID=B0100004;CrtAudio=CRT1"
+    extra = ";UserID=B0100004;CrtAudio=CRT1;PcmAudio=PCM1"
     if git_rev:
         extra += f";GitRev={git_rev}"
     insert_bitstream_metadata(bitstream, extra)
-    bit_path.write_bytes(bitstream)
+    raw_bit_path.write_bytes(bitstream)
 
-    # Compress with Heatshrink (W=9, L=6) and install to main/assets/boot_crt.bit.hs
-    import heatshrink2
+    # Compress with Xilinx 7-series UG470 MFWR + hardware CRC32-C + Heatshrink (W=9, L=6)
+    # and verify 100% bitread identity against the uncompressed bitstream
+    sys.path.insert(0, str(GEMOS_ROOT / "tools" / "fpga_ra_taps"))
+    from compress_xc7_bit import compress_bitstream
+
     out_hs = args.output_hs.resolve()
     out_hs.parent.mkdir(parents=True, exist_ok=True)
-    compressed = heatshrink2.encode(bytes(bitstream), window_sz2=9, lookahead_sz2=6)
-    out_hs.write_bytes(compressed)
+    part_json = part_yaml.with_suffix(".json")
+    stats = compress_bitstream(
+        raw_bit_path, bit_path, part_json, out_hs=out_hs, verify_bitread=True
+    )
+    print(
+        f"MFWR {bit_path.name}: {stats['raw_in']:,} B -> {stats['raw_out']:,} B "
+        f"(hs={stats['hs_out']:,} B, MFW={stats['mfw_frames']} fr, "
+        f"CRC1={stats['crc1']:#010x}, CRC2={stats['crc2']:#010x}) [bitread OK]"
+    )
 
     verify_bitstream(bit_path, out_hs)
-    print(f"Installed custom CRT boot bitstream -> {out_hs}")
+    print(f"Installed unified CRT1+PCM1 launcher bitstream -> {out_hs}")
     return 0
 
 

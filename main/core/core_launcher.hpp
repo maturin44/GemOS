@@ -59,10 +59,11 @@ public:
     // Resolves /sdcard/system/<name> first, then internal flash /system/<name>
     static std::string resolve_system_file(const char* filename);
 
-    // Programs boot.bit.hs (or embedded boot_crt.bit.hs when Pip-Boy CRT theme is active)
+    // Programs unified boot.bit.hs (with CRT1+PCM1 audio; falls back to embedded boot_crt.bit.hs if needed)
     void      set_use_crt_boot(bool enable) { use_crt_boot_ = enable; }
     bool      use_crt_boot() const { return use_crt_boot_; }
     bool      is_crt_boot_active() const { return crt_boot_active_; }
+    bool      is_pcm_boot_active() const { return pcm_boot_active_; }
     uint32_t  crt_boot_generation() const { return crt_boot_gen_; }
     esp_err_t load_boot_menu();
 
@@ -125,10 +126,12 @@ public:
     esp_err_t apply_gb_cart_dmg_mode_live(bool dmg);
     esp_err_t apply_gba_gbp_live(bool enabled);
 
-    // [GHogan42] FPGA display tuning (post-scale pixel effects + white-point "Extra Color Fix").
-    // Needs GB/GBA bitstreams built with fpga/ghogan42_display/ (stock framework ignores the registers).
-    // Settings may be changed any time; they are (re)written on every core start and on live change.
-    void set_gh_color_fix(int mode)    { gh_color_fix_ = std::clamp(mode, 0, 3); }
+    // [GHogan42] Display tuning:
+    // - White-Point Fix (0:None, 1:D75, 2:Custom 1, 3:Custom 2, 4:D65): composes directly into
+    //   the GB/GBC/GBA ColorCorrection 3x3 matrix on stock/RA-taps bitstreams (LCD only, neutral on HDMI),
+    //   and automatically defers to the hardware WhitePointFix register when a patched bitstream is loaded.
+    // - Pixel FX: requires a core bitstream built with fpga/ghogan42_display/ (auto-detected via 0x1020).
+    void set_gh_color_fix(int mode)    { gh_color_fix_ = std::clamp(mode, 0, 4); }
     void set_gh_pixel_fx_gb(int mode)  { gh_fx_gb_  = std::clamp(mode, 0, 6); }
     void set_gh_pixel_fx_gba(int mode) { gh_fx_gba_ = std::clamp(mode, 0, 5); }
     int  gh_color_fix() const          { return gh_color_fix_; }
@@ -141,8 +144,13 @@ public:
         return running_ && gh_fpga_support_ == 1 &&
                (active_sys_ == SystemType::GB || active_sys_ == SystemType::GBC || active_sys_ == SystemType::GBA);
     }
-    bool supports_gh_color_fix() const { return running_ && gh_fpga_support_ == 1; }
-    // Probes for the patched registers (write/read-back) and writes the current settings. Safe on stock bitstreams.
+    // Works live on ALL GB/GBC/GBA cores (via ColorCorrection matrix LUT) and on any patched FPGA core.
+    bool supports_gh_color_fix() const {
+        if (!running_) return false;
+        if (gh_fpga_support_ == 1) return true;
+        return active_sys_ == SystemType::GB || active_sys_ == SystemType::GBC || active_sys_ == SystemType::GBA;
+    }
+    // Probes for the patched registers (write/read-back) and applies current color fix / pixel FX.
     esp_err_t apply_gh_display();
     esp_err_t set_active_rtc_override(RtcOverride mode);
     void      reload_overrides() { overrides_.load(); }
@@ -390,6 +398,7 @@ private:
     bool                                          active_cart_powered_{false};
     bool                                          use_crt_boot_{false};
     bool                                          crt_boot_active_{false};
+    bool                                          pcm_boot_active_{false};
     uint32_t                                      crt_boot_gen_{0};
 
     esp_err_t reprogram_with_lcd_guard_impl(const std::function<esp_err_t()>& prog_fn,

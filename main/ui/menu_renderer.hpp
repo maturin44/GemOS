@@ -56,6 +56,7 @@ enum class SettingsItem : int {
     FactoryReset,
     Language,
     GhDisplay,   // [GHogan42] Display Tuning submenu (Display & Audio)
+    BootScreen,  // Custom & built-in boot screen picker (Display & Audio)
     Count
 };
 
@@ -88,6 +89,7 @@ struct SettingsViewState {
     bool        ui_minimal{false};
     UiTheme     ui_theme{UiTheme::Synthwave};
     std::string pipboy_opts_summary;
+    std::string boot_screen_name;
     bool        perf_osd_enabled{false};
     std::string perf_osd_summary;
     bool           docked{false};
@@ -446,6 +448,11 @@ public:
     void render_gh_display(hal::FpgaBus& fpga,
                            const GhDisplayView& view,
                            int selected_row);
+    void render_boot_screen_picker(hal::FpgaBus& fpga,
+                                   const std::vector<struct BootScreenEntry>& entries,
+                                   int selected_row,
+                                   const std::string& active_id,
+                                   bool pcm_audio_ready);
     void render_ra_settings(hal::FpgaBus& fpga,
                             const RaSettingsView& view,
                             int selected_row);

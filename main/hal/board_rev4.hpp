@@ -128,6 +128,26 @@ namespace reg {
         constexpr uint32_t SFX_CONFIRM    = 4u;
         constexpr uint32_t SFX_BACK       = 5u;
     } // namespace crt_audio
+
+    // Unified launcher bitstream hardware PCM audio FIFO (0x0700_0020..0x0700_1FFF)
+    namespace pcm_audio {
+        constexpr uint32_t BASE           = 0x0700'0000;
+        constexpr uint32_t MAGIC          = BASE + 0x0020;
+        constexpr uint32_t CTRL           = BASE + 0x0024;
+        constexpr uint32_t STATUS         = BASE + 0x0028;
+        constexpr uint32_t DATA_WINDOW    = BASE + 0x1000; // 4 KiB burst-write window (up to 1024 words/xfer)
+
+        constexpr uint32_t MAGIC_EXPECTED = 0x5043'4D31; // "PCM1"
+        constexpr uint32_t CTRL_EN        = 1u << 0;
+        constexpr uint32_t CTRL_STEREO    = 1u << 1;
+        constexpr uint32_t RATE_48K       = 0u << 2;
+        constexpr uint32_t RATE_24K       = 1u << 2;
+        constexpr uint32_t RATE_16K       = 2u << 2;
+        constexpr uint32_t RATE_12K       = 3u << 2;
+        constexpr uint32_t CTRL_CLEAR     = 1u << 4;
+        constexpr uint32_t VOL_SHIFT      = 8u;
+        constexpr uint32_t FIFO_CAPACITY  = 4096u; // 32-bit words (8192 mono or 4096 stereo samples)
+    } // namespace pcm_audio
 } // namespace reg
 
 // --- ARGB1555 Pixel Helper ---

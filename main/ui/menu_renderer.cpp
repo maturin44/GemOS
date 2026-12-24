@@ -1,4 +1,5 @@
 #include "ui/menu_renderer.hpp"
+#include "ui/boot_screen.hpp"
 #include "ui/crt_warp_lut.hpp"
 #include "ui/mascot_art.hpp"
 #include "ui/theme_art.hpp"
@@ -5114,6 +5115,13 @@ void MenuRenderer::draw_settings_row_in_strip(int sy, int ry, SettingsItem item,
             draw_text_in_strip(sy, 18, ry + 1, "Display Tuning [GHogan42]...", c_accent, 41);
             draw_text_in_strip(sy, 336, ry + 1, ">", c_dim, 1);
             break;
+        case SettingsItem::BootScreen: {
+            draw_text_in_strip(sy, 18, ry + 1, "Boot Screen...", c_accent, 18);
+            const char* bname = st.boot_screen_name.empty() ? "Default" : st.boot_screen_name.c_str();
+            draw_text_in_strip(sy, 166, ry + 1, bname, c_text, 20);
+            draw_text_in_strip(sy, 336, ry + 1, ">", c_dim, 1);
+            break;
+        }
         case SettingsItem::Language:
             draw_text_in_strip(sy, 18, ry + 1, TRW("Language...", 18), c_accent, 18);
             draw_text_in_strip(sy, 166, ry + 1, i18n::language_native_name(i18n::language()), c_text, 20);
@@ -5616,6 +5624,8 @@ void MenuRenderer::render_settings_category(hal::FpgaBus& fpga,
                 : SettingsItem::Volume;
         if (cur_item == SettingsItem::GhDisplay) {
             info_line = "Panel color temp, white point, pixel FX";
+        } else if (cur_item == SettingsItem::BootScreen) {
+            info_line = "Custom boot screens (/sdcard/bootscreens)";
         } else if (cur_item == SettingsItem::UiTheme) {
             info_line = TRW("Press A to browse 13 themes & preview", 41);
         } else if (cur_item == SettingsItem::PipBoyOptions) {
@@ -5638,6 +5648,12 @@ void MenuRenderer::render_settings_category(hal::FpgaBus& fpga,
     }
     const char* ftr_txt = TRW("L/R:Adjust  A:Select  SEL:Shot  B:Back", 43);
 
+    constexpr size_t kMaxVis = 8;
+    size_t scroll_start = 0;
+    if (items.size() > kMaxVis && selected_row >= static_cast<int>(kMaxVis)) {
+        scroll_start = static_cast<size_t>(selected_row) - (kMaxVis - 1);
+    }
+
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
         fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg_dark);
         fill_rect_in_strip(sy, 0, 0, WIDTH, 21, p.bar_dk);
@@ -5645,9 +5661,10 @@ void MenuRenderer::render_settings_category(hal::FpgaBus& fpga,
         draw_text_in_strip(sy, 8, 7, title, accent, 40);
         draw_header_theme_badge_right(sy);
 
-        for (size_t i = 0; i < items.size() && i < 8; ++i) {
-            const int ry = 32 + static_cast<int>(i) * 20;
-            draw_settings_row_in_strip(sy, ry, items[i], static_cast<int>(i) == selected_row, st);
+        for (size_t vi = 0; vi < kMaxVis && (scroll_start + vi) < items.size(); ++vi) {
+            const size_t idx = scroll_start + vi;
+            const int ry = 32 + static_cast<int>(vi) * 20;
+            draw_settings_row_in_strip(sy, ry, items[idx], static_cast<int>(idx) == selected_row, st);
         }
 
         if (!info_line.empty()) {
@@ -5738,15 +5755,15 @@ void MenuRenderer::render_gh_display(hal::FpgaBus& fpga, const GhDisplayView& vi
     const char* info = "";
     switch (selected_row) {
         case 0: info = "Panel gamma (rev4). Live; all cores + UI."; break;
-        case 1: info = "White point (rev4 LCD). Needs FPGA patch."; break;
-        case 2: info = "GB/GBC FX; needs FPGA patch."; break;
-        case 3: info = "GBA FX; needs FPGA patch."; break;
+        case 1: info = "Rev4 LCD white point (live on GB/GBA!)."; break;
+        case 2: info = "GB/GBC FX; needs patched FPGA bitstream."; break;
+        case 3: info = "GBA FX; needs patched FPGA bitstream."; break;
         default: break;
     }
-    const char* fpga_txt = (view.fpga_support == 1) ? "FPGA patch: detected"
-                         : (view.fpga_support == 0) ? "FPGA patch: not found (stock bitstream)"
-                                                    : "FPGA patch: unknown (launch a core 1st)";
-    const uint16_t fpga_col = (view.fpga_support == 1) ? p.fill : (view.fpga_support == 0) ? p.amber : p.dim;
+    const char* fpga_txt = (view.fpga_support == 1) ? "Temp + Fix + Pixel FX: ALL ACTIVE"
+                         : (view.fpga_support == 0) ? "Temp + GB/GBA Fix: LIVE | FX: no patch"
+                                                    : "Temp + GB/GBA Fix: LIVE | FX: unprobed";
+    const uint16_t fpga_col = (view.fpga_support == 1) ? p.fill : p.accent;
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
         fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg_dark);
@@ -5772,6 +5789,88 @@ void MenuRenderer::render_gh_display(hal::FpgaBus& fpga, const GhDisplayView& vi
         fill_rect_in_strip(sy, 10, 194, 340, 20, p.panel);
         fill_rect_in_strip(sy, 10, 194, 340, 1, p.border);
         draw_text_in_strip(sy, 18, 200, info, p.dim, 41);
+
+        draw_footer_bar(sy, ftr_txt);
+        draw_overlays_in_strip(sy);
+        flush_strip(fpga, sy);
+    }
+}
+
+void MenuRenderer::render_boot_screen_picker(hal::FpgaBus& fpga,
+                                             const std::vector<BootScreenEntry>& entries,
+                                             int selected_row,
+                                             const std::string& active_id,
+                                             bool pcm_audio_ready) {
+    if (!ensure_strip()) return;
+    const auto& p = pal();
+
+    const char* hdr_txt = "SETTINGS > BOOT SCREEN";
+    const char* ftr_txt = "A:Select  X:Preview  Y:Rescan  B:Back";
+
+    const size_t total = entries.size();
+    const int sel_clamped = (total > 0) ? std::clamp(selected_row, 0, static_cast<int>(total) - 1) : 0;
+    constexpr size_t kVisRows = 7;
+    size_t start = 0;
+    if (total > kVisRows && static_cast<size_t>(sel_clamped) >= kVisRows) {
+        start = static_cast<size_t>(sel_clamped) - (kVisRows - 1);
+    }
+
+    size_t custom_cnt = 0;
+    for (const auto& e : entries) {
+        if (e.kind == BootScreenKind::CustomGbs ||
+            e.kind == BootScreenKind::CustomDir ||
+            e.kind == BootScreenKind::CustomPng) {
+            ++custom_cnt;
+        }
+    }
+
+    char info_buf[64];
+    std::snprintf(info_buf, sizeof(info_buf), "SD /bootscreens: %u  |  Audio: %s",
+                  static_cast<unsigned>(custom_cnt),
+                  pcm_audio_ready ? "PCM1 OK" : "No PCM1");
+
+    auto badge_for = [](const BootScreenEntry& e) -> const char* {
+        switch (e.kind) {
+            case BootScreenKind::BuiltinDefault: return "THEME";
+            case BootScreenKind::BuiltinAdvance: return "GBA+SFX";
+            case BootScreenKind::BuiltinNone:    return "FAST";
+            case BootScreenKind::CustomGbs:      return e.has_audio ? "GBS+SFX" : "GBS";
+            case BootScreenKind::CustomDir:      return e.has_audio ? "DIR+SFX" : "DIR";
+            case BootScreenKind::CustomPng:      return e.has_audio ? "PNG+SFX" : "PNG";
+        }
+        return "";
+    };
+
+    for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg_dark);
+        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, p.bar_dk);
+        draw_header_divider(sy, 21, p.accent, p.accent2);
+        draw_text_in_strip(sy, 8, 7, hdr_txt, p.accent, 40);
+        draw_header_theme_badge_right(sy);
+
+        for (size_t vi = 0; vi < kVisRows && (start + vi) < total; ++vi) {
+            const size_t idx = start + vi;
+            const auto& e = entries[idx];
+            const int ry = 30 + static_cast<int>(vi) * 20;
+            const bool sel = (static_cast<int>(idx) == sel_clamped);
+            const bool is_active = (e.id == active_id);
+
+            if (sel) {
+                fill_rect_in_strip(sy, 10, ry - 2, 340, 14, p.sel_dk);
+                fill_rect_in_strip(sy, 10, ry - 2, 3, 14, p.sel_bar);
+            }
+            draw_text_in_strip(sy, 16, ry + 1, is_active ? "*" : " ", is_active ? p.green : p.dim, 1);
+            draw_text_in_strip(sy, 28, ry + 1, e.name.c_str(), sel ? p.sel_text : (is_active ? p.accent : p.text), 27);
+            const char* bdg = badge_for(e);
+            const uint16_t bdg_col = sel ? p.sel_accent : (e.has_audio ? p.green : p.dim);
+            draw_text_in_strip(sy, 280, ry + 1, bdg, bdg_col, 8);
+        }
+
+        draw_text_in_strip(sy, 18, 174, "Drop .gbs, .png+.wav, or folder into SD!", p.dim, 41);
+
+        fill_rect_in_strip(sy, 10, 194, 340, 20, p.panel);
+        fill_rect_in_strip(sy, 10, 194, 340, 1, p.border);
+        draw_text_in_strip(sy, 18, 200, info_buf, pcm_audio_ready ? p.accent : p.amber, 41);
 
         draw_footer_bar(sy, ftr_txt);
         draw_overlays_in_strip(sy);
