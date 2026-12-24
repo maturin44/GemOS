@@ -1,18 +1,18 @@
-# [GHogan42] Display Tuning — FPGA Framework Patch
+# [GHogan42] FX / White Balance — FPGA Framework Patch
 
-Adds three framework registers that GEM OS drives from **Settings → Display & Audio → Display Tuning [GHogan42]**
-and from the in-game menu. Without a bitstream containing this patch, GEM OS detects that the registers are absent
-(write/read-back probe at core start) and leaves them alone, so the options simply have no effect on stock bitstreams.
+Adds three framework registers that GEM OS drives from **Settings → Display & Audio → FX / White Balance [GHogan42]**
+and from the live in-game **Pause Menu → FX / White Balance...** page. Without a bitstream containing this patch, GEM OS
+detects that the registers are absent (write/read-back probe at core start) and falls back cleanly.
 
 | Address (`0xF100_xxxx`) | Register | Values |
 |---|---|---|
-| `1020` | Extra Color Fix (white point) | 0 None, 1 D75, 2 Custom 1, 3 Custom 2 |
+| `1020` | White Balance (`WhitePointFix`) | 0 None, 1 D75, 2 Custom 1, 3 Custom 2 (D65 runs via 3×3 matrix with reg=0) |
 | `1024` | Pixel Effect | 0 None, 1 Grid, 2 Stripe, 3 RGB Grid (M/Y/C), 4 Scanlines Light, 5 Scanlines Dark, 6-8 DMG Shadow 1-3, 9-11 CGB Shadow 1-3 |
 | `1028` | DMG Shadow background | `0x00RRGGBB` (palette background colour) |
 
 Pixel effects key off the pixel's position inside its integer-scaled block, and are written for the **3x** scale
 used by GB (160x144) and GBA (240x160) on the rev4 panel. GEM OS only enables them for GB/GBC/GBA. They would
-need 2-cell variants for 2x cores such as Mega Drive. Extra Color Fix is plain per-channel gain and works for any
+need 2-cell variants for 2x cores such as Mega Drive. White Balance is plain per-channel gain and works for any
 core. It is rev4-LCD only (HDMI output is not corrected).
 
 ## Contents
@@ -22,9 +22,8 @@ core. It is rev4-LCD only (HDMI output is not corrected).
 - `WhitePointFix.scala` — new module, copied verbatim from the fork.
 - `apply.sh` — applies both to a framework checkout.
 
-Verified: applies cleanly to framework v1.1.0 (`ea5a519`), compiles (`./framework/mill root.compile`) and elaborates
-(`root.runMain platform.handheld.HandheldTop <core> 4`). **Not built into a bitstream or tested on hardware**
-(Vivado is not available in the cloud VM).
+Verified: built with AMD Vivado 2025.2 (`WNS > 0`, `WHS > 0`, `DRC = 0`, `UNRT = 0`) and shipped in
+`system_data/gameboy.bit.hs` and `system_data/gba.bit.hs` as of GEM OS v1.3.0.
 
 ## Building patched GB / GBA bitstreams
 

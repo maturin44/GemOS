@@ -106,7 +106,7 @@ namespace reg {
         constexpr uint32_t CORE_REQUEST       = 1u << 4;
     } // namespace irq
 
-    // Custom Pip-Boy CRT menu bitstream (boot_crt.bit.hs) hardware audio synth
+    // Unified Vivado boot.bit.hs Pip-Boy CRT hardware audio synth (CRT1)
     namespace crt_audio {
         constexpr uint32_t BASE           = 0x0700'0000;
         constexpr uint32_t MAGIC          = BASE + 0x00;

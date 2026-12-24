@@ -3519,7 +3519,7 @@ void MenuRenderer::render_about(hal::FpgaBus& fpga, int scroll_offset, int& out_
     const AboutLine kLines[] = {
         { "GEM OS v" GEM_OS_VERSION,                                            p.accent },
         { TRW("Community Firmware for Game Bub (Rev 4)", 43),                   p.text },
-        { TRW("Target: ESP32-S3 + Xilinx XC7A35T FPGA", 43),                    p.dim },
+        { TRW("Target: ESP32-S3 + Xilinx XC7A100T FPGA", 43),                   p.dim },
         { "",                                                                   p.dim },
         { TRW("CREDITS", 43),                                                   p.green },
         { TRW("Created by the Game Bub Community", 43),                         p.text },
@@ -3530,8 +3530,8 @@ void MenuRenderer::render_about(hal::FpgaBus& fpga, int scroll_offset, int& out_
         { TRW("by Eli Lipsitz (github.com/elipsitz/gamebub)", 44),              p.dim },
         { TRW("Hardware bring-up, FPGA bus, GB/GBA cores", 43),                 p.dim },
         { "",                                                                   p.dim },
-        { "DISPLAY TUNING [GHogan42]",                                          p.green },
-        { "Panel gamma, white point & pixel FX",                                p.text },
+        { "FX / WHITE BALANCE [GHogan42]",                                      p.green },
+        { "Color temp, white balance & FPGA pixel FX",                          p.text },
         { "by ghogan42 (github.com/ghogan42/gamebub)",                          p.dim },
         { "",                                                                   p.dim },
         { TRW("LIBRARIES & LICENSES", 43),                                      p.green },
@@ -5114,7 +5114,7 @@ void MenuRenderer::draw_settings_row_in_strip(int sy, int ry, SettingsItem item,
             break;
         case SettingsItem::GhDisplay:
             // [GHogan42] Proper-noun tag, intentionally not translated.
-            draw_text_in_strip(sy, 18, ry + 1, "Display Tuning [GHogan42]...", c_accent, 41);
+            draw_text_in_strip(sy, 18, ry + 1, "FX / White Balance [GHogan42]...", c_accent, 41);
             draw_text_in_strip(sy, 336, ry + 1, ">", c_dim, 1);
             break;
         case SettingsItem::BootScreen: {
@@ -5625,7 +5625,7 @@ void MenuRenderer::render_settings_category(hal::FpgaBus& fpga,
                 ? items[static_cast<size_t>(selected_row)]
                 : SettingsItem::Volume;
         if (cur_item == SettingsItem::GhDisplay) {
-            info_line = "Panel color temp, white point, pixel FX";
+            info_line = "Color temp, white balance & FPGA pixel FX";
         } else if (cur_item == SettingsItem::BootScreen) {
             info_line = "Custom boot screens (/sdcard/bootscreens)";
         } else if (cur_item == SettingsItem::UiTheme) {
@@ -5746,26 +5746,26 @@ void MenuRenderer::render_gh_display(hal::FpgaBus& fpga, const GhDisplayView& vi
 
     struct Row { const char* label; std::string value; };
     const Row rows[4] = {
-        { "Color Temp [GHogan42]",   "< " + view.temp_label   + " >" },
-        { "Color Fix [GHogan42]",    "< " + view.fix_label    + " >" },
-        { "GB Pixel FX [GHogan42]",  "< " + view.fx_gb_label  + " >" },
-        { "GBA Pixel FX [GHogan42]", "< " + view.fx_gba_label + " >" },
+        { "Color Temperature",   "< " + view.temp_label   + " >" },
+        { "White Balance",       "< " + view.fix_label    + " >" },
+        { "GB/GBC Pixel FX",     "< " + view.fx_gb_label  + " >" },
+        { "GBA Pixel FX",        "< " + view.fx_gba_label + " >" },
     };
-    const char* hdr_txt = "SETTINGS > DISPLAY TUNING [GHogan42]";
+    const char* hdr_txt = "FX / WHITE BALANCE [GHogan42]";
     const char* ftr_txt = "L/R:Adjust  SEL:Shot  B:Back";
 
     const char* info = "";
     switch (selected_row) {
-        case 0: info = "Panel gamma (rev4). Live; all cores + UI."; break;
-        case 1: info = "Rev4 LCD white point (live on GB/GBA!)."; break;
+        case 0: info = "Panel gamma (Rev 4). Live; all cores + UI."; break;
+        case 1: info = "Rev 4 LCD white balance (live in GB/GBA)."; break;
         case 2: info = "GB/GBC LCD grid, interlace & shadow FX."; break;
         case 3: info = "GBA LCD grid, interlace & scanline FX."; break;
         default: break;
     }
-    const char* fpga_txt = (view.fpga_support == 1) ? "Temp + Fix + Pixel FX: ALL ACTIVE"
-                         : (view.fpga_support == 0) ? "Temp + GB/GBA Fix: LIVE | FX: no patch"
-                                                    : "Built-in Vivado FX ready (live in GB/GBA)";
-    const uint16_t fpga_col = (view.fpga_support == 1) ? p.fill : p.accent;
+    const char* fpga_txt = (view.fpga_support == 0)
+                               ? "Color Temp + White Balance live (stock core)"
+                               : "Vivado 2025.2 FX ready (live in Pause Menu)";
+    const uint16_t fpga_col = (view.fpga_support == 0) ? p.accent : p.fill;
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
         fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg_dark);
@@ -5781,12 +5781,12 @@ void MenuRenderer::render_gh_display(hal::FpgaBus& fpga, const GhDisplayView& vi
                 fill_rect_in_strip(sy, 10, ry - 2, 340, 14, p.sel_dk);
                 fill_rect_in_strip(sy, 10, ry - 2, 3, 14, p.sel_bar);
             }
-            draw_text_in_strip(sy, 18, ry + 1, rows[i].label, sel ? p.sel_text : p.text, 23);
-            draw_text_in_strip(sy, 206, ry + 1, rows[i].value.c_str(), sel ? p.sel_accent : p.accent, 18);
+            draw_text_in_strip(sy, 18, ry + 1, rows[i].label, sel ? p.sel_text : p.text, 21);
+            draw_text_in_strip(sy, 190, ry + 1, rows[i].value.c_str(), sel ? p.sel_accent : p.accent, 20);
         }
 
         draw_text_in_strip(sy, 18, 124, fpga_txt, fpga_col, 44);
-        draw_text_in_strip(sy, 18, 140, "Tuning by ghogan42 (github.com/ghogan42)", p.dim, 41);
+        draw_text_in_strip(sy, 18, 140, "Display tuning by ghogan42 (github.com/ghogan42)", p.dim, 43);
 
         fill_rect_in_strip(sy, 10, 194, 340, 20, p.panel);
         fill_rect_in_strip(sy, 10, 194, 340, 1, p.border);
@@ -5835,6 +5835,9 @@ void MenuRenderer::render_boot_screen_picker(hal::FpgaBus& fpga,
         switch (e.kind) {
             case BootScreenKind::BuiltinDefault: return "THEME";
             case BootScreenKind::BuiltinAdvance: return "GBA+SFX";
+            case BootScreenKind::BuiltinSega:    return "MD+VOX";
+            case BootScreenKind::BuiltinDmg:     return "DMG+SFX";
+            case BootScreenKind::BuiltinPsx:     return "PSX+SFX";
             case BootScreenKind::BuiltinNone:    return "FAST";
             case BootScreenKind::CustomGbs:      return e.has_audio ? "GBS+SFX" : "GBS";
             case BootScreenKind::CustomDir:      return e.has_audio ? "DIR+SFX" : "DIR";

@@ -837,7 +837,7 @@
   "System Diagnostics...": "システム診断...",
   "T-51b Power Armor + V.A.T.S. 95% lock": "T-51bパワーアーマー + V.A.T.S. 95% lock",
   "Target name already exists": "移動先に同じ名前が存在します",
-  "Target: ESP32-S3 + Xilinx XC7A35T FPGA": "対応: ESP32-S3 + Xilinx XC7A35T FPGA",
+  "Target: ESP32-S3 + Xilinx XC7A100T FPGA": "対応: ESP32-S3 + Xilinx XC7A100T FPGA",
   "Text Only": "テキストのみ",
   "Theme reset to Synthwave": "テーマをSynthwaveに戻しました",
   "Theme: %s": "テーマ: %s",

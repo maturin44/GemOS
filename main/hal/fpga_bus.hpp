@@ -22,7 +22,6 @@ public:
 
     // Supports both uncompressed .bit and Heatshrink-compressed .bit.hs (W=9, L=6)
     esp_err_t program_from_file(const char* path);
-    esp_err_t program_from_memory(const uint8_t* data, size_t size, bool is_hs, const char* label);
 
     esp_err_t write_u32(uint32_t addr, uint32_t value);
     esp_err_t read_u32(uint32_t addr, uint32_t& out_value);

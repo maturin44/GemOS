@@ -160,9 +160,9 @@ static int   g_dmg_palette     = 0;     // 0:Grayscale, 1:DMG Green, 2:GB Pocket
 static bool  g_gb_cart_dmg     = false; // Physical GB/GBC cart mode: false:GBC/Auto (stock), true:DMG
 static int   g_color_profile   = 1;     // 0:Off, 1:GBC/GBA, 2:AGS-101, 3:NDS, 4:DS Lite, 5:NSO GBA
 // [GHogan42] Display tuning (ghogan42/gamebub). Kept separate from the stock color profiles above.
-static int   g_gh_color_temp   = 0;     // 0:Normal, 1:Warm, 2:Cool (ILI9806E panel gamma, rev4)
-static int   g_gh_color_fix    = 0;     // 0:None, 1:D75, 2:Custom 1, 3:Custom 2 (FPGA white point; patched bitstream)
-static int   g_gh_fx_gb        = 0;     // 0:None 1:Grid 2:Stripe 3:RGB Grid 4-6:Shadow 1-3 (patched bitstream)
+static int   g_gh_color_temp   = 0;     // 0:Normal, 1:Warm, 2:Cool (ILI9806E panel gamma, Rev 4)
+static int   g_gh_color_fix    = 0;     // 0:None, 1:D75, 2:Custom 1, 3:Custom 2, 4:D65 (Rev 4 White Balance)
+static int   g_gh_fx_gb        = 0;     // 0:None 1:Grid 2:Stripe 3:RGB Grid 4-6:Shadow 1-3 (Vivado bitstream)
 static int   g_gh_fx_gba       = 0;     // 0:None 1:Grid 2:Stripe 3:RGB Grid 4:Scanline Light 5:Scanline Dark
 static std::string g_boot_screen_id = "default"; // "default", "gemos_advance", "none", or "sd:<entry>"
 static bool  g_gba_gbp         = true;  // GBA Game Boy Player support (v1.1.0 default ON)
@@ -1236,7 +1236,7 @@ static void load_sys_settings(uint8_t& volume, float& brightness) {
             if (nvs_get_u8(nvs.handle, "gh_fxgba", &ga) == ESP_OK) g_gh_fx_gba     = std::clamp<int>(ga, 0, 5);
         }
         {
-            char bs[64]{};
+            char bs[260]{};
             size_t bs_len = sizeof(bs);
             if (nvs_get_str(nvs.handle, "boot_scr", bs, &bs_len) == ESP_OK && bs[0] != '\0') {
                 g_boot_screen_id = bs;
@@ -1981,6 +1981,8 @@ static bool __attribute__((noinline)) run_custom_boot_entry(const gamebub::ui::B
     const bool pcm_ok = g_launcher && g_launcher->is_pcm_boot_active();
     const bool muted  = (g_dac.get_volume() == 0);
     const bool ok = gamebub::ui::play_boot_screen(entry, g_fpga, g_dac, pcm_ok, muted, cbs);
+    // PcmSession powers the DAC down when playback completes; clear cached state so sync_crt_menu_audio() re-enables it
+    g_crt_dac_menu_powered = false;
     g_ui.init();
 
     // Wait briefly for skip button release so menu doesn't immediately trigger A
@@ -2435,10 +2437,11 @@ static void ui_task(void*) {
     bool osk_shift                = false;
 
     // In-game Home Menu & Perf HUD runtime state
-    enum class InGamePage { Main, HudConfig, Achievements, Cheats, ExitCartPrompt, GbModePrompt, DiscSelect };
+    enum class InGamePage { Main, HudConfig, GhDisplay, Achievements, Cheats, ExitCartPrompt, GbModePrompt, DiscSelect };
     InGamePage ingame_page        = InGamePage::Main;
     int  ingame_sel               = 0;
     int  ingame_hud_sel           = 0;
+    int  ingame_gh_sel            = 0;
     int  ingame_ra_sel            = 0;
     int  ingame_ra_scroll         = 0;
     int  ingame_cheat_sel         = 0;
@@ -2530,8 +2533,7 @@ static void ui_task(void*) {
         GbCartMode,
         DmgPalette,
         ColorProfile,
-        GhColorFix,
-        GhPixelFx,
+        GhDisplayMenu,
         GbaGbp,
         RtcOverride,
         ExtSetting,
@@ -3667,6 +3669,7 @@ static void ui_task(void*) {
         shrink_clear_vec(cfp_exts);
         shrink_clear_vec(cs_matches);
         shrink_clear_vec(wifi_nets);
+        shrink_clear_vec(boot_picker_entries);
         shrink_clear_vec(ingame_disc_list);
         shrink_clear_vec(ingame_ra_items);
         ingame_ra_items_gen = 0;
@@ -5801,16 +5804,24 @@ static void ui_task(void*) {
                         actions.push_back({InGameAction::ColorProfile, 0});
                         rows.push_back({TRW("Color Profile", 15), std::string("< ") + color_profile_label(g_launcher->active_color_profile()) + " >", false, false});
                     }
-                    if (g_launcher->supports_gh_color_fix()) {
-                        actions.push_back({InGameAction::GhColorFix, 0});
-                        rows.push_back({"Fix [GHogan42]", std::string("< ") + gh_color_fix_label(g_gh_color_fix) + " >", false, false});
-                    }
-                    if (g_launcher->supports_gh_pixel_fx()) {
-                        actions.push_back({InGameAction::GhPixelFx, 0});
+                    {
+                        actions.push_back({InGameAction::GhDisplayMenu, 0});
+                        const bool has_wb = g_launcher->supports_gh_color_fix();
+                        const bool has_fx = g_launcher->supports_gh_pixel_fx();
                         const bool is_gba = g_launcher->active_system() == gamebub::core::SystemType::GBA;
-                        rows.push_back({"FX [GHogan42]",
-                                        std::string("< ") + (is_gba ? gh_fx_gba_label(g_gh_fx_gba) : gh_fx_gb_label(g_gh_fx_gb)) + " >",
-                                        false, false});
+                        std::string summary;
+                        if (has_wb && g_gh_color_fix != 0) summary = gh_color_fix_label(g_gh_color_fix);
+                        if (has_fx) {
+                            const int fx = is_gba ? g_gh_fx_gba : g_gh_fx_gb;
+                            if (fx != 0) {
+                                if (!summary.empty()) summary += "/";
+                                summary += is_gba ? gh_fx_gba_label(fx) : gh_fx_gb_label(fx);
+                            }
+                        }
+                        if (summary.empty() && g_gh_color_temp != 0) summary = gh_color_temp_label(g_gh_color_temp);
+                        if (summary.empty()) summary = "Default";
+                        if (summary.size() > 13) summary.resize(13);
+                        rows.push_back({"FX / White Balance...", std::move(summary), false, true});
                     }
                     if (g_launcher->supports_gba_gbp()) {
                         actions.push_back({InGameAction::GbaGbp, 0});
@@ -5836,6 +5847,19 @@ static void ui_task(void*) {
                                                ? TRW("Exit Game...", 34)
                                                : (g_launcher->has_save_file() ? TRW("Save & Exit", 34) : TRW("Exit to Menu", 34));
                     rows.push_back({exit_lbl, "", true, false});
+                } else if (ingame_page == InGamePage::GhDisplay) {
+                    rows.push_back({"Color Temperature",
+                                    std::string("< ") + gh_color_temp_label(g_gh_color_temp) + " >", false, false});
+                    if (g_launcher->supports_gh_color_fix()) {
+                        rows.push_back({"White Balance",
+                                        std::string("< ") + gh_color_fix_label(g_gh_color_fix) + " >", false, false});
+                    }
+                    if (g_launcher->supports_gh_pixel_fx()) {
+                        const bool is_gba = g_launcher->active_system() == gamebub::core::SystemType::GBA;
+                        rows.push_back({is_gba ? "GBA Pixel FX" : "GB/GBC Pixel FX",
+                                        std::string("< ") + (is_gba ? gh_fx_gba_label(g_gh_fx_gba) : gh_fx_gb_label(g_gh_fx_gb)) + " >",
+                                        false, false});
+                    }
                 } else if (ingame_page == InGamePage::HudConfig) {
                     using namespace gamebub::ui;
                     rows.push_back({TRW("Overlay HUD", 21),
@@ -5908,6 +5932,7 @@ static void ui_task(void*) {
                                       : static_cast<int>(rows.size());
             int& cur_sel = (ingame_page == InGamePage::Main)           ? ingame_sel
                          : (ingame_page == InGamePage::HudConfig)      ? ingame_hud_sel
+                         : (ingame_page == InGamePage::GhDisplay)      ? ingame_gh_sel
                          : (ingame_page == InGamePage::ExitCartPrompt) ? ingame_exit_sel
                          : (ingame_page == InGamePage::GbModePrompt)   ? ingame_gbmode_sel
                          : (ingame_page == InGamePage::DiscSelect)     ? ingame_disc_sel
@@ -6260,6 +6285,34 @@ static void ui_task(void*) {
                         resync_ingame_input();
                     }
                 }
+            } else if (ingame_page == InGamePage::GhDisplay) {
+                if (edge(cur.a, prev.a) || edge(cur.right, prev.right) || edge(cur.left, prev.left)) {
+                    const bool back = edge(cur.left, prev.left);
+                    const bool has_wb = g_launcher->supports_gh_color_fix();
+                    const bool has_fx = g_launcher->supports_gh_pixel_fx();
+                    const int  wb_row = has_wb ? 1 : -1;
+                    const int  fx_row = has_fx ? (has_wb ? 2 : 1) : -1;
+                    if (ingame_gh_sel == 0) {
+                        g_gh_color_temp = (g_gh_color_temp + (back ? 2 : 1)) % 3;
+                        g_lcd.set_color_temperature(g_gh_color_temp);
+                    } else if (ingame_gh_sel == wb_row) {
+                        g_gh_color_fix = (g_gh_color_fix + (back ? 4 : 1)) % 5;
+                        g_launcher->set_gh_color_fix(g_gh_color_fix);
+                        g_launcher->apply_gh_display();
+                    } else if (ingame_gh_sel == fx_row) {
+                        if (g_launcher->active_system() == gamebub::core::SystemType::GBA) {
+                            g_gh_fx_gba = (g_gh_fx_gba + (back ? 5 : 1)) % 6;
+                            g_launcher->set_gh_pixel_fx_gba(g_gh_fx_gba);
+                        } else {
+                            g_gh_fx_gb = (g_gh_fx_gb + (back ? 6 : 1)) % 7;
+                            g_launcher->set_gh_pixel_fx_gb(g_gh_fx_gb);
+                        }
+                        g_launcher->apply_gh_display();
+                    }
+                    save_sys_settings(g_dac.get_volume(), g_user_brightness);
+                    rebuild_ingame_rows();
+                    ingame_needs_redraw = true;
+                }
             } else if (ingame_page == InGamePage::HudConfig) {
                 if (edge(cur.a, prev.a) || edge(cur.right, prev.right) || edge(cur.left, prev.left)) {
                     int dir = edge(cur.left, prev.left) ? -1 : +1;
@@ -6451,26 +6504,10 @@ static void ui_task(void*) {
                     }
                     rebuild_ingame_rows();
                     ingame_needs_redraw = true;
-                } else if (entry.action == InGameAction::GhColorFix &&
-                           (edge(cur.right, prev.right) || edge(cur.a, prev.a) || edge(cur.left, prev.left))) {
-                    g_gh_color_fix = (g_gh_color_fix + (edge(cur.left, prev.left) ? 4 : 1)) % 5;
-                    g_launcher->set_gh_color_fix(g_gh_color_fix);
-                    g_launcher->apply_gh_display();
-                    save_sys_settings(g_dac.get_volume(), g_user_brightness);
-                    rebuild_ingame_rows();
-                    ingame_needs_redraw = true;
-                } else if (entry.action == InGameAction::GhPixelFx &&
-                           (edge(cur.right, prev.right) || edge(cur.a, prev.a) || edge(cur.left, prev.left))) {
-                    const bool back = edge(cur.left, prev.left);
-                    if (g_launcher->active_system() == gamebub::core::SystemType::GBA) {
-                        g_gh_fx_gba = (g_gh_fx_gba + (back ? 5 : 1)) % 6;
-                        g_launcher->set_gh_pixel_fx_gba(g_gh_fx_gba);
-                    } else {
-                        g_gh_fx_gb = (g_gh_fx_gb + (back ? 6 : 1)) % 7;
-                        g_launcher->set_gh_pixel_fx_gb(g_gh_fx_gb);
-                    }
-                    g_launcher->apply_gh_display();
-                    save_sys_settings(g_dac.get_volume(), g_user_brightness);
+                } else if (entry.action == InGameAction::GhDisplayMenu && edge(cur.a, prev.a)) {
+                    ingame_page = InGamePage::GhDisplay;
+                    ingame_gh_sel = 0;
+                    ingame_notice.clear();
                     rebuild_ingame_rows();
                     ingame_needs_redraw = true;
                 } else if (entry.action == InGameAction::GbaGbp &&
@@ -6583,6 +6620,12 @@ static void ui_task(void*) {
                                             ingame_notice.empty() ? std::string(TRW("Memory cards stay with the game", 35))
                                                                   : ingame_notice,
                                             TRW("A:Insert  B:Back  HOME:Resume", 35));
+                } else if (ingame_page == InGamePage::GhDisplay) {
+                    const char* gh_note = (g_launcher->gh_display_support() == 1)
+                                              ? "Vivado FX + White Balance: LIVE"
+                                              : "Tuning by ghogan42 (Rev 4 LCD)";
+                    g_ui.render_ingame_menu(g_fpga, "FX / WHITE BALANCE [GHogan42]", rows, ingame_gh_sel,
+                                            gh_note, TRW("A/L/R:Adjust  B:Back  HOME:Resume", 35));
                 } else if (ingame_page == InGamePage::HudConfig) {
                     g_ui.render_ingame_menu(g_fpga, TRW("OVERLAY HUD CONFIG", 29), rows, ingame_hud_sel,
                                             "", TRW("A/L/R:Toggle  B:Back  HOME:Resume", 35));
@@ -7995,6 +8038,7 @@ static void ui_task(void*) {
         else if (screen == UiScreen::BootScreenPicker) {
             const int cnt = static_cast<int>(boot_picker_entries.size());
             if (edge(cur.b, prev.b)) {
+                shrink_clear_vec(boot_picker_entries);
                 screen = UiScreen::SettingsCategory;
                 needs_redraw = true;
             } else if (cnt > 0 && edge(cur.down, prev.down)) {
@@ -8014,6 +8058,9 @@ static void ui_task(void*) {
                 } else if (entry.kind != gamebub::ui::BootScreenKind::BuiltinNone) {
                     run_custom_boot_entry(entry);
                 }
+                // Re-sample input so holding A/START to skip preview can never trigger a selection edge
+                g_usb.get_snapshot(dock_snap);
+                cur = g_input.poll(g_fpga, &dock_snap);
                 needs_redraw = true;
             } else if (edge(cur.y, prev.y)) {
                 boot_picker_entries = gamebub::ui::scan_boot_screens(/*create_dir_if_missing=*/true);
@@ -9545,7 +9592,7 @@ extern "C" void app_main(void) {
         ESP_LOGE(TAG, "TLV320DAC3101 init failed!");
     }
 
-    // 5. Load stock boot.bit.hs from /system (or embedded boot_crt.bit.hs when Pip-Boy CRT is active)
+    // 5. Load unified Vivado boot.bit.hs from /sdcard/system or internal /system (CRT1 + PCM1 audio)
     static gamebub::core::CoreLauncher launcher(g_fpga, g_lcd, g_backlight);
     g_launcher = &launcher;
     g_launcher->set_dac(&g_dac);

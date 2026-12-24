@@ -13,14 +13,17 @@ namespace gamebub::ui {
 enum class BootScreenKind : uint8_t {
     BuiltinDefault = 0, // Active theme's built-in boot (Pip-Boy CRT or GEM OS splash)
     BuiltinAdvance = 1, // Built-in "GemOS Advance" GBA-style startup animation + chime
-    BuiltinNone    = 2, // Skip boot animation completely (Fast Boot)
-    CustomGbs      = 3, // /sdcard/bootscreens/<name>.gbs (animated RLE/RAW + optional PCM audio)
-    CustomDir      = 4, // /sdcard/bootscreens/<name>/ (boot.gbs or PNG frame(s) + optional boot.wav + boot.cfg)
-    CustomPng      = 5, // /sdcard/bootscreens/<name>.png (+ optional matching <name>.wav sidecar)
+    BuiltinSega    = 2, // Built-in "Mega Drive (Game Bub!)" Sega-style chrome logo + spoken choir chant
+    BuiltinDmg     = 3, // Built-in "Game Boy Classic" DMG dot-matrix drop + ba-DING! chime
+    BuiltinPsx     = 4, // Built-in "PlayStation Prism" 3D diamond prism + lush synth swell
+    BuiltinNone    = 5, // Skip boot animation completely (Fast Boot)
+    CustomGbs      = 6, // /sdcard/bootscreens/<name>.gbs (animated RLE/RAW + optional PCM audio)
+    CustomDir      = 7, // /sdcard/bootscreens/<name>/ (boot.gbs or PNG frame(s) + optional boot.wav + boot.cfg)
+    CustomPng      = 8, // /sdcard/bootscreens/<name>.png (+ optional matching <name>.wav sidecar)
 };
 
 struct BootScreenEntry {
-    std::string    id;        // Persistent NVS identifier ("default", "gemos_advance", "none", or "sd:<name>")
+    std::string    id;        // Persistent NVS identifier ("default", "gemos_advance", "gemos_sega", "gemos_dmg", "gemos_psx", "none", or "sd:<name>")
     std::string    name;      // Display label shown in Settings > Boot Screen
     std::string    path;      // Full SD path for custom entries (empty for built-ins)
     std::string    audio_path;// Companion WAV path if detected (empty for GBS embedded audio or silent)

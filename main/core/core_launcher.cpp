@@ -603,7 +603,7 @@ esp_err_t CoreLauncher::load_boot_menu() {
     esp_err_t err = reprogram_with_lcd_guard(boot_path, 8 * 1024 * 1024, false);
     if (err == ESP_OK) {
         sync_hw_sysclk_and_runtime_info();
-        if (probe_boot_audio() || !use_crt_boot_) {
+        if (probe_boot_audio()) {
             return ESP_OK;
         }
         ESP_LOGW(TAG, "%s lacks CRT1/PCM1 audio; falling back to internal /system/boot.bit.hs", boot_path.c_str());
@@ -1343,11 +1343,28 @@ static bool verify_cart_switch_stable(bool expect_gb) {
     return true;
 }
 
-static void cart_power_off_and_discharge(uint32_t settle_ms = 60) {
+static void cart_power_off_and_discharge(uint32_t settle_ms = 100) {
     gpio_set_level(PIN_CART_POWER, 0);
     if (settle_ms > 0) {
         vTaskDelay(pdMS_TO_TICKS(settle_ms));
     }
+}
+
+static bool is_flashcart_menu_header(const std::string& title, const std::string& code) {
+    std::string up = title + " " + code;
+    for (char& c : up) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    if (up.find("EVERDRIVE") != std::string::npos ||
+        up.find("KRIKZZ") != std::string::npos ||
+        up.find("EZ-FLASH") != std::string::npos ||
+        up.find("EZFLASH") != std::string::npos ||
+        up.find("EDGB") != std::string::npos ||
+        up.find("EZJR") != std::string::npos ||
+        up.find("SUPERFW") != std::string::npos ||
+        up.find("GBALDR") != std::string::npos ||
+        up.find("GBA FLASHCART") != std::string::npos) {
+        return true;
+    }
+    return title.empty() && code.empty();
 }
 
 void CoreLauncher::cleanup_ephemeral_cart_shadow() {
@@ -1357,8 +1374,10 @@ void CoreLauncher::cleanup_ephemeral_cart_shadow() {
     std::remove("/sdcard/.gemos/_cart_shadow.sav.tmp");
 }
 
-bool CoreLauncher::read_physical_gba_cart(uint8_t out_hdr[192], PhysicalCartInfo& out_cart, GbaCartScanMode mode) {
+bool CoreLauncher::read_physical_gba_cart(uint8_t out_hdr[192], PhysicalCartInfo& out_cart, GbaCartScanMode mode,
+                                          bool* out_cart_present) {
     out_cart = {};
+    if (out_cart_present) *out_cart_present = false;
     if (!out_hdr) return false;
     std::memset(out_hdr, 0, 192);
 
@@ -1472,31 +1491,45 @@ bool CoreLauncher::read_physical_gba_cart(uint8_t out_hdr[192], PhysicalCartInfo
     vTaskDelay(pdMS_TO_TICKS(2));
 
     bool valid = false;
-    if (!bad_hdr) {
-        for (int attempt = 0; attempt < 2; ++attempt) {
-            fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_RESP_UNDERFLOW);
-            if (fpga_.read_block(4'000'000, hal::WordSize::Bits16, 0x4004'0000u, {dma, 192}) != ESP_OK) {
-                continue;
-            }
-            uint32_t irq_p = 0;
-            if (fpga_.read_u32(reg::CTRL_IRQ_PENDING, irq_p) == ESP_OK &&
-                (irq_p & reg::irq::SPI_RESP_UNDERFLOW)) {
-                fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_RESP_UNDERFLOW);
-                continue;
-            }
-            std::memcpy(out_hdr, dma, 192);
-            if (out_hdr[0xB2] == 0x96u) {
-                uint8_t chk = 0;
-                for (int i = 0xA0; i <= 0xBC; ++i) {
-                    chk = static_cast<uint8_t>(chk - out_hdr[i]);
-                }
-                chk = static_cast<uint8_t>(chk - 0x19u);
-                if (chk == out_hdr[0xBD]) {
-                    valid = true;
-                }
-            }
-            break;
+    bool cart_present = false;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_RESP_UNDERFLOW);
+        if (fpga_.read_block(4'000'000, hal::WordSize::Bits16, 0x4004'0000u, {dma, 192}) != ESP_OK) {
+            continue;
         }
+        uint32_t irq_p = 0;
+        if (fpga_.read_u32(reg::CTRL_IRQ_PENDING, irq_p) == ESP_OK &&
+            (irq_p & reg::irq::SPI_RESP_UNDERFLOW)) {
+            fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_RESP_UNDERFLOW);
+            continue;
+        }
+        std::memcpy(out_hdr, dma, 192);
+        // Detect whether a real cartridge or flashcart is driving the bus (vs empty/open-bus slot)
+        bool all_zero = true, all_ff = true, open_bus = true;
+        for (int i = 0; i < 64; ++i) {
+            if (out_hdr[i] != 0x00u) all_zero = false;
+            if (out_hdr[i] != 0xFFu) all_ff   = false;
+        }
+        for (int i = 0; i < 16; ++i) {
+            const uint16_t hw = static_cast<uint16_t>(out_hdr[i * 2] | (out_hdr[i * 2 + 1] << 8));
+            if (hw != static_cast<uint16_t>(i)) {
+                open_bus = false;
+                break;
+            }
+        }
+        cart_present = (!all_zero && !all_ff && !open_bus);
+        if (!bad_hdr && out_hdr[0xB2] == 0x96u) {
+            uint8_t chk = 0;
+            for (int i = 0xA0; i <= 0xBC; ++i) {
+                chk = static_cast<uint8_t>(chk - out_hdr[i]);
+            }
+            chk = static_cast<uint8_t>(chk - 0x19u);
+            if (chk == out_hdr[0xBD]) {
+                valid = true;
+                cart_present = true;
+            }
+        }
+        break;
     }
 
     // 5. Restore EWRAM 0x0200_0000..0x0200_00FB to zero before real boot
@@ -1504,6 +1537,7 @@ bool CoreLauncher::read_physical_gba_cart(uint8_t out_hdr[192], PhysicalCartInfo
     fpga_.write_block(10'000'000, hal::WordSize::Bits16, 0x4004'0000u, {dma, kEwramClear});
     heap_caps_free(dma);
 
+    if (out_cart_present) *out_cart_present = cart_present;
     if (!valid) return false;
 
     out_cart.sys = SystemType::GBA;
@@ -1525,6 +1559,10 @@ bool CoreLauncher::read_physical_gba_cart(uint8_t out_hdr[192], PhysicalCartInfo
         }
     }
     if (code.size() == 4) out_cart.code = std::move(code);
+    // Flashcart OS / homebrew ROMs can have a valid 0x96/checksum header with blank title & code.
+    if (out_cart.title.empty() && out_cart.code.empty()) {
+        out_cart.title = "GBA Flashcart";
+    }
 
     auto format_md5_words = [](const uint32_t w[4]) -> std::string {
         uint8_t bytes[16]{};
@@ -2858,16 +2896,20 @@ bool CoreLauncher::probe_physical_cart(bool is_gb_cart, PhysicalCartProbeResult&
     if (err == ESP_OK && verify_cart_switch_stable(/*expect_gb=*/false)) {
         sync_hw_sysclk_and_runtime_info();
         gpio_set_level(PIN_CART_POWER, 1);
-        vTaskDelay(pdMS_TO_TICKS(80));
+        vTaskDelay(pdMS_TO_TICKS(220)); // Allow EverDrive / EZ-Flash / insideGadgets FPGA/MCU to boot
         fpga_.write_u32(0x0000'0000, 0u); // Physical cartridge mode
 
         uint8_t cart_hdr[192]{};
-        if (read_physical_gba_cart(cart_hdr, out.cart, GbaCartScanMode::FullCrcAndMd5) && out.cart.valid()) {
-            out.valid = true;
+        if (read_physical_gba_cart(cart_hdr, out.cart, GbaCartScanMode::HeaderOnly)) {
+            if (is_flashcart_menu_header(out.cart.title, out.cart.code)) {
+                out.valid = true; // Never scan 32 MiB control-register space on flashcart menus
+            } else if (read_physical_gba_cart(cart_hdr, out.cart, GbaCartScanMode::FullCrcAndMd5) && out.cart.valid()) {
+                out.valid = true;
+            }
         }
     }
 
-    cart_power_off_and_discharge(60);
+    cart_power_off_and_discharge(100);
     load_boot_menu();
     return out.valid;
 }
@@ -2902,7 +2944,7 @@ esp_err_t CoreLauncher::launch_physical_cart(
         }
         // When RetroAchievements is enabled & signed in and we don't already have a cached MD5,
         // compute full-ROM MD5 in memory via boot.bit.hs PicoRV32 (zero SD writes) before loading gameboy.bit.hs.
-        // If the cartridge uses a special mapper or custom header, fall through gracefully to direct hardware boot!
+        // Flashcart OS menus and custom mappers gracefully skip hashing and boot directly.
         if (compute_ra_hash && !detected_cart.has_ra_md5()) {
             hal::LkCartClient lk(fpga_);
             std::string err_msg;
@@ -2915,7 +2957,8 @@ esp_err_t CoreLauncher::launch_physical_cart(
                     detected_cart.cgb_flag = hdr.cgb_flag;
                     detected_cart.rev      = hdr.mask_rev;
                     detected_cart.rom_size = hdr.rom_size;
-                    if (hdr.mapper_supported) {
+                    if (hdr.mapper_supported && hdr.rom_size > 0 &&
+                        !is_flashcart_menu_header(hdr.title, "")) {
                         uint32_t rom_crc32 = 0;
                         std::string rom_md5;
                         if (lk.compute_dmg_rom_crc32(hdr, rom_crc32, err_msg, progress_cb_, &rom_md5)) {
@@ -2926,13 +2969,13 @@ esp_err_t CoreLauncher::launch_physical_cart(
                             ESP_LOGW(TAG, "GB/GBC RA pre-boot MD5 scan skipped: %s", err_msg.c_str());
                         }
                     } else {
-                        ESP_LOGW(TAG, "GB/GBC cart mapper '%s' unsupported for RA MD5 scan; booting directly",
-                                 hdr.mapper_label());
+                        ESP_LOGI(TAG, "GB/GBC flashcart/special mapper ('%s'); skipping RA MD5 scan for direct boot",
+                                 hdr.title.empty() ? hdr.mapper_label() : hdr.title.c_str());
                     }
                 } else {
                     ESP_LOGW(TAG, "GB/GBC RA pre-boot header scan skipped: %s", err_msg.c_str());
                 }
-                lk.end_session(); // Cuts 5V + 60 ms capacitor discharge before programming gameboy.bit.hs
+                lk.end_session(); // Cuts 5V + 100 ms capacitor discharge before programming gameboy.bit.hs
             } else {
                 ESP_LOGW(TAG, "GB/GBC RA pre-boot session init skipped: %s", err_msg.c_str());
             }
@@ -2958,7 +3001,7 @@ esp_err_t CoreLauncher::launch_physical_cart(
                 err = ESP_ERR_NOT_FOUND;
             } else {
                 gpio_set_level(PIN_CART_POWER, 1);
-                vTaskDelay(pdMS_TO_TICKS(80));
+                vTaskDelay(pdMS_TO_TICKS(220)); // Allow EverDrive GB / EZ-Flash Jr / insideGadgets carts to initialize
 
                 err = load_file_to_fpga(2, resolve_system_file("gameboy.bios-cgb.bin"), 0x1000'0100, 10'000'000, hal::WordSize::Bits8);
                 if (err == ESP_OK) {
@@ -2994,23 +3037,40 @@ esp_err_t CoreLauncher::launch_physical_cart(
                 err = ESP_ERR_NOT_FOUND;
             } else {
                 gpio_set_level(PIN_CART_POWER, 1);
-                vTaskDelay(pdMS_TO_TICKS(80));
+                vTaskDelay(pdMS_TO_TICKS(220)); // Allow EverDrive GBA / EZ-Flash Omega / insideGadgets FPGA to initialize
                 fpga_.write_u32(0x0000'0000, 0u); // Physical cartridge mode
 
                 // Reuse cached Cart Info probe (if it already has MD5 when RA wants one), otherwise
-                // run ARM7TDMI BIOS probe in fast header-only (<5 ms) or fast MD5-only mode.
+                // probe header first (with retry for slow flashcarts), and only run FastMd5Only on non-menu ROMs.
+                bool cart_present = false;
                 if (preprobed && preprobed->valid && !preprobed->is_gb_slot &&
-                    (!compute_ra_hash || preprobed->cart.has_ra_md5())) {
+                    (!compute_ra_hash || preprobed->cart.has_ra_md5() ||
+                     is_flashcart_menu_header(preprobed->cart.title, preprobed->cart.code))) {
                     detected_cart = preprobed->cart;
+                    cart_present = true;
                 } else {
                     uint8_t cart_hdr[192]{};
-                    const GbaCartScanMode scan_mode = compute_ra_hash
-                                                          ? GbaCartScanMode::FastMd5Only
-                                                          : GbaCartScanMode::HeaderOnly;
-                    if (!read_physical_gba_cart(cart_hdr, detected_cart, scan_mode)) {
-                        ESP_LOGW(TAG, "Physical GBA header check failed; refusing to boot");
-                    } else if (preprobed && preprobed->valid && !preprobed->is_gb_slot &&
-                               preprobed->cart.has_crc32 && !detected_cart.has_crc32) {
+                    bool hdr_ok = read_physical_gba_cart(cart_hdr, detected_cart, GbaCartScanMode::HeaderOnly, &cart_present);
+                    if (!hdr_ok) {
+                        // Retry once after 150 ms in case a flashcart FPGA/MCU was still finishing boot
+                        vTaskDelay(pdMS_TO_TICKS(150));
+                        hdr_ok = read_physical_gba_cart(cart_hdr, detected_cart, GbaCartScanMode::HeaderOnly, &cart_present);
+                    }
+                    if (hdr_ok && compute_ra_hash &&
+                        !is_flashcart_menu_header(detected_cart.title, detected_cart.code)) {
+                        PhysicalCartInfo hashed{};
+                        if (read_physical_gba_cart(cart_hdr, hashed, GbaCartScanMode::FastMd5Only) && hashed.valid()) {
+                            detected_cart = std::move(hashed);
+                        }
+                    } else if (!hdr_ok && cart_present) {
+                        ESP_LOGW(TAG, "Physical GBA cart bus active with custom header; booting flashcart directly");
+                        detected_cart.sys   = SystemType::GBA;
+                        detected_cart.title = "GBA Flashcart";
+                    } else if (!hdr_ok) {
+                        ESP_LOGW(TAG, "Physical GBA slot empty/open-bus; refusing to boot");
+                    }
+                    if (preprobed && preprobed->valid && !preprobed->is_gb_slot &&
+                        preprobed->cart.has_crc32 && !detected_cart.has_crc32) {
                         detected_cart.crc32              = preprobed->cart.crc32;
                         detected_cart.has_crc32          = true;
                         detected_cart.crc32_fallback     = preprobed->cart.crc32_fallback;
@@ -3018,8 +3078,8 @@ esp_err_t CoreLauncher::launch_physical_cart(
                     }
                 }
 
-                // Cartridge safety: never leave an empty or mis-seated GBA slot energized
-                if (!detected_cart.valid()) {
+                // Cartridge safety: never leave a genuinely empty / open-bus GBA slot energized
+                if (!detected_cart.valid() && !cart_present) {
                     err = ESP_ERR_NOT_FOUND;
                 } else {
                     gba_bios_path = resolve_system_file("gba.bios.bin");
@@ -5148,11 +5208,14 @@ esp_err_t CoreLauncher::apply_color_profile_live(int profile_idx) {
 }
 
 esp_err_t CoreLauncher::apply_gh_display() {
-    // Probe: the patched framework exposes an rw register at 0x1020; stock bitstreams drop the write and read 0.
+    // Probe once per bitstream load (reset to -1 on every FPGA reprogram):
+    // patched bitstreams expose rw CTRL_GH_COLOR_FIX (0x1020); stock bitstreams drop writes and read 0.
     const int prev_support = gh_fpga_support_;
-    uint32_t rb = 0;
-    fpga_.write_u32(reg::CTRL_GH_COLOR_FIX, 2u);
-    gh_fpga_support_ = (fpga_.read_u32(reg::CTRL_GH_COLOR_FIX, rb) == ESP_OK && (rb & 3u) == 2u) ? 1 : 0;
+    if (gh_fpga_support_ < 0) {
+        uint32_t rb = 0;
+        fpga_.write_u32(reg::CTRL_GH_COLOR_FIX, 2u);
+        gh_fpga_support_ = (fpga_.read_u32(reg::CTRL_GH_COLOR_FIX, rb) == ESP_OK && (rb & 3u) == 2u) ? 1 : 0;
+    }
 
     const bool is_gb_gba = (active_sys_ == SystemType::GB ||
                             active_sys_ == SystemType::GBC ||

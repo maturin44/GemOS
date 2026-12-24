@@ -444,7 +444,8 @@ private:
         FullCrcAndMd5 = 1,
         FastMd5Only   = 2,
     };
-    bool      read_physical_gba_cart(uint8_t out_hdr[192], PhysicalCartInfo& out_cart, GbaCartScanMode mode);
+    bool      read_physical_gba_cart(uint8_t out_hdr[192], PhysicalCartInfo& out_cart, GbaCartScanMode mode,
+                                     bool* out_cart_present = nullptr);
     esp_err_t write_dmg_palette(int palette_idx);
     esp_err_t write_color_correction(uint32_t base_addr, int profile_idx);
     void      write_gb_rtc_from_save_or_localtime();

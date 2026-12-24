@@ -473,10 +473,10 @@ bool LkCartClient::begin_dmg_session(const std::string& fw_path, std::string& ou
         return false;
     }
 
-    // Guarantee >= 160 ms of real rail settle time after PIN_CART_POWER went high (InsideGadgets flashcarts)
+    // Guarantee >= 200 ms of real rail settle time after PIN_CART_POWER went high (EverDrive & insideGadgets flashcarts)
     const int64_t elapsed_ms = (esp_timer_get_time() - cart_power_on_us_) / 1000LL;
-    if (elapsed_ms < 160) {
-        vTaskDelay(pdMS_TO_TICKS(static_cast<uint32_t>(160 - elapsed_ms)));
+    if (elapsed_ms < 200) {
+        vTaskDelay(pdMS_TO_TICKS(static_cast<uint32_t>(200 - elapsed_ms)));
     }
 
     send_cmd_expect_ok(lk::CMD_DMG_MBC_RESET, 1000);
@@ -504,7 +504,7 @@ void LkCartClient::end_session() {
         dma_buf_ = nullptr;
     }
     if (need_discharge) {
-        vTaskDelay(pdMS_TO_TICKS(60));
+        vTaskDelay(pdMS_TO_TICKS(100));
     }
 }
 

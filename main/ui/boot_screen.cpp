@@ -19,6 +19,7 @@
 #include "hal/board_rev4.hpp"
 #include "net/paged_inflate.hpp"
 #include "ui/gba_boot_art.hpp"
+#include "ui/retro_boot_art.hpp"
 
 namespace gamebub::ui {
 
@@ -463,9 +464,9 @@ private:
             prev_r_ = curr_r_;
             if (!read_src_frame(curr_l_, curr_r_)) return false;
         }
-        const int32_t frac = static_cast<int32_t>(phase_q16_);
-        l = static_cast<int16_t>(prev_l_ + (((curr_l_ - prev_l_) * frac) >> 16));
-        r = static_cast<int16_t>(prev_r_ + (((curr_r_ - prev_r_) * frac) >> 16));
+        const int64_t frac = static_cast<int64_t>(phase_q16_);
+        l = static_cast<int16_t>(prev_l_ + ((static_cast<int64_t>(curr_l_ - prev_l_) * frac) >> 16));
+        r = static_cast<int16_t>(prev_r_ + ((static_cast<int64_t>(curr_r_ - prev_r_) * frac) >> 16));
         phase_q16_ += phase_step_q16_;
         return true;
     }
@@ -1145,6 +1146,7 @@ bool play_gbs_file(const std::string& gbs_path,
                 }
             }
             flush_overlay_strip(fpga, strip.ptr, sy);
+            if ((sy & 63) == 32) pump_audio();
         }
 
         const uint32_t hold_ms = fe.hold_ms ? fe.hold_ms : default_ms;
@@ -1263,7 +1265,9 @@ bool play_png_sequence_or_static(const std::vector<std::string>& pngs,
     };
 
     bool skip = false;
+    bool any_drawn = false;
     if (pngs.size() == 1) {
+        any_drawn = true;
         // Smooth 6-step fade-in (~180 ms) while streaming WAV
         for (int step = 1; step <= 6 && !skip; ++step) {
             pump_wav();
@@ -1301,6 +1305,7 @@ bool play_png_sequence_or_static(const std::vector<std::string>& pngs,
             bool oom = false;
             if (net::decode_png_to_raw_paged(p.c_str(), tmp_raw.c_str(), SCREEN_W, SCREEN_H, ow, oh, oom)) {
                 stream_gbar_frame(tmp_raw, fpga, strip.ptr, cfg.bg_color, 256);
+                any_drawn = true;
             }
             const int64_t fend = ft0 + static_cast<int64_t>(frame_ms) * 1000LL;
             while (esp_timer_get_time() < fend) {
@@ -1313,8 +1318,546 @@ bool play_png_sequence_or_static(const std::vector<std::string>& pngs,
     }
 
     std::remove(tmp_raw.c_str());
+    pcm.stop(!skip && any_drawn);
+    return any_drawn;
+}
+
+// ============================================================================
+// Built-in Demo #2: Mega Drive / Genesis ("GAME BUB!" spoken choir chant)
+// ============================================================================
+class ImaAdpcmDecoder {
+public:
+    ImaAdpcmDecoder(const uint8_t* data, uint32_t n_samples)
+        : data_(data), total_(n_samples) {}
+
+    bool done() const { return pos_ >= total_; }
+    uint32_t remaining() const { return (pos_ < total_) ? (total_ - pos_) : 0u; }
+
+    int16_t next_sample() {
+        static constexpr int8_t kIdxTab[16] = {
+            -1, -1, -1, -1, 2, 4, 6, 8,
+            -1, -1, -1, -1, 2, 4, 6, 8,
+        };
+        static constexpr uint16_t kStepTab[89] = {
+            7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31,
+            34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143,
+            157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658,
+            724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024,
+            3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+            15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+        };
+        if (pos_ >= total_) return 0;
+        const uint8_t b = data_[pos_ >> 1];
+        const uint8_t code = (pos_ & 1u) ? ((b >> 4) & 0x0Fu) : (b & 0x0Fu);
+        ++pos_;
+        const int32_t step = kStepTab[idx_];
+        int32_t delta = step >> 3;
+        if (code & 4u) delta += step;
+        if (code & 2u) delta += step >> 1;
+        if (code & 1u) delta += step >> 2;
+        pred_ = (code & 8u) ? (pred_ - delta) : (pred_ + delta);
+        pred_ = std::clamp<int32_t>(pred_, -32768, 32767);
+        idx_  = std::clamp<int>(idx_ + kIdxTab[code], 0, 88);
+        return static_cast<int16_t>(pred_);
+    }
+
+private:
+    const uint8_t* data_;
+    uint32_t       total_;
+    uint32_t       pos_{0};
+    int32_t        pred_{0};
+    int            idx_{0};
+};
+
+void play_gemos_sega(hal::FpgaBus& fpga,
+                     hal::DacTlv320& dac,
+                     bool pcm_audio_ready,
+                     bool audio_muted,
+                     const BootPlayCallbacks& cbs) {
+    StripBuf strip;
+    if (!strip) return;
+
+    // 16 kHz mono packed (2 samples/word): 4096-word FIFO holds 512 ms of audio!
+    PcmSession pcm(fpga, dac, pcm_audio_ready, audio_muted);
+    const bool audio_on = pcm.start(/*stereo=*/false, rev4::reg::pcm_audio::RATE_16K, 0xFF);
+    ImaAdpcmDecoder voice(retro_art::kSegaVoiceAdpcm, retro_art::kSegaVoiceSamples);
+    bool voice_started = false;
+
+    auto pump_voice = [&]() {
+        if (!audio_on || !voice_started || voice.done()) return;
+        const uint32_t free_w = pcm.fifo_free_words();
+        if (free_w < 192) return;
+        const uint32_t rem_w = (voice.remaining() + 1u) / 2u;
+        const uint32_t to_push = std::min<uint32_t>(free_w - 64u, rem_w);
+        uint32_t buf[64];
+        uint32_t done = 0;
+        while (done < to_push) {
+            const uint32_t n = std::min<uint32_t>(to_push - done, 64u);
+            for (uint32_t i = 0; i < n; ++i) {
+                const int16_t s0 = voice.next_sample();
+                const int16_t s1 = voice.next_sample();
+                buf[i] = static_cast<uint16_t>(s0) | (static_cast<uint32_t>(static_cast<uint16_t>(s1)) << 16);
+            }
+            pcm.push_words(buf, n);
+            done += n;
+        }
+        pcm.enable_playback();
+    };
+
+    const int ox = (SCREEN_W - static_cast<int>(retro_art::kSegaW)) / 2;
+    const int oy = 88;
+    const int sx = (SCREEN_W - static_cast<int>(retro_art::kSegaSubW)) / 2;
+    const int sy_sub = 148;
+
+    const int64_t t0_us = esp_timer_get_time();
+    constexpr int kTotalMs = 2450;
+    bool skip = false;
+
+    while (!skip) {
+        const int elapsed_ms = static_cast<int>((esp_timer_get_time() - t0_us) / 1000LL);
+        if (elapsed_ms >= kTotalMs) break;
+
+        // Kick off iconic "GAAAAME BUUUB!" vocal chant right as the chrome sheen sweeps in
+        if (!voice_started && elapsed_ms >= 320) {
+            voice_started = true;
+        }
+        pump_voice();
+
+        // Fade-in (0..280 ms), metallic sheen sweep (280..1250 ms), hold, fade-out (2150..2450 ms)
+        int master_g = 256;
+        if (elapsed_ms < 280) master_g = (elapsed_ms * 256) / 280;
+        else if (elapsed_ms > 2150) master_g = ((kTotalMs - elapsed_ms) * 256) / 300;
+        master_g = std::clamp(master_g, 0, 256);
+
+        // Diagonal sheen band center in logo-local X coordinates
+        const int sheen_x = (elapsed_ms >= 280 && elapsed_ms <= 1350)
+                                ? (-50 + ((elapsed_ms - 280) * (static_cast<int>(retro_art::kSegaW) + 120)) / 1070)
+                                : -9999;
+        const int sub_alpha = (elapsed_ms < 750) ? 0
+                            : (elapsed_ms < 1100) ? ((elapsed_ms - 750) * 256) / 350
+                            : 256;
+
+        const uint16_t bg_px = scale_argb1555(pack_rgb(248, 250, 255), master_g);
+
+        for (int sy = 0; sy < SCREEN_H; sy += STRIP_H) {
+            const int rows = std::min(STRIP_H, SCREEN_H - sy);
+            std::fill(strip.ptr, strip.ptr + rows * SCREEN_W, bg_px);
+
+            for (int dy = 0; dy < rows; ++dy) {
+                const int y = sy + dy;
+                uint16_t* row = strip.ptr + dy * SCREEN_W;
+
+                // Main double-lined Sega-style "GAME BUB"
+                if (y >= oy && y < oy + static_cast<int>(retro_art::kSegaH)) {
+                    const int ly = y - oy;
+                    const int grad = (ly * 256) / std::max<int>(1, retro_art::kSegaH - 1);
+                    const int br0 = 8 + ((28 * grad) >> 8);
+                    const int bg0 = 72 + ((92 * grad) >> 8);
+                    const int bb0 = 192 + ((60 * grad) >> 8);
+                    for (int lx = 0; lx < static_cast<int>(retro_art::kSegaW); ++lx) {
+                        const uint8_t ao = sample_mask4(retro_art::kSegaOuter, retro_art::kSegaW, lx, ly);
+                        if (ao == 0) continue;
+                        const uint8_t ai = sample_mask4(retro_art::kSegaInner, retro_art::kSegaW, lx, ly);
+
+                        int r = br0, g = bg0, b = bb0;
+                        // Classic metallic diagonal highlight sheen
+                        const int dist = std::abs((lx - (ly >> 1)) - sheen_x);
+                        if (dist < 22) {
+                            const int hi = ((22 - dist) * 190) / 22;
+                            r = std::min(255, r + hi);
+                            g = std::min(255, g + hi);
+                            b = std::min(255, b + (hi >> 1));
+                        }
+                        // Crisp white Sega inline channel inside the royal-blue walls
+                        if (ai > 0) {
+                            const int inv = 15 - ai;
+                            r = (r * inv + 248 * ai) / 15;
+                            g = (g * inv + 250 * ai) / 15;
+                            b = (b * inv + 255 * ai) / 15;
+                        }
+                        const int inv_o = 15 - ao;
+                        r = ((248 * inv_o + r * ao) / 15 * master_g) >> 8;
+                        g = ((250 * inv_o + g * ao) / 15 * master_g) >> 8;
+                        b = ((255 * inv_o + b * ao) / 15 * master_g) >> 8;
+                        row[ox + lx] = pack_rgb(r, g, b);
+                    }
+                }
+
+                // Subtitle "GEM OS • 16-BIT"
+                if (sub_alpha > 0 && y >= sy_sub && y < sy_sub + static_cast<int>(retro_art::kSegaSubH)) {
+                    const int ly = y - sy_sub;
+                    for (int lx = 0; lx < static_cast<int>(retro_art::kSegaSubW); ++lx) {
+                        const uint8_t a = sample_mask4(retro_art::kSegaSub, retro_art::kSegaSubW, lx, ly);
+                        if (a == 0) continue;
+                        const int eff = (a * sub_alpha) >> 8;
+                        const int inv = 15 - eff;
+                        const int r = ((248 * inv + 36 * eff) / 15 * master_g) >> 8;
+                        const int g = ((250 * inv + 92 * eff) / 15 * master_g) >> 8;
+                        const int b = ((255 * inv + 184 * eff) / 15 * master_g) >> 8;
+                        row[sx + lx] = pack_rgb(r, g, b);
+                    }
+                }
+            }
+
+            flush_overlay_strip(fpga, strip.ptr, sy);
+            if ((sy & 63) == 32) pump_voice();
+        }
+
+        if (cbs.poll_dock) cbs.poll_dock();
+        if (cbs.poll_skip && cbs.poll_skip()) { skip = true; break; }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+
     pcm.stop(!skip);
-    return true;
+}
+
+// ============================================================================
+// Built-in Demo #3: Game Boy Classic (DMG dot-matrix drop + "ba-DING!")
+// ============================================================================
+void play_gemos_dmg(hal::FpgaBus& fpga,
+                    hal::DacTlv320& dac,
+                    bool pcm_audio_ready,
+                    bool audio_muted,
+                    const BootPlayCallbacks& cbs) {
+    StripBuf strip;
+    if (!strip) return;
+
+    PcmSession pcm(fpga, dac, pcm_audio_ready, audio_muted);
+    const bool audio_on = pcm.start(/*stereo=*/false, rev4::reg::pcm_audio::RATE_24K, 0xEC);
+
+    // Classic DMG 2-note square wave "ba-DING!" (B5 987.77 Hz -> B6 1975.53 Hz)
+    uint32_t sample_idx = 0;
+    uint32_t phase_q16  = 0;
+    bool chime_started  = false;
+    constexpr uint32_t kChimeSamples = 24000u * 95u / 100u; // 0.95 s
+    // phase_inc = freq / 24000 * 65536
+    constexpr uint32_t kIncB5 = 2697u; // 987.77 Hz
+    constexpr uint32_t kIncB6 = 5395u; // 1975.53 Hz
+
+    auto next_dmg_sample = [&]() -> int16_t {
+        const uint32_t s = sample_idx++;
+        if (s >= kChimeSamples) return 0;
+        const bool note2 = (s >= 2520u); // 105 ms B5, then B6
+        phase_q16 += note2 ? kIncB6 : kIncB5;
+        const int32_t sq = (phase_q16 & 0x8000u) ? 1 : -1;
+        int32_t env = 0;
+        if (!note2) {
+            env = 21000;
+        } else {
+            const uint32_t t = s - 2520u;
+            // Crisp DMG hardware envelope decay (~15 steps over 845 ms)
+            const int32_t rem = std::max<int32_t>(0, static_cast<int32_t>(kChimeSamples - 2520u) - static_cast<int32_t>(t));
+            const int64_t frac = (static_cast<int64_t>(rem) * 256) / static_cast<int32_t>(kChimeSamples - 2520u);
+            env = static_cast<int32_t>((22000LL * frac * frac) >> 16);
+        }
+        return static_cast<int16_t>(sq * env);
+    };
+
+    auto pump_chime = [&]() {
+        if (!audio_on || !chime_started || sample_idx >= kChimeSamples) return;
+        const uint32_t free_w = pcm.fifo_free_words();
+        if (free_w < 256) return;
+        const uint32_t rem_w = (kChimeSamples - sample_idx + 1u) / 2u;
+        const uint32_t to_push = std::min<uint32_t>(free_w - 64u, rem_w);
+        uint32_t buf[64];
+        uint32_t done = 0;
+        while (done < to_push) {
+            const uint32_t n = std::min<uint32_t>(to_push - done, 64u);
+            for (uint32_t i = 0; i < n; ++i) {
+                const int16_t s0 = next_dmg_sample();
+                const int16_t s1 = next_dmg_sample();
+                buf[i] = static_cast<uint16_t>(s0) | (static_cast<uint32_t>(static_cast<uint16_t>(s1)) << 16);
+            }
+            pcm.push_words(buf, n);
+            done += n;
+        }
+        pcm.enable_playback();
+    };
+
+    // Classic DMG 4-shade olive LCD palette
+    const uint16_t c_bg_hi  = pack_rgb(155, 188, 15); // #9BBC0F LCD active background
+    const uint16_t c_bg_grd = pack_rgb(143, 176, 15); // subtle dot-matrix grid line
+    const uint16_t c_ink    = pack_rgb(15,  56,  15); // #0F380F crisp DMG dark pixel
+    const uint16_t c_mid    = pack_rgb(48,  98,  48); // #306230 mid shadow
+
+    const int ox = (SCREEN_W - static_cast<int>(retro_art::kDmgW)) / 2;
+    constexpr int kRestY = 102;
+    const int64_t t0_us = esp_timer_get_time();
+    constexpr int kTotalMs = 2350;
+    bool skip = false;
+
+    while (!skip) {
+        const int elapsed_ms = static_cast<int>((esp_timer_get_time() - t0_us) / 1000LL);
+        if (elapsed_ms >= kTotalMs) break;
+
+        // Smooth linear scroll down from top (0..1050 ms), snap to rest + trigger "ba-DING!"
+        int logo_y = kRestY;
+        if (elapsed_ms < 1050) {
+            logo_y = -static_cast<int>(retro_art::kDmgH) +
+                     ((elapsed_ms * (kRestY + static_cast<int>(retro_art::kDmgH))) / 1050);
+        } else if (!chime_started) {
+            chime_started = true;
+        }
+        pump_chime();
+
+        int fade_g = 256;
+        if (elapsed_ms > 2050) fade_g = ((kTotalMs - elapsed_ms) * 256) / 300;
+        fade_g = std::clamp(fade_g, 0, 256);
+
+        const uint16_t bg_p  = scale_argb1555(c_bg_hi, fade_g);
+        const uint16_t grd_p = scale_argb1555(c_bg_grd, fade_g);
+        const uint16_t ink_p = scale_argb1555(c_ink, fade_g);
+        const uint16_t mid_p = scale_argb1555(c_mid, fade_g);
+
+        for (int sy = 0; sy < SCREEN_H; sy += STRIP_H) {
+            const int rows = std::min(STRIP_H, SCREEN_H - sy);
+            for (int dy = 0; dy < rows; ++dy) {
+                const int y = sy + dy;
+                uint16_t* row = strip.ptr + dy * SCREEN_W;
+                const bool grid_row = ((y & 1) == 1);
+                if (grid_row) {
+                    std::fill(row, row + SCREEN_W, grd_p);
+                } else {
+                    for (int x = 0; x < SCREEN_W; ++x) {
+                        row[x] = ((x & 1) == 1) ? grd_p : bg_p;
+                    }
+                }
+
+                // Draw quantized dot-matrix "GAME BUB"
+                if (y >= logo_y && y < logo_y + static_cast<int>(retro_art::kDmgH)) {
+                    const int ly = y - logo_y;
+                    for (int lx = 0; lx < static_cast<int>(retro_art::kDmgW); ++lx) {
+                        const uint8_t a = sample_mask4(retro_art::kDmgLogo, retro_art::kDmgW, lx, ly);
+                        if (a >= 8) {
+                            row[ox + lx] = (grid_row || ((ox + lx) & 1)) ? mid_p : ink_p;
+                        }
+                    }
+                }
+
+                // Subtle "GEM OS" underline bar after landing
+                if (elapsed_ms >= 1050 && y >= 136 && y <= 138) {
+                    const int bx0 = (SCREEN_W - 140) / 2;
+                    for (int x = bx0; x < bx0 + 140; ++x) {
+                        row[x] = (y == 137) ? ink_p : mid_p;
+                    }
+                }
+            }
+            flush_overlay_strip(fpga, strip.ptr, sy);
+            if ((sy & 63) == 32) pump_chime();
+        }
+
+        if (cbs.poll_dock) cbs.poll_dock();
+        if (cbs.poll_skip && cbs.poll_skip()) { skip = true; break; }
+        vTaskDelay(pdMS_TO_TICKS(12));
+    }
+
+    pcm.stop(!skip);
+}
+
+// ============================================================================
+// Built-in Demo #4: PlayStation Prism (3D diamond assembly + lush synth swell)
+// ============================================================================
+void play_gemos_psx(hal::FpgaBus& fpga,
+                    hal::DacTlv320& dac,
+                    bool pcm_audio_ready,
+                    bool audio_muted,
+                    const BootPlayCallbacks& cbs) {
+    StripBuf strip;
+    if (!strip) return;
+
+    PcmSession pcm(fpga, dac, pcm_audio_ready, audio_muted);
+    const bool audio_on = pcm.start(/*stereo=*/false, rev4::reg::pcm_audio::RATE_24K, 0xF0);
+
+    // Iconic PS1-inspired deep resonant F-major-9 glass-pad swell (pure integer LUT synth)
+    struct PsxVoice {
+        uint32_t phase;
+        uint32_t inc;
+        int32_t  gain;
+        uint32_t start_s;
+    };
+    // 24 kHz phase_inc = freq / 24000 * 16777216 (Q24)
+    PsxVoice voices[7] = {
+        { 0,  61051u, 5800,     0u }, // F2  (87.31 Hz) deep sub-bass drone
+        { 0,  91473u, 5200,     0u }, // C3 (130.81 Hz) warm fifth foundation
+        { 0, 122101u, 4200,  3600u }, // F3 (174.61 Hz) octave bloom
+        { 0, 182946u, 3600,  6000u }, // C4 (261.63 Hz) glass middle
+        { 0, 244203u, 3200,  9600u }, // F4 (349.23 Hz)
+        { 0, 274115u, 2800, 13200u }, // G4 (392.00 Hz) sus2 shimmer
+        { 0, 365892u, 2400, 18000u }, // C5 (523.25 Hz) crystalline top bell
+    };
+    uint32_t sample_idx = 0;
+    constexpr uint32_t kTotalAudio = 24000u * 290u / 100u; // 2.90 s
+
+    auto next_psx_sample = [&]() -> int16_t {
+        const uint32_t s = sample_idx++;
+        if (s >= kTotalAudio) return 0;
+        int32_t acc = 0;
+        for (int i = 0; i < 7; ++i) {
+            auto& vc = voices[i];
+            if (s < vc.start_s) continue;
+            const uint32_t age = s - vc.start_s;
+            int32_t env = 256;
+            if (age < 7200u) env = static_cast<int32_t>((age * 256u) / 7200u); // smooth 300 ms swell
+            const uint8_t p1 = static_cast<uint8_t>(vc.phase >> 16);
+            const int32_t w = fast_sin256(p1) + (fast_sin256(static_cast<uint8_t>(p1 << 1)) >> 3);
+            vc.phase += vc.inc;
+            acc += (((w * vc.gain) >> 15) * env) >> 8;
+        }
+        // Master swell & tail fade
+        if (s > 55200u) {
+            const int32_t rem = std::max<int32_t>(0, static_cast<int32_t>(kTotalAudio) - static_cast<int32_t>(s));
+            acc = (acc * rem) / 14400;
+        }
+        return static_cast<int16_t>(std::clamp<int32_t>(acc, -31000, 31000));
+    };
+
+    auto pump_audio = [&]() {
+        if (!audio_on || sample_idx >= kTotalAudio) return;
+        const uint32_t free_w = pcm.fifo_free_words();
+        if (free_w < 256) return;
+        const uint32_t rem_w = (kTotalAudio - sample_idx + 1u) / 2u;
+        const uint32_t to_push = std::min<uint32_t>(free_w - 64u, rem_w);
+        uint32_t buf[64];
+        uint32_t done = 0;
+        while (done < to_push) {
+            const uint32_t n = std::min<uint32_t>(to_push - done, 64u);
+            for (uint32_t i = 0; i < n; ++i) {
+                const int16_t s0 = next_psx_sample();
+                const int16_t s1 = next_psx_sample();
+                buf[i] = static_cast<uint16_t>(s0) | (static_cast<uint32_t>(static_cast<uint16_t>(s1)) << 16);
+            }
+            pcm.push_words(buf, n);
+            done += n;
+        }
+        pcm.enable_playback();
+    };
+
+    pump_audio(); // Pre-fill 341 ms FIFO before frame 0
+
+    const int sub_x = (SCREEN_W - static_cast<int>(retro_art::kPsxSubW)) / 2;
+    const int sub_y = 194;
+    const int64_t t0_us = esp_timer_get_time();
+    constexpr int kTotalMs = 2900;
+    bool skip = false;
+
+    while (!skip) {
+        const int elapsed_ms = static_cast<int>((esp_timer_get_time() - t0_us) / 1000LL);
+        if (elapsed_ms >= kTotalMs) break;
+        pump_audio();
+
+        // Phase 1 (0..1450 ms): Classic warm white screen + golden/orange-red SCE-homage split diamond assembling
+        // Phase 2 (1450..2900 ms): Cross-fade to deep obsidian black with glowing emerald GemOS diamond + title
+        int dark_mix = 0; // 0 = white phase, 256 = obsidian black phase
+        if (elapsed_ms > 1300) {
+            dark_mix = std::clamp(((elapsed_ms - 1300) * 256) / 360, 0, 256);
+        }
+        int master_g = 256;
+        if (elapsed_ms < 250) master_g = (elapsed_ms * 256) / 250;
+        else if (elapsed_ms > 2550) master_g = ((kTotalMs - elapsed_ms) * 256) / 350;
+        master_g = std::clamp(master_g, 0, 256);
+
+        // Diamond half separation eases to 0 by 850 ms
+        int split_px = 0;
+        if (elapsed_ms < 850) {
+            const int rem = 850 - elapsed_ms;
+            split_px = (rem * rem * 28) / (850 * 850);
+        }
+        // Subtle diamond scale pulse
+        const int radius = (elapsed_ms < 700) ? (32 + (elapsed_ms * 28) / 700) : 60;
+        const int cx = SCREEN_W / 2;
+        const int cy = 108;
+
+        const int bg_r = (((244 * (256 - dark_mix) + 8  * dark_mix) >> 8) * master_g) >> 8;
+        const int bg_g = (((244 * (256 - dark_mix) + 10 * dark_mix) >> 8) * master_g) >> 8;
+        const int bg_b = (((240 * (256 - dark_mix) + 18 * dark_mix) >> 8) * master_g) >> 8;
+        const uint16_t bg_px = pack_rgb(bg_r, bg_g, bg_b);
+
+        const int sub_a = (elapsed_ms < 1650) ? 0
+                        : std::clamp(((elapsed_ms - 1650) * 256) / 350, 0, 256);
+
+        for (int sy = 0; sy < SCREEN_H; sy += STRIP_H) {
+            const int rows = std::min(STRIP_H, SCREEN_H - sy);
+            std::fill(strip.ptr, strip.ptr + rows * SCREEN_W, bg_px);
+
+            for (int dy = 0; dy < rows; ++dy) {
+                const int y = sy + dy;
+                uint16_t* row = strip.ptr + dy * SCREEN_W;
+                const int rel_y = y - cy;
+
+                // Render split diamond (two opposing triangles assembling into a faceted prism)
+                if (std::abs(rel_y) <= radius + split_px) {
+                    const int ay_top = std::abs(rel_y + split_px);
+                    const int ay_bot = std::abs(rel_y - split_px);
+
+                    // Upper/left golden-red -> emerald facet
+                    if (rel_y <= -split_px && ay_top <= radius) {
+                        const int half_w = radius - ay_top;
+                        const int x0 = std::max(0, cx - half_w);
+                        const int x1 = std::min(SCREEN_W - 1, cx + half_w);
+                        for (int x = x0; x <= x1; ++x) {
+                            const int rel_x = x - cx;
+                            const bool right_side = (rel_x >= 0);
+                            // Phase 1: classic golden-amber / crimson; Phase 2: luminous cyan / emerald
+                            int r1 = right_side ? 236 : 252;
+                            int g1 = right_side ? 92  : 176;
+                            int b1 = right_side ? 18  : 22;
+                            int r2 = right_side ? 18  : 64;
+                            int g2 = right_side ? 196 : 244;
+                            int b2 = right_side ? 176 : 216;
+                            int r = (((r1 * (256 - dark_mix) + r2 * dark_mix) >> 8) * master_g) >> 8;
+                            int g = (((g1 * (256 - dark_mix) + g2 * dark_mix) >> 8) * master_g) >> 8;
+                            int b = (((b1 * (256 - dark_mix) + b2 * dark_mix) >> 8) * master_g) >> 8;
+                            row[x] = pack_rgb(r, g, b);
+                        }
+                    }
+                    // Lower/right crimson-gold -> deep teal facet
+                    if (rel_y >= split_px && ay_bot <= radius) {
+                        const int half_w = radius - ay_bot;
+                        const int x0 = std::max(0, cx - half_w);
+                        const int x1 = std::min(SCREEN_W - 1, cx + half_w);
+                        for (int x = x0; x <= x1; ++x) {
+                            const int rel_x = x - cx;
+                            const bool right_side = (rel_x >= 0);
+                            int r1 = right_side ? 210 : 244;
+                            int g1 = right_side ? 42  : 124;
+                            int b1 = right_side ? 24  : 18;
+                            int r2 = right_side ? 12  : 24;
+                            int g2 = right_side ? 132 : 168;
+                            int b2 = right_side ? 196 : 232;
+                            int r = (((r1 * (256 - dark_mix) + r2 * dark_mix) >> 8) * master_g) >> 8;
+                            int g = (((g1 * (256 - dark_mix) + g2 * dark_mix) >> 8) * master_g) >> 8;
+                            int b = (((b1 * (256 - dark_mix) + b2 * dark_mix) >> 8) * master_g) >> 8;
+                            row[x] = pack_rgb(r, g, b);
+                        }
+                    }
+                }
+
+                // Subtitle "POWERED BY GEM OS" fading in cleanly during dark phase
+                if (sub_a > 0 && y >= sub_y && y < sub_y + static_cast<int>(retro_art::kPsxSubH)) {
+                    const int ly = y - sub_y;
+                    for (int lx = 0; lx < static_cast<int>(retro_art::kPsxSubW); ++lx) {
+                        const uint8_t a = sample_mask4(retro_art::kPsxSub, retro_art::kPsxSubW, lx, ly);
+                        if (a == 0) continue;
+                        const int eff = (a * sub_a) >> 8;
+                        const int inv = 15 - eff;
+                        const int r = ((bg_r * inv + ((220 * master_g) >> 8) * eff) / 15);
+                        const int g = ((bg_g * inv + ((242 * master_g) >> 8) * eff) / 15);
+                        const int b = ((bg_b * inv + ((255 * master_g) >> 8) * eff) / 15);
+                        row[sub_x + lx] = pack_rgb(r, g, b);
+                    }
+                }
+            }
+
+            flush_overlay_strip(fpga, strip.ptr, sy);
+            if ((sy & 63) == 32) pump_audio();
+        }
+
+        if (cbs.poll_dock) cbs.poll_dock();
+        if (cbs.poll_skip && cbs.poll_skip()) { skip = true; break; }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+
+    pcm.stop(!skip);
 }
 
 } // namespace
@@ -1325,7 +1868,7 @@ bool play_png_sequence_or_static(const std::vector<std::string>& pngs,
 std::vector<BootScreenEntry> scan_boot_screens(bool create_dir_if_missing) {
     std::vector<BootScreenEntry> out;
 
-    // 1. Always include the 3 built-in choices first
+    // 1. Always include built-in choices first (Default + 4 retro demos + Fast Boot)
     {
         BootScreenEntry e{};
         e.id          = "default";
@@ -1338,8 +1881,35 @@ std::vector<BootScreenEntry> scan_boot_screens(bool create_dir_if_missing) {
     {
         BootScreenEntry e{};
         e.id          = "gemos_advance";
-        e.name        = "GemOS Advance [Sample]";
+        e.name        = "GemOS Advance (GBA)";
         e.kind        = BootScreenKind::BuiltinAdvance;
+        e.has_audio   = true;
+        e.is_animated = true;
+        out.push_back(std::move(e));
+    }
+    {
+        BootScreenEntry e{};
+        e.id          = "gemos_sega";
+        e.name        = "Mega Drive (Game Bub!)";
+        e.kind        = BootScreenKind::BuiltinSega;
+        e.has_audio   = true;
+        e.is_animated = true;
+        out.push_back(std::move(e));
+    }
+    {
+        BootScreenEntry e{};
+        e.id          = "gemos_dmg";
+        e.name        = "Game Boy Classic";
+        e.kind        = BootScreenKind::BuiltinDmg;
+        e.has_audio   = true;
+        e.is_animated = true;
+        out.push_back(std::move(e));
+    }
+    {
+        BootScreenEntry e{};
+        e.id          = "gemos_psx";
+        e.name        = "PlayStation Prism";
+        e.kind        = BootScreenKind::BuiltinPsx;
         e.has_audio   = true;
         e.is_animated = true;
         out.push_back(std::move(e));
@@ -1372,22 +1942,33 @@ std::vector<BootScreenEntry> scan_boot_screens(bool create_dir_if_missing) {
         if (::stat(full.c_str(), &st) != 0) continue;
 
         if (S_ISDIR(st.st_mode)) {
-            // Check for boot.gbs or any .png inside folder
+            // Check for valid boot.gbs or any .png inside folder
             const std::string gbs = full + "/boot.gbs";
             const std::string wav = full + "/boot.wav";
             const bool has_gbs = file_exists(gbs);
+            GbsHeader gh{};
+            if (has_gbs && !read_gbs_header(gbs, gh)) {
+                continue; // Skip corrupt/unrecognized boot.gbs folders consistently with standalone .gbs
+            }
             bool has_png = false;
+            bool has_single_named_png = false;
             int  png_cnt = 0;
             if (!has_gbs) {
-                DIR* sub = ::opendir(full.c_str());
-                if (sub) {
-                    while (struct dirent* sde = ::readdir(sub)) {
-                        if (sde->d_name[0] != '.' && ends_with_ci(sde->d_name, ".png")) {
-                            has_png = true;
-                            ++png_cnt;
+                has_single_named_png = file_exists(full + "/splash.png") || file_exists(full + "/boot.png");
+                if (has_single_named_png) {
+                    has_png = true;
+                    png_cnt = 1;
+                } else {
+                    DIR* sub = ::opendir(full.c_str());
+                    if (sub) {
+                        while (struct dirent* sde = ::readdir(sub)) {
+                            if (sde->d_name[0] != '.' && ends_with_ci(sde->d_name, ".png")) {
+                                has_png = true;
+                                ++png_cnt;
+                            }
                         }
+                        ::closedir(sub);
                     }
-                    ::closedir(sub);
                 }
             }
             if (!has_gbs && !has_png) continue;
@@ -1405,16 +1986,13 @@ std::vector<BootScreenEntry> scan_boot_screens(bool create_dir_if_missing) {
                 e.has_audio  = true;
             }
             if (has_gbs) {
-                GbsHeader gh{};
-                if (read_gbs_header(gbs, gh)) {
-                    if (cfg.name.empty() && gh.title[0] != '\0') {
-                        e.name = std::string(gh.title, strnlen(gh.title, sizeof(gh.title)));
-                    }
-                    if (gh.audio_flags & 1u) e.has_audio = true;
-                    e.is_animated = gh.frame_count > 1;
+                if (cfg.name.empty() && gh.title[0] != '\0') {
+                    e.name = std::string(gh.title, strnlen(gh.title, sizeof(gh.title)));
                 }
+                if (gh.audio_flags & 1u) e.has_audio = true;
+                e.is_animated = gh.frame_count > 1;
             } else {
-                e.is_animated = (png_cnt > 1);
+                e.is_animated = !has_single_named_png && (png_cnt > 1);
             }
             custom.push_back(std::move(e));
         } else if (S_ISREG(st.st_mode)) {
@@ -1487,6 +2065,18 @@ bool play_boot_screen(const BootScreenEntry& entry,
 
         case BootScreenKind::BuiltinAdvance:
             play_gemos_advance(fpga, dac, pcm_audio_ready, audio_muted, cbs);
+            return true;
+
+        case BootScreenKind::BuiltinSega:
+            play_gemos_sega(fpga, dac, pcm_audio_ready, audio_muted, cbs);
+            return true;
+
+        case BootScreenKind::BuiltinDmg:
+            play_gemos_dmg(fpga, dac, pcm_audio_ready, audio_muted, cbs);
+            return true;
+
+        case BootScreenKind::BuiltinPsx:
+            play_gemos_psx(fpga, dac, pcm_audio_ready, audio_muted, cbs);
             return true;
 
         case BootScreenKind::CustomGbs:

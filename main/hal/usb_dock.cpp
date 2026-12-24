@@ -672,7 +672,12 @@ esp_err_t run_tusb_op_core0(const tinyusb_config_t* cfg) {
 
 void UsbDock::set_boot_note(const char* note) {
     portENTER_CRITICAL(&s_ring_mux);
-    std::snprintf(s_boot_note, sizeof(s_boot_note), "%s", note ? note : "");
+    if (note && note[0]) {
+        std::strncpy(s_boot_note, note, sizeof(s_boot_note) - 1);
+        s_boot_note[sizeof(s_boot_note) - 1] = '\0';
+    } else {
+        s_boot_note[0] = '\0';
+    }
     portEXIT_CRITICAL(&s_ring_mux);
 }
 

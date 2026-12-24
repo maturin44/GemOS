@@ -837,7 +837,7 @@
   "System Diagnostics...": "시스템 진단...",
   "T-51b Power Armor + V.A.T.S. 95% lock": "T-51b 파워 아머 + V.A.T.S. 95% lock",
   "Target name already exists": "대상 이름이 이미 존재합니다",
-  "Target: ESP32-S3 + Xilinx XC7A35T FPGA": "대상: ESP32-S3 + Xilinx XC7A35T FPGA",
+  "Target: ESP32-S3 + Xilinx XC7A100T FPGA": "대상: ESP32-S3 + Xilinx XC7A100T FPGA",
   "Text Only": "텍스트만",
   "Theme reset to Synthwave": "테마가 Synthwave로 초기화됨",
   "Theme: %s": "테마: %s",
