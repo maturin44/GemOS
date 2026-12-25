@@ -42,7 +42,11 @@ esp_err_t ImuLsm6ds3trc::init(i2c_master_bus_handle_t bus) {
     }
 
     uint8_t c3[2] = {REG_CTRL3_C, 0x54};
-    if ((err = i2c_master_transmit(dev_, c3, 2, 50)) != ESP_OK) return err;
+    if ((err = i2c_master_transmit(dev_, c3, 2, 50)) != ESP_OK) {
+        i2c_master_bus_rm_device(dev_);
+        dev_ = nullptr;
+        return err;
+    }
     ready_ = true;
     ESP_LOGI(TAG, "LSM6DS3TRC ready");
     return ESP_OK;

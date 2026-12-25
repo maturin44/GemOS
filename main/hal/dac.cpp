@@ -79,43 +79,51 @@ esp_err_t DacTlv320::init(i2c_master_bus_handle_t bus) {
 
     reset();
 
+    auto fail_init = [&](esp_err_t e) -> esp_err_t {
+        if (dev_) {
+            i2c_master_bus_rm_device(dev_);
+            dev_ = nullptr;
+        }
+        return e;
+    };
+
     // Clock settings: CODEC_CLKIN = MCLK
-    if ((err = write_reg(0, 0x04, 0x00)) != ESP_OK) return err;
-    if ((err = write_reg(0, 0x0B, static_cast<uint8_t>(0x80 | ndac))) != ESP_OK) return err;
-    if ((err = write_reg(0, 0x0C, static_cast<uint8_t>(0x80 | mdac))) != ESP_OK) return err;
-    if ((err = write_reg(0, 0x0D, static_cast<uint8_t>((dosr >> 8) & 0xFF))) != ESP_OK) return err;
-    if ((err = write_reg(0, 0x0E, static_cast<uint8_t>(dosr & 0xFF))) != ESP_OK) return err;
+    if ((err = write_reg(0, 0x04, 0x00)) != ESP_OK) return fail_init(err);
+    if ((err = write_reg(0, 0x0B, static_cast<uint8_t>(0x80 | ndac))) != ESP_OK) return fail_init(err);
+    if ((err = write_reg(0, 0x0C, static_cast<uint8_t>(0x80 | mdac))) != ESP_OK) return fail_init(err);
+    if ((err = write_reg(0, 0x0D, static_cast<uint8_t>((dosr >> 8) & 0xFF))) != ESP_OK) return fail_init(err);
+    if ((err = write_reg(0, 0x0E, static_cast<uint8_t>(dosr & 0xFF))) != ESP_OK) return fail_init(err);
 
     // Codec interface: DSP, 16-bit, BCLK/WCLK as inputs
-    if ((err = write_reg(0, 0x1B, 0x40)) != ESP_OK) return err;
+    if ((err = write_reg(0, 0x1B, 0x40)) != ESP_OK) return fail_init(err);
 
     // Processing block PRB_P7 + adaptive filtering (matches stock dac.rs)
-    if ((err = write_reg(0, 0x3C, 0x07)) != ESP_OK) return err;
-    if ((err = write_reg(8, 0x01, 0x04)) != ESP_OK) return err;
-    if ((err = set_page(0)) != ESP_OK) return err;
+    if ((err = write_reg(0, 0x3C, 0x07)) != ESP_OK) return fail_init(err);
+    if ((err = write_reg(8, 0x01, 0x04)) != ESP_OK) return fail_init(err);
+    if ((err = set_page(0)) != ESP_OK) return fail_init(err);
 
     // DAC volume control via register
-    if ((err = write_reg(0, 0x74, 0x00)) != ESP_OK) return err;
+    if ((err = write_reg(0, 0x74, 0x00)) != ESP_OK) return fail_init(err);
 
     // Analog blocks: 1.5V common-mode, depop, mixer routing
-    if ((err = write_reg(1, 0x1F, 0x0C)) != ESP_OK) return err;
-    if ((err = write_reg(1, 0x21, 0x3A)) != ESP_OK) return err;
-    if ((err = write_reg(1, 0x23, 0x44)) != ESP_OK) return err;
+    if ((err = write_reg(1, 0x1F, 0x0C)) != ESP_OK) return fail_init(err);
+    if ((err = write_reg(1, 0x21, 0x3A)) != ESP_OK) return fail_init(err);
+    if ((err = write_reg(1, 0x23, 0x44)) != ESP_OK) return fail_init(err);
 
     // Output driver gains (HPL/HPR 0 dB, Speakers +6 dB)
-    if ((err = write_reg(1, 0x28, 0x06)) != ESP_OK) return err;
-    if ((err = write_reg(1, 0x29, 0x06)) != ESP_OK) return err;
-    if ((err = write_reg(1, 0x2A, 0x04)) != ESP_OK) return err;
-    if ((err = write_reg(1, 0x2B, 0x04)) != ESP_OK) return err;
+    if ((err = write_reg(1, 0x28, 0x06)) != ESP_OK) return fail_init(err);
+    if ((err = write_reg(1, 0x29, 0x06)) != ESP_OK) return fail_init(err);
+    if ((err = write_reg(1, 0x2A, 0x04)) != ESP_OK) return fail_init(err);
+    if ((err = write_reg(1, 0x2B, 0x04)) != ESP_OK) return fail_init(err);
 
     // Digital volume 0 dB
-    if ((err = write_reg(0, 0x41, 0x00)) != ESP_OK) return err;
-    if ((err = write_reg(0, 0x42, 0x00)) != ESP_OK) return err;
+    if ((err = write_reg(0, 0x41, 0x00)) != ESP_OK) return fail_init(err);
+    if ((err = write_reg(0, 0x42, 0x00)) != ESP_OK) return fail_init(err);
 
     // Power up DAC L/R channels
-    if ((err = write_reg(0, 0x3F, 0xD4)) != ESP_OK) return err;
+    if ((err = write_reg(0, 0x3F, 0xD4)) != ESP_OK) return fail_init(err);
 
-    if ((err = configure_headphone_detection(true)) != ESP_OK) return err;
+    if ((err = configure_headphone_detection(true)) != ESP_OK) return fail_init(err);
 
     ESP_LOGI(TAG, "TLV320DAC3101 initialized");
     return ESP_OK;

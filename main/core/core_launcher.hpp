@@ -11,6 +11,7 @@
 #include "hal/lcd_ili9806e.hpp"
 #include "hal/lk_cart_client.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <span>
@@ -58,10 +59,11 @@ public:
     // Resolves /sdcard/system/<name> first, then internal flash /system/<name>
     static std::string resolve_system_file(const char* filename);
 
-    // Programs boot.bit.hs (or embedded boot_crt.bit.hs when Pip-Boy CRT theme is active)
+    // Programs unified Vivado boot.bit.hs (with CRT1+PCM1 audio; falls back to internal /system/boot.bit.hs)
     void      set_use_crt_boot(bool enable) { use_crt_boot_ = enable; }
     bool      use_crt_boot() const { return use_crt_boot_; }
     bool      is_crt_boot_active() const { return crt_boot_active_; }
+    bool      is_pcm_boot_active() const { return pcm_boot_active_; }
     uint32_t  crt_boot_generation() const { return crt_boot_gen_; }
     esp_err_t load_boot_menu();
 
@@ -123,6 +125,33 @@ public:
     esp_err_t apply_dmg_palette_live(int palette_idx);
     esp_err_t apply_gb_cart_dmg_mode_live(bool dmg);
     esp_err_t apply_gba_gbp_live(bool enabled);
+
+    // [GHogan42] Display tuning:
+    // - White-Point Fix (0:None, 1:D75, 2:Custom 1, 3:Custom 2, 4:D65): composes directly into
+    //   the GB/GBC/GBA ColorCorrection 3x3 matrix on stock/RA-taps bitstreams (LCD only, neutral on HDMI),
+    //   and automatically defers to the hardware WhitePointFix register when a patched bitstream is loaded.
+    // - Pixel FX: requires a core bitstream built with fpga/ghogan42_display/ (auto-detected via 0x1020).
+    void set_gh_color_fix(int mode)    { gh_color_fix_ = std::clamp(mode, 0, 4); }
+    void set_gh_pixel_fx_gb(int mode)  { gh_fx_gb_  = std::clamp(mode, 0, 6); }
+    void set_gh_pixel_fx_gba(int mode) { gh_fx_gba_ = std::clamp(mode, 0, 5); }
+    int  gh_color_fix() const          { return gh_color_fix_; }
+    int  gh_pixel_fx_gb() const        { return gh_fx_gb_; }
+    int  gh_pixel_fx_gba() const       { return gh_fx_gba_; }
+    // -1 = not probed yet (no core started since boot), 0 = stock bitstream, 1 = patched bitstream.
+    int  gh_display_support() const    { return gh_fpga_support_; }
+    // True when the running core is a GB/GBC/GBA core on a patched bitstream (pixel effects usable).
+    bool supports_gh_pixel_fx() const {
+        return running_ && gh_fpga_support_ == 1 &&
+               (active_sys_ == SystemType::GB || active_sys_ == SystemType::GBC || active_sys_ == SystemType::GBA);
+    }
+    // Works live on ALL GB/GBC/GBA cores (via ColorCorrection matrix LUT) and on any patched FPGA core.
+    bool supports_gh_color_fix() const {
+        if (!running_) return false;
+        if (gh_fpga_support_ == 1) return true;
+        return active_sys_ == SystemType::GB || active_sys_ == SystemType::GBC || active_sys_ == SystemType::GBA;
+    }
+    // Probes for the patched registers (write/read-back) and applies current color fix / pixel FX.
+    esp_err_t apply_gh_display();
     esp_err_t set_active_rtc_override(RtcOverride mode);
     void      reload_overrides() { overrides_.load(); }
 
@@ -304,6 +333,11 @@ private:
     int           color_profile_{1};
     int           active_color_profile_{1};
     bool          gba_gbp_{true};
+    int           gh_color_fix_{0};
+    int           gh_fx_gb_{0};
+    int           gh_fx_gba_{0};
+    int           gh_fpga_support_{-1};
+    bool          gh_matrix_wp_active_{false};
 
     // Active ROM SDRAM geometry, VBlank IRQ telemetry, FPGA stall delta, and session cheats
     uint32_t      active_rom_sdram_base_{0x3000'0000};
@@ -365,6 +399,7 @@ private:
     bool                                          active_cart_powered_{false};
     bool                                          use_crt_boot_{false};
     bool                                          crt_boot_active_{false};
+    bool                                          pcm_boot_active_{false};
     uint32_t                                      crt_boot_gen_{0};
 
     esp_err_t reprogram_with_lcd_guard_impl(const std::function<esp_err_t()>& prog_fn,
@@ -372,9 +407,6 @@ private:
                                             bool defer_backlight = false);
     esp_err_t reprogram_with_lcd_guard(const std::string& bit_path, uint32_t sysclk_hz,
                                        bool defer_backlight = false);
-    esp_err_t reprogram_with_lcd_guard_mem(const uint8_t* data, size_t size, bool is_hs,
-                                           const char* label, bool is_boot_core,
-                                           uint32_t sysclk_hz, bool defer_backlight = false);
     void      apply_dock_fpga_reg();
     void      ensure_lcd_backlight_ready();
     void      clear_overlay_fast();
@@ -412,7 +444,8 @@ private:
         FullCrcAndMd5 = 1,
         FastMd5Only   = 2,
     };
-    bool      read_physical_gba_cart(uint8_t out_hdr[192], PhysicalCartInfo& out_cart, GbaCartScanMode mode);
+    bool      read_physical_gba_cart(uint8_t out_hdr[192], PhysicalCartInfo& out_cart, GbaCartScanMode mode,
+                                     bool* out_cart_present = nullptr);
     esp_err_t write_dmg_palette(int palette_idx);
     esp_err_t write_color_correction(uint32_t base_addr, int profile_idx);
     void      write_gb_rtc_from_save_or_localtime();

@@ -22,7 +22,6 @@ public:
 
     // Supports both uncompressed .bit and Heatshrink-compressed .bit.hs (W=9, L=6)
     esp_err_t program_from_file(const char* path);
-    esp_err_t program_from_memory(const uint8_t* data, size_t size, bool is_hs, const char* label);
 
     esp_err_t write_u32(uint32_t addr, uint32_t value);
     esp_err_t read_u32(uint32_t addr, uint32_t& out_value);
@@ -35,6 +34,11 @@ public:
 
     void set_system_clock_hz(uint32_t hz) { sysclk_hz_ = hz; }
     uint32_t system_clock_hz() const { return sysclk_hz_; }
+
+    // Quantize a requested QSPI clock down to the actual SPI2 hardware tier (20/16/10/4/2 MHz),
+    // and step strictly down one tier on overflow/rejection retry (returns 0 if already at 2 MHz).
+    static uint32_t quantize_clock_hz(uint32_t max_hz);
+    static uint32_t next_slower_hz(uint32_t cur_hz);
 
 private:
     static constexpr uint32_t MAX_READ_HZ    = 10'000'000;

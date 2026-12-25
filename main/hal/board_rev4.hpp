@@ -68,6 +68,11 @@ namespace reg {
     constexpr uint32_t CTRL_FOCUS         = 0xF100'1010;
     constexpr uint32_t CTRL_VIBRATE       = 0xF100'1014;
     constexpr uint32_t CTRL_VIDEO_FILTER  = 0xF100'1018;
+    // [GHogan42] Display registers. Only present in bitstreams built with fpga/ghogan42_display/ patch
+    // (stock framework bitstreams ignore writes and read back 0).
+    constexpr uint32_t CTRL_GH_COLOR_FIX    = 0xF100'1020; // 0=None 1=D75 2=Custom1 3=Custom2
+    constexpr uint32_t CTRL_GH_PIXEL_EFFECT = 0xF100'1024; // hw mode 0..11 (see core_launcher)
+    constexpr uint32_t CTRL_GH_DMG_SHADOW_BG= 0xF100'1028; // 0x00RRGGBB DMG shadow background
 
     constexpr uint32_t CTRL_CMD_HOST      = 0xF100'1100;
     constexpr uint32_t CTRL_CMD_CORE      = 0xF100'1104;
@@ -101,7 +106,7 @@ namespace reg {
         constexpr uint32_t CORE_REQUEST       = 1u << 4;
     } // namespace irq
 
-    // Custom Pip-Boy CRT menu bitstream (boot_crt.bit.hs) hardware audio synth
+    // Unified Vivado boot.bit.hs Pip-Boy CRT hardware audio synth (CRT1)
     namespace crt_audio {
         constexpr uint32_t BASE           = 0x0700'0000;
         constexpr uint32_t MAGIC          = BASE + 0x00;
@@ -123,6 +128,26 @@ namespace reg {
         constexpr uint32_t SFX_CONFIRM    = 4u;
         constexpr uint32_t SFX_BACK       = 5u;
     } // namespace crt_audio
+
+    // Unified launcher bitstream hardware PCM audio FIFO (0x0700_0020..0x0700_1FFF)
+    namespace pcm_audio {
+        constexpr uint32_t BASE           = 0x0700'0000;
+        constexpr uint32_t MAGIC          = BASE + 0x0020;
+        constexpr uint32_t CTRL           = BASE + 0x0024;
+        constexpr uint32_t STATUS         = BASE + 0x0028;
+        constexpr uint32_t DATA_WINDOW    = BASE + 0x1000; // 4 KiB burst-write window (up to 1024 words/xfer)
+
+        constexpr uint32_t MAGIC_EXPECTED = 0x5043'4D31; // "PCM1"
+        constexpr uint32_t CTRL_EN        = 1u << 0;
+        constexpr uint32_t CTRL_STEREO    = 1u << 1;
+        constexpr uint32_t RATE_48K       = 0u << 2;
+        constexpr uint32_t RATE_24K       = 1u << 2;
+        constexpr uint32_t RATE_16K       = 2u << 2;
+        constexpr uint32_t RATE_12K       = 3u << 2;
+        constexpr uint32_t CTRL_CLEAR     = 1u << 4;
+        constexpr uint32_t VOL_SHIFT      = 8u;
+        constexpr uint32_t FIFO_CAPACITY  = 4096u; // 32-bit words (8192 mono or 4096 stereo samples)
+    } // namespace pcm_audio
 } // namespace reg
 
 // --- ARGB1555 Pixel Helper ---

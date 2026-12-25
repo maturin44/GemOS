@@ -102,6 +102,22 @@ uint8_t FpgaBus::make_cmd(bool read, WordSize ws, bool swap, bool inc) {
          | QUAD_WIDTH_BITS;
 }
 
+uint32_t FpgaBus::quantize_clock_hz(uint32_t max_hz) {
+    if (max_hz >= 20'000'000u) return 20'000'000u;
+    if (max_hz >= 16'000'000u) return 16'000'000u;
+    if (max_hz >= 10'000'000u) return 10'000'000u;
+    if (max_hz >=  4'000'000u) return  4'000'000u;
+    return 2'000'000u;
+}
+
+uint32_t FpgaBus::next_slower_hz(uint32_t cur_hz) {
+    const uint32_t q = quantize_clock_hz(cur_hz);
+    if (q >= 16'000'000u) return 10'000'000u;
+    if (q >= 10'000'000u) return  4'000'000u;
+    if (q >=  4'000'000u) return  2'000'000u;
+    return 0u;
+}
+
 spi_device_handle_t FpgaBus::select_device(uint32_t max_hz) const {
     // Cap QSPI data clock at 20 MHz (80 MHz APB / 4 = clean 50% duty cycle).
     // Rev 4 routes SPI2 through the ESP32-S3 GPIO matrix into SpiReceiverFifo's
@@ -224,7 +240,7 @@ esp_err_t FpgaBus::write_input_slot(size_t slot_idx, const uint32_t words[3]) {
 
 esp_err_t FpgaBus::write_overlay(uint32_t byte_offset, std::span<const uint16_t> pixels) {
     // 16 bits/transfer (4 QSPI clocks), 2 sysclk cycles/transfer -> keep >= 1.5x margin below sysclk/2.
-    // At 16.78 MHz (boot/boot_crt/GBA), 20 MHz QSPI = 5.0 M px/s vs 8.39 M px/s drain (1.68x margin).
+    // At 16.78 MHz (boot/GBA), 20 MHz QSPI = 5.0 M px/s vs 8.39 M px/s drain (1.68x margin).
     const uint32_t max_hz = (sysclk_hz_ >= 16'000'000u) ? 20'000'000u
                           : (sysclk_hz_ >= 12'000'000u ? 16'000'000u
                           : (sysclk_hz_ >=  8'000'000u ? 10'000'000u : 4'000'000u));
@@ -241,16 +257,6 @@ esp_err_t FpgaBus::program_from_file(const char* path) {
     size_t plen = std::strlen(path);
     bool is_hs = (plen >= 3 && std::strcmp(path + plen - 3, ".hs") == 0);
     return program_from_stream(f, is_hs, path);
-}
-
-esp_err_t FpgaBus::program_from_memory(const uint8_t* data, size_t size, bool is_hs, const char* label) {
-    if (!data || size == 0) return ESP_ERR_INVALID_ARG;
-    FILE* f = fmemopen(const_cast<uint8_t*>(data), size, "rb");
-    if (!f) {
-        ESP_LOGE(TAG, "fmemopen failed for %s", label ? label : "embedded");
-        return ESP_ERR_NO_MEM;
-    }
-    return program_from_stream(f, is_hs, label ? label : "embedded");
 }
 
 esp_err_t FpgaBus::program_from_stream(FILE* raw_f, bool is_hs, const char* path) {

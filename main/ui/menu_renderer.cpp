@@ -1,4 +1,5 @@
 #include "ui/menu_renderer.hpp"
+#include "ui/boot_screen.hpp"
 #include "ui/crt_warp_lut.hpp"
 #include "ui/mascot_art.hpp"
 #include "ui/theme_art.hpp"
@@ -66,13 +67,13 @@ bool MenuRenderer::ensure_strip() {
     // Probe first: during a game launch the heap can be too fragmented for the strip. That only costs the loading
     // progress bar, so report it once per outage instead of failing (and logging) an allocation on every redraw.
     const size_t strip_bytes = static_cast<size_t>(WIDTH) * STRIP_H * sizeof(uint16_t);
-    if (heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL) < strip_bytes) {
-        static bool s_warned = false;
-        if (!s_warned) {
-            s_warned = true;
+    const size_t largest_dma = heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    if (largest_dma < strip_bytes) {
+        if (!strip_warned_) {
+            strip_warned_ = true;
             ESP_LOGW(TAG, "UI strip unavailable (need %u B, largest DMA block=%u); skipping on-screen progress",
                      static_cast<unsigned>(strip_bytes),
-                     static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL)));
+                     static_cast<unsigned>(largest_dma));
         }
         return false;
     }
@@ -81,16 +82,18 @@ bool MenuRenderer::ensure_strip() {
                          MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
     if (!strip_) {
         ESP_LOGW(TAG, "UI strip alloc failed (%u B, free=%u, largest=%u)",
-                 static_cast<unsigned>(static_cast<size_t>(WIDTH) * STRIP_H * sizeof(uint16_t)),
+                 static_cast<unsigned>(strip_bytes),
                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
                  static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
         return false;
     }
+    strip_warned_ = false;
     return true;
 }
 
 void MenuRenderer::release_strip() {
     if (cap_fp_) return; // Do not release while streaming a screenshot
+    strip_warned_ = false;
     release_crt_frame_buffers();
     release_art_cache();
     if (strip_) {
@@ -3516,7 +3519,7 @@ void MenuRenderer::render_about(hal::FpgaBus& fpga, int scroll_offset, int& out_
     const AboutLine kLines[] = {
         { "GEM OS v" GEM_OS_VERSION,                                            p.accent },
         { TRW("Community Firmware for Game Bub (Rev 4)", 43),                   p.text },
-        { TRW("Target: ESP32-S3 + Xilinx XC7A35T FPGA", 43),                    p.dim },
+        { TRW("Target: ESP32-S3 + Xilinx XC7A100T FPGA", 43),                   p.dim },
         { "",                                                                   p.dim },
         { TRW("CREDITS", 43),                                                   p.green },
         { TRW("Created by the Game Bub Community", 43),                         p.text },
@@ -3526,6 +3529,10 @@ void MenuRenderer::render_about(hal::FpgaBus& fpga, int scroll_offset, int& out_
         { TRW("Game Bub Open-Source FPGA Handheld", 43),                        p.text },
         { TRW("by Eli Lipsitz (github.com/elipsitz/gamebub)", 44),              p.dim },
         { TRW("Hardware bring-up, FPGA bus, GB/GBA cores", 43),                 p.dim },
+        { "",                                                                   p.dim },
+        { "FX / WHITE BALANCE",                                                 p.green },
+        { "Color temp, white balance & FPGA pixel FX",                          p.text },
+        { "by ghogan42 (github.com/ghogan42/gamebub)",                          p.dim },
         { "",                                                                   p.dim },
         { TRW("LIBRARIES & LICENSES", 43),                                      p.green },
         { TRW("SameBoy Boot ROMs & Cult-of-GBA-BIOS - MIT", 43),                p.dim },
@@ -5027,6 +5034,11 @@ void MenuRenderer::draw_settings_row_in_strip(int sy, int ry, SettingsItem item,
             draw_text_in_strip(sy, 166, ry + 1, st.gba_gbp ? TRW("[ ON  ]", 16) : TRW("[ OFF ]", 16),
                                st.gba_gbp ? c_good : c_dim, 22);
             break;
+        case SettingsItem::AutoBootCart:
+            draw_text_in_strip(sy, 18, ry + 1, "Auto-Boot Cart", c_text, 18);
+            draw_text_in_strip(sy, 166, ry + 1, st.auto_boot_cart ? TRW("[ ON  ]", 16) : TRW("[ OFF ]", 16),
+                               st.auto_boot_cart ? c_good : c_dim, 22);
+            break;
         case SettingsItem::DockScreen:
             draw_text_in_strip(sy, 18, ry + 1, TRW("Dock Display", 18), c_text, 18);
             draw_text_in_strip(sy, 166, ry + 1,
@@ -5105,6 +5117,17 @@ void MenuRenderer::draw_settings_row_in_strip(int sy, int ry, SettingsItem item,
         case SettingsItem::FactoryReset:
             draw_text_in_strip(sy, 18, ry + 1, TRW("Factory Reset...", 41), c_warn, 41);
             break;
+        case SettingsItem::GhDisplay:
+            draw_text_in_strip(sy, 18, ry + 1, "FX / White Balance...", c_accent, 41);
+            draw_text_in_strip(sy, 336, ry + 1, ">", c_dim, 1);
+            break;
+        case SettingsItem::BootScreen: {
+            draw_text_in_strip(sy, 18, ry + 1, "Boot Screen...", c_accent, 18);
+            const char* bname = st.boot_screen_name.empty() ? "Default" : st.boot_screen_name.c_str();
+            draw_text_in_strip(sy, 166, ry + 1, bname, c_text, 20);
+            draw_text_in_strip(sy, 336, ry + 1, ">", c_dim, 1);
+            break;
+        }
         case SettingsItem::Language:
             draw_text_in_strip(sy, 18, ry + 1, TRW("Language...", 18), c_accent, 18);
             draw_text_in_strip(sy, 166, ry + 1, i18n::language_native_name(i18n::language()), c_text, 20);
@@ -5605,12 +5628,24 @@ void MenuRenderer::render_settings_category(hal::FpgaBus& fpga,
             (selected_row >= 0 && selected_row < static_cast<int>(items.size()))
                 ? items[static_cast<size_t>(selected_row)]
                 : SettingsItem::Volume;
-        if (cur_item == SettingsItem::UiTheme) {
+        if (cur_item == SettingsItem::BootScreen) {
+            info_line = "Custom .gbs boot screens (/bootscreens)";
+        } else if (cur_item == SettingsItem::UiTheme) {
             info_line = TRW("Press A to browse 13 themes & preview", 41);
         } else if (cur_item == SettingsItem::PipBoyOptions) {
             info_line = TRW("Pip-Boy color, CRT sound & box-art filter", 41);
         } else {
             info_line = TRW("Home Style: Modern / Classic / Minimal", 41);
+        }
+    } else if (cat == SettingsCategory::Emulation) {
+        const SettingsItem cur_item =
+            (selected_row >= 0 && selected_row < static_cast<int>(items.size()))
+                ? items[static_cast<size_t>(selected_row)]
+                : SettingsItem::DmgPalette;
+        if (cur_item == SettingsItem::GhDisplay) {
+            info_line = "Color temp, white balance & FPGA pixel FX";
+        } else if (cur_item == SettingsItem::AutoBootCart) {
+            info_line = "Boot cart on power-on (Hold B for GemOS)";
         }
     } else if (cat == SettingsCategory::System) {
         const SettingsItem cur_item =
@@ -5627,6 +5662,12 @@ void MenuRenderer::render_settings_category(hal::FpgaBus& fpga,
     }
     const char* ftr_txt = TRW("L/R:Adjust  A:Select  SEL:Shot  B:Back", 43);
 
+    constexpr size_t kMaxVis = 8;
+    size_t scroll_start = 0;
+    if (items.size() > kMaxVis && selected_row >= static_cast<int>(kMaxVis)) {
+        scroll_start = static_cast<size_t>(selected_row) - (kMaxVis - 1);
+    }
+
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
         fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg_dark);
         fill_rect_in_strip(sy, 0, 0, WIDTH, 21, p.bar_dk);
@@ -5634,9 +5675,10 @@ void MenuRenderer::render_settings_category(hal::FpgaBus& fpga,
         draw_text_in_strip(sy, 8, 7, title, accent, 40);
         draw_header_theme_badge_right(sy);
 
-        for (size_t i = 0; i < items.size() && i < 8; ++i) {
-            const int ry = 32 + static_cast<int>(i) * 20;
-            draw_settings_row_in_strip(sy, ry, items[i], static_cast<int>(i) == selected_row, st);
+        for (size_t vi = 0; vi < kMaxVis && (scroll_start + vi) < items.size(); ++vi) {
+            const size_t idx = scroll_start + vi;
+            const int ry = 32 + static_cast<int>(vi) * 20;
+            draw_settings_row_in_strip(sy, ry, items[idx], static_cast<int>(idx) == selected_row, st);
         }
 
         if (!info_line.empty()) {
@@ -5700,6 +5742,147 @@ void MenuRenderer::render_hud_config(hal::FpgaBus& fpga, const PerfOsdConfig& cf
                 : ((i >= 1 && i <= 3) ? p.accent : (rows[i].is_on ? p.fill : p.dim));
             draw_text_in_strip(sy, 184, ry + 1, rows[i].value.c_str(), vcol, 20);
         }
+
+        draw_footer_bar(sy, ftr_txt);
+        draw_overlays_in_strip(sy);
+        flush_strip(fpga, sy);
+    }
+}
+
+// [GHogan42] Display Tuning: panel color temperature, FPGA white-point fix and GB/GBA pixel effects.
+// Ideas, panel-gamma research and FPGA logic by ghogan42 (github.com/ghogan42/gamebub). These strings are
+// proper nouns / technical terms and are deliberately not run through the i18n tables.
+void MenuRenderer::render_gh_display(hal::FpgaBus& fpga, const GhDisplayView& view, int selected_row) {
+    if (!ensure_strip()) return;
+    const auto& p = pal();
+
+    struct Row { const char* label; std::string value; };
+    const Row rows[4] = {
+        { "Color Temperature",   "< " + view.temp_label   + " >" },
+        { "White Balance",       "< " + view.fix_label    + " >" },
+        { "GB/GBC Pixel FX",     "< " + view.fx_gb_label  + " >" },
+        { "GBA Pixel FX",        "< " + view.fx_gba_label + " >" },
+    };
+    const char* hdr_txt = "SETTINGS > FX / WHITE BALANCE";
+    const char* ftr_txt = "L/R:Adjust  SEL:Shot  B:Back";
+
+    const char* info = "";
+    switch (selected_row) {
+        case 0: info = "Panel gamma (Rev 4). Live; all cores + UI."; break;
+        case 1: info = "Rev 4 LCD white balance (live in GB/GBA)."; break;
+        case 2: info = "GB/GBC LCD grid, interlace & shadow FX."; break;
+        case 3: info = "GBA LCD grid, interlace & scanline FX."; break;
+        default: break;
+    }
+    const char* fpga_txt = (view.fpga_support == 0)
+                               ? "Color Temp + White Balance live (stock core)"
+                               : "Hardware Pixel FX ready (live in Pause Menu)";
+    const uint16_t fpga_col = (view.fpga_support == 0) ? p.accent : p.fill;
+
+    for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg_dark);
+        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, p.bar_dk);
+        draw_header_divider(sy, 21, p.accent, p.accent2);
+        draw_text_in_strip(sy, 8, 7, hdr_txt, p.accent, 40);
+        draw_header_theme_badge_right(sy);
+
+        for (int i = 0; i < 4; ++i) {
+            const int ry = 32 + i * 20;
+            const bool sel = (i == selected_row);
+            if (sel) {
+                fill_rect_in_strip(sy, 10, ry - 2, 340, 14, p.sel_dk);
+                fill_rect_in_strip(sy, 10, ry - 2, 3, 14, p.sel_bar);
+            }
+            draw_text_in_strip(sy, 18, ry + 1, rows[i].label, sel ? p.sel_text : p.text, 21);
+            draw_text_in_strip(sy, 190, ry + 1, rows[i].value.c_str(), sel ? p.sel_accent : p.accent, 20);
+        }
+
+        draw_text_in_strip(sy, 18, 128, fpga_txt, fpga_col, 44);
+
+        fill_rect_in_strip(sy, 10, 194, 340, 20, p.panel);
+        fill_rect_in_strip(sy, 10, 194, 340, 1, p.border);
+        draw_text_in_strip(sy, 18, 200, info, p.dim, 41);
+
+        draw_footer_bar(sy, ftr_txt);
+        draw_overlays_in_strip(sy);
+        flush_strip(fpga, sy);
+    }
+}
+
+void MenuRenderer::render_boot_screen_picker(hal::FpgaBus& fpga,
+                                             const std::vector<BootScreenEntry>& entries,
+                                             int selected_row,
+                                             const std::string& active_id,
+                                             bool pcm_audio_ready) {
+    if (!ensure_strip()) return;
+    const auto& p = pal();
+
+    const char* hdr_txt = "SETTINGS > BOOT SCREEN";
+    const char* ftr_txt = "A:Select  X:Preview  Y:Rescan  B:Back";
+
+    const size_t total = entries.size();
+    const int sel_clamped = (total > 0) ? std::clamp(selected_row, 0, static_cast<int>(total) - 1) : 0;
+    constexpr size_t kVisRows = 7;
+    size_t start = 0;
+    if (total > kVisRows && static_cast<size_t>(sel_clamped) >= kVisRows) {
+        start = static_cast<size_t>(sel_clamped) - (kVisRows - 1);
+    }
+
+    size_t custom_cnt = 0;
+    for (const auto& e : entries) {
+        if (e.kind == BootScreenKind::CustomGbs) {
+            ++custom_cnt;
+        }
+    }
+
+    char info_buf[64];
+    std::snprintf(info_buf, sizeof(info_buf), "SD /bootscreens (.gbs): %u | Audio: %s",
+                  static_cast<unsigned>(custom_cnt),
+                  pcm_audio_ready ? "OK" : "OFF");
+
+    auto badge_for = [](const BootScreenEntry& e) -> const char* {
+        switch (e.kind) {
+            case BootScreenKind::BuiltinDefault: return "THEME";
+            case BootScreenKind::BuiltinAdvance: return "GBA+SFX";
+            case BootScreenKind::BuiltinSega:    return "MD+VOX";
+            case BootScreenKind::BuiltinDmg:     return "DMG+SFX";
+            case BootScreenKind::BuiltinPsx:     return "PSX+SFX";
+            case BootScreenKind::BuiltinNone:    return "FAST";
+            case BootScreenKind::CustomGbs:      return e.has_audio ? "GBS+SFX" : "GBS";
+        }
+        return "";
+    };
+
+    for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
+        fill_rect_in_strip(sy, 0, sy, WIDTH, STRIP_H, p.bg_dark);
+        fill_rect_in_strip(sy, 0, 0, WIDTH, 21, p.bar_dk);
+        draw_header_divider(sy, 21, p.accent, p.accent2);
+        draw_text_in_strip(sy, 8, 7, hdr_txt, p.accent, 40);
+        draw_header_theme_badge_right(sy);
+
+        for (size_t vi = 0; vi < kVisRows && (start + vi) < total; ++vi) {
+            const size_t idx = start + vi;
+            const auto& e = entries[idx];
+            const int ry = 30 + static_cast<int>(vi) * 20;
+            const bool sel = (static_cast<int>(idx) == sel_clamped);
+            const bool is_active = (e.id == active_id);
+
+            if (sel) {
+                fill_rect_in_strip(sy, 10, ry - 2, 340, 14, p.sel_dk);
+                fill_rect_in_strip(sy, 10, ry - 2, 3, 14, p.sel_bar);
+            }
+            draw_text_in_strip(sy, 16, ry + 1, is_active ? "*" : " ", is_active ? p.green : p.dim, 1);
+            draw_text_in_strip(sy, 28, ry + 1, e.name.c_str(), sel ? p.sel_text : (is_active ? p.accent : p.text), 27);
+            const char* bdg = badge_for(e);
+            const uint16_t bdg_col = sel ? p.sel_accent : (e.has_audio ? p.green : p.dim);
+            draw_text_in_strip(sy, 280, ry + 1, bdg, bdg_col, 8);
+        }
+
+        draw_text_in_strip(sy, 18, 174, "Drop .gbs in /bootscreens (BootCreator!)", p.dim, 41);
+
+        fill_rect_in_strip(sy, 10, 194, 340, 20, p.panel);
+        fill_rect_in_strip(sy, 10, 194, 340, 1, p.border);
+        draw_text_in_strip(sy, 18, 200, info_buf, pcm_audio_ready ? p.accent : p.amber, 41);
 
         draw_footer_bar(sy, ftr_txt);
         draw_overlays_in_strip(sy);

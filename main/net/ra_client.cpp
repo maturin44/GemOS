@@ -33,15 +33,11 @@ static constexpr const char* TAG = "ra_client";
 #define RA_LOGI(fmt, ...) ESP_LOGI(TAG, fmt, ##__VA_ARGS__)
 #define RA_LOGW(fmt, ...) ESP_LOGW(TAG, fmt, ##__VA_ARGS__)
 #define RA_LOGE(fmt, ...) ESP_LOGE(TAG, fmt, ##__VA_ARGS__)
-static constexpr const char* RA_TMP_RESP_PATH   = "/sdcard/.gemos_ra_resp.tmp";
-static constexpr const char* RA_TMP_COMP_PATH   = "/sdcard/.gemos_ra_comp.tmp";
 static constexpr const char* RA_OFFLINE_Q_PATH  = "/sdcard/system/ra_queue.dat";
 #else
 #define RA_LOGI(fmt, ...) ((void)0)
 #define RA_LOGW(fmt, ...) ((void)0)
 #define RA_LOGE(fmt, ...) ((void)0)
-static constexpr const char* RA_TMP_RESP_PATH   = "/tmp/gemos_ra_resp_test.tmp";
-static constexpr const char* RA_TMP_COMP_PATH   = "/tmp/gemos_ra_comp_test.tmp";
 static constexpr const char* RA_OFFLINE_Q_PATH  = "/tmp/gemos_ra_queue_test.dat";
 #endif
 
@@ -49,6 +45,24 @@ static constexpr const char* NVS_RA_NS          = "ra_cfg";
 static constexpr size_t      RA_INLINE_MAX_B    = 8 * 1024;
 static constexpr size_t      RA_RP_STRIP_THRESH = 24 * 1024;
 static constexpr size_t      RA_MAX_LOAD_MEM_B  = 120 * 1024;
+
+std::atomic<uint32_t> s_ra_tmp_seq{0};
+
+void make_ra_tmp_paths(std::string& raw_out, std::string& comp_out) {
+    const uint32_t id = s_ra_tmp_seq.fetch_add(1, std::memory_order_relaxed) + 1u;
+    char buf[64];
+#ifndef GEMOS_RA_HOST_TEST
+    std::snprintf(buf, sizeof(buf), "/sdcard/.gemos_ra_r%lu.tmp", static_cast<unsigned long>(id));
+    raw_out = buf;
+    std::snprintf(buf, sizeof(buf), "/sdcard/.gemos_ra_c%lu.tmp", static_cast<unsigned long>(id));
+    comp_out = buf;
+#else
+    std::snprintf(buf, sizeof(buf), "/tmp/gemos_ra_r%lu_test.tmp", static_cast<unsigned long>(id));
+    raw_out = buf;
+    std::snprintf(buf, sizeof(buf), "/tmp/gemos_ra_c%lu_test.tmp", static_cast<unsigned long>(id));
+    comp_out = buf;
+#endif
+}
 
 int64_t now_millis() {
 #ifndef GEMOS_RA_HOST_TEST
@@ -687,9 +701,10 @@ bool compact_ra_patch_file_impl(const std::string& in_path,
         write_ch(ch);
     }
 
+    const bool write_ok = (std::fflush(out) == 0) && !std::ferror(out) && !std::ferror(in);
     std::fclose(in);
-    std::fclose(out);
-    return out_bytes > 0;
+    if (std::fclose(out) != 0) return false;
+    return write_ok && out_bytes > 0;
 }
 
 // --- Yielding rcheevos File Reader & Error Capture ---
@@ -838,7 +853,11 @@ void RetroAchievementsClient::shutdown() {
     defer_http_dispatch_ = false;
     for (PendingHttpReq* r : deferred_reqs_) delete r;
     deferred_reqs_.clear();
-    stop_http_worker();
+    stop_http_worker(/*wait_forever=*/true);
+#ifndef GEMOS_RA_HOST_TEST
+    if (req_queue_)  { vQueueDelete(req_queue_);  req_queue_  = nullptr; }
+    if (resp_queue_) { vQueueDelete(resp_queue_); resp_queue_ = nullptr; }
+#endif
     if (client_) {
         rc_client_destroy(client_);
         client_ = nullptr;
@@ -944,12 +963,19 @@ std::string RetroAchievementsClient::build_user_agent() const {
 
 bool RetroAchievementsClient::ensure_http_worker() {
 #ifndef GEMOS_RA_HOST_TEST
-    if (http_task_.load(std::memory_order_acquire) != nullptr) return true;
+    if (http_task_.load(std::memory_order_acquire) != nullptr) {
+        if (!stop_worker_.load(std::memory_order_acquire)) return true;
+        // Previous worker is still winding down from stop_http_worker(); wait briefly for it to exit
+        // rather than queueing work behind a dying worker.
+        for (int i = 0; i < 100 && http_task_.load(std::memory_order_acquire) != nullptr; ++i) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+        if (http_task_.load(std::memory_order_acquire) != nullptr) return false;
+    }
     if (!req_queue_)  req_queue_  = xQueueCreate(12, sizeof(PendingHttpReq*));
     if (!resp_queue_) resp_queue_ = xQueueCreate(12, sizeof(CompletedHttpResp*));
-    if (!queue_mtx_)  queue_mtx_  = xSemaphoreCreateMutex();
-    if (!req_queue_ || !resp_queue_ || !queue_mtx_) {
-        RA_LOGW("RA HTTP queue/mutex alloc failed (free=%u, largest=%u)",
+    if (!req_queue_ || !resp_queue_) {
+        RA_LOGW("RA HTTP queue alloc failed (free=%u, largest=%u)",
                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
         return false;
@@ -972,14 +998,20 @@ bool RetroAchievementsClient::ensure_http_worker() {
     return true;
 }
 
-void RetroAchievementsClient::stop_http_worker() {
+void RetroAchievementsClient::stop_http_worker(bool wait_forever) {
 #ifndef GEMOS_RA_HOST_TEST
     if (http_task_.load(std::memory_order_acquire) == nullptr) return;
     stop_worker_.store(true, std::memory_order_release);
     PendingHttpReq* sentinel = nullptr;
     if (req_queue_) xQueueSend(req_queue_, &sentinel, pdMS_TO_TICKS(50));
-    for (int i = 0; i < 60 && http_task_.load(std::memory_order_acquire) != nullptr; ++i) {
+    int waited = 0;
+    while (http_task_.load(std::memory_order_acquire) != nullptr && (wait_forever || waited < 60)) {
         vTaskDelay(pdMS_TO_TICKS(20));
+        ++waited;
+    }
+    if (http_task_.load(std::memory_order_acquire) != nullptr) {
+        // Worker is still inside a blocking socket call; leave queues intact so it finishes cleanly.
+        return;
     }
     // Give Core 0 IDLE task a moment to reclaim the deleted ra_http stack before callers allocate
     vTaskDelay(pdMS_TO_TICKS(25));
@@ -987,8 +1019,7 @@ void RetroAchievementsClient::stop_http_worker() {
         PendingHttpReq* item = nullptr;
         while (xQueueReceive(req_queue_, &item, 0) == pdTRUE) {
             if (item) {
-                if (in_flight_http_ > 0) --in_flight_http_;
-                if ((item->is_award || item->is_offline_replay) && in_flight_awards_ > 0) --in_flight_awards_;
+                dec_in_flight(item->is_award || item->is_offline_replay);
                 delete item;
             }
         }
@@ -997,13 +1028,14 @@ void RetroAchievementsClient::stop_http_worker() {
         CompletedHttpResp* item = nullptr;
         while (xQueueReceive(resp_queue_, &item, 0) == pdTRUE) {
             if (item) {
-                if (in_flight_http_ > 0) --in_flight_http_;
-                if ((item->is_award || item->is_offline_replay) && in_flight_awards_ > 0) --in_flight_awards_;
+                dec_in_flight(item->is_award || item->is_offline_replay);
                 if (!item->tmp_file.empty()) std::remove(item->tmp_file.c_str());
                 delete item;
             }
         }
     }
+#else
+    (void)wait_forever;
 #endif
 }
 
@@ -1314,33 +1346,61 @@ void RetroAchievementsClient::reset_game() {
     }
 }
 
+void RetroAchievementsClient::dec_in_flight(bool track_award) {
+    uint32_t cur = in_flight_http_.load(std::memory_order_relaxed);
+    while (cur > 0 && !in_flight_http_.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel)) {}
+    if (track_award) {
+        uint32_t aw = in_flight_awards_.load(std::memory_order_relaxed);
+        while (aw > 0 && !in_flight_awards_.compare_exchange_weak(aw, aw - 1, std::memory_order_acq_rel)) {}
+    }
+}
+
 void RetroAchievementsClient::discard_held_game_set() {
     hold_game_set_ = false;
     if (!held_set_) return;
-    if (!held_set_->tmp_file.empty()) std::remove(held_set_->tmp_file.c_str());
-    if (in_flight_http_ > 0) --in_flight_http_;
-    delete held_set_;
+    CompletedHttpResp* parked = held_set_;
     held_set_ = nullptr;
+    if (!parked->tmp_file.empty()) std::remove(parked->tmp_file.c_str());
+    dec_in_flight(parked->is_award || parked->is_offline_replay);
+    // Notify rcheevos so any aborted rc_client_load_state_t + game struct is freed instead of leaking SRAM.
+    if (client_ && parked->rc_callback) {
+        rc_api_server_response_t sr{};
+        sr.http_status_code = RC_API_SERVER_RESPONSE_CLIENT_ERROR;
+        auto cb = reinterpret_cast<void (*)(const rc_api_server_response_t*, void*)>(parked->rc_callback);
+        cb(&sr, parked->rc_callback_data);
+    }
+    delete parked;
 }
 
 void RetroAchievementsClient::end_game_session() {
-    discard_held_game_set();
-    if (!session_active_ && !game_loading_) return;
+    hold_game_set_ = false;
+    if (!session_active_ && !game_loading_) {
+        discard_held_game_set();
+        return;
+    }
     ++http_gen_;
     ++game_gen_;
     waiting_login_for_game_ = false;
     pending_fallback_load_  = false;
     defer_http_dispatch_    = false;
-    for (PendingHttpReq* r : deferred_reqs_) delete r;
-    std::vector<PendingHttpReq*>().swap(deferred_reqs_);
-    pending_game_hash_.clear();
-    pending_game_hash_.shrink_to_fit();
-    // Always call rc_client_unload_game() even while game_loading_==true so any in-flight
-    // client->state.load is marked ABORTED and freed cleanly instead of allocating ~84 KiB
-    // in the main menu when a delayed r=achievementsets response arrives!
+    // Always call rc_client_unload_game() FIRST so client->state.load is marked ABORTED before
+    // discard_held_game_set() / deferred callbacks notify rcheevos to free load_state cleanly!
     if (client_) {
         rc_client_unload_game(client_);
     }
+    discard_held_game_set();
+    for (PendingHttpReq* r : deferred_reqs_) {
+        if (r && client_ && r->rc_callback) {
+            rc_api_server_response_t sr{};
+            sr.http_status_code = RC_API_SERVER_RESPONSE_CLIENT_ERROR;
+            auto cb = reinterpret_cast<void (*)(const rc_api_server_response_t*, void*)>(r->rc_callback);
+            cb(&sr, r->rc_callback_data);
+        }
+        delete r;
+    }
+    std::vector<PendingHttpReq*>().swap(deferred_reqs_);
+    pending_game_hash_.clear();
+    pending_game_hash_.shrink_to_fit();
     reader_.reset();
     active_profile_  = {};
     active_rom_hash_.clear();
@@ -1355,7 +1415,7 @@ void RetroAchievementsClient::end_game_session() {
     toast_queue_.clear();
     progress_state_  = {};
     challenge_state_ = {};
-    if (in_flight_http_ == 0 && auth_state_ != RaAuthState::SigningIn) {
+    if (in_flight_http_.load(std::memory_order_acquire) == 0 && auth_state_ != RaAuthState::SigningIn) {
         stop_http_worker();
     }
 }
@@ -1407,8 +1467,7 @@ void RetroAchievementsClient::poll_responses() {
     }
 #endif
     auto dispatch_one = [&](CompletedHttpResp& resp) {
-        if (in_flight_http_ > 0) --in_flight_http_;
-        if ((resp.is_award || resp.is_offline_replay) && in_flight_awards_ > 0) --in_flight_awards_;
+        dec_in_flight(resp.is_award || resp.is_offline_replay);
         last_http_done_ms_ = now_millis();
 
         if (resp.is_offline_replay) {
@@ -1683,8 +1742,7 @@ void RetroAchievementsClient::enqueue_http_request(PendingHttpReq* req) {
         delete req;
         if (!fail || !resp_queue_ || xQueueSend(resp_queue_, &fail, 0) != pdTRUE) {
             delete fail;
-            if (in_flight_http_ > 0) --in_flight_http_;
-            if (track_award && in_flight_awards_ > 0) --in_flight_awards_;
+            dec_in_flight(track_award);
         }
     }
 #else
@@ -1707,14 +1765,16 @@ void RetroAchievementsClient::enqueue_http_request(PendingHttpReq* req) {
                    CompletedHttpResp resp{};
                    resp.http_status       = status;
                    if (copy.is_game_sets && status == 200 && body.size() > RA_INLINE_MAX_B) {
-                       if (FILE* tf = std::fopen(RA_TMP_RESP_PATH, "wb")) {
+                       std::string raw_path, comp_path;
+                       make_ra_tmp_paths(raw_path, comp_path);
+                       if (FILE* tf = std::fopen(raw_path.c_str(), "wb")) {
                            std::fwrite(body.data(), 1, body.size(), tf);
                            std::fclose(tf);
-                           if (compact_ra_patch_file(RA_TMP_RESP_PATH, RA_TMP_COMP_PATH)) {
-                               std::remove(RA_TMP_RESP_PATH);
-                               resp.tmp_file = RA_TMP_COMP_PATH;
+                           if (compact_ra_patch_file(raw_path, comp_path)) {
+                               std::remove(raw_path.c_str());
+                               resp.tmp_file = comp_path;
                            } else {
-                               resp.tmp_file = RA_TMP_RESP_PATH;
+                               resp.tmp_file = raw_path;
                            }
                        } else {
                            resp.body = std::move(body);
@@ -1751,11 +1811,16 @@ void RetroAchievementsClient::http_worker_loop() {
         if (xQueueReceive(req_queue_, &req, pdMS_TO_TICKS(250)) != pdTRUE) continue;
         if (!req) break;
 
+        const bool track_award = (req->is_award || req->is_offline_replay);
         auto* resp = new (std::nothrow) CompletedHttpResp{};
         if (!resp) {
             RA_LOGW("RA HTTP response alloc failed (free=%u, largest=%u)",
                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
                     static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+            if (track_award) {
+                append_offline_unlock(req->url, req->post_data, req->content_type, req->user_agent);
+            }
+            dec_in_flight(track_award);
             delete req;
             continue;
         }
@@ -1775,6 +1840,10 @@ void RetroAchievementsClient::http_worker_loop() {
 
         if (!resp_queue_ || xQueueSend(resp_queue_, &resp, pdMS_TO_TICKS(500)) != pdTRUE) {
             if (!resp->tmp_file.empty()) std::remove(resp->tmp_file.c_str());
+            if (track_award && resp->http_status != 200) {
+                append_offline_unlock(resp->url, resp->post_data, resp->content_type, resp->user_agent);
+            }
+            dec_in_flight(track_award);
             delete resp;
         } else if (TaskHandle_t ui = notify_task_.load(std::memory_order_acquire)) {
             xTaskNotifyGive(ui);
@@ -1942,8 +2011,9 @@ void RetroAchievementsClient::perform_esp_http(const PendingHttpReq& req, Comple
         out.http_status = status;
 
         // Stream response: keep tiny responses (<= 8 KiB) in RAM, spill larger ones (e.g.
-        // r=achievementsets JSON) to SD so TLS socket closes and frees ~45 KiB mbedTLS RAM
-        // before compacting & parsing!
+        // r=achievementsets JSON) to a unique temp file on SD so TLS socket closes and frees
+        // ~45 KiB mbedTLS RAM before compacting & parsing (and never clobbers a parked held_set_!).
+        std::string raw_path, comp_path;
         FILE* tmp_fp = nullptr;
         size_t total = 0;
         bool read_err = false;
@@ -1962,17 +2032,27 @@ void RetroAchievementsClient::perform_esp_http(const PendingHttpReq& req, Comple
             }
             if (n == 0) break;
             if (!tmp_fp && total + static_cast<size_t>(n) > RA_INLINE_MAX_B) {
-                tmp_fp = std::fopen(RA_TMP_RESP_PATH, "wb");
-                if (tmp_fp) {
-                    if (!out.body.empty()) {
-                        std::fwrite(out.body.data(), 1, out.body.size(), tmp_fp);
-                        out.body.clear();
-                        out.body.shrink_to_fit();
+                make_ra_tmp_paths(raw_path, comp_path);
+                tmp_fp = std::fopen(raw_path.c_str(), "wb");
+                if (!tmp_fp) {
+                    RA_LOGW("RA HTTP SD spill fopen failed (%s); aborting oversized read", raw_path.c_str());
+                    read_err = true;
+                    break;
+                }
+                if (!out.body.empty()) {
+                    if (std::fwrite(out.body.data(), 1, out.body.size(), tmp_fp) != out.body.size()) {
+                        read_err = true;
+                        break;
                     }
+                    out.body.clear();
+                    out.body.shrink_to_fit();
                 }
             }
             if (tmp_fp) {
-                std::fwrite(chunk.get(), 1, static_cast<size_t>(n), tmp_fp);
+                if (std::fwrite(chunk.get(), 1, static_cast<size_t>(n), tmp_fp) != static_cast<size_t>(n)) {
+                    read_err = true;
+                    break;
+                }
             } else {
                 out.body.append(reinterpret_cast<const char*>(chunk.get()), static_cast<size_t>(n));
             }
@@ -1984,10 +2064,10 @@ void RetroAchievementsClient::perform_esp_http(const PendingHttpReq& req, Comple
         esp_http_client_close(h);
         esp_http_client_cleanup(h);
 
-        if (read_err || stop_worker_.load(std::memory_order_acquire) || (total > 0 && !complete && hdr_len > 0)) {
+        if (read_err || stop_worker_.load(std::memory_order_acquire) || (!complete && hdr_len > 0)) {
             if (tmp_fp) {
                 std::fclose(tmp_fp);
-                std::remove(RA_TMP_RESP_PATH);
+                std::remove(raw_path.c_str());
             }
             RA_LOGW("RA HTTP read incomplete (attempt %d: err=%d complete=%d total=%u)",
                     attempt + 1, read_err ? 1 : 0, complete ? 1 : 0, static_cast<unsigned>(total));
@@ -1997,15 +2077,22 @@ void RetroAchievementsClient::perform_esp_http(const PendingHttpReq& req, Comple
 
         chunk.reset();
         if (tmp_fp) {
-            std::fclose(tmp_fp);
-            if (compact_ra_patch_file(RA_TMP_RESP_PATH, RA_TMP_COMP_PATH)) {
+            const bool flush_ok = (std::fflush(tmp_fp) == 0) && !std::ferror(tmp_fp);
+            const bool close_ok = (std::fclose(tmp_fp) == 0);
+            if (!flush_ok || !close_ok) {
+                std::remove(raw_path.c_str());
+                set_client_err(RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR, "SD write failed");
+                continue;
+            }
+            if (compact_ra_patch_file(raw_path, comp_path)) {
                 struct stat st{};
-                const long comp_sz = (stat(RA_TMP_COMP_PATH, &st) == 0) ? static_cast<long>(st.st_size) : -1;
+                const long comp_sz = (stat(comp_path.c_str(), &st) == 0) ? static_cast<long>(st.st_size) : -1;
                 RA_LOGI("RA compacted response: %u -> %ld B", static_cast<unsigned>(total), comp_sz);
-                std::remove(RA_TMP_RESP_PATH);
-                out.tmp_file = RA_TMP_COMP_PATH;
+                std::remove(raw_path.c_str());
+                out.tmp_file = comp_path;
             } else {
-                out.tmp_file = RA_TMP_RESP_PATH;
+                std::remove(comp_path.c_str());
+                out.tmp_file = raw_path;
             }
         }
         return;
@@ -2070,18 +2157,16 @@ void RetroAchievementsClient::refresh_offline_queue_count() {
 }
 
 void RetroAchievementsClient::flush_offline_queue() {
+    std::unique_ptr<char[]> heap_line(new (std::nothrow) char[1024]);
+    if (!heap_line) return; // Defer flush until 1 KiB buffer fits so long records are never split/lost
     FILE* f = std::fopen(RA_OFFLINE_Q_PATH, "rb");
     if (!f) {
         pending_queue_count_ = 0;
         return;
     }
     std::vector<PendingHttpReq> items;
-    std::unique_ptr<char[]> heap_line(new (std::nothrow) char[1024]);
-    char stack_line[256];
-    char*  line     = heap_line ? heap_line.get() : stack_line;
-    size_t line_cap = heap_line ? 1024u           : sizeof(stack_line);
-    while (std::fgets(line, static_cast<int>(line_cap), f)) {
-        std::string s = trim_line(line);
+    while (std::fgets(heap_line.get(), 1024, f)) {
+        std::string s = trim_line(heap_line.get());
         if (s.empty()) continue;
         size_t t1 = s.find('\t');
         size_t t2 = (t1 != std::string::npos) ? s.find('\t', t1 + 1) : std::string::npos;
@@ -2100,8 +2185,12 @@ void RetroAchievementsClient::flush_offline_queue() {
     pending_queue_count_ = 0;
 
     for (auto& it : items) {
-        auto* req = new (std::nothrow) PendingHttpReq(std::move(it));
-        if (req) enqueue_http_request(req);
+        auto* req = new (std::nothrow) PendingHttpReq(it);
+        if (req) {
+            enqueue_http_request(req);
+        } else {
+            append_offline_unlock(it.url, it.post_data, it.content_type, it.user_agent);
+        }
     }
 }
 

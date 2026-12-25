@@ -434,7 +434,7 @@ bool decode_jpeg_to_raw_c(const char* src_jpg, const char* dst_tmp_raw,
     }
 
     jr = jd_decomp(&jdec, &tjpgd_output_cb, jscale);
-    bool ok = (jr == JDR_OK) && ctx->write_ok && ctx->flush_current_band();
+    bool ok = (jr == JDR_OK) && ctx->write_ok && ctx->flush_current_band() && ctx->has_last_row;
     if (!ok && jr != JDR_OK) {
         ESP_LOGW(TAG, "tjpgd decomp failed (jr=%d)", static_cast<int>(jr));
     }
@@ -804,6 +804,7 @@ bool BoxArtScraper::enqueue(core::SystemType sys, const char* rom_stem, bool hig
         if (signaled) {
             disconnect_req_ = false;
             if (worker_task_.load(std::memory_order_acquire) == nullptr) {
+                abort_active_.store(false, std::memory_order_release);
                 TaskHandle_t hdl = nullptr;
                 BaseType_t ok = xTaskCreatePinnedToCore(&worker_task, "art_scraper", 11 * 1024, this, 3, &hdl, 0);
                 if (ok == pdPASS && hdl) {
@@ -830,6 +831,7 @@ bool BoxArtScraper::enqueue(core::SystemType sys, const char* rom_stem, bool hig
 
 bool BoxArtScraper::is_cached(core::SystemType sys, const char* rom_stem) const {
     if (!libretro_system_dir(sys)) return true;
+    if (!rom_stem || !rom_stem[0]) return false;
     struct stat st{};
     return stat(art_path_for(sys, rom_stem).c_str(), &st) == 0 &&
            st.st_size >= static_cast<off_t>(sizeof(ArtHeader));
@@ -888,6 +890,7 @@ bool BoxArtScraper::scrape_sync(core::SystemType sys, const char* rom_stem) {
     ScrapeOutcome outcome = ScrapeOutcome::NotFound;
     {
         ScopedLock lock(scrape_mtx_);
+        abort_active_.store(false, std::memory_order_release);
         busy_.store(true, std::memory_order_release);
         outcome = process_job(job);
         busy_.store(false, std::memory_order_release);
@@ -938,9 +941,15 @@ void BoxArtScraper::disconnect_and_wait(uint32_t timeout_ms) {
             vTaskDelay(pdMS_TO_TICKS(15));
         }
         // Let Core 0 IDLE task immediately reclaim the deleted 11 KiB art_scraper stack
-        vTaskDelay(pdMS_TO_TICKS(25));
+        if (worker_task_.load(std::memory_order_acquire) == nullptr) {
+            vTaskDelay(pdMS_TO_TICKS(25));
+        }
     }
-    abort_active_.store(false, std::memory_order_release);
+    // Only clear abort_active_ once the worker has exited; otherwise keep it asserted so a slow
+    // socket call aborts cleanly instead of writing to SD after disconnect_and_wait returns.
+    if (worker_task_.load(std::memory_order_acquire) == nullptr) {
+        abort_active_.store(false, std::memory_order_release);
+    }
 }
 
 void BoxArtScraper::clear_attempted_cache() {
@@ -999,6 +1008,7 @@ void BoxArtScraper::worker_task(void* arg) {
             set_boost(false);
             ScopedLock lock(self->state_mtx_);
             if (!self->has_priority_job_ && self->prefetch_queue_.empty()) {
+                self->abort_active_.store(false, std::memory_order_release);
                 self->worker_task_.store(nullptr, std::memory_order_release);
                 break;
             }
@@ -1006,40 +1016,39 @@ void BoxArtScraper::worker_task(void* arg) {
         }
 
         if (has_job) {
-            self->busy_.store(true, std::memory_order_release);
             set_boost(true);
             ScrapeOutcome outcome = ScrapeOutcome::NotFound;
             {
                 ScopedLock lock(self->scrape_mtx_);
+                self->busy_.store(true, std::memory_order_release);
                 outcome = self->process_job(job);
+                self->busy_.store(false, std::memory_order_release);
             }
             std::string path = art_path_for(job.system, job.rom_stem);
-            bool still_queued = false;
             {
                 ScopedLock lock(self->state_mtx_);
                 self->active_path_.clear();
                 if (outcome == ScrapeOutcome::NotFound) {
                     self->mark_attempted_locked(hash_path64(path));
                 }
-                still_queued = self->has_priority_job_ || !self->prefetch_queue_.empty();
-            }
-            if (!still_queued) {
-                self->busy_.store(false, std::memory_order_release);
             }
             last_work_us = esp_timer_get_time();
             if (self->on_done_) self->on_done_(path, outcome == ScrapeOutcome::Found);
             continue;
         }
 
-        self->busy_.store(false, std::memory_order_release);
-
         // Queue is empty: release Wi-Fi boost at 3s, close TLS at 4s, and exit worker at 6s
         // to return the 11 KiB contiguous task stack to internal SRAM when idle!
         const int64_t elapsed_ms = (esp_timer_get_time() - last_work_us) / 1000;
         int64_t next_ms = 6000 - elapsed_ms;
+        bool has_http = false;
+        if (xSemaphoreTake(self->scrape_mtx_, 0) == pdTRUE) {
+            has_http = (self->http_client_ != nullptr);
+            xSemaphoreGive(self->scrape_mtx_);
+        }
         if (wifi_boosted && elapsed_ms < 3000) {
             next_ms = std::min<int64_t>(next_ms, 3000 - elapsed_ms);
-        } else if (self->http_client_ && elapsed_ms < 4000) {
+        } else if (has_http && elapsed_ms < 4000) {
             next_ms = std::min<int64_t>(next_ms, 4000 - elapsed_ms);
         }
         const TickType_t wait_ticks = pdMS_TO_TICKS(next_ms > 200 ? static_cast<uint32_t>(next_ms) : 200u);
@@ -1049,7 +1058,7 @@ void BoxArtScraper::worker_task(void* arg) {
             if (wifi_boosted && idle_ms >= 2900) {
                 set_boost(false);
             }
-            if (self->http_client_ && idle_ms >= 3800) {
+            if (idle_ms >= 3800) {
                 ScopedLock lock(self->scrape_mtx_);
                 if (self->http_client_) {
                     ESP_LOGD(TAG, "Scraper idle 4s, closing TLS keep-alive");
@@ -1660,10 +1669,10 @@ bool BoxArtScraper::find_best_index_match(const std::string& index_path, const c
         }
     };
 
-    while (!exact_hit) {
+    while (!exact_hit && !abort_active_.load(std::memory_order_acquire)) {
         size_t n = std::fread(rbuf, 1, rbuf_cap, f.get());
         if (n == 0) break;
-        for (size_t i = 0; i < n && !exact_hit; ++i) {
+        for (size_t i = 0; i < n && !exact_hit && !abort_active_.load(std::memory_order_acquire); ++i) {
             char c = rbuf[i];
             if (c == '\n') {
                 process_line();
@@ -1952,10 +1961,10 @@ bool BoxArtScraper::find_best_launchbox_match(const std::string& index_path, con
         }
     };
 
-    while (true) {
+    while (!abort_active_.load(std::memory_order_acquire)) {
         size_t n = std::fread(rbuf, 1, rbuf_cap, f.get());
         if (n == 0) break;
-        for (size_t i = 0; i < n; ++i) {
+        for (size_t i = 0; i < n && !abort_active_.load(std::memory_order_acquire); ++i) {
             char c = rbuf[i];
             if (c == '\n') {
                 process_line();

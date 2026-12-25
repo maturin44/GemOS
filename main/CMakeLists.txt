@@ -29,11 +29,10 @@ idf_component_register(
         "net/ra_mem.cpp"
         "net/ra_client.cpp"
         "ui/menu_renderer.cpp"
+        "ui/boot_screen.cpp"
         "ui/i18n.cpp"
         "ui/font_unicode.cpp"
     INCLUDE_DIRS "."
-    EMBED_FILES
-        "assets/boot_crt.bit.hs"
     REQUIRES
         efuse
         esp_driver_gpio

@@ -837,7 +837,7 @@
   "System Diagnostics...": "Diagnostics système...",
   "T-51b Power Armor + V.A.T.S. 95% lock": "Armure T-51b + V.A.T.S. 95% lock",
   "Target name already exists": "Ce nom de destination existe déjà",
-  "Target: ESP32-S3 + Xilinx XC7A35T FPGA": "Cible: ESP32-S3 + FPGA Xilinx XC7A35T",
+  "Target: ESP32-S3 + Xilinx XC7A100T FPGA": "Cible: ESP32-S3 + FPGA Xilinx XC7A100T",
   "Text Only": "Texte seul",
   "Theme reset to Synthwave": "Thème rétabli sur Synthwave",
   "Theme: %s": "Thème: %s",

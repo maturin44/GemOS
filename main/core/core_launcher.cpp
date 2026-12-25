@@ -417,22 +417,28 @@ void CoreLauncher::set_dock_state(bool docked, bool use_builtin_screen) {
         backlight_deferred_ = false;
         if (dac_) dac_->set_power_down(1, false);
     }
-}
 
-extern "C" {
-extern const uint8_t _binary_boot_crt_bit_hs_start[];
-extern const uint8_t _binary_boot_crt_bit_hs_end[];
+    // [GHogan42] Keep HDMI neutral D65 and re-apply Rev 4 LCD white-point fix when switching displays
+    const bool uses_matrix_wp = (gh_color_fix_ != 0) && (gh_fpga_support_ != 1 || gh_color_fix_ == 4);
+    if (running_ && uses_matrix_wp &&
+        (active_sys_ == SystemType::GB || active_sys_ == SystemType::GBC || active_sys_ == SystemType::GBA)) {
+        write_color_correction(0x5000'0000, active_color_profile_);
+    }
 }
 
 esp_err_t CoreLauncher::reprogram_with_lcd_guard_impl(const std::function<esp_err_t()>& prog_fn,
                                                       bool is_boot_core, uint32_t sysclk_hz,
                                                       bool defer_backlight) {
-    if (crt_boot_active_) {
-        fpga_.write_u32(reg::crt_audio::CTRL, 0u);
+    if (crt_boot_active_ || pcm_boot_active_) {
+        if (crt_boot_active_) fpga_.write_u32(reg::crt_audio::CTRL, 0u);
+        if (pcm_boot_active_) fpga_.write_u32(reg::pcm_audio::CTRL, reg::pcm_audio::CTRL_CLEAR);
         vTaskDelay(pdMS_TO_TICKS(25));
         if (dac_) dac_->set_power_down(0, true);
     }
     crt_boot_active_ = false;
+    pcm_boot_active_ = false;
+    gh_fpga_support_ = -1;
+    gh_matrix_wp_active_ = false;
 
     if (display_mode_ == DisplayMode::None) {
         display_mode_ = (docked_ && !dock_use_builtin_screen_)
@@ -492,14 +498,6 @@ esp_err_t CoreLauncher::reprogram_with_lcd_guard(const std::string& bit_path, ui
     return reprogram_with_lcd_guard_impl(
         [&]() { return fpga_.program_from_file(bit_path.c_str()); },
         is_boot, sysclk_hz, defer_backlight);
-}
-
-esp_err_t CoreLauncher::reprogram_with_lcd_guard_mem(const uint8_t* data, size_t size, bool is_hs,
-                                                     const char* label, bool is_boot_core,
-                                                     uint32_t sysclk_hz, bool defer_backlight) {
-    return reprogram_with_lcd_guard_impl(
-        [&]() { return fpga_.program_from_memory(data, size, is_hs, label); },
-        is_boot_core, sysclk_hz, defer_backlight);
 }
 
 void CoreLauncher::ensure_lcd_backlight_ready() {
@@ -576,34 +574,51 @@ esp_err_t CoreLauncher::load_boot_menu() {
     gb_unpaused_run_us_      = 0;
     gb_run_segment_start_us_ = 0;
 
-    if (use_crt_boot_) {
-        const size_t crt_sz = static_cast<size_t>(_binary_boot_crt_bit_hs_end - _binary_boot_crt_bit_hs_start);
-        esp_err_t crt_err = reprogram_with_lcd_guard_mem(
-            _binary_boot_crt_bit_hs_start, crt_sz, true, "boot_crt.bit.hs",
-            /*is_boot_core=*/true, 8 * 1024 * 1024, false);
-        if (crt_err == ESP_OK) {
-            sync_hw_sysclk_and_runtime_info();
-            uint32_t magic = 0;
-            if (fpga_.read_u32(reg::crt_audio::MAGIC, magic) == ESP_OK &&
-                magic == reg::crt_audio::MAGIC_EXPECTED) {
-                crt_boot_active_ = true;
-                ++crt_boot_gen_;
-                fpga_.write_u32(reg::crt_audio::VOL, reg::crt_audio::DEFAULT_VOL);
-                fpga_.write_u32(reg::crt_audio::CTRL, 0u);
-                ESP_LOGI(TAG, "Loaded Pip-Boy CRT boot bitstream (CRT1 audio synth ready)");
-                return ESP_OK;
-            }
-            ESP_LOGW(TAG, "boot_crt.bit.hs MAGIC mismatch (0x%08lX); falling back to stock boot.bit.hs",
-                     static_cast<unsigned long>(magic));
-        } else {
-            ESP_LOGW(TAG, "boot_crt.bit.hs program failed (%s); falling back to stock boot.bit.hs",
-                     esp_err_to_name(crt_err));
+    auto probe_boot_audio = [&]() -> bool {
+        uint32_t crt_magic = 0;
+        uint32_t pcm_magic = 0;
+        if (fpga_.read_u32(reg::crt_audio::MAGIC, crt_magic) == ESP_OK &&
+            crt_magic == reg::crt_audio::MAGIC_EXPECTED) {
+            crt_boot_active_ = true;
+            ++crt_boot_gen_;
+            fpga_.write_u32(reg::crt_audio::VOL, reg::crt_audio::DEFAULT_VOL);
+            fpga_.write_u32(reg::crt_audio::CTRL, 0u);
         }
-    }
+        if (fpga_.read_u32(reg::pcm_audio::MAGIC, pcm_magic) == ESP_OK &&
+            pcm_magic == reg::pcm_audio::MAGIC_EXPECTED) {
+            pcm_boot_active_ = true;
+            fpga_.write_u32(reg::pcm_audio::CTRL,
+                            reg::pcm_audio::CTRL_CLEAR | (0xFFu << reg::pcm_audio::VOL_SHIFT));
+        }
+        if (crt_boot_active_ || pcm_boot_active_) {
+            ESP_LOGI(TAG, "Boot bitstream audio ready (CRT1=%d, PCM1=%d)",
+                     crt_boot_active_ ? 1 : 0, pcm_boot_active_ ? 1 : 0);
+            return true;
+        }
+        return false;
+    };
 
-    esp_err_t err = reprogram_with_lcd_guard(resolve_system_file("boot.bit.hs"), 8 * 1024 * 1024, false);
+    // Load main launcher bitstream (unified Vivado CRT1+PCM1 boot.bit.hs from /sdcard/system or /system)
+    const std::string boot_path = resolve_system_file("boot.bit.hs");
+    esp_err_t err = reprogram_with_lcd_guard(boot_path, 8 * 1024 * 1024, false);
     if (err == ESP_OK) {
         sync_hw_sysclk_and_runtime_info();
+        if (probe_boot_audio()) {
+            return ESP_OK;
+        }
+        ESP_LOGW(TAG, "%s lacks CRT1/PCM1 audio; falling back to internal /system/boot.bit.hs", boot_path.c_str());
+    }
+
+    // Fallback to internal flash /system/boot.bit.hs (e.g. if a stale stock boot.bit.hs is on /sdcard/system/)
+    static constexpr const char* kInternalBoot = "/system/boot.bit.hs";
+    if (boot_path != kInternalBoot) {
+        esp_err_t fb_err = reprogram_with_lcd_guard(kInternalBoot, 8 * 1024 * 1024, false);
+        if (fb_err == ESP_OK) {
+            sync_hw_sysclk_and_runtime_info();
+            probe_boot_audio();
+            return ESP_OK;
+        }
+        ESP_LOGW(TAG, "Internal %s fallback failed (%s)", kInternalBoot, esp_err_to_name(fb_err));
     }
     return err;
 }
@@ -725,6 +740,7 @@ esp_err_t CoreLauncher::start_core_execution(uint32_t setup_timeout_ms, bool alr
 
     fpga_.write_u32(reg::CTRL_VIDEO_FILTER, 0);
     fpga_.write_u32(reg::CTRL_VIBRATE, 1);
+    apply_gh_display(); // [GHogan42] display tuning (no-op on stock bitstreams)
 
     if (!already_running) {
         uint32_t run_req[1] = {cmd::CORE_RUN};
@@ -807,44 +823,62 @@ void async_reader_task(void* arg) {
 }
 
 // Per-core/per-file QSPI upload speed that actually worked, learned automatically when the
-// default (files.json max_transfer_speed, or 10 MHz) was too fast for the core's memory bus to
-// drain (CRC/size rejection or FPGA SPI FIFO flags). Persisted so later launches start at a
-// known-good speed instead of failing once first. Delete the file to reset.
-static constexpr const char* kXferSpeedFile = "/sdcard/.gemos/xfer_speed.txt";
-
-static std::vector<std::pair<std::string, uint32_t>>& learned_xfer_speeds() {
-    static std::vector<std::pair<std::string, uint32_t>> v;
-    static bool loaded = false;
-    if (!loaded) {
-        loaded = true;
-        if (FILE* f = std::fopen(kXferSpeedFile, "r")) {
-            char key[96];
-            unsigned hz = 0;
-            while (std::fscanf(f, "%95s %u", key, &hz) == 2) {
-                if (hz >= 500'000u) v.emplace_back(key, hz);
-            }
-            std::fclose(f);
-        }
-    }
-    return v;
-}
+// default (files.json max_transfer_speed, or 10 MHz) outpaced the core's memory bus.
+// Stored directly on SD (no permanent internal-SRAM cache); delete the file to reset.
+static constexpr const char* kXferSpeedFile    = "/sdcard/.gemos/xfer_speed.txt";
+static constexpr size_t      kXferSpeedMaxEnt  = 32;
 
 static uint32_t learned_xfer_speed(const std::string& key) {
-    for (const auto& e : learned_xfer_speeds()) if (e.first == key) return e.second;
+    ScopedFile f(std::fopen(kXferSpeedFile, "r"));
+    if (!f) return 0;
+    char k[96];
+    unsigned hz = 0;
+    while (std::fscanf(f.get(), "%95s %u", k, &hz) == 2) {
+        if (key == k && hz >= 500'000u) return hal::FpgaBus::quantize_clock_hz(hz);
+    }
     return 0;
 }
 
 static void remember_xfer_speed(const std::string& key, uint32_t hz) {
-    auto& v = learned_xfer_speeds();
+    const uint32_t qhz = hal::FpgaBus::quantize_clock_hz(hz);
+    std::vector<std::pair<std::string, uint32_t>> entries;
     bool found = false;
-    for (auto& e : v) {
-        if (e.first == key) { if (e.second == hz) return; e.second = hz; found = true; }
+    if (ScopedFile f(std::fopen(kXferSpeedFile, "r")); f) {
+        char k[96];
+        unsigned old_hz = 0;
+        while (entries.size() < kXferSpeedMaxEnt && std::fscanf(f.get(), "%95s %u", k, &old_hz) == 2) {
+            if (old_hz < 500'000u) continue;
+            if (key == k) {
+                if (hal::FpgaBus::quantize_clock_hz(old_hz) == qhz) return; // unchanged
+                entries.emplace_back(key, qhz);
+                found = true;
+            } else {
+                entries.emplace_back(k, hal::FpgaBus::quantize_clock_hz(old_hz));
+            }
+        }
     }
-    if (!found) v.emplace_back(key, hz);
+    if (!found) {
+        if (entries.size() >= kXferSpeedMaxEnt) entries.erase(entries.begin());
+        entries.emplace_back(key, qhz);
+    }
     ::mkdir("/sdcard/.gemos", 0777);
-    if (FILE* f = std::fopen(kXferSpeedFile, "w")) {
-        for (const auto& e : v) std::fprintf(f, "%s %u\n", e.first.c_str(), static_cast<unsigned>(e.second));
-        std::fclose(f);
+    const std::string tmp = std::string(kXferSpeedFile) + ".tmp";
+    bool ok = false;
+    if (ScopedFile out(std::fopen(tmp.c_str(), "w")); out) {
+        ok = true;
+        for (const auto& e : entries) {
+            if (std::fprintf(out.get(), "%s %u\n", e.first.c_str(), static_cast<unsigned>(e.second)) < 0) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok && std::fflush(out.get()) != 0) ok = false;
+    }
+    if (ok) {
+        std::remove(kXferSpeedFile);
+        if (std::rename(tmp.c_str(), kXferSpeedFile) != 0) std::remove(tmp.c_str());
+    } else {
+        std::remove(tmp.c_str());
     }
 }
 
@@ -886,21 +920,23 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
     const std::string speed_key = active_ext_core_id_.empty()
                                       ? std::string()
                                       : (active_ext_core_id_ + "/" + std::to_string(file_id));
-    const uint32_t requested_hz = max_hz;
+    const uint32_t requested_hz = hal::FpgaBus::quantize_clock_hz(max_hz);
+    uint32_t cur_hz = requested_hz;
     if (!speed_key.empty()) {
         const uint32_t learned = learned_xfer_speed(speed_key);
-        if (learned != 0 && learned < max_hz) {
+        if (learned != 0 && learned < cur_hz) {
             ESP_LOGI(TAG, "File %u: using learned upload speed %lu Hz for %s (default %lu Hz)",
                      file_id, static_cast<unsigned long>(learned), speed_key.c_str(),
-                     static_cast<unsigned long>(max_hz));
-            max_hz = learned;
+                     static_cast<unsigned long>(requested_hz));
+            cur_hz = learned;
         }
     }
-    uint32_t cur_hz = max_hz;
-    for (int attempt = 0; attempt < 3; ++attempt) {
+    for (int attempt = 0; attempt < 4; ++attempt) {
         if (attempt > 0) {
+            const uint32_t next_hz = hal::FpgaBus::next_slower_hz(cur_hz);
+            if (next_hz == 0) break;
             if (::lseek(fd.fd, 0, SEEK_SET) < 0) return ESP_FAIL;
-            cur_hz = std::max<uint32_t>(2'000'000u, cur_hz / 2u);
+            cur_hz = next_hz;
             ESP_LOGW(TAG, "Retrying file %u load at %lu Hz", file_id, static_cast<unsigned long>(cur_hz));
         }
 
@@ -1102,7 +1138,7 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
         if (err != ESP_OK) return err;
 
         // Check for dropped SPI requests BEFORE FILE_WRITE_END: cores that validate the stream
-        // (e.g. CRC/size) reject END after an overflow, which used to abort without a retry.
+        // (e.g. CRC/size) reject END after an overflow, which would otherwise abort without a retry.
         uint32_t irq_pending = 0;
         const bool overflowed = fpga_.read_u32(reg::CTRL_IRQ_PENDING, irq_pending) == ESP_OK &&
                                 (irq_pending & reg::irq::SPI_REQ_OVERFLOW);
@@ -1110,7 +1146,7 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
             ESP_LOGE(TAG, "FPGA SPI request FIFO overflow on file %u @ %lu Hz (IRQ=0x%08lX)",
                      file_id, static_cast<unsigned long>(cur_hz), static_cast<unsigned long>(irq_pending));
             fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_REQ_OVERFLOW);
-            if (attempt < 2) continue;
+            if (hal::FpgaBus::next_slower_hz(cur_hz) != 0) continue;
             return ESP_FAIL;
         }
 
@@ -1121,7 +1157,7 @@ esp_err_t CoreLauncher::load_file_to_fpga(uint16_t file_id, const std::string& p
                      file_id, static_cast<unsigned long>(total), static_cast<unsigned long>(cur_hz),
                      attempt, static_cast<unsigned long>(irq_pending), used_async ? "async" : "sync",
                      static_cast<unsigned>(used_chunk_sz / 1024));
-            if (attempt < 2) continue; // restart the upload slower; START resets the core's state
+            if (hal::FpgaBus::next_slower_hz(cur_hz) != 0) continue;
             return err;
         }
 
@@ -1144,11 +1180,14 @@ esp_err_t CoreLauncher::clear_file_slot(uint16_t file_id, uint32_t addr, uint32_
                                         uint32_t max_hz, hal::WordSize ws) {
     size_t chunk_sz = 8 * 1024;
     uint8_t* buf = nullptr;
-    for (size_t try_sz : {size_t{8 * 1024}, size_t{4 * 1024}, size_t{2 * 1024}}) {
-        buf = static_cast<uint8_t*>(heap_caps_malloc(try_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
-        if (buf) {
-            chunk_sz = try_sz;
-            break;
+    {
+        AllocProbeScope probe_quiet;
+        for (size_t try_sz : {size_t{8 * 1024}, size_t{4 * 1024}, size_t{2 * 1024}}) {
+            buf = static_cast<uint8_t*>(heap_caps_malloc(try_sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+            if (buf) {
+                chunk_sz = try_sz;
+                break;
+            }
         }
     }
     if (!buf) return ESP_ERR_NO_MEM;
@@ -1158,13 +1197,15 @@ esp_err_t CoreLauncher::clear_file_slot(uint16_t file_id, uint32_t addr, uint32_
     const size_t word_align = (ws == hal::WordSize::Bits64) ? 8u
                             : (ws == hal::WordSize::Bits32) ? 4u
                             : (ws == hal::WordSize::Bits16) ? 2u : 1u;
-    uint32_t cur_hz = max_hz;
+    uint32_t cur_hz = hal::FpgaBus::quantize_clock_hz(max_hz);
     esp_err_t final_err = ESP_FAIL;
-    for (int attempt = 0; attempt < 2; ++attempt) {
+    for (int attempt = 0; attempt < 4; ++attempt) {
         if (attempt > 0) {
-            cur_hz = std::max<uint32_t>(2'000'000u, cur_hz / 2u);
+            const uint32_t next_hz = hal::FpgaBus::next_slower_hz(cur_hz);
+            if (next_hz == 0) break;
+            cur_hz = next_hz;
         }
-        fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_REQ_OVERFLOW);
+        fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_REQ_OVERFLOW | reg::irq::SPI_RESP_UNDERFLOW);
 
         uint32_t start_req[2] = {cmd::FILE_WRITE_START, file_id};
         esp_err_t err = run_cmd(start_req, {}, 1000);
@@ -1188,10 +1229,6 @@ esp_err_t CoreLauncher::clear_file_slot(uint16_t file_id, uint32_t addr, uint32_
         }
         if (err != ESP_OK) { final_err = err; break; }
 
-        uint32_t end_req[4] = {cmd::FILE_WRITE_END, file_id, len, 0};
-        err = run_cmd(end_req, {}, 1000);
-        if (err != ESP_OK) { final_err = err; break; }
-
         uint32_t irq_pending = 0;
         if (fpga_.read_u32(reg::CTRL_IRQ_PENDING, irq_pending) == ESP_OK &&
             (irq_pending & reg::irq::SPI_REQ_OVERFLOW)) {
@@ -1199,7 +1236,16 @@ esp_err_t CoreLauncher::clear_file_slot(uint16_t file_id, uint32_t addr, uint32_
                      file_id, static_cast<unsigned long>(cur_hz));
             fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_REQ_OVERFLOW);
             final_err = ESP_FAIL;
-            continue;
+            if (hal::FpgaBus::next_slower_hz(cur_hz) != 0) continue;
+            break;
+        }
+
+        uint32_t end_req[4] = {cmd::FILE_WRITE_END, file_id, len, 0};
+        err = run_cmd(end_req, {}, 1000);
+        if (err != ESP_OK) {
+            final_err = err;
+            if (hal::FpgaBus::next_slower_hz(cur_hz) != 0) continue;
+            break;
         }
         final_err = ESP_OK;
         break;
@@ -1297,11 +1343,28 @@ static bool verify_cart_switch_stable(bool expect_gb) {
     return true;
 }
 
-static void cart_power_off_and_discharge(uint32_t settle_ms = 60) {
+static void cart_power_off_and_discharge(uint32_t settle_ms = 100) {
     gpio_set_level(PIN_CART_POWER, 0);
     if (settle_ms > 0) {
         vTaskDelay(pdMS_TO_TICKS(settle_ms));
     }
+}
+
+static bool is_flashcart_menu_header(const std::string& title, const std::string& code) {
+    std::string up = title + " " + code;
+    for (char& c : up) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    if (up.find("EVERDRIVE") != std::string::npos ||
+        up.find("KRIKZZ") != std::string::npos ||
+        up.find("EZ-FLASH") != std::string::npos ||
+        up.find("EZFLASH") != std::string::npos ||
+        up.find("EDGB") != std::string::npos ||
+        up.find("EZJR") != std::string::npos ||
+        up.find("SUPERFW") != std::string::npos ||
+        up.find("GBALDR") != std::string::npos ||
+        up.find("GBA FLASHCART") != std::string::npos) {
+        return true;
+    }
+    return title.empty() && code.empty();
 }
 
 void CoreLauncher::cleanup_ephemeral_cart_shadow() {
@@ -1311,8 +1374,10 @@ void CoreLauncher::cleanup_ephemeral_cart_shadow() {
     std::remove("/sdcard/.gemos/_cart_shadow.sav.tmp");
 }
 
-bool CoreLauncher::read_physical_gba_cart(uint8_t out_hdr[192], PhysicalCartInfo& out_cart, GbaCartScanMode mode) {
+bool CoreLauncher::read_physical_gba_cart(uint8_t out_hdr[192], PhysicalCartInfo& out_cart, GbaCartScanMode mode,
+                                          bool* out_cart_present) {
     out_cart = {};
+    if (out_cart_present) *out_cart_present = false;
     if (!out_hdr) return false;
     std::memset(out_hdr, 0, 192);
 
@@ -1426,31 +1491,45 @@ bool CoreLauncher::read_physical_gba_cart(uint8_t out_hdr[192], PhysicalCartInfo
     vTaskDelay(pdMS_TO_TICKS(2));
 
     bool valid = false;
-    if (!bad_hdr) {
-        for (int attempt = 0; attempt < 2; ++attempt) {
-            fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_RESP_UNDERFLOW);
-            if (fpga_.read_block(4'000'000, hal::WordSize::Bits16, 0x4004'0000u, {dma, 192}) != ESP_OK) {
-                continue;
-            }
-            uint32_t irq_p = 0;
-            if (fpga_.read_u32(reg::CTRL_IRQ_PENDING, irq_p) == ESP_OK &&
-                (irq_p & reg::irq::SPI_RESP_UNDERFLOW)) {
-                fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_RESP_UNDERFLOW);
-                continue;
-            }
-            std::memcpy(out_hdr, dma, 192);
-            if (out_hdr[0xB2] == 0x96u) {
-                uint8_t chk = 0;
-                for (int i = 0xA0; i <= 0xBC; ++i) {
-                    chk = static_cast<uint8_t>(chk - out_hdr[i]);
-                }
-                chk = static_cast<uint8_t>(chk - 0x19u);
-                if (chk == out_hdr[0xBD]) {
-                    valid = true;
-                }
-            }
-            break;
+    bool cart_present = false;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_RESP_UNDERFLOW);
+        if (fpga_.read_block(4'000'000, hal::WordSize::Bits16, 0x4004'0000u, {dma, 192}) != ESP_OK) {
+            continue;
         }
+        uint32_t irq_p = 0;
+        if (fpga_.read_u32(reg::CTRL_IRQ_PENDING, irq_p) == ESP_OK &&
+            (irq_p & reg::irq::SPI_RESP_UNDERFLOW)) {
+            fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_RESP_UNDERFLOW);
+            continue;
+        }
+        std::memcpy(out_hdr, dma, 192);
+        // Detect whether a real cartridge or flashcart is driving the bus (vs empty/open-bus slot)
+        bool all_zero = true, all_ff = true, open_bus = true;
+        for (int i = 0; i < 64; ++i) {
+            if (out_hdr[i] != 0x00u) all_zero = false;
+            if (out_hdr[i] != 0xFFu) all_ff   = false;
+        }
+        for (int i = 0; i < 16; ++i) {
+            const uint16_t hw = static_cast<uint16_t>(out_hdr[i * 2] | (out_hdr[i * 2 + 1] << 8));
+            if (hw != static_cast<uint16_t>(i)) {
+                open_bus = false;
+                break;
+            }
+        }
+        cart_present = (!all_zero && !all_ff && !open_bus);
+        if (!bad_hdr && out_hdr[0xB2] == 0x96u) {
+            uint8_t chk = 0;
+            for (int i = 0xA0; i <= 0xBC; ++i) {
+                chk = static_cast<uint8_t>(chk - out_hdr[i]);
+            }
+            chk = static_cast<uint8_t>(chk - 0x19u);
+            if (chk == out_hdr[0xBD]) {
+                valid = true;
+                cart_present = true;
+            }
+        }
+        break;
     }
 
     // 5. Restore EWRAM 0x0200_0000..0x0200_00FB to zero before real boot
@@ -1458,6 +1537,7 @@ bool CoreLauncher::read_physical_gba_cart(uint8_t out_hdr[192], PhysicalCartInfo
     fpga_.write_block(10'000'000, hal::WordSize::Bits16, 0x4004'0000u, {dma, kEwramClear});
     heap_caps_free(dma);
 
+    if (out_cart_present) *out_cart_present = cart_present;
     if (!valid) return false;
 
     out_cart.sys = SystemType::GBA;
@@ -1479,6 +1559,10 @@ bool CoreLauncher::read_physical_gba_cart(uint8_t out_hdr[192], PhysicalCartInfo
         }
     }
     if (code.size() == 4) out_cart.code = std::move(code);
+    // Flashcart OS / homebrew ROMs can have a valid 0x96/checksum header with blank title & code.
+    if (out_cart.title.empty() && out_cart.code.empty()) {
+        out_cart.title = "GBA Flashcart";
+    }
 
     auto format_md5_words = [](const uint32_t w[4]) -> std::string {
         uint8_t bytes[16]{};
@@ -1663,8 +1747,34 @@ esp_err_t CoreLauncher::write_color_correction(uint32_t base_addr, int profile_i
     esp_err_t err = ESP_OK;
 
     // 1. 3x3 color matrix @ +0x0000
+    // [GHogan42] Compose Rev 4 LCD white-point gain directly into the 3x3 color matrix rows when:
+    //   - Running a stock bitstream without hardware WhitePointFix (modes 1..4), OR
+    //   - Running the patched Vivado bitstream with mode 4 (D65, ~6844K), since the 2-bit FPGA
+    //     WhitePointFix register only encodes modes 0..3 (None / D75 / Custom 1 / Custom 2).
+    // Scaling row c by gain_c^(out_gamma) produces outputTable(gain_c^out_gamma * lin_c) = gain_c * orig_out_c,
+    // which is mathematically identical to WhitePointFix and stacks cleanly with any Color Profile.
+    // Automatically bypassed on HDMI (External display).
+    float row_scale[3] = { 1.0f, 1.0f, 1.0f };
+    const bool apply_matrix_wp = (gh_color_fix_ != 0) &&
+                                 (gh_fpga_support_ != 1 || gh_color_fix_ == 4) &&
+                                 (display_mode_ != DisplayMode::External);
+    gh_matrix_wp_active_ = apply_matrix_wp;
+    if (apply_matrix_wp) {
+        static constexpr float kGhWpGains[5][3] = {
+            { 1.0f, 1.0f,            1.0f            }, // 0: None
+            { 1.0f, 196.0f / 256.0f, 180.0f / 256.0f }, // 1: D75 (~7878K on Rev 4 LCD)
+            { 1.0f, 208.0f / 256.0f, 184.0f / 256.0f }, // 2: Custom 1
+            { 1.0f, 203.0f / 256.0f, 191.0f / 256.0f }, // 3: Custom 2
+            { 1.0f, 189.0f / 256.0f, 164.0f / 256.0f }, // 4: D65 (~6844K on Rev 4 LCD)
+        };
+        const int wp = std::clamp(gh_color_fix_, 0, 4);
+        for (int r = 0; r < 3; ++r) {
+            row_scale[r] = std::pow(kGhWpGains[wp][r], p.out_gamma);
+        }
+    }
     for (size_t i = 0; i < 9; ++i) {
-        dma_chunk[i] = static_cast<uint16_t>(static_cast<int16_t>(p.matrix[i] * 4096.0f));
+        const float scaled = p.matrix[i] * row_scale[i / 3];
+        dma_chunk[i] = static_cast<uint16_t>(static_cast<int16_t>(std::lround(scaled * 4096.0f)));
     }
     if ((err = send_chunk(0x0000, 9)) != ESP_OK) { heap_caps_free(dma_chunk); return err; }
 
@@ -2611,14 +2721,13 @@ esp_err_t CoreLauncher::launch_external_core(const ExternalCoreInfo& core,
                 // bytes is not a known game, the byte count is wrong, or a write errored. Log what
                 // the SD file looks like and what the FPGA actually received so the cause is clear.
                 uint32_t sd_crc = 0, sd_len = 0;
-                if (FILE* df = std::fopen(load_path.c_str(), "rb")) {
+                if (ScopedFile df(std::fopen(load_path.c_str(), "rb")); df) {
                     uint8_t tmp[512];
                     size_t  n;
-                    while ((n = std::fread(tmp, 1, sizeof(tmp), df)) > 0) {
+                    while ((n = std::fread(tmp, 1, sizeof(tmp), df.get())) > 0) {
                         sd_crc = esp_rom_crc32_le(sd_crc, tmp, n);
                         sd_len += static_cast<uint32_t>(n);
                     }
-                    std::fclose(df);
                 }
                 uint32_t r_magic = 0, r_dbg = 0, r_size = 0, r_crc = 0, r_flags = 0;
                 fpga_.read_u32(0x800, r_magic);
@@ -2787,16 +2896,20 @@ bool CoreLauncher::probe_physical_cart(bool is_gb_cart, PhysicalCartProbeResult&
     if (err == ESP_OK && verify_cart_switch_stable(/*expect_gb=*/false)) {
         sync_hw_sysclk_and_runtime_info();
         gpio_set_level(PIN_CART_POWER, 1);
-        vTaskDelay(pdMS_TO_TICKS(80));
+        vTaskDelay(pdMS_TO_TICKS(220)); // Allow EverDrive / EZ-Flash / insideGadgets FPGA/MCU to boot
         fpga_.write_u32(0x0000'0000, 0u); // Physical cartridge mode
 
         uint8_t cart_hdr[192]{};
-        if (read_physical_gba_cart(cart_hdr, out.cart, GbaCartScanMode::FullCrcAndMd5) && out.cart.valid()) {
-            out.valid = true;
+        if (read_physical_gba_cart(cart_hdr, out.cart, GbaCartScanMode::HeaderOnly)) {
+            if (is_flashcart_menu_header(out.cart.title, out.cart.code)) {
+                out.valid = true; // Never scan 32 MiB control-register space on flashcart menus
+            } else if (read_physical_gba_cart(cart_hdr, out.cart, GbaCartScanMode::FullCrcAndMd5) && out.cart.valid()) {
+                out.valid = true;
+            }
         }
     }
 
-    cart_power_off_and_discharge(60);
+    cart_power_off_and_discharge(100);
     load_boot_menu();
     return out.valid;
 }
@@ -2831,7 +2944,7 @@ esp_err_t CoreLauncher::launch_physical_cart(
         }
         // When RetroAchievements is enabled & signed in and we don't already have a cached MD5,
         // compute full-ROM MD5 in memory via boot.bit.hs PicoRV32 (zero SD writes) before loading gameboy.bit.hs.
-        // If the cartridge uses a special mapper or custom header, fall through gracefully to direct hardware boot!
+        // Flashcart OS menus and custom mappers gracefully skip hashing and boot directly.
         if (compute_ra_hash && !detected_cart.has_ra_md5()) {
             hal::LkCartClient lk(fpga_);
             std::string err_msg;
@@ -2844,7 +2957,8 @@ esp_err_t CoreLauncher::launch_physical_cart(
                     detected_cart.cgb_flag = hdr.cgb_flag;
                     detected_cart.rev      = hdr.mask_rev;
                     detected_cart.rom_size = hdr.rom_size;
-                    if (hdr.mapper_supported) {
+                    if (hdr.mapper_supported && hdr.rom_size > 0 &&
+                        !is_flashcart_menu_header(hdr.title, "")) {
                         uint32_t rom_crc32 = 0;
                         std::string rom_md5;
                         if (lk.compute_dmg_rom_crc32(hdr, rom_crc32, err_msg, progress_cb_, &rom_md5)) {
@@ -2855,13 +2969,13 @@ esp_err_t CoreLauncher::launch_physical_cart(
                             ESP_LOGW(TAG, "GB/GBC RA pre-boot MD5 scan skipped: %s", err_msg.c_str());
                         }
                     } else {
-                        ESP_LOGW(TAG, "GB/GBC cart mapper '%s' unsupported for RA MD5 scan; booting directly",
-                                 hdr.mapper_label());
+                        ESP_LOGI(TAG, "GB/GBC flashcart/special mapper ('%s'); skipping RA MD5 scan for direct boot",
+                                 hdr.title.empty() ? hdr.mapper_label() : hdr.title.c_str());
                     }
                 } else {
                     ESP_LOGW(TAG, "GB/GBC RA pre-boot header scan skipped: %s", err_msg.c_str());
                 }
-                lk.end_session(); // Cuts 5V + 60 ms capacitor discharge before programming gameboy.bit.hs
+                lk.end_session(); // Cuts 5V + 100 ms capacitor discharge before programming gameboy.bit.hs
             } else {
                 ESP_LOGW(TAG, "GB/GBC RA pre-boot session init skipped: %s", err_msg.c_str());
             }
@@ -2887,7 +3001,7 @@ esp_err_t CoreLauncher::launch_physical_cart(
                 err = ESP_ERR_NOT_FOUND;
             } else {
                 gpio_set_level(PIN_CART_POWER, 1);
-                vTaskDelay(pdMS_TO_TICKS(80));
+                vTaskDelay(pdMS_TO_TICKS(220)); // Allow EverDrive GB / EZ-Flash Jr / insideGadgets carts to initialize
 
                 err = load_file_to_fpga(2, resolve_system_file("gameboy.bios-cgb.bin"), 0x1000'0100, 10'000'000, hal::WordSize::Bits8);
                 if (err == ESP_OK) {
@@ -2923,23 +3037,40 @@ esp_err_t CoreLauncher::launch_physical_cart(
                 err = ESP_ERR_NOT_FOUND;
             } else {
                 gpio_set_level(PIN_CART_POWER, 1);
-                vTaskDelay(pdMS_TO_TICKS(80));
+                vTaskDelay(pdMS_TO_TICKS(220)); // Allow EverDrive GBA / EZ-Flash Omega / insideGadgets FPGA to initialize
                 fpga_.write_u32(0x0000'0000, 0u); // Physical cartridge mode
 
                 // Reuse cached Cart Info probe (if it already has MD5 when RA wants one), otherwise
-                // run ARM7TDMI BIOS probe in fast header-only (<5 ms) or fast MD5-only mode.
+                // probe header first (with retry for slow flashcarts), and only run FastMd5Only on non-menu ROMs.
+                bool cart_present = false;
                 if (preprobed && preprobed->valid && !preprobed->is_gb_slot &&
-                    (!compute_ra_hash || preprobed->cart.has_ra_md5())) {
+                    (!compute_ra_hash || preprobed->cart.has_ra_md5() ||
+                     is_flashcart_menu_header(preprobed->cart.title, preprobed->cart.code))) {
                     detected_cart = preprobed->cart;
+                    cart_present = true;
                 } else {
                     uint8_t cart_hdr[192]{};
-                    const GbaCartScanMode scan_mode = compute_ra_hash
-                                                          ? GbaCartScanMode::FastMd5Only
-                                                          : GbaCartScanMode::HeaderOnly;
-                    if (!read_physical_gba_cart(cart_hdr, detected_cart, scan_mode)) {
-                        ESP_LOGW(TAG, "Physical GBA header check failed; refusing to boot");
-                    } else if (preprobed && preprobed->valid && !preprobed->is_gb_slot &&
-                               preprobed->cart.has_crc32 && !detected_cart.has_crc32) {
+                    bool hdr_ok = read_physical_gba_cart(cart_hdr, detected_cart, GbaCartScanMode::HeaderOnly, &cart_present);
+                    if (!hdr_ok) {
+                        // Retry once after 150 ms in case a flashcart FPGA/MCU was still finishing boot
+                        vTaskDelay(pdMS_TO_TICKS(150));
+                        hdr_ok = read_physical_gba_cart(cart_hdr, detected_cart, GbaCartScanMode::HeaderOnly, &cart_present);
+                    }
+                    if (hdr_ok && compute_ra_hash &&
+                        !is_flashcart_menu_header(detected_cart.title, detected_cart.code)) {
+                        PhysicalCartInfo hashed{};
+                        if (read_physical_gba_cart(cart_hdr, hashed, GbaCartScanMode::FastMd5Only) && hashed.valid()) {
+                            detected_cart = std::move(hashed);
+                        }
+                    } else if (!hdr_ok && cart_present) {
+                        ESP_LOGW(TAG, "Physical GBA cart bus active with custom header; booting flashcart directly");
+                        detected_cart.sys   = SystemType::GBA;
+                        detected_cart.title = "GBA Flashcart";
+                    } else if (!hdr_ok) {
+                        ESP_LOGW(TAG, "Physical GBA slot empty/open-bus; refusing to boot");
+                    }
+                    if (preprobed && preprobed->valid && !preprobed->is_gb_slot &&
+                        preprobed->cart.has_crc32 && !detected_cart.has_crc32) {
                         detected_cart.crc32              = preprobed->cart.crc32;
                         detected_cart.has_crc32          = true;
                         detected_cart.crc32_fallback     = preprobed->cart.crc32_fallback;
@@ -2947,8 +3078,8 @@ esp_err_t CoreLauncher::launch_physical_cart(
                     }
                 }
 
-                // Cartridge safety: never leave an empty or mis-seated GBA slot energized
-                if (!detected_cart.valid()) {
+                // Cartridge safety: never leave a genuinely empty / open-bus GBA slot energized
+                if (!detected_cart.valid() && !cart_present) {
                     err = ESP_ERR_NOT_FOUND;
                 } else {
                     gba_bios_path = resolve_system_file("gba.bios.bin");
@@ -3033,6 +3164,7 @@ esp_err_t CoreLauncher::launch_physical_cart(
         } else {
             active_sys_ = SystemType::GBA;
         }
+        apply_gh_display(); // [GHogan42] active_sys_ is only known here for physical cartridges
         return ESP_OK;
     }
 
@@ -3965,11 +4097,15 @@ void CoreLauncher::handle_single_core_request() {
         h = ensure_on_demand_open(file_id, entry, err_st);
     }
 
-    // Checked FPGA block write with SPI_REQ_OVERFLOW guard + half-clock retry
+    // Checked FPGA block write with SPI_REQ_OVERFLOW guard + real hardware clock step-down
     auto checked_fpga_write = [&](uint32_t base_hz, uint32_t dst_addr, const uint8_t* data, size_t len) -> bool {
-        uint32_t cur_hz = base_hz;
-        for (int attempt = 0; attempt < 3; ++attempt) {
-            if (attempt > 0) cur_hz = std::max<uint32_t>(2'000'000u, cur_hz / 2u);
+        uint32_t cur_hz = hal::FpgaBus::quantize_clock_hz(base_hz);
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            if (attempt > 0) {
+                const uint32_t next_hz = hal::FpgaBus::next_slower_hz(cur_hz);
+                if (next_hz == 0) break;
+                cur_hz = next_hz;
+            }
             fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_REQ_OVERFLOW);
             if (fpga_.write_block(cur_hz, hal::WordSize::Bits32, dst_addr, {data, len}) != ESP_OK) {
                 continue;
@@ -3987,11 +4123,15 @@ void CoreLauncher::handle_single_core_request() {
         return false;
     };
 
-    // Checked FPGA block read with SPI_RESP_UNDERFLOW guard + half-clock retry BEFORE writing to SD
+    // Checked FPGA block read with SPI_RESP_UNDERFLOW guard + real hardware clock step-down BEFORE writing to SD
     auto checked_fpga_read = [&](uint32_t base_hz, uint32_t src_addr, uint8_t* dst, size_t len) -> bool {
-        uint32_t cur_hz = base_hz;
-        for (int attempt = 0; attempt < 3; ++attempt) {
-            if (attempt > 0) cur_hz = std::max<uint32_t>(2'000'000u, cur_hz / 2u);
+        uint32_t cur_hz = hal::FpgaBus::quantize_clock_hz(base_hz);
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            if (attempt > 0) {
+                const uint32_t next_hz = hal::FpgaBus::next_slower_hz(cur_hz);
+                if (next_hz == 0) break;
+                cur_hz = next_hz;
+            }
             fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::SPI_RESP_UNDERFLOW);
             if (fpga_.read_block(cur_hz, hal::WordSize::Bits32, src_addr, {dst, len}) != ESP_OK) {
                 continue;
@@ -5067,11 +5207,67 @@ esp_err_t CoreLauncher::apply_color_profile_live(int profile_idx) {
     return write_color_correction(0x5000'0000, clamped);
 }
 
+esp_err_t CoreLauncher::apply_gh_display() {
+    // Probe once per bitstream load (reset to -1 on every FPGA reprogram):
+    // patched bitstreams expose rw CTRL_GH_COLOR_FIX (0x1020); stock bitstreams drop writes and read 0.
+    const int prev_support = gh_fpga_support_;
+    if (gh_fpga_support_ < 0) {
+        uint32_t rb = 0;
+        fpga_.write_u32(reg::CTRL_GH_COLOR_FIX, 2u);
+        gh_fpga_support_ = (fpga_.read_u32(reg::CTRL_GH_COLOR_FIX, rb) == ESP_OK && (rb & 3u) == 2u) ? 1 : 0;
+    }
+
+    const bool is_gb_gba = (active_sys_ == SystemType::GB ||
+                            active_sys_ == SystemType::GBC ||
+                            active_sys_ == SystemType::GBA);
+
+    if (gh_fpga_support_ != 1) {
+        // Stock / Vivado RA-taps GB/GBC/GBA bitstream: apply White-Point Fix via hardware ColorCorrection 3x3 matrix.
+        if (is_gb_gba) {
+            return write_color_correction(0x5000'0000, active_color_profile_);
+        }
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+
+    // Patched Vivado bitstream: WhitePointFix (modes 1..3) runs natively in FPGA hardware, while mode 4
+    // (D65, ~6844K) bypasses hardware WhitePointFix (0) and uses exact 3x3 matrix row scaling instead.
+    const bool want_matrix_wp = (gh_color_fix_ == 4) && (display_mode_ != DisplayMode::External);
+    const uint32_t hw_fix = (gh_color_fix_ == 4) ? 0u : static_cast<uint32_t>(std::clamp(gh_color_fix_, 0, 3));
+    esp_err_t err = fpga_.write_u32(reg::CTRL_GH_COLOR_FIX, hw_fix);
+
+    if (is_gb_gba && (want_matrix_wp != gh_matrix_wp_active_ || (prev_support != 1 && gh_color_fix_ != 0))) {
+        write_color_correction(0x5000'0000, active_color_profile_);
+    }
+
+    // Pixel effects are tuned for the 3x integer scale of GB (160x144) / GBA (240x160) on the rev4 panel.
+    // Setting-list index -> shared hardware mode (GBA-only Scanlines = 4/5, DMG Shadow = 6-8, CGB Shadow = 9-11).
+    static constexpr uint8_t kHwDmg[7] = {0, 1, 2, 3, 6, 7, 8};
+    static constexpr uint8_t kHwCgb[7] = {0, 1, 2, 3, 9, 10, 11};
+    uint32_t hw_mode = 0;
+    uint32_t shadow_bg = 0x00FF'FFFFu; // CGB: unused by hardware; keep it white/consistent
+    if (active_sys_ == SystemType::GB) {
+        hw_mode = kHwDmg[std::clamp(gh_fx_gb_, 0, 6)];
+        static constexpr uint16_t kDmgBg[3] = {0x7FFF, 0x4689, 0x52D4}; // bg[3] of each DMG palette (RGB555)
+        const uint16_t c = kDmgBg[std::clamp(dmg_palette_, 0, 2)];
+        auto expand = [](uint32_t v5) -> uint32_t { return ((v5 << 3) | (v5 >> 2)) & 0xFFu; };
+        shadow_bg = (expand((c >> 10) & 0x1Fu) << 16) | (expand((c >> 5) & 0x1Fu) << 8) | expand(c & 0x1Fu);
+    } else if (active_sys_ == SystemType::GBC) {
+        hw_mode = kHwCgb[std::clamp(gh_fx_gb_, 0, 6)];
+    } else if (active_sys_ == SystemType::GBA) {
+        hw_mode = static_cast<uint32_t>(std::clamp(gh_fx_gba_, 0, 5));
+    }
+    if (err == ESP_OK) err = fpga_.write_u32(reg::CTRL_GH_DMG_SHADOW_BG, shadow_bg);
+    if (err == ESP_OK) err = fpga_.write_u32(reg::CTRL_GH_PIXEL_EFFECT, hw_mode);
+    return err;
+}
+
 esp_err_t CoreLauncher::apply_dmg_palette_live(int palette_idx) {
     if (!running_ || !supports_dmg_palette()) return ESP_ERR_NOT_SUPPORTED;
     const int clamped = std::clamp(palette_idx, 0, 2);
     dmg_palette_ = clamped;
-    return write_dmg_palette(clamped);
+    const esp_err_t err = write_dmg_palette(clamped);
+    if (gh_fpga_support_ == 1) apply_gh_display(); // [GHogan42] Shadow effects blend against the palette background
+    return err;
 }
 
 esp_err_t CoreLauncher::apply_gb_cart_dmg_mode_live(bool dmg) {
@@ -5087,6 +5283,7 @@ esp_err_t CoreLauncher::apply_gb_cart_dmg_mode_live(bool dmg) {
     }
     fpga_.write_u32(0x0000'2000, 1u); // REG_RESET_ONCE (resets core into new mode on resume)
     write_dmg_palette(dmg_palette_);
+    if (gh_fpga_support_ == 1) apply_gh_display(); // [GHogan42] DMG <-> CGB changes which hardware effect mode applies
     return write_color_correction(0x5000'0000, active_color_profile_);
 }
 

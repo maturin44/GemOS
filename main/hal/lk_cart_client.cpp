@@ -232,22 +232,27 @@ bool LkCartClient::dmg_read_bytes(uint32_t addr, uint8_t* out, size_t len, bool 
         return false;
     }
 
+    bool ok = true;
     size_t pos = 0;
     while (pos < len) {
         const size_t chunk = std::min<size_t>(len - pos, FIFO_CAP);
         if (!set_var(4, lk::VAR32_ADDRESS, addr + static_cast<uint32_t>(pos), out_err) ||
             !set_var(2, lk::VAR16_TRANSFER_SIZE, static_cast<uint32_t>(chunk), out_err)) {
-            return false;
+            ok = false;
+            break;
         }
         const uint8_t cmd = lk::CMD_DMG_CART_READ;
-        if (!fifo_write(&cmd, 1, 1000, out_err)) return false;
-        if (!fifo_read(out + pos, chunk, 4000, out_err)) return false;
+        if (!fifo_write(&cmd, 1, 1000, out_err) ||
+            !fifo_read(out + pos, chunk, 4000, out_err)) {
+            ok = false;
+            break;
+        }
         pos += chunk;
     }
     if (sram_cs_pulse) {
         set_var(1, lk::VAR8_DMG_RD_CS_PULSE, 0u);
     }
-    return true;
+    return ok;
 }
 
 bool LkCartClient::dmg_write_sram_bytes(uint32_t addr, const uint8_t* data, size_t len, std::string* out_err) {
@@ -468,10 +473,10 @@ bool LkCartClient::begin_dmg_session(const std::string& fw_path, std::string& ou
         return false;
     }
 
-    // Guarantee >= 160 ms of real rail settle time after PIN_CART_POWER went high (InsideGadgets flashcarts)
+    // Guarantee >= 200 ms of real rail settle time after PIN_CART_POWER went high (EverDrive & insideGadgets flashcarts)
     const int64_t elapsed_ms = (esp_timer_get_time() - cart_power_on_us_) / 1000LL;
-    if (elapsed_ms < 160) {
-        vTaskDelay(pdMS_TO_TICKS(static_cast<uint32_t>(160 - elapsed_ms)));
+    if (elapsed_ms < 200) {
+        vTaskDelay(pdMS_TO_TICKS(static_cast<uint32_t>(200 - elapsed_ms)));
     }
 
     send_cmd_expect_ok(lk::CMD_DMG_MBC_RESET, 1000);
@@ -499,7 +504,7 @@ void LkCartClient::end_session() {
         dma_buf_ = nullptr;
     }
     if (need_discharge) {
-        vTaskDelay(pdMS_TO_TICKS(60));
+        vTaskDelay(pdMS_TO_TICKS(100));
     }
 }
 

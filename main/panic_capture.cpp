@@ -57,8 +57,10 @@ extern "C" void __wrap_esp_panic_handler(panic_info_t* info) {
             g_panic_cap.depth = n;
         }
     }
-    const char* tn = pcTaskGetName(nullptr);
-    if (tn) std::strncpy(g_panic_cap.task, tn, sizeof(g_panic_cap.task) - 1);
+    if (xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED && xTaskGetCurrentTaskHandle() != nullptr) {
+        const char* tn = pcTaskGetName(nullptr);
+        if (tn) std::strncpy(g_panic_cap.task, tn, sizeof(g_panic_cap.task) - 1);
+    }
     g_panic_cap.magic = kPanicMagic;
     __real_esp_panic_handler(info);
 }

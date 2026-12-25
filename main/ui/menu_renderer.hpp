@@ -55,6 +55,9 @@ enum class SettingsItem : int {
     About,
     FactoryReset,
     Language,
+    GhDisplay,     // FX / White Balance submenu (Emulation & Cores)
+    BootScreen,    // Custom & built-in boot screen picker (Display & Audio)
+    AutoBootCart,  // Auto-boot physical cartridge on power-on (Emulation & Cores)
     Count
 };
 
@@ -79,6 +82,7 @@ struct SettingsViewState {
     std::string dmg_pal_label;
     std::string color_prof_label;
     bool        gba_gbp{true};
+    bool        auto_boot_cart{false};
     bool        dock_use_builtin{false};
     bool        dock_swap_abxy{false};
     bool        power_on_hold{false};
@@ -87,6 +91,7 @@ struct SettingsViewState {
     bool        ui_minimal{false};
     UiTheme     ui_theme{UiTheme::Synthwave};
     std::string pipboy_opts_summary;
+    std::string boot_screen_name;
     bool        perf_osd_enabled{false};
     std::string perf_osd_summary;
     bool           docked{false};
@@ -99,6 +104,15 @@ struct SettingsViewState {
     std::string    ip;
     bool           ra_enabled{false};
     std::string    ra_summary;
+};
+
+// [GHogan42] Display Tuning screen: pre-formatted labels so the renderer stays dumb.
+struct GhDisplayView {
+    std::string temp_label;
+    std::string fix_label;
+    std::string fx_gb_label;
+    std::string fx_gba_label;
+    int         fpga_support{-1}; // -1 unknown (no core started yet), 0 stock bitstream, 1 patched bitstream
 };
 
 struct HomeViewState {
@@ -433,6 +447,14 @@ public:
     void render_hud_config(hal::FpgaBus& fpga,
                            const PerfOsdConfig& cfg,
                            int selected_row);
+    void render_gh_display(hal::FpgaBus& fpga,
+                           const GhDisplayView& view,
+                           int selected_row);
+    void render_boot_screen_picker(hal::FpgaBus& fpga,
+                                   const std::vector<struct BootScreenEntry>& entries,
+                                   int selected_row,
+                                   const std::string& active_id,
+                                   bool pcm_audio_ready);
     void render_ra_settings(hal::FpgaBus& fpga,
                             const RaSettingsView& view,
                             int selected_row);
@@ -590,6 +612,7 @@ private:
 
     MarqueeState marquee_{};
     bool         marquee_frame_armed_{false};
+    bool         strip_warned_{false};
 
     // Track last in-game performance HUD, Volume/Brightness OSD & RetroAchievements overlay strip bounds
     int       last_hud_y0_{-1};
