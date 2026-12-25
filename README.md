@@ -77,9 +77,12 @@ Custom C++20 / ESP-IDF firmware for the **Game Bub (Rev 4)** open-source FPGA ha
 
 Drop your own custom boot screens into `/sdcard/bootscreens/` on your SD card, then choose or live-preview (`X`) them under **Settings › Display & Audio › Boot Screen...**. Press **A** or **START** during boot anytime to skip.
 
-### Option 1: Visual Video & Boot Screen Editor — [GemOS-BootCreator](https://github.com/maturin44/GemOS-BootCreator) (Recommended)
+### Option 1: Visual Video & Boot Screen Editor — [GemOS-BootCreator](https://github.com/maturin44/GemOS-BootCreator) (Recommended — Zero Installs!)
 Want to turn **any `.mp4`, `.avi`, `.mkv`, `.mov`, `.webm`, `.gif`, or `.png`** into a Game Bub boot screen with sound?
-1. Download **`GemOSBootCreator.exe`** (standalone Windows app with bundled `ffmpeg`—zero installs!) or **`gemos-bootcreator.py`** (opens the visual UI directly via `./gemos-bootcreator.py` or `python3 gemos-bootcreator.py` on Windows, macOS, and Linux) from **[maturin44/GemOS-BootCreator Releases](https://github.com/maturin44/GemOS-BootCreator/releases)**.
+1. Download the all-in-one standalone app (everything bundled—no Python, Pillow, or `ffmpeg` install required!) from **[maturin44/GemOS-BootCreator Releases](https://github.com/maturin44/GemOS-BootCreator/releases/latest)**:
+   - **Linux (`x86_64`):** `GemOSBootCreator-x86_64.AppImage` (`chmod +x` or mark executable and double-click)
+   - **Windows:** `GemOSBootCreator.exe`
+   - **macOS (Apple Silicon):** `GemOSBootCreator-macOS-arm64.zip`
 2. Drag-and-drop any video, GIF, image, or PNG folder onto the window (or click **Open Video / Image...**).
 3. **Crop & Frame:** Drag inside the **3:2 Game Bub crop box** to pan or drag any corner handle to zoom/crop to the exact 3:2 screen ratio (or click **Full Frame (Letterbox)** to fit the entire frame).
 4. **Trim:** Drag the timeline handles to pick up to **5 seconds** from any video.
