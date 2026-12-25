@@ -87,10 +87,10 @@ Want to turn **any `.mp4`, `.avi`, `.mkv`, `.mov`, `.webm`, `.gif`, or `.png`** 
 3. **Crop & Frame:** Drag inside the **3:2 Game Bub crop box** to pan or drag any corner handle to zoom/crop to the exact 3:2 screen ratio (or click **Full Frame (Letterbox)** to fit the entire frame).
 4. **Trim:** Drag the timeline handles to pick up to **5 seconds** from any video.
 5. **Exact Game Bub Preview & Export:** Click **▶ Play Exact Game Bub Preview** to see and hear the exact `360×240` `ARGB1555` 15-bit video and normalized `PCM1` audio as it will play on Game Bub, then click **Export `.gbs` Boot Screen...** (automatically handles `RLE16` compression, 3:2 framing, and hardware audio formatting).
-6. Copy the exported `.gbs` file into `/sdcard/bootscreens/` on your SD card.
+6. Copy the exported `.gbs` file into **`/bootscreens/`** at the root of your SD card (`/sdcard/bootscreens/` on device)—GEM OS names it from your filename (without `.gbs`, zero embedded EXIF/title metadata).
 
 ### Option 2: Simple Static Image (+ Optional Sound) — Zero Tools Needed
-Drop files straight into `/sdcard/bootscreens/`:
+Drop files straight into `/bootscreens/` on your SD card:
 - **Image only:** `my_splash.png`
 - **Image + sound:** `my_splash.png` + `my_splash.wav` (same filename!)
 
@@ -98,9 +98,9 @@ Drop files straight into `/sdcard/bootscreens/`:
 Prefer the command line? Convert any video, GIF, or PNG folder directly with [`tools/make_bootscreen.py`](tools/make_bootscreen.py):
 ```bash
 pip install pillow   # plus ffmpeg on PATH for video / MP3 inputs
-python3 tools/make_bootscreen.py -i intro.mp4 -o my_boot.gbs --start 1.5 --duration 4 --fit cover --title "My Intro"
+python3 tools/make_bootscreen.py -i intro.mp4 -o my_boot.gbs --start 1.5 --duration 4 --fit cover
 ```
-Or create a folder like `/sdcard/bootscreens/my_intro/` with `splash.png` (or numbered PNG frames), optional `boot.wav`, and optional `boot.cfg` (`name`, `fps`, `duration_ms`, `audio_delay_ms`, `bg`).
+Or create a folder like `/bootscreens/my_intro/` with `splash.png` (or numbered PNG frames), optional `boot.wav`, and optional `boot.cfg` (`name`, `fps`, `duration_ms`, `audio_delay_ms`, `bg`).
 
 ### Format & Size Limits
 | Setting | Limit / Recommendation |
@@ -109,7 +109,7 @@ Or create a folder like `/sdcard/bootscreens/my_intro/` with `splash.png` (or nu
 | **Length & FPS (`.gbs`)** | **Up to 5.0 seconds** in GemOS-BootCreator (`1–60` FPS, `24` FPS recommended; hardware `GBS1` max `1,200` frames). |
 | **Static Hold** | **300–15,000 ms** via `boot.cfg` (`duration_ms`, default `2400` ms). |
 | **Audio (`.wav` / `.gbs`)** | Uncompressed **8-bit or 16-bit PCM WAV**, mono (recommended) or stereo. Native hardware rates: **48 / 24 / 16 / 12 kHz** (other WAV rates auto-resample on device; BootCreator auto-normalizes to `-1 dBFS` with pop-free fades at **24 kHz mono**). |
-| **Display Name** | Up to **31 characters** (`.gbs` title) or **28 characters** (`boot.cfg` `name`). |
+| **Display Name & Folder** | Drop into **`/bootscreens/`** at the SD card root (`/sdcard/bootscreens/` on device). Named automatically from the filename (extension hidden; BootCreator strips all embedded title/EXIF metadata). |
 
 ---
 
