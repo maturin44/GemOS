@@ -82,7 +82,7 @@ Want to turn **any `.mp4`, `.avi`, `.mkv`, `.mov`, `.webm`, `.gif`, or `.png`** 
 1. Download the all-in-one standalone app (everything bundled—no Python, Pillow, or `ffmpeg` install required!) from **[maturin44/GemOS-BootCreator Releases](https://github.com/maturin44/GemOS-BootCreator/releases/latest)**:
    - **Linux (`x86_64`):** `GemOSBootCreator-x86_64.AppImage` (`chmod +x` or mark executable and double-click)
    - **Windows:** `GemOSBootCreator.exe`
-   - **macOS (Apple Silicon):** `GemOSBootCreator-macOS-arm64.zip`
+   - **macOS / Source:** `gemos-bootcreator.py` (`pip install pillow imageio-ffmpeg && ./gemos-bootcreator.py`)
 2. Drag-and-drop any video, GIF, image, or PNG folder onto the window (or click **Open Video / Image...**).
 3. **Crop & Frame:** Drag inside the **3:2 Game Bub crop box** to pan or drag any corner handle to zoom/crop to the exact 3:2 screen ratio (or click **Full Frame (Letterbox)** to fit the entire frame).
 4. **Trim:** Drag the timeline handles to pick up to **5 seconds** from any video.
