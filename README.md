@@ -73,6 +73,40 @@ Custom C++20 / ESP-IDF firmware for the **Game Bub (Rev 4)** open-source FPGA ha
 
 ---
 
+## Custom Boot Screens (How-To)
+
+Drop your own custom boot screens into `/sdcard/bootscreens/` on your SD card, then choose or live-preview (`X`) them under **Settings › Display & Audio › Boot Screen...**. Press **A** or **START** during boot anytime to skip.
+
+### Option 1: Visual Video & Boot Screen Editor — [GemOS-BootCreator](https://github.com/maturin44/GemOS-BootCreator) (Recommended)
+Want to turn **any `.mp4`, `.avi`, `.mkv`, `.mov`, `.webm`, `.gif`, or `.png`** into a Game Bub boot screen with sound?
+1. Download **`GemOSBootCreator.exe`** (standalone Windows app with bundled `ffmpeg`—no installs required!) or run `gemos-bootcreator.py` on macOS/Linux from **[maturin44/GemOS-BootCreator](https://github.com/maturin44/GemOS-BootCreator)**.
+2. Drag-and-drop your video/GIF/image, use the timeline to trim up to **5 seconds**, preview it live at `360×240` with audio, and click **Export `.gbs` Boot Screen...**.
+3. Copy the `.gbs` file into `/sdcard/bootscreens/`.
+
+### Option 2: Simple Static Image (+ Optional Sound) — Zero Tools Needed
+Drop files straight into `/sdcard/bootscreens/`:
+- **Image only:** `my_splash.png`
+- **Image + sound:** `my_splash.png` + `my_splash.wav` (same filename!)
+
+### Option 3: Built-In CLI Converter (`tools/make_bootscreen.py`) or Custom Folder
+Prefer the command line? Convert any video, GIF, or PNG folder directly with [`tools/make_bootscreen.py`](tools/make_bootscreen.py):
+```bash
+pip install pillow   # plus ffmpeg on PATH for video / MP3 inputs
+python3 tools/make_bootscreen.py -i intro.mp4 -o my_boot.gbs --start 1.5 --duration 4 --fit cover --title "My Intro"
+```
+Or create a folder like `/sdcard/bootscreens/my_intro/` with `splash.png` (or numbered PNG frames), optional `boot.wav`, and optional `boot.cfg` (`name`, `fps`, `duration_ms`, `audio_delay_ms`, `bg`).
+
+### Format & Size Limits
+| Setting | Limit / Recommendation |
+| :--- | :--- |
+| **Resolution** | **360×240** native (3:2), `ARGB1555`. Larger PNGs auto-scale down cleanly; BootCreator lets you letterbox, crop-fill, or zoom/pan. |
+| **Length & FPS (`.gbs`)** | **Up to 5 seconds recommended** (enforced by GemOS-BootCreator; `1–60` FPS, `24` FPS recommended; hardware max `1,200` frames). |
+| **Static Hold** | **300–15,000 ms** via `boot.cfg` (`duration_ms`, default `2400` ms). |
+| **Audio (`.wav` / `.gbs`)** | Uncompressed **8-bit or 16-bit PCM WAV**, mono (recommended) or stereo. Native hardware rates: **48 / 24 / 16 / 12 kHz** (other WAV rates auto-resample on device; **24 kHz mono** recommended). |
+| **Display Name** | Up to **31 characters** (`.gbs` title) or **28 characters** (`boot.cfg` `name`). |
+
+---
+
 ## Build & Flash (ESP-IDF v6.1.1)
 
 ```bash
