@@ -2,14 +2,14 @@
 """Generates compact C++ assets for GemOS built-in retro boot screen demos:
   1. Mega Drive / Genesis ("GAME BUB!"):
      - Iconic Sega-style double-lined inline chrome logotype (4-bit alpha outer + inner channel)
-     - Real human 4-voice MBROLA choir singing "GAAAAME BUUUB!" in C-major Sonic-1 harmony
-       (E4 -> C4 melody, 16 kHz 4-bit IMA-ADPCM)
+     - 3-voice bright C-major neural human choir singing "GAAAAME — BUUUUB!" via Praat TD-PSOLA
+       (G4 -> E4 soaring lead, E4 -> C4 & C4 -> G3 harmony, 16 kHz 4-bit IMA-ADPCM)
   2. Game Boy Classic (DMG):
      - Crisp condensed dot-matrix "GAME BUB" logo bitmap
   3. PlayStation Classic (authentic 2-stage PS1 homage):
      - Part 1 (White SCE screen): serif "GEM OS" + "GAME BUB ENTERTAINMENT" + anti-aliased
        3D golden/orange/crimson split diamond
-     - Part 2 (Black PS screen): 4-color 3D isometric "GB" ribbon emblem + "GameBub" wordmark
+     - Part 2 (Black PS screen): 4-color 3D isometric "G" ribbon emblem + "GameBub" wordmark
        + "LICENSED BY GEM OS"
      - Authentic 2-stage PS1-style startup audio (warm lush brass-organ chord swell -> deep
        sub-bass + shimmering crystalline glass bell chimes & hall reverb, 16 kHz IMA-ADPCM)
@@ -22,14 +22,19 @@ Outputs:
 from __future__ import annotations
 
 import argparse
+import asyncio
 import math
 import subprocess
 import tempfile
 import wave
 from pathlib import Path
 
+import edge_tts
 import numpy as np
+import parselmouth
+from parselmouth.praat import call
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from scipy.signal import butter, sosfiltfilt
 
 FONT_SANS  = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 FONT_SERIF = "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf"
@@ -107,130 +112,177 @@ def ima_adpcm_decode(data: bytes, n_samples: int) -> np.ndarray:
     return out
 
 
-def render_mbrola_singer(
-    voice_name: str,
-    f1_hz: float,
-    f2_hz: float,
+def _trim_wav(path: Path) -> tuple[np.ndarray, int]:
+    snd = parselmouth.Sound(str(path))
+    x = snd.values[0].astype(np.float64)
+    sr = int(snd.sampling_frequency)
+    win = max(1, int(sr * 0.010))
+    rms = np.sqrt(np.convolve(x * x, np.ones(win) / win, mode="same"))
+    pk = float(np.max(rms)) or 1.0
+    idx = np.where(rms > pk * 0.035)[0]
+    if len(idx) == 0:
+        return x, sr
+    lo = max(0, int(idx[0]) - int(sr * 0.020))
+    hi = min(len(x), int(idx[-1]) + int(sr * 0.045))
+    return x[lo:hi], sr
+
+
+def _sing_word_praat(
+    wav_path: Path,
+    target_hz: float,
+    target_dur_s: float,
     vib_hz: float = 5.4,
-    vib_depth: float = 0.011,
-    lead_silence_ms: int = 20,
-    ei_ms: int = 415,
-    v_ms: int = 560,
-) -> tuple[np.ndarray, int]:
-    """Synthesize ONE real human diphone singer via MBROLA singing 'Gaaaame — Buuuub!'
-    with crisp consonants and exact musical frequencies (f1_hz -> f2_hz)."""
+    vib_cents: float = 16.0,
+    scoop_cents: float = -35.0,
+    vowel_start_frac: float = 0.20,
+    vowel_end_frac: float = 0.68,
+    rng_seed: int = 1,
+) -> np.ndarray:
+    """Turn a real neural spoken word into crisp human singing via Praat TD-PSOLA."""
+    rng = np.random.default_rng(rng_seed)
+    x, sr = _trim_wav(wav_path)
+    snd = parselmouth.Sound(x, sampling_frequency=sr)
+    orig_dur = snd.get_total_duration()
 
-    def vibrato_contour(dur_ms: int, base_hz: float, attack_dip: float = 0.96) -> str:
-        pts = [f"0 {base_hz * attack_dip:.1f}", f"10 {base_hz:.1f}"]
-        steps = max(4, dur_ms // 45)
-        for k in range(1, steps + 1):
-            pct = min(100, int(round(10 + 90.0 * k / steps)))
-            t_s = (dur_ms * pct / 100.0) / 1000.0
-            env = min(1.0, max(0.0, (t_s - 0.11) / 0.15))
-            hz = base_hz * (1.0 + env * vib_depth * math.sin(2.0 * math.pi * vib_hz * t_s))
-            pts.append(f"{pct} {hz:.1f}")
-        return " ".join(pts)
+    manip = call(snd, "To Manipulation", 0.008, 75.0, 520.0)
+    pitch_tier = call("Create PitchTier", "sing", 0.0, orig_dur)
+    n_pts = max(24, int(orig_dur / 0.012))
+    drift = rng.uniform(-3.0, 3.0)
+    for k in range(n_pts + 1):
+        t = orig_dur * k / n_pts
+        frac = k / n_pts
+        scoop = scoop_cents * math.exp(-frac / 0.075)
+        vib_env = max(0.0, min(1.0, (frac - 0.22) / 0.25))
+        t_out = frac * target_dur_s
+        vib = vib_env * vib_cents * math.sin(2.0 * math.pi * vib_hz * t_out)
+        tail = -10.0 * max(0.0, (frac - 0.88) / 0.12)
+        cents = scoop + vib + drift * math.sin(math.pi * frac) + tail
+        hz = target_hz * (2.0 ** (cents / 1200.0))
+        call(pitch_tier, "Add point", t, hz)
+    call([manip, pitch_tier], "Replace pitch tier")
 
-    # Tiny 24 ms breath separation between 'Game' and 'Bub' makes both words crystal clear!
-    pho = "\n".join([
-        f"_ {lead_silence_ms}",
-        f"g 72 0 {f1_hz:.1f} 100 {f1_hz:.1f}",
-        f"EI {ei_ms} {vibrato_contour(ei_ms, f1_hz, 0.95)}",
-        f"m 96 0 {f1_hz:.1f} 100 {f1_hz * 0.98:.1f}",
-        "_ 24",
-        f"b 72 0 {f2_hz:.1f} 100 {f2_hz:.1f}",
-        f"V {v_ms} {vibrato_contour(v_ms, f2_hz, 0.97)}",
-        f"b 78 0 {f2_hz * 0.96:.1f} 100 {f2_hz * 0.90:.1f}",
-        "_ 140",
-        "",
-    ])
+    dur_tier = call("Create DurationTier", "dur", 0.0, orig_dur)
+    v0 = orig_dur * vowel_start_frac
+    v1 = orig_dur * vowel_end_frac
+    v_len = max(0.04, v1 - v0)
+    non_v = orig_dur - v_len
+    want_v = max(v_len * 0.75, target_dur_s - non_v)
+    stretch = float(np.clip(want_v / v_len, 0.75, 2.8))
+    ramp = min(0.035, v_len * 0.25)
 
-    voice_db = Path(f"/usr/share/mbrola/{voice_name}/{voice_name}")
-    if not voice_db.is_file():
-        raise FileNotFoundError(f"Missing MBROLA voice database: {voice_db}")
+    call(dur_tier, "Add point", 0.0, 1.0)
+    call(dur_tier, "Add point", max(0.005, v0 - ramp), 1.0)
+    call(dur_tier, "Add point", v0 + ramp, stretch)
+    call(dur_tier, "Add point", max(v0 + ramp + 0.005, v1 - ramp), stretch)
+    call(dur_tier, "Add point", min(orig_dur - 0.005, v1 + ramp), 1.0)
+    call(dur_tier, "Add point", orig_dur, 1.0)
+    call([manip, dur_tier], "Replace duration tier")
 
-    with tempfile.NamedTemporaryFile("w", suffix=".pho", delete=False, encoding="utf-8") as pf, \
-         tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as wf_tmp:
-        pf.write(pho)
-        pho_path = Path(pf.name)
-        wav_path = Path(wf_tmp.name)
-
-    try:
-        subprocess.run(
-            ["mbrola", "-e", str(voice_db), str(pho_path), str(wav_path)],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        with wave.open(str(wav_path), "rb") as wf:
-            sr = wf.getframerate()
-            raw = wf.readframes(wf.getnframes())
-            pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-        return pcm, sr
-    finally:
-        pho_path.unlink(missing_ok=True)
-        wav_path.unlink(missing_ok=True)
+    res = call(manip, "Get resynthesis (overlap-add)")
+    y = res.values[0].astype(np.float64)
+    fi = min(len(y) // 6, int(sr * 0.008))
+    fo = min(len(y) // 4, int(sr * 0.018))
+    if fi > 0:
+        y[:fi] *= np.linspace(0.0, 1.0, fi)
+    if fo > 0:
+        y[-fo:] *= np.linspace(1.0, 0.0, fo)
+    return y
 
 
 def synth_sega_game_bub_voice(sr: int = 16000) -> np.ndarray:
-    """Real human 5-part MBROLA studio choir singing 'GAAAAME — BUUUUB!' in bright C-major
-    Sonic-1 jingle harmony (classic major-3rd drop with sparkling G4->E4 top soprano):
-      'GAAAAME' : C3 (130.8) + G3 (196.0) + C4 (261.6) + E4 (329.6) + G4 (392.0)
-      'BUUUUB!' : C3 (130.8) + E3 (164.8) + G3 (196.0) + C4 (261.6) + E4 (329.6)
+    """3-voice bright C-major neural human studio choir singing 'GAAAAME — BUUUUB!'
+    in classic Sonic-1 triad harmony (Praat TD-PSOLA, zero bass mud):
+      Lead Soprano (Aria)  : G4 (392.0 Hz) -> E4 (329.6 Hz)  [gain 1.25]
+      Harmony 2   (Jenny)  : E4 (329.6 Hz) -> C4 (261.6 Hz)  [gain 0.72]
+      Harmony 3   (Ava)    : C4 (261.6 Hz) -> G3 (196.0 Hz)  [gain 0.65]
     """
     singers = [
-        # (voice, f1_hz, f2_hz, gain, vib_hz, lead_ms, ei_ms, v_ms)
-        ("us1", 392.0, 329.6, 0.85, 5.6, 12, 375, 535),  # Bright Soprano 1 (G4 -> E4, classic Sega jingle sparkle!)
-        ("us1", 329.6, 261.6, 1.00, 5.2, 17, 372, 530),  # Soprano 2 lead (E4 -> C4)
-        ("us1", 261.6, 196.0, 0.72, 4.9, 21, 376, 532),  # Alto harmony (C4 -> G3)
-        ("us2", 196.0, 164.8, 0.80, 5.5, 15, 378, 536),  # Tenor harmony (G3 -> E3)
-        ("us3", 130.8, 130.8, 0.70, 4.7, 22, 380, 540),  # Baritone root (C3 -> C3)
+        ("aria",  "en-US-AriaNeural",  392.0, 329.6, 1.25, 5.6, 10),
+        ("jenny", "en-US-JennyNeural", 329.6, 261.6, 0.72, 5.2, 16),
+        ("ava",   "en-US-AvaNeural",   261.6, 196.0, 0.65, 4.9, 21),
     ]
+    sr_in = 24000
+    dur1, dur2, gap_s = 0.43, 0.57, 0.016
 
-    tracks: list[np.ndarray] = []
-    for v_name, f1, f2, gain, vib, lead, ei_ms, v_ms in singers:
-        pcm, src_sr = render_mbrola_singer(v_name, f1, f2, vib_hz=vib, lead_silence_ms=lead, ei_ms=ei_ms, v_ms=v_ms)
-        if src_sr != sr:
-            n_out = max(1, int(round(len(pcm) * sr / src_sr)))
-            pcm = np.interp(np.linspace(0, len(pcm) - 1, n_out), np.arange(len(pcm)), pcm).astype(np.float32)
-        pk = float(np.max(np.abs(pcm))) or 1.0
-        tracks.append((pcm / pk) * gain)
+    with tempfile.TemporaryDirectory(prefix="gemos_sega_") as td:
+        tdir = Path(td)
 
-    max_len = max(len(t) for t in tracks) + int(sr * 0.22)
-    mix = np.zeros(max_len, dtype=np.float32)
+        async def _fetch():
+            tasks = []
+            for tag, voice, *_ in singers:
+                for word, text in [("game", "Game"), ("bub", "Bub")]:
+                    mp3 = tdir / f"{tag}_{word}.mp3"
+                    tasks.append(edge_tts.Communicate(text, voice, rate="-28%").save(str(mp3)))
+            await asyncio.gather(*tasks)
+
+        asyncio.run(_fetch())
+
+        tracks: list[np.ndarray] = []
+        for idx, (tag, _voice, f1, f2, gain, vib, lead_ms) in enumerate(singers):
+            for word in ("game", "bub"):
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-loglevel", "error",
+                        "-i", str(tdir / f"{tag}_{word}.mp3"),
+                        "-ar", str(sr_in), "-ac", "1", "-c:a", "pcm_s16le",
+                        str(tdir / f"{tag}_{word}.wav"),
+                    ],
+                    check=True,
+                )
+            w1 = _sing_word_praat(
+                tdir / f"{tag}_game.wav", f1, dur1, vib_hz=vib,
+                vowel_start_frac=0.20, vowel_end_frac=0.68, rng_seed=idx * 2 + 1,
+            )
+            w2 = _sing_word_praat(
+                tdir / f"{tag}_bub.wav", f2, dur2, vib_hz=vib * 1.04,
+                vowel_start_frac=0.18, vowel_end_frac=0.68, rng_seed=idx * 2 + 2,
+            )
+            w1 = w1 / (float(np.max(np.abs(w1))) or 1.0)
+            w2 = w2 / (float(np.max(np.abs(w2))) or 1.0) * 1.06
+
+            lead_n = int(sr_in * lead_ms / 1000.0)
+            gap_n  = int(sr_in * gap_s)
+            tr = np.zeros(lead_n + len(w1) + gap_n + len(w2) + int(sr_in * 0.25), dtype=np.float64)
+            tr[lead_n : lead_n + len(w1)] += w1 * gain
+            p2 = lead_n + len(w1) + gap_n
+            tr[p2 : p2 + len(w2)] += w2 * gain
+            tracks.append(tr)
+
+    max_n = max(len(t) for t in tracks)
+    mix = np.zeros(max_n, dtype=np.float64)
     for t in tracks:
         mix[: len(t)] += t
 
-    # Clean, bright studio vocal room (early reflections)
+    # Smooth studio vocal room reverb (early reflections + warm 4.2 kHz damped tail)
     rev = np.zeros_like(mix)
-    for d_ms, g in [(15.0, 0.24), (27.0, 0.17), (43.0, 0.12), (68.0, 0.07), (98.0, 0.04)]:
-        d = int(sr * d_ms / 1000.0)
+    for d_ms, g in [(17.0, 0.24), (31.0, 0.19), (49.0, 0.14), (73.0, 0.10), (107.0, 0.06), (149.0, 0.04)]:
+        d = int(sr_in * d_ms / 1000.0)
         if d < len(mix):
             rev[d:] += mix[:-d] * g
-    out = mix + rev * 0.68
+    sos_rev = butter(2, 4200.0, btype="low", fs=sr_in, output="sos")
+    rev = sosfiltfilt(sos_rev, rev)
+    out = mix + rev * 0.50
 
-    # Vocal EQ: tight 90 Hz HPF, crisp articulation presence @ 2.9 kHz, clean 7.4 kHz LPF
-    freqs = np.fft.rfftfreq(len(out), 1.0 / sr)
+    sos_hp = butter(2, 85.0, btype="high", fs=sr_in, output="sos")
+    out = sosfiltfilt(sos_hp, out)
+    freqs = np.fft.rfftfreq(len(out), 1.0 / sr_in)
     sp = np.fft.rfft(out)
-    hpf = np.clip((freqs - 90.0) / 70.0, 0.0, 1.0)
-    lpf = np.clip((7400.0 - freqs) / 800.0, 0.0, 1.0)
-    presence = 1.0 + 0.42 * np.exp(-0.5 * ((freqs - 2900.0) / 950.0) ** 2)
-    out = np.fft.irfft(sp * hpf * lpf * presence, n=len(out)).astype(np.float32)
+    presence = 1.0 + 0.30 * np.exp(-0.5 * ((freqs - 3000.0) / 1100.0) ** 2)
+    lpf = np.clip((7300.0 - freqs) / 700.0, 0.0, 1.0)
+    out = np.fft.irfft(sp * presence * lpf, n=len(out))
+    out = np.tanh(out * 1.15)
 
-    nz = np.where(np.abs(out) > 0.008)[0]
+    n_out = int(round(len(out) * sr / sr_in))
+    out_sr = np.interp(np.linspace(0, len(out) - 1, n_out), np.arange(len(out)), out)
+    pk = float(np.max(np.abs(out_sr))) or 1.0
+    out_sr = (out_sr / pk) * 0.93
+    nz = np.where(np.abs(out_sr) > 0.008)[0]
     if len(nz) > 0:
-        out = out[: min(len(out), int(nz[-1]) + int(sr * 0.12))]
-
-    out = np.tanh(out * 1.25)
-    pk = float(np.max(np.abs(out))) or 1.0
-    out = (out / pk) * 0.93
-    f_in = min(len(out) // 10, int(sr * 0.010))
-    f_out = min(len(out) // 4, int(sr * 0.10))
-    if f_in > 0:
-        out[:f_in] *= np.linspace(0.0, 1.0, f_in, dtype=np.float32)
-    if f_out > 0:
-        out[-f_out:] *= np.linspace(1.0, 0.0, f_out, dtype=np.float32)
-    return np.clip(np.round(out * 32767.0), -32768, 32767).astype(np.int16)
+        out_sr = out_sr[: min(len(out_sr), int(nz[-1]) + int(sr * 0.14))]
+    fo = min(len(out_sr) // 4, int(sr * 0.10))
+    if fo > 0:
+        out_sr[-fo:] *= np.linspace(1.0, 0.0, fo)
+    return np.clip(np.round(out_sr * 32767.0), -32768, 32767).astype(np.int16)
 
 
 def synth_psx_startup_audio(sr: int = 16000) -> np.ndarray:
