@@ -3530,7 +3530,7 @@ void MenuRenderer::render_about(hal::FpgaBus& fpga, int scroll_offset, int& out_
         { TRW("by Eli Lipsitz (github.com/elipsitz/gamebub)", 44),              p.dim },
         { TRW("Hardware bring-up, FPGA bus, GB/GBA cores", 43),                 p.dim },
         { "",                                                                   p.dim },
-        { "FX / WHITE BALANCE [GHogan42]",                                      p.green },
+        { "FX / WHITE BALANCE",                                                 p.green },
         { "Color temp, white balance & FPGA pixel FX",                          p.text },
         { "by ghogan42 (github.com/ghogan42/gamebub)",                          p.dim },
         { "",                                                                   p.dim },
@@ -5034,6 +5034,11 @@ void MenuRenderer::draw_settings_row_in_strip(int sy, int ry, SettingsItem item,
             draw_text_in_strip(sy, 166, ry + 1, st.gba_gbp ? TRW("[ ON  ]", 16) : TRW("[ OFF ]", 16),
                                st.gba_gbp ? c_good : c_dim, 22);
             break;
+        case SettingsItem::AutoBootCart:
+            draw_text_in_strip(sy, 18, ry + 1, "Auto-Boot Cart", c_text, 18);
+            draw_text_in_strip(sy, 166, ry + 1, st.auto_boot_cart ? TRW("[ ON  ]", 16) : TRW("[ OFF ]", 16),
+                               st.auto_boot_cart ? c_good : c_dim, 22);
+            break;
         case SettingsItem::DockScreen:
             draw_text_in_strip(sy, 18, ry + 1, TRW("Dock Display", 18), c_text, 18);
             draw_text_in_strip(sy, 166, ry + 1,
@@ -5113,8 +5118,7 @@ void MenuRenderer::draw_settings_row_in_strip(int sy, int ry, SettingsItem item,
             draw_text_in_strip(sy, 18, ry + 1, TRW("Factory Reset...", 41), c_warn, 41);
             break;
         case SettingsItem::GhDisplay:
-            // [GHogan42] Proper-noun tag, intentionally not translated.
-            draw_text_in_strip(sy, 18, ry + 1, "FX / White Balance [GHogan42]...", c_accent, 41);
+            draw_text_in_strip(sy, 18, ry + 1, "FX / White Balance...", c_accent, 41);
             draw_text_in_strip(sy, 336, ry + 1, ">", c_dim, 1);
             break;
         case SettingsItem::BootScreen: {
@@ -5624,9 +5628,7 @@ void MenuRenderer::render_settings_category(hal::FpgaBus& fpga,
             (selected_row >= 0 && selected_row < static_cast<int>(items.size()))
                 ? items[static_cast<size_t>(selected_row)]
                 : SettingsItem::Volume;
-        if (cur_item == SettingsItem::GhDisplay) {
-            info_line = "Color temp, white balance & FPGA pixel FX";
-        } else if (cur_item == SettingsItem::BootScreen) {
+        if (cur_item == SettingsItem::BootScreen) {
             info_line = "Custom boot screens (/sdcard/bootscreens)";
         } else if (cur_item == SettingsItem::UiTheme) {
             info_line = TRW("Press A to browse 13 themes & preview", 41);
@@ -5634,6 +5636,16 @@ void MenuRenderer::render_settings_category(hal::FpgaBus& fpga,
             info_line = TRW("Pip-Boy color, CRT sound & box-art filter", 41);
         } else {
             info_line = TRW("Home Style: Modern / Classic / Minimal", 41);
+        }
+    } else if (cat == SettingsCategory::Emulation) {
+        const SettingsItem cur_item =
+            (selected_row >= 0 && selected_row < static_cast<int>(items.size()))
+                ? items[static_cast<size_t>(selected_row)]
+                : SettingsItem::DmgPalette;
+        if (cur_item == SettingsItem::GhDisplay) {
+            info_line = "Color temp, white balance & FPGA pixel FX";
+        } else if (cur_item == SettingsItem::AutoBootCart) {
+            info_line = "Boot cart on power-on (Hold B for GemOS)";
         }
     } else if (cat == SettingsCategory::System) {
         const SettingsItem cur_item =
@@ -5751,7 +5763,7 @@ void MenuRenderer::render_gh_display(hal::FpgaBus& fpga, const GhDisplayView& vi
         { "GB/GBC Pixel FX",     "< " + view.fx_gb_label  + " >" },
         { "GBA Pixel FX",        "< " + view.fx_gba_label + " >" },
     };
-    const char* hdr_txt = "FX / WHITE BALANCE [GHogan42]";
+    const char* hdr_txt = "SETTINGS > FX / WHITE BALANCE";
     const char* ftr_txt = "L/R:Adjust  SEL:Shot  B:Back";
 
     const char* info = "";
@@ -5764,7 +5776,7 @@ void MenuRenderer::render_gh_display(hal::FpgaBus& fpga, const GhDisplayView& vi
     }
     const char* fpga_txt = (view.fpga_support == 0)
                                ? "Color Temp + White Balance live (stock core)"
-                               : "Vivado 2025.2 FX ready (live in Pause Menu)";
+                               : "Hardware Pixel FX ready (live in Pause Menu)";
     const uint16_t fpga_col = (view.fpga_support == 0) ? p.accent : p.fill;
 
     for (int sy = 0; sy < HEIGHT; sy += STRIP_H) {
@@ -5785,8 +5797,7 @@ void MenuRenderer::render_gh_display(hal::FpgaBus& fpga, const GhDisplayView& vi
             draw_text_in_strip(sy, 190, ry + 1, rows[i].value.c_str(), sel ? p.sel_accent : p.accent, 20);
         }
 
-        draw_text_in_strip(sy, 18, 124, fpga_txt, fpga_col, 44);
-        draw_text_in_strip(sy, 18, 140, "Display tuning by ghogan42 (github.com/ghogan42)", p.dim, 43);
+        draw_text_in_strip(sy, 18, 128, fpga_txt, fpga_col, 44);
 
         fill_rect_in_strip(sy, 10, 194, 340, 20, p.panel);
         fill_rect_in_strip(sy, 10, 194, 340, 1, p.border);

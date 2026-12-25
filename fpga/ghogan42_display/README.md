@@ -1,6 +1,6 @@
-# [GHogan42] FX / White Balance — FPGA Framework Patch
+# FX / White Balance — FPGA Framework Patch (by ghogan42)
 
-Adds three framework registers that GEM OS drives from **Settings → Display & Audio → FX / White Balance [GHogan42]**
+Adds three framework registers that GEM OS drives from **Settings → Emulation & Cores → FX / White Balance...**
 and from the live in-game **Pause Menu → FX / White Balance...** page. Without a bitstream containing this patch, GEM OS
 detects that the registers are absent (write/read-back probe at core start) and falls back cleanly.
 

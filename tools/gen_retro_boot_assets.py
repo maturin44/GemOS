@@ -2,34 +2,38 @@
 """Generates compact C++ assets for GemOS built-in retro boot screen demos:
   1. Mega Drive / Genesis ("GAME BUB!"):
      - Iconic Sega-style double-lined inline chrome logotype (4-bit alpha outer + inner channel)
-     - Harmonized 4-voice Sonic-1-style "GAAAAME BUUUB!" vocal chant (16 kHz 4-bit IMA-ADPCM)
+     - Real human 4-voice MBROLA choir singing "GAAAAME BUUUB!" in C-major Sonic-1 harmony
+       (E4 -> C4 melody, 16 kHz 4-bit IMA-ADPCM)
   2. Game Boy Classic (DMG):
      - Crisp condensed dot-matrix "GAME BUB" logo bitmap
-  3. PlayStation Prism:
-     - Clean geometric "GAME BUB" + "POWERED BY GEM OS" masks
+  3. PlayStation Classic (authentic 2-stage PS1 homage):
+     - Part 1 (White SCE screen): serif "GEM OS" + "GAME BUB ENTERTAINMENT" + anti-aliased
+       3D golden/orange/crimson split diamond
+     - Part 2 (Black PS screen): 4-color 3D isometric "GB" ribbon emblem + "GameBub" wordmark
+       + "LICENSED BY GEM OS"
+     - Authentic 2-stage PS1-style startup audio (warm lush brass-organ chord swell -> deep
+       sub-bass + shimmering crystalline glass bell chimes & hall reverb, 16 kHz IMA-ADPCM)
 
 Outputs:
   main/ui/retro_boot_art.hpp
-  (optional) --preview-dir <dir> with preview PNGs & WAV for verification.
+  (optional) --preview-dir <dir> with preview PNGs & WAVs for visual/audio inspection.
 """
 
 from __future__ import annotations
 
 import argparse
 import math
-import struct
 import subprocess
 import tempfile
 import wave
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-FONT_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-FONT_MONO = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf"
+FONT_SANS  = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+FONT_SERIF = "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf"
 
-# Standard IMA-ADPCM tables (identical to C++ decoder in boot_screen.cpp)
 IMA_INDEX_TABLE = [
     -1, -1, -1, -1, 2, 4, 6, 8,
     -1, -1, -1, -1, 2, 4, 6, 8,
@@ -103,13 +107,57 @@ def ima_adpcm_decode(data: bytes, n_samples: int) -> np.ndarray:
     return out
 
 
-def render_espeak_mono(text: str, voice: str, pitch: int, speed: int) -> tuple[np.ndarray, int]:
-    """Synthesize a clean spoken stem with espeak-ng and return float32 [-1, 1] + sample rate."""
-    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
-        wav_path = Path(tf.name)
+def render_mbrola_singer(
+    voice_name: str,
+    f1_hz: float,
+    f2_hz: float,
+    vib_hz: float = 5.4,
+    vib_depth: float = 0.011,
+    lead_silence_ms: int = 20,
+    ei_ms: int = 415,
+    v_ms: int = 560,
+) -> tuple[np.ndarray, int]:
+    """Synthesize ONE real human diphone singer via MBROLA singing 'Gaaaame — Buuuub!'
+    with crisp consonants and exact musical frequencies (f1_hz -> f2_hz)."""
+
+    def vibrato_contour(dur_ms: int, base_hz: float, attack_dip: float = 0.96) -> str:
+        pts = [f"0 {base_hz * attack_dip:.1f}", f"10 {base_hz:.1f}"]
+        steps = max(4, dur_ms // 45)
+        for k in range(1, steps + 1):
+            pct = min(100, int(round(10 + 90.0 * k / steps)))
+            t_s = (dur_ms * pct / 100.0) / 1000.0
+            env = min(1.0, max(0.0, (t_s - 0.11) / 0.15))
+            hz = base_hz * (1.0 + env * vib_depth * math.sin(2.0 * math.pi * vib_hz * t_s))
+            pts.append(f"{pct} {hz:.1f}")
+        return " ".join(pts)
+
+    # Tiny 24 ms breath separation between 'Game' and 'Bub' makes both words crystal clear!
+    pho = "\n".join([
+        f"_ {lead_silence_ms}",
+        f"g 72 0 {f1_hz:.1f} 100 {f1_hz:.1f}",
+        f"EI {ei_ms} {vibrato_contour(ei_ms, f1_hz, 0.95)}",
+        f"m 96 0 {f1_hz:.1f} 100 {f1_hz * 0.98:.1f}",
+        "_ 24",
+        f"b 72 0 {f2_hz:.1f} 100 {f2_hz:.1f}",
+        f"V {v_ms} {vibrato_contour(v_ms, f2_hz, 0.97)}",
+        f"b 78 0 {f2_hz * 0.96:.1f} 100 {f2_hz * 0.90:.1f}",
+        "_ 140",
+        "",
+    ])
+
+    voice_db = Path(f"/usr/share/mbrola/{voice_name}/{voice_name}")
+    if not voice_db.is_file():
+        raise FileNotFoundError(f"Missing MBROLA voice database: {voice_db}")
+
+    with tempfile.NamedTemporaryFile("w", suffix=".pho", delete=False, encoding="utf-8") as pf, \
+         tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as wf_tmp:
+        pf.write(pho)
+        pho_path = Path(pf.name)
+        wav_path = Path(wf_tmp.name)
+
     try:
         subprocess.run(
-            ["espeak-ng", "-v", voice, "-p", str(pitch), "-s", str(speed), "-a", "180", "-w", str(wav_path), text],
+            ["mbrola", "-e", str(voice_db), str(pho_path), str(wav_path)],
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -120,174 +168,200 @@ def render_espeak_mono(text: str, voice: str, pitch: int, speed: int) -> tuple[n
             pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
         return pcm, sr
     finally:
+        pho_path.unlink(missing_ok=True)
         wav_path.unlink(missing_ok=True)
 
 
-def trim_silence(x: np.ndarray, thresh: float = 0.015, pad: int = 200) -> np.ndarray:
-    idx = np.where(np.abs(x) > thresh)[0]
-    if len(idx) == 0:
-        return x
-    i0 = max(0, int(idx[0]) - pad)
-    i1 = min(len(x), int(idx[-1]) + pad)
-    return x[i0:i1]
-
-
-def resample_linear(x: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
-    if src_sr == dst_sr:
-        return x.copy()
-    n_out = max(1, int(round(len(x) * dst_sr / src_sr)))
-    t_out = np.linspace(0.0, len(x) - 1, n_out, dtype=np.float64)
-    return np.interp(t_out, np.arange(len(x), dtype=np.float64), x).astype(np.float32)
-
-
-def phase_vocoder_stretch(x: np.ndarray, rate: float, n_fft: int = 512, hop: int = 128) -> np.ndarray:
-    """Time-stretch by `rate` (>1 = faster, <1 = slower) without changing pitch."""
-    win = np.hanning(n_fft).astype(np.float32)
-    frames = []
-    for pos in range(0, len(x) - n_fft, hop):
-        frames.append(np.fft.rfft(x[pos : pos + n_fft] * win))
-    if len(frames) < 2:
-        return x.copy()
-    spec = np.array(frames)
-    n_frames, n_bins = spec.shape
-    t_steps = np.arange(0, n_frames - 1, rate)
-    omega = 2.0 * np.pi * hop * np.arange(n_bins) / n_fft
-    phase_acc = np.angle(spec[0])
-    out_len = int(len(t_steps) * hop) + n_fft
-    y = np.zeros(out_len, dtype=np.float32)
-    wsum = np.zeros(out_len, dtype=np.float32)
-
-    for k, t in enumerate(t_steps):
-        i0 = int(t)
-        frac = t - i0
-        s0, s1 = spec[i0], spec[i0 + 1]
-        mag = (1.0 - frac) * np.abs(s0) + frac * np.abs(s1)
-        dp = np.angle(s1) - np.angle(s0) - omega
-        dp -= 2.0 * np.pi * np.round(dp / (2.0 * np.pi))
-        phase_acc += omega + dp
-        frame = np.fft.irfft(mag * np.exp(1j * phase_acc), n=n_fft).astype(np.float32) * win
-        pos = k * hop
-        y[pos : pos + n_fft] += frame
-        wsum[pos : pos + n_fft] += win * win
-    wsum = np.maximum(wsum, 1e-4)
-    return y / wsum
-
-
-def pitch_shift(x: np.ndarray, semitones: float) -> np.ndarray:
-    """Shift pitch by `semitones` while preserving duration."""
-    factor = 2.0 ** (semitones / 12.0)
-    # Time-stretch by factor, then resample back to original length
-    stretched = phase_vocoder_stretch(x, rate=1.0 / factor)
-    t_out = np.linspace(0.0, len(stretched) - 1, len(x), dtype=np.float64)
-    return np.interp(t_out, np.arange(len(stretched), dtype=np.float64), stretched).astype(np.float32)
-
-
 def synth_sega_game_bub_voice(sr: int = 16000) -> np.ndarray:
-    """Create the iconic 1991 Sonic-1-style harmonized 4-part choir 'GAAAAME BUUUB!' chant.
-
-    Musical architecture (modeled after the classic Genesis 'SE-GAAA!' jingle):
-      - Syllable 1 ('Game'): clear spoken/sung lead harmonized into a bright C-major choir
-        (melody on E, chords +0, +3, +8, -4 semitones) with crisp initial consonant clarity.
-      - Syllable 2 ('Bub'): drops a major 3rd (-4 semitones) into a lush, slightly sustained
-        resolved C-major chord (+0, +4, +7, +12 semitones) with subtle choir shimmer and
-        authentic 16-bit Genesis DAC warmth.
+    """Real human 5-part MBROLA studio choir singing 'GAAAAME — BUUUUB!' in bright C-major
+    Sonic-1 jingle harmony (classic major-3rd drop with sparkling G4->E4 top soprano):
+      'GAAAAME' : C3 (130.8) + G3 (196.0) + C4 (261.6) + E4 (329.6) + G4 (392.0)
+      'BUUUUB!' : C3 (130.8) + E3 (164.8) + G3 (196.0) + C4 (261.6) + E4 (329.6)
     """
-    # Generate clean male + female stems separately for rich natural choir texture
-    g_m, sr0 = render_espeak_mono("Game", "en-us+m3", pitch=64, speed=112)
-    g_f, _   = render_espeak_mono("Game", "en-us+f3", pitch=68, speed=114)
-    b_m, _   = render_espeak_mono("Bub",  "en-us+m3", pitch=48, speed=104)
-    b_f, _   = render_espeak_mono("Bub",  "en-us+f3", pitch=52, speed=106)
+    singers = [
+        # (voice, f1_hz, f2_hz, gain, vib_hz, lead_ms, ei_ms, v_ms)
+        ("us1", 392.0, 329.6, 0.85, 5.6, 12, 375, 535),  # Bright Soprano 1 (G4 -> E4, classic Sega jingle sparkle!)
+        ("us1", 329.6, 261.6, 1.00, 5.2, 17, 372, 530),  # Soprano 2 lead (E4 -> C4)
+        ("us1", 261.6, 196.0, 0.72, 4.9, 21, 376, 532),  # Alto harmony (C4 -> G3)
+        ("us2", 196.0, 164.8, 0.80, 5.5, 15, 378, 536),  # Tenor harmony (G3 -> E3)
+        ("us3", 130.8, 130.8, 0.70, 4.7, 22, 380, 540),  # Baritone root (C3 -> C3)
+    ]
 
-    def prep(x: np.ndarray, target_ms: float) -> np.ndarray:
-        y = trim_silence(resample_linear(x, sr0, sr))
-        cur_ms = len(y) * 1000.0 / sr
-        if cur_ms > 20.0:
-            y = phase_vocoder_stretch(y, rate=cur_ms / target_ms)
-        # Normalize
-        pk = float(np.max(np.abs(y))) or 1.0
-        return y / pk
+    tracks: list[np.ndarray] = []
+    for v_name, f1, f2, gain, vib, lead, ei_ms, v_ms in singers:
+        pcm, src_sr = render_mbrola_singer(v_name, f1, f2, vib_hz=vib, lead_silence_ms=lead, ei_ms=ei_ms, v_ms=v_ms)
+        if src_sr != sr:
+            n_out = max(1, int(round(len(pcm) * sr / src_sr)))
+            pcm = np.interp(np.linspace(0, len(pcm) - 1, n_out), np.arange(len(pcm)), pcm).astype(np.float32)
+        pk = float(np.max(np.abs(pcm))) or 1.0
+        tracks.append((pcm / pk) * gain)
 
-    # "GAAAAME" ~ 410 ms, "BUUUUB!" ~ 560 ms (sung, punchy, unmistakable!)
-    gm = prep(g_m, 410.0)
-    gf = prep(g_f, 410.0)
-    bm = prep(b_m, 560.0)
-    bf = prep(b_f, 560.0)
+    max_len = max(len(t) for t in tracks) + int(sr * 0.22)
+    mix = np.zeros(max_len, dtype=np.float32)
+    for t in tracks:
+        mix[: len(t)] += t
 
-    def harmonize(male: np.ndarray, fem: np.ndarray, intervals: list[tuple[float, float, int]]) -> np.ndarray:
-        n = min(len(male), len(fem))
-        m = male[:n]
-        f = fem[:n]
-        mix = np.zeros(n, dtype=np.float32)
-        for semi, gain, use_fem in intervals:
-            base = f if use_fem else m
-            v = base if abs(semi) < 1e-3 else pitch_shift(base, semi)
-            mix += v * gain
-        # Keep clear dry consonant attack in first 75 ms so "G..." and "B..." are super intelligible!
-        cons_n = min(n, int(sr * 0.075))
-        env_dry = np.linspace(1.0, 0.0, cons_n, dtype=np.float32)
-        mix[:cons_n] += (m[:cons_n] * 0.55 + f[:cons_n] * 0.35) * env_dry
-        return mix
-
-    # Syllable 1 ("GAAAAME"): E-led bright major choir (0=E, +3=G, +8=C5, -4=C4)
-    syl1 = harmonize(gm, gf, [
-        (0.0,  0.65, 0),
-        (0.0,  0.45, 1),
-        (3.0,  0.34, 1),
-        (8.0,  0.26, 1),
-        (-4.0, 0.36, 0),
-    ])
-    # Smooth join envelope on syllable 1
-    fade1 = int(sr * 0.035)
-    syl1[-fade1:] *= np.linspace(1.0, 0.15, fade1, dtype=np.float32)
-
-    # Syllable 2 ("BUUUUB!"): C-led resolved major choir (melody drops major 3rd from syl1!)
-    # Harmonic voices: 0 (C), +4 (E), +7 (G), +12 (C5 shimmer), -5 (G3 bass warmth)
-    syl2 = harmonize(bm, bf, [
-        (0.0,  0.70, 0),
-        (0.0,  0.48, 1),
-        (4.0,  0.38, 1),
-        (7.0,  0.34, 1),
-        (12.0, 0.18, 1),
-        (-5.0, 0.28, 0),
-    ])
-
-    # Add subtle resonant choral shimmer pad under the vowel sustain of "Game" -> "Bub"
-    # (just enough musical bloom to evoke the classic Genesis studio choir without muddying diction)
-    gap = int(sr * 0.025)
-    lead_in = int(sr * 0.04)
-    tail = int(sr * 0.28)
-    total = lead_in + len(syl1) + gap + len(syl2) + tail
-    out = np.zeros(total, dtype=np.float32)
-
-    p1 = lead_in
-    out[p1 : p1 + len(syl1)] += syl1
-    p2 = p1 + len(syl1) + gap
-    out[p2 : p2 + len(syl2)] += syl2
-
-    # Warm studio-reverb early reflections (short tapped delay, classic 1991 sample room feel)
-    rev = np.zeros_like(out)
-    for d_ms, g in [(19.0, 0.22), (37.0, 0.16), (61.0, 0.11), (93.0, 0.07)]:
+    # Clean, bright studio vocal room (early reflections)
+    rev = np.zeros_like(mix)
+    for d_ms, g in [(15.0, 0.24), (27.0, 0.17), (43.0, 0.12), (68.0, 0.07), (98.0, 0.04)]:
         d = int(sr * d_ms / 1000.0)
-        if d < len(out):
-            rev[d:] += out[:-d] * g
-    out = out + rev * 0.72
+        if d < len(mix):
+            rev[d:] += mix[:-d] * g
+    out = mix + rev * 0.68
 
-    # Gentle high-shelf presence + anti-mud HPF (~130 Hz) + Genesis 7.2 kHz LPF warmth
+    # Vocal EQ: tight 90 Hz HPF, crisp articulation presence @ 2.9 kHz, clean 7.4 kHz LPF
     freqs = np.fft.rfftfreq(len(out), 1.0 / sr)
     sp = np.fft.rfft(out)
-    hpf = np.clip((freqs - 95.0) / 90.0, 0.0, 1.0)
-    lpf = np.clip((7400.0 - freqs) / 900.0, 0.0, 1.0)
-    presence = 1.0 + 0.35 * np.exp(-0.5 * ((freqs - 2400.0) / 850.0) ** 2)
+    hpf = np.clip((freqs - 90.0) / 70.0, 0.0, 1.0)
+    lpf = np.clip((7400.0 - freqs) / 800.0, 0.0, 1.0)
+    presence = 1.0 + 0.42 * np.exp(-0.5 * ((freqs - 2900.0) / 950.0) ** 2)
     out = np.fft.irfft(sp * hpf * lpf * presence, n=len(out)).astype(np.float32)
 
-    # Soft-clip warmth + clean fade-out
-    out = np.tanh(out * 1.35)
-    pk = float(np.max(np.abs(out))) or 1.0
-    out = (out / pk) * 0.92
-    f_out = int(sr * 0.09)
-    out[-f_out:] *= np.linspace(1.0, 0.0, f_out, dtype=np.float32)
-    out[: int(sr * 0.01)] *= np.linspace(0.0, 1.0, int(sr * 0.01), dtype=np.float32)
+    nz = np.where(np.abs(out) > 0.008)[0]
+    if len(nz) > 0:
+        out = out[: min(len(out), int(nz[-1]) + int(sr * 0.12))]
 
+    out = np.tanh(out * 1.25)
+    pk = float(np.max(np.abs(out))) or 1.0
+    out = (out / pk) * 0.93
+    f_in = min(len(out) // 10, int(sr * 0.010))
+    f_out = min(len(out) // 4, int(sr * 0.10))
+    if f_in > 0:
+        out[:f_in] *= np.linspace(0.0, 1.0, f_in, dtype=np.float32)
+    if f_out > 0:
+        out[-f_out:] *= np.linspace(1.0, 0.0, f_out, dtype=np.float32)
+    return np.clip(np.round(out * 32767.0), -32768, 32767).astype(np.int16)
+
+
+def synth_psx_startup_audio(sr: int = 16000) -> np.ndarray:
+    """Authentic 2-stage PlayStation 1 homage startup audio (4.05 s @ 16 kHz):
+      - Stage 1 (0.00s - 1.95s, White SCE screen):
+        Deep, majestic warm analog brass-organ chord swell (D2 + A2 + F3 + A3 + C4 + E4 + G4)
+        with lush detuned chorus unison and slow opening resonant low-pass bloom!
+      - Stage 2 (1.85s - 4.05s, Black PlayStation screen):
+        Hypnotic deep F2 + C3 + F3 sub-drone underneath cascading crystalline FM glass chimes
+        (F5 -> C6 -> G5 -> A5 -> D6 -> C6 -> G5 -> F5 -> A5 -> C6) floating in lush hall reverb!
+    """
+    dur = 4.05
+    n = int(sr * dur)
+    t = np.arange(n, dtype=np.float64) / sr
+    out = np.zeros(n, dtype=np.float64)
+
+    # --- Stage 1: Lush majestic SCE warm brass-organ swell (0.00s .. 2.25s) ---
+    # Classic D-minor9 / F-major7 voicing with warm detuned unison pairs
+    s1_notes = [
+        (73.42,  0.26, 0.00),  # D2 deep sub
+        (110.00, 0.22, 0.00),  # A2 fifth
+        (146.83, 0.18, 0.02),  # D3
+        (174.61, 0.17, 0.04),  # F3
+        (220.00, 0.16, 0.06),  # A3
+        (261.63, 0.15, 0.08),  # C4
+        (329.63, 0.14, 0.10),  # E4
+        (392.00, 0.12, 0.14),  # G4 shimmering top
+        (523.25, 0.08, 0.22),  # C5 halo
+    ]
+    s1 = np.zeros(n, dtype=np.float64)
+    for freq, amp, delay in s1_notes:
+        tt = np.maximum(0.0, t - delay)
+        active = (t >= delay).astype(np.float64)
+        # Smooth majestic swell (0.45s attack), hold to 1.75s, graceful crossfade release to 2.45s
+        env = np.clip(tt / 0.48, 0.0, 1.0) ** 1.4
+        rel = np.clip((2.45 - t) / 0.72, 0.0, 1.0) ** 1.6
+        # Slight upward pitch bloom at very start (signature PS1 synth warmth!)
+        pitch_env = 1.0 - 0.008 * np.exp(-tt * 7.5)
+        # Warm brass-organ harmonics (fundamental + 2nd + 3rd + 4th + gentle detuned chorus voice)
+        ph1 = 2.0 * np.pi * freq * np.cumsum(pitch_env) / sr
+        ph2 = 2.0 * np.pi * (freq * 1.0038) * np.cumsum(pitch_env) / sr
+        bright = 0.35 + 0.65 * np.clip(tt / 0.70, 0.0, 1.0)
+        w = (
+            np.sin(ph1) + 0.85 * np.sin(ph2)
+            + bright * 0.42 * np.sin(2.0 * ph1)
+            + bright * 0.22 * np.sin(3.0 * ph1 + 0.4)
+            + bright * 0.10 * np.sin(4.0 * ph1)
+        )
+        s1 += active * env * rel * amp * w
+
+    out += s1 * 0.58
+
+    # --- Stage 2: Deep hypnotic PS1 black-screen pad + cascading sparkling glass bells ---
+    # Deep F2 + C3 + F3 + G3 atmospheric synth drone (1.80s .. 4.05s)
+    s2_pad_notes = [
+        (87.31,  0.24),  # F2
+        (130.81, 0.22),  # C3
+        (174.61, 0.16),  # F3
+        (196.00, 0.12),  # G3 (magical suspended tension!)
+        (261.63, 0.10),  # C4
+    ]
+    for freq, amp in s2_pad_notes:
+        tt = np.maximum(0.0, t - 1.78)
+        active = (t >= 1.78).astype(np.float64)
+        env = np.clip(tt / 0.38, 0.0, 1.0) * np.clip((4.02 - t) / 1.15, 0.0, 1.0) ** 1.5
+        w = (
+            np.sin(2.0 * np.pi * freq * t)
+            + 0.7 * np.sin(2.0 * np.pi * (freq * 1.0045) * t + 0.7)
+            + 0.22 * np.sin(4.0 * np.pi * freq * t)
+        )
+        out += active * env * amp * 0.45 * w
+
+    # Cascading sparkling FM glass chimes (classic PS1 shimmering bell motif!)
+    chimes = [
+        # (start_s, freq_hz, amp, decay_s)
+        (1.88,  698.46, 0.22, 0.95),  # F5
+        (1.96, 1046.50, 0.20, 0.90),  # C6
+        (2.04,  783.99, 0.21, 0.95),  # G5
+        (2.12, 1396.91, 0.16, 0.85),  # F6 crystalline sparkle
+        (2.20,  880.00, 0.19, 0.95),  # A5
+        (2.29, 1174.66, 0.17, 0.90),  # D6
+        (2.38, 1046.50, 0.20, 1.05),  # C6
+        (2.49,  783.99, 0.18, 1.10),  # G5
+        (2.61, 1567.98, 0.13, 0.95),  # G6 high glass shimmer
+        (2.74, 1046.50, 0.16, 1.10),  # C6
+        (2.89,  698.46, 0.15, 1.15),  # F5 peaceful resolve
+    ]
+    for start_s, freq, amp, decay_s in chimes:
+        i0 = int(start_s * sr)
+        if i0 >= n:
+            continue
+        tt = np.arange(n - i0, dtype=np.float64) / sr
+        # Crisp bell attack (4 ms) + glassy exponential decay
+        env = np.clip(tt / 0.004, 0.0, 1.0) * np.exp(-tt / (decay_s * 0.48))
+        # FM glass bell modulation (modulator at 2.756x gives authentic crystalline chime!)
+        mod_idx = 1.65 * np.exp(-tt * 7.0)
+        carrier = np.sin(2.0 * np.pi * freq * tt + mod_idx * np.sin(2.0 * np.pi * (freq * 2.756) * tt))
+        shimmer = 0.35 * np.sin(2.0 * np.pi * (freq * 2.002) * tt) * np.exp(-tt * 3.5)
+        out[i0:] += env * amp * (carrier + shimmer)
+
+    # Lush multi-tap cathedral hall reverb (gives that unforgettable expansive PS1 space!)
+    rev = np.zeros_like(out)
+    taps = [
+        (0.037, 0.28), (0.067, 0.24), (0.109, 0.20), (0.157, 0.17),
+        (0.223, 0.14), (0.307, 0.11), (0.409, 0.08), (0.521, 0.05),
+    ]
+    for d_s, g in taps:
+        d = int(sr * d_s)
+        if d < n:
+            rev[d:] += out[:-d] * g
+    # Second diffusion pass for smooth velvet tail
+    rev2 = np.zeros_like(rev)
+    for d_s, g in [(0.053, 0.32), (0.097, 0.24), (0.173, 0.18)]:
+        d = int(sr * d_s)
+        if d < n:
+            rev2[d:] += rev[:-d] * g
+    out = out + rev * 0.62 + rev2 * 0.38
+
+    # Gentle master polish (35 Hz HPF, warm 7.2 kHz LPF, soft saturation, clean fade-out)
+    freqs = np.fft.rfftfreq(n, 1.0 / sr)
+    sp = np.fft.rfft(out)
+    hpf = np.clip((freqs - 30.0) / 30.0, 0.0, 1.0)
+    lpf = np.clip((7400.0 - freqs) / 800.0, 0.0, 1.0)
+    out = np.fft.irfft(sp * hpf * lpf, n=n)
+
+    out = np.tanh(out * 1.15)
+    pk = float(np.max(np.abs(out))) or 1.0
+    out = (out / pk) * 0.90
+    f_out = int(sr * 0.28)
+    out[-f_out:] *= np.linspace(1.0, 0.0, f_out) ** 1.5
+    out[: int(sr * 0.015)] *= np.linspace(0.0, 1.0, int(sr * 0.015))
     return np.clip(np.round(out * 32767.0), -32768, 32767).astype(np.int16)
 
 
@@ -298,7 +372,7 @@ def pack_4bit(im: Image.Image) -> tuple[int, int, bytes]:
         padded.paste(im, (0, 0))
         im = padded
         w += 1
-    px = list(im.getdata())
+    px = list(im.get_flattened_data() if hasattr(im, "get_flattened_data") else im.getdata())
     packed = bytearray((w * h) // 2)
     for i in range(0, len(px), 2):
         a0 = min(15, (px[i] * 15 + 127) // 255)
@@ -308,28 +382,20 @@ def pack_4bit(im: Image.Image) -> tuple[int, int, bytes]:
 
 
 def build_sega_logo_masks() -> tuple[tuple[int, int, bytes], tuple[int, int, bytes]]:
-    """Build authentic Sega-style double-lined 'GAME BUB' logotype:
-      - outer_mask: full bold rounded letter silhouettes
-      - channel_mask: crisp inner cutout stripe running through the center of each stroke
-    """
-    # Supersample 4x for razor-sharp double-line channel
     cw, ch = 1280, 260
-    font = ImageFont.truetype(FONT_BOLD, 152)
+    font = ImageFont.truetype(FONT_SANS, 152)
     outer = Image.new("L", (cw, ch), 0)
     d = ImageDraw.Draw(outer)
 
-    text = "GAME BUB"
     x = 30
-    for c in text:
+    for c in "GAME BUB":
         if c == " ":
             x += 58
             continue
         d.text((x, 42), c, fill=255, font=font, stroke_width=10, stroke_fill=255)
         x += int(round(d.textlength(c, font=font))) + 15
 
-    # Create classic Sega inline channel by eroding the bold stroke inward
     eroded = outer.filter(ImageFilter.MinFilter(21))
-    # Slight feather & sharpen so the inline channel looks clean after 4x downsample
     bbox = outer.getbbox()
     assert bbox is not None
     pad = 8
@@ -342,16 +408,12 @@ def build_sega_logo_masks() -> tuple[tuple[int, int, bytes], tuple[int, int, byt
     target_h = max(2, int(round(outer_c.height * scale)))
     outer_sm = outer_c.resize((target_w, target_h), Image.Resampling.LANCZOS)
     inner_sm = inner_c.resize((target_w, target_h), Image.Resampling.LANCZOS)
-
-    # Combine: actually keeping outer_mask and inner_mask lets C++ draw crisp royal-blue chrome
-    # on (outer - inner) and pure white/glow on inner!
     return pack_4bit(outer_sm), pack_4bit(inner_sm)
 
 
 def build_dmg_logo_mask() -> tuple[int, int, bytes]:
-    """Crisp bold Game Boy Classic 'GAME BUB' dot-matrix logo (4-bit alpha, rendered quantized)."""
     cw, ch = 1100, 220
-    font = ImageFont.truetype(FONT_BOLD, 130)
+    font = ImageFont.truetype(FONT_SANS, 130)
     im = Image.new("L", (cw, ch), 0)
     d = ImageDraw.Draw(im)
     x = 24
@@ -370,23 +432,144 @@ def build_dmg_logo_mask() -> tuple[int, int, bytes]:
     return pack_4bit(sm)
 
 
-def build_caption_mask(text: str, target_h: int = 13, letter_spacing: int = 12) -> tuple[int, int, bytes]:
-    font = ImageFont.truetype(FONT_BOLD, 64)
-    im = Image.new("L", (1400, 120), 0)
+def build_text_mask(
+    text: str,
+    font_path: str,
+    target_h: int,
+    letter_spacing: int = 10,
+    stroke: int = 1,
+    aspect_x: float = 1.0,
+) -> tuple[int, int, bytes]:
+    font = ImageFont.truetype(font_path, 72)
+    im = Image.new("L", (1800, 140), 0)
     d = ImageDraw.Draw(im)
     x = 20
     for c in text:
         if c == " ":
-            x += 34
+            x += 36
             continue
-        d.text((x, 20), c, fill=255, font=font, stroke_width=1, stroke_fill=255)
+        d.text((x, 22), c, fill=255, font=font, stroke_width=stroke, stroke_fill=255)
         x += int(round(d.textlength(c, font=font))) + letter_spacing
     bbox = im.getbbox()
     assert bbox is not None
     crop = im.crop((max(0, bbox[0] - 2), max(0, bbox[1] - 2), min(im.width, bbox[2] + 2), min(im.height, bbox[3] + 2)))
-    tw = max(2, int(round(crop.width * (target_h / crop.height))))
+    tw = max(2, int(round(crop.width * (target_h / crop.height) * aspect_x)))
     sm = crop.resize((tw, target_h), Image.Resampling.LANCZOS)
     return pack_4bit(sm)
+
+
+def build_psx_sce_diamond() -> tuple[int, int, bytes]:
+    """Crisp anti-aliased PS1/SCE golden-amber & orange-crimson 3D split diamond (104x104, 4-bit indexed):
+      0 = transparent
+      1 = bright golden-yellow outer diamond (#F5BD18)
+      2 = warm amber bevel (#E59A14)
+      3 = vivid orange-red upper-left triangle (#EC6C18)
+      4 = rich crimson-red lower-right triangle (#DC2A1A)
+    """
+    S = 416
+    im = Image.new("RGB", (S, S), (0, 0, 0))
+    d = ImageDraw.Draw(im)
+    cx = cy = S // 2
+    r = 196
+    C_GOLD   = (245, 189, 24)
+    C_AMBER  = (229, 154, 20)
+    C_ORANGE = (236, 108, 24)
+    C_CRIM   = (220, 42, 26)
+
+    # Outer golden diamond + subtle bottom-right amber depth rim
+    d.polygon([(cx, cy - r), (cx + r, cy), (cx, cy + r), (cx - r, cy)], fill=C_GOLD)
+    d.polygon([(cx + r, cy), (cx, cy + r), (cx, cy + r - 18), (cx + r - 18, cy)], fill=C_AMBER)
+    # Iconic opposing orange & crimson inner triangles (exact SCE diagonal split!)
+    d.polygon([(cx - 4, cy - r + 26), (cx - r + 38, cy - 8), (cx - 18, cy + 16)], fill=C_ORANGE)
+    d.polygon([(cx + 4, cy + r - 26), (cx + r - 38, cy + 8), (cx + 18, cy - 16)], fill=C_CRIM)
+
+    sm = im.resize((104, 104), Image.Resampling.NEAREST)
+    palette = [(0, 0, 0), C_GOLD, C_AMBER, C_ORANGE, C_CRIM]
+    px = list(sm.get_flattened_data() if hasattr(sm, "get_flattened_data") else sm.getdata())
+    packed = bytearray((104 * 104) // 2)
+    def nearest(rgb: tuple[int, int, int]) -> int:
+        if rgb[0] < 24 and rgb[1] < 24 and rgb[2] < 24:
+            return 0
+        best_i, best_d = 1, 10**9
+        for i in range(1, len(palette)):
+            pr, pg, pb = palette[i]
+            dd = (rgb[0] - pr) ** 2 + (rgb[1] - pg) ** 2 + (rgb[2] - pb) ** 2
+            if dd < best_d:
+                best_d, best_i = dd, i
+        return best_i
+    for i in range(0, len(px), 2):
+        packed[i // 2] = (nearest(px[i]) << 4) | nearest(px[i + 1])
+    return 104, 104, bytes(packed)
+
+
+def build_psx_ribbon_emblem() -> tuple[int, int, bytes]:
+    """Iconic 1994 PlayStation-style 4-color 3D isometric 'GB' ribbon emblem (128x92, 4-bit indexed):
+      1 = Crimson Red (front upright stylized 'G' pillar)
+      2 = Deep Red (3D side/inner extrusion)
+      3 = Bright Gold-Yellow (front-left isometric ribbon sweep)
+      4 = Emerald Green (mid isometric ribbon sweep)
+      5 = Cyan-Blue (far-right isometric 'B' loop sweep)
+    """
+    W, H = 512, 368
+    img = Image.new("RGB", (W, H), (0, 0, 0))
+    d = ImageDraw.Draw(img)
+
+    C_RED    = (228, 28, 46)
+    C_DKRED  = (158, 14, 30)
+    C_YELLOW = (244, 198, 22)
+    C_GREEN  = (18, 178, 138)
+    C_BLUE   = (24, 118, 218)
+
+    # 1. Isometric 3D floor ribbon (gold -> emerald -> royal blue sweeping under the upright 'G')
+    d.polygon([(74, 256), (222, 206), (234, 240), (126, 282), (80, 276)], fill=C_YELLOW)
+    d.ellipse([(60, 234), (170, 296)], fill=C_YELLOW)
+    d.ellipse([(102, 250), (164, 276)], fill=(0, 0, 0))
+
+    d.polygon([(256, 214), (372, 246), (434, 272), (388, 300), (278, 268), (256, 248)], fill=C_GREEN)
+    d.ellipse([(306, 236), (448, 302)], fill=C_BLUE)
+    d.polygon([(256, 214), (362, 242), (348, 274), (256, 248)], fill=C_GREEN)
+    d.ellipse([(332, 254), (402, 282)], fill=(0, 0, 0))
+
+    # 2. Upright 3D crimson-red stylized 'G' monolith (PlayStation isometric perspective!)
+    # Isometric plane slopes slightly downward to the right (+dx -> +0.26*dx in Y).
+    # Deep-red 3D left extrusion along spine & inner undersides
+    d.polygon([(176, 70), (196, 56), (196, 286), (176, 298)], fill=C_DKRED)
+    # 3D deep-red underside of top arm & inward G-shelf
+    d.polygon([(240, 102), (336, 134), (336, 148), (240, 116)], fill=C_DKRED)
+    d.polygon([(266, 198), (300, 209), (300, 223), (266, 212)], fill=C_DKRED)
+    # 3D deep-red bottom-left chamfer
+    d.polygon([(176, 298), (196, 286), (226, 304), (206, 316)], fill=C_DKRED)
+
+    # Front bright crimson 'G' face (single bold geometric C-arc + lower wall + inward G-bar)
+    # Left vertical spine (chamfered top-left & bottom-left)
+    d.polygon([(196, 56), (224, 44), (242, 50), (242, 310), (218, 302), (196, 286)], fill=C_RED)
+    # Top arm sweeping right along isometric slope
+    d.polygon([(224, 44), (326, 78), (344, 102), (344, 134), (300, 119), (300, 108), (240, 88), (240, 50)], fill=C_RED)
+    # Bottom arm sweeping right along isometric slope
+    d.polygon([(218, 302), (242, 272), (298, 291), (298, 209), (266, 198), (266, 166),
+               (344, 192), (344, 318), (322, 336), (222, 303)], fill=C_RED)
+    # Crisp inner cutout cleanup so the 'G' bowl is razor sharp
+    d.polygon([(242, 116), (298, 135), (298, 162), (258, 149), (258, 214), (296, 227), (296, 274), (242, 256)], fill=(0, 0, 0))
+    # Restore inner deep-red shadow edge on left side of inner cutout (gives rich 3D depth)
+    d.polygon([(242, 116), (254, 120), (254, 260), (242, 256)], fill=C_DKRED)
+
+    sm = img.resize((128, 92), Image.Resampling.NEAREST)
+    palette = [(0, 0, 0), C_RED, C_DKRED, C_YELLOW, C_GREEN, C_BLUE]
+    px = list(sm.get_flattened_data() if hasattr(sm, "get_flattened_data") else sm.getdata())
+    packed = bytearray((128 * 92) // 2)
+    def nearest(rgb: tuple[int, int, int]) -> int:
+        if rgb[0] < 24 and rgb[1] < 24 and rgb[2] < 24:
+            return 0
+        best_i, best_d = 1, 10**9
+        for i in range(1, len(palette)):
+            pr, pg, pb = palette[i]
+            dd = (rgb[0] - pr) ** 2 + (rgb[1] - pg) ** 2 + (rgb[2] - pb) ** 2
+            if dd < best_d:
+                best_d, best_i = dd, i
+        return best_i
+    for i in range(0, len(px), 2):
+        packed[i // 2] = (nearest(px[i]) << 4) | nearest(px[i + 1])
+    return 128, 92, bytes(packed)
 
 
 def format_u8_array(name: str, data: bytes) -> str:
@@ -404,14 +587,21 @@ def write_header(
     sega_inner: tuple[int, int, bytes],
     sega_sub: tuple[int, int, bytes],
     dmg_logo: tuple[int, int, bytes],
+    psx_sce_top: tuple[int, int, bytes],
+    psx_sce_bot: tuple[int, int, bytes],
+    psx_diamond: tuple[int, int, bytes],
+    psx_emblem: tuple[int, int, bytes],
+    psx_word: tuple[int, int, bytes],
     psx_sub: tuple[int, int, bytes],
-    adpcm_bytes: bytes,
-    n_samples: int,
+    sega_adpcm: bytes,
+    sega_samples: int,
+    psx_adpcm: bytes,
+    psx_samples: int,
 ) -> None:
     parts = [
         "#pragma once",
         "// Auto-generated by tools/gen_retro_boot_assets.py — DO NOT EDIT BY HAND.",
-        "// Compact 4-bit alpha masks & 4-bit IMA-ADPCM 16 kHz Sega-style 'GAME BUB!' vocal chant.",
+        "// Compact 4-bit alpha/indexed art & 16 kHz IMA-ADPCM audio for Mega Drive, DMG & PS1 boot demos.",
         "",
         "#include <cstdint>",
         "",
@@ -431,13 +621,37 @@ def write_header(
         f"inline constexpr uint16_t kDmgH = {dmg_logo[1]};",
         format_u8_array("kDmgLogo", dmg_logo[2]),
         "",
+        f"inline constexpr uint16_t kPsxSceTopW = {psx_sce_top[0]};",
+        f"inline constexpr uint16_t kPsxSceTopH = {psx_sce_top[1]};",
+        format_u8_array("kPsxSceTop", psx_sce_top[2]),
+        "",
+        f"inline constexpr uint16_t kPsxSceBotW = {psx_sce_bot[0]};",
+        f"inline constexpr uint16_t kPsxSceBotH = {psx_sce_bot[1]};",
+        format_u8_array("kPsxSceBot", psx_sce_bot[2]),
+        "",
+        f"inline constexpr uint16_t kPsxDiamondW = {psx_diamond[0]};",
+        f"inline constexpr uint16_t kPsxDiamondH = {psx_diamond[1]};",
+        format_u8_array("kPsxDiamondIdx", psx_diamond[2]),
+        "",
+        f"inline constexpr uint16_t kPsxEmblemW = {psx_emblem[0]};",
+        f"inline constexpr uint16_t kPsxEmblemH = {psx_emblem[1]};",
+        format_u8_array("kPsxEmblemIdx", psx_emblem[2]),
+        "",
+        f"inline constexpr uint16_t kPsxWordW = {psx_word[0]};",
+        f"inline constexpr uint16_t kPsxWordH = {psx_word[1]};",
+        format_u8_array("kPsxWord", psx_word[2]),
+        "",
         f"inline constexpr uint16_t kPsxSubW = {psx_sub[0]};",
         f"inline constexpr uint16_t kPsxSubH = {psx_sub[1]};",
         format_u8_array("kPsxSub", psx_sub[2]),
         "",
-        f"inline constexpr uint32_t kSegaVoiceRateHz  = 16000;",
-        f"inline constexpr uint32_t kSegaVoiceSamples = {n_samples};",
-        format_u8_array("kSegaVoiceAdpcm", adpcm_bytes),
+        "inline constexpr uint32_t kSegaVoiceRateHz  = 16000;",
+        f"inline constexpr uint32_t kSegaVoiceSamples = {sega_samples};",
+        format_u8_array("kSegaVoiceAdpcm", sega_adpcm),
+        "",
+        "inline constexpr uint32_t kPsxAudioRateHz   = 16000;",
+        f"inline constexpr uint32_t kPsxAudioSamples  = {psx_samples};",
+        format_u8_array("kPsxAudioAdpcm", psx_adpcm),
         "",
         "} // namespace gamebub::ui::retro_art",
         "",
@@ -452,63 +666,80 @@ def main() -> None:
     args = ap.parse_args()
 
     sega_outer, sega_inner = build_sega_logo_masks()
-    sega_sub = build_caption_mask("GEM OS  •  16-BIT", target_h=11, letter_spacing=14)
-    dmg_logo = build_dmg_logo_mask()
-    psx_sub  = build_caption_mask("POWERED BY GEM OS", target_h=11, letter_spacing=18)
+    sega_sub    = build_text_mask("GEM OS  •  16-BIT", FONT_SANS, target_h=11, letter_spacing=14)
+    dmg_logo    = build_dmg_logo_mask()
+    psx_sce_top = build_text_mask("GEM OS", FONT_SERIF, target_h=24, letter_spacing=20, stroke=2, aspect_x=1.08)
+    psx_sce_bot = build_text_mask("GAME BUB ENTERTAINMENT", FONT_SERIF, target_h=11, letter_spacing=10, stroke=0)
+    psx_diamond = build_psx_sce_diamond()
+    psx_emblem  = build_psx_ribbon_emblem()
+    psx_word    = build_text_mask("GameBub", FONT_SANS, target_h=24, letter_spacing=4, stroke=1, aspect_x=1.02)
+    psx_sub     = build_text_mask("LICENSED BY GEM OS", FONT_SANS, target_h=9, letter_spacing=16, stroke=0)
 
-    pcm = synth_sega_game_bub_voice(sr=16000)
-    adpcm = ima_adpcm_encode(pcm)
-    decoded = ima_adpcm_decode(adpcm, len(pcm))
-    snr = 20.0 * math.log10((np.linalg.norm(pcm.astype(np.float64)) + 1e-9) /
-                            (np.linalg.norm((pcm.astype(np.float64) - decoded.astype(np.float64))) + 1e-9))
+    sega_pcm   = synth_sega_game_bub_voice(sr=16000)
+    sega_adpcm = ima_adpcm_encode(sega_pcm)
+    sega_dec   = ima_adpcm_decode(sega_adpcm, len(sega_pcm))
+    sega_snr   = 20.0 * math.log10((np.linalg.norm(sega_pcm.astype(np.float64)) + 1e-9) /
+                                   (np.linalg.norm((sega_pcm.astype(np.float64) - sega_dec.astype(np.float64))) + 1e-9))
 
-    write_header(args.out, sega_outer, sega_inner, sega_sub, dmg_logo, psx_sub, adpcm, len(pcm))
+    psx_pcm    = synth_psx_startup_audio(sr=16000)
+    psx_adpcm  = ima_adpcm_encode(psx_pcm)
+    psx_dec    = ima_adpcm_decode(psx_adpcm, len(psx_pcm))
+    psx_snr    = 20.0 * math.log10((np.linalg.norm(psx_pcm.astype(np.float64)) + 1e-9) /
+                                   (np.linalg.norm((psx_pcm.astype(np.float64) - psx_dec.astype(np.float64))) + 1e-9))
 
-    total_bytes = len(sega_outer[2]) + len(sega_inner[2]) + len(sega_sub[2]) + len(dmg_logo[2]) + len(psx_sub[2]) + len(adpcm)
+    write_header(
+        args.out, sega_outer, sega_inner, sega_sub, dmg_logo,
+        psx_sce_top, psx_sce_bot, psx_diamond, psx_emblem, psx_word, psx_sub,
+        sega_adpcm, len(sega_pcm), psx_adpcm, len(psx_pcm),
+    )
+
+    total_bytes = sum(len(x[2]) for x in (
+        sega_outer, sega_inner, sega_sub, dmg_logo,
+        psx_sce_top, psx_sce_bot, psx_diamond, psx_emblem, psx_word, psx_sub
+    )) + len(sega_adpcm) + len(psx_adpcm)
     print(f"Wrote {args.out}:")
-    print(f"  Sega logo  : {sega_outer[0]}x{sega_outer[1]} ({len(sega_outer[2])*2:,} B outer+inner)")
-    print(f"  DMG logo   : {dmg_logo[0]}x{dmg_logo[1]} ({len(dmg_logo[2]):,} B)")
-    print(f"  Sega voice : {len(pcm)} samples ({len(pcm)/16000:.2f}s @ 16kHz) -> {len(adpcm):,} B IMA-ADPCM (SNR {snr:.1f} dB)")
+    print(f"  Sega voice : {len(sega_pcm)} samples ({len(sega_pcm)/16000:.2f}s) -> {len(sega_adpcm):,} B IMA-ADPCM (SNR {sega_snr:.1f} dB)")
+    print(f"  PSX audio  : {len(psx_pcm)} samples ({len(psx_pcm)/16000:.2f}s) -> {len(psx_adpcm):,} B IMA-ADPCM (SNR {psx_snr:.1f} dB)")
     print(f"  Total flash: {total_bytes:,} B ({total_bytes/1024:.1f} KiB)")
 
     if args.preview_dir:
         args.preview_dir.mkdir(parents=True, exist_ok=True)
-        # Save decoded voice WAV for sanity check
-        with wave.open(str(args.preview_dir / "sega_game_bub.wav"), "wb") as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(2)
-            wf.setframerate(16000)
-            wf.writeframes(decoded.tobytes())
-        # Render Sega preview PNG (360x240)
-        img = Image.new("RGB", (360, 240), (248, 250, 255))
-        sw, sh, so = sega_outer
-        _, _, si = sega_inner
-        ox, oy = (360 - sw) // 2, 84
-        for y in range(sh):
-            t = y / max(1, sh - 1)
-            br = int(12 + 24 * t)
-            bg = int(84 + 78 * t)
-            bb = int(196 + 56 * t)
-            for x in range(sw):
-                idx = y * sw + x
-                ao = (so[idx >> 1] >> 4) & 0xF if (idx & 1) == 0 else (so[idx >> 1] & 0xF)
-                ai = (si[idx >> 1] >> 4) & 0xF if (idx & 1) == 0 else (si[idx >> 1] & 0xF)
-                if ao == 0:
-                    continue
-                # White inline channel inside royal blue metallic fill
-                if ai > 0:
-                    f = ai / 15.0
-                    r = int(br * (1 - f) + 248 * f)
-                    g = int(bg * (1 - f) + 250 * f)
-                    b = int(bb * (1 - f) + 255 * f)
-                else:
-                    r, g, b = br, bg, bb
-                fa = ao / 15.0
-                pr = int(248 * (1 - fa) + r * fa)
-                pg = int(250 * (1 - fa) + g * fa)
-                pb = int(255 * (1 - fa) + b * fa)
-                img.putpixel((ox + x, oy + y), (pr, pg, pb))
-        img.save(args.preview_dir / "sega_preview.png")
+        for name, pcm_d in [("sega_game_bub_v2.wav", sega_dec), ("psx_startup.wav", psx_dec)]:
+            with wave.open(str(args.preview_dir / name), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(pcm_d.tobytes())
+
+        def blit_mask(im: Image.Image, m: tuple[int, int, bytes], ox: int, oy: int, fg: tuple[int, int, int]):
+            mw, mh, md = m
+            for y in range(mh):
+                for x in range(mw):
+                    idx = y * mw + x
+                    a = (md[idx >> 1] >> 4) & 0xF if (idx & 1) == 0 else (md[idx >> 1] & 0xF)
+                    if a == 0:
+                        continue
+                    br, bg, bb = im.getpixel((ox + x, oy + y))
+                    f = a / 15.0
+                    im.putpixel((ox + x, oy + y), (
+                        int(br * (1 - f) + fg[0] * f),
+                        int(bg * (1 - f) + fg[1] * f),
+                        int(bb * (1 - f) + fg[2] * f),
+                    ))
+
+        p2 = Image.new("RGB", (360, 240), (4, 4, 8))
+        pal = [(0,0,0), (228,28,46), (158,14,30), (244,198,22), (18,178,138), (24,118,218)]
+        ew, eh, ed = psx_emblem
+        eox, eoy = (360 - ew) // 2, 42
+        for y in range(eh):
+            for x in range(ew):
+                idx = y * ew + x
+                c = (ed[idx >> 1] >> 4) & 0xF if (idx & 1) == 0 else (ed[idx >> 1] & 0xF)
+                if 1 <= c < len(pal):
+                    p2.putpixel((eox + x, eoy + y), pal[c])
+        blit_mask(p2, psx_word, (360 - psx_word[0]) // 2, 148, (244, 246, 252))
+        blit_mask(p2, psx_sub,  (360 - psx_sub[0]) // 2, 194, (168, 174, 190))
+        p2.save(args.preview_dir / "psx_part2_v2.png")
         print(f"Wrote previews to {args.preview_dir}")
 
 

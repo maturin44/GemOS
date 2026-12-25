@@ -55,8 +55,9 @@ enum class SettingsItem : int {
     About,
     FactoryReset,
     Language,
-    GhDisplay,   // [GHogan42] Display Tuning submenu (Display & Audio)
-    BootScreen,  // Custom & built-in boot screen picker (Display & Audio)
+    GhDisplay,     // FX / White Balance submenu (Emulation & Cores)
+    BootScreen,    // Custom & built-in boot screen picker (Display & Audio)
+    AutoBootCart,  // Auto-boot physical cartridge on power-on (Emulation & Cores)
     Count
 };
 
@@ -81,6 +82,7 @@ struct SettingsViewState {
     std::string dmg_pal_label;
     std::string color_prof_label;
     bool        gba_gbp{true};
+    bool        auto_boot_cart{false};
     bool        dock_use_builtin{false};
     bool        dock_swap_abxy{false};
     bool        power_on_hold{false};

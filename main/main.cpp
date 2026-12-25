@@ -166,6 +166,7 @@ static int   g_gh_fx_gb        = 0;     // 0:None 1:Grid 2:Stripe 3:RGB Grid 4-6
 static int   g_gh_fx_gba       = 0;     // 0:None 1:Grid 2:Stripe 3:RGB Grid 4:Scanline Light 5:Scanline Dark
 static std::string g_boot_screen_id = "default"; // "default", "gemos_advance", "none", or "sd:<entry>"
 static bool  g_gba_gbp         = true;  // GBA Game Boy Player support (v1.1.0 default ON)
+static bool  g_auto_boot_cart  = false; // Bypass boot/home and launch inserted physical cart on power-on
 static bool  g_dock_use_builtin = false;// false: TV (HDMI), true: Built-in screen while docked
 static bool  g_dock_swap_abxy  = false; // Swap A/B & X/Y on docked controllers
 static bool  g_power_on_hold   = false; // 1-second power-on hold (deep sleep wake stub)
@@ -1019,14 +1020,14 @@ static std::vector<gamebub::ui::SettingsItem> settings_items_for_category(gamebu
     switch (cat) {
         case gamebub::ui::SettingsCategory::DisplayAudio:
             if (g_ui_theme == gamebub::ui::UiTheme::PipBoy) {
-                return { SI::Volume, SI::Brightness, SI::AutoDim, SI::PerfHudConfig, SI::HomeStyle, SI::UiTheme, SI::PipBoyOptions, SI::BootScreen, SI::GhDisplay };
+                return { SI::Volume, SI::Brightness, SI::AutoDim, SI::PerfHudConfig, SI::HomeStyle, SI::UiTheme, SI::PipBoyOptions, SI::BootScreen };
             }
-            return { SI::Volume, SI::Brightness, SI::AutoDim, SI::PerfHudConfig, SI::HomeStyle, SI::UiTheme, SI::BootScreen, SI::GhDisplay };
+            return { SI::Volume, SI::Brightness, SI::AutoDim, SI::PerfHudConfig, SI::HomeStyle, SI::UiTheme, SI::BootScreen };
         case gamebub::ui::SettingsCategory::Emulation:
             if (g_ui_classic) {
-                return { SI::LaunchCore, SI::DmgPalette, SI::ColorProfile, SI::GbaGbp, SI::BootCart, SI::CartOptions, SI::FlashGbx, SI::BatchScrape };
+                return { SI::LaunchCore, SI::DmgPalette, SI::ColorProfile, SI::GhDisplay, SI::GbaGbp, SI::AutoBootCart, SI::BootCart, SI::CartOptions, SI::FlashGbx, SI::BatchScrape };
             }
-            return { SI::DmgPalette, SI::ColorProfile, SI::GbaGbp, SI::BatchScrape };
+            return { SI::DmgPalette, SI::ColorProfile, SI::GhDisplay, SI::GbaGbp, SI::AutoBootCart, SI::BatchScrape };
         case gamebub::ui::SettingsCategory::DockInput:
             return { SI::DockScreen, SI::DockSwapAbxy };
         case gamebub::ui::SettingsCategory::NetworkStorage:
@@ -1155,6 +1156,7 @@ static void save_sys_settings(uint8_t volume, float brightness) {
     nvs_set_u8(nvs.handle, "gh_fxgb",  static_cast<uint8_t>(std::clamp(g_gh_fx_gb, 0, 6)));
     nvs_set_u8(nvs.handle, "gh_fxgba", static_cast<uint8_t>(std::clamp(g_gh_fx_gba, 0, 5)));
     nvs_set_u8(nvs.handle, "gba_gbp",  g_gba_gbp ? 1 : 0);
+    nvs_set_u8(nvs.handle, "boot_cart", g_auto_boot_cart ? 1 : 0);
     nvs_set_u8(nvs.handle, "dk_lcd",   g_dock_use_builtin ? 1 : 0);
     nvs_set_u8(nvs.handle, "dk_swap",  g_dock_swap_abxy ? 1 : 0);
     nvs_set_u8(nvs.handle, "auto_dim", static_cast<uint8_t>(std::clamp(g_auto_dim_mode, 0, 3)));
@@ -1180,6 +1182,9 @@ static void save_sys_settings(uint8_t volume, float brightness) {
 static std::string boot_screen_short_name(const std::string& id) {
     if (id.empty() || id == "default") return "Default (Theme)";
     if (id == "gemos_advance") return "GemOS Advance";
+    if (id == "gemos_sega") return "Mega Drive";
+    if (id == "gemos_dmg") return "Game Boy Classic";
+    if (id == "gemos_psx") return "PlayStation Prism";
     if (id == "none") return "None (Fast)";
     if (id.rfind("sd:", 0) == 0) {
         std::string s = id.substr(3);
@@ -1203,6 +1208,7 @@ static void load_sys_settings(uint8_t& volume, float& brightness) {
     g_gh_fx_gba         = 0;
     g_boot_screen_id    = "default";
     g_gba_gbp           = true;
+    g_auto_boot_cart    = false;
     g_dock_use_builtin  = false;
     g_dock_swap_abxy    = false;
     g_auto_dim_mode     = 1;
@@ -1220,7 +1226,7 @@ static void load_sys_settings(uint8_t& volume, float& brightness) {
 
     gamebub::core::ScopedNvs nvs(NVS_SYS, NVS_READONLY);
     if (nvs) {
-        uint8_t v = pct_to_volume(70), b = 75, dp = 0, gd = 0, cp = 1, gbp = 1, dl = 0, ds = 0, ad = 1, ph = 0, uc = 0, ut = 0, cs = 0;
+        uint8_t v = pct_to_volume(70), b = 75, dp = 0, gd = 0, cp = 1, gbp = 1, bc = 0, dl = 0, ds = 0, ad = 1, ph = 0, uc = 0, ut = 0, cs = 0;
         uint8_t pbc = 0, pbb = 0, pba = 1;
         uint8_t he = 0, hp = 0, hs = 0, hm = gamebub::ui::perf_metric::DEFAULT, hr = 1;
         if (nvs_get_u8(nvs.handle, "volume",   &v)   == ESP_OK) volume = pct_to_volume(volume_to_pct(v));
@@ -1243,6 +1249,7 @@ static void load_sys_settings(uint8_t& volume, float& brightness) {
             }
         }
         if (nvs_get_u8(nvs.handle, "gba_gbp",  &gbp) == ESP_OK) g_gba_gbp = (gbp != 0);
+        if (nvs_get_u8(nvs.handle, "boot_cart", &bc) == ESP_OK) g_auto_boot_cart = (bc != 0);
         if (nvs_get_u8(nvs.handle, "dk_lcd",   &dl)  == ESP_OK) g_dock_use_builtin = (dl != 0);
         if (nvs_get_u8(nvs.handle, "dk_swap",  &ds)  == ESP_OK) g_dock_swap_abxy = (ds != 0);
         if (nvs_get_u8(nvs.handle, "auto_dim", &ad)  == ESP_OK) g_auto_dim_mode = std::clamp<int>(ad, 0, 3);
@@ -2250,8 +2257,20 @@ static void ui_task(void*) {
         return false;
     };
 
-    set_crash_crumb("boot_splash");
-    run_boot_splash();
+    bool try_auto_boot_cart = false;
+    if (g_auto_boot_cart && g_launcher) {
+        const auto boot_in = g_input.poll(g_fpga, nullptr);
+        const bool hold_home = (gpio_get_level(gamebub::rev4::PIN_BTN_HOME) == 0);
+        if (!boot_in.b && !boot_in.select && !hold_home) {
+            try_auto_boot_cart = true;
+        } else {
+            ESP_LOGI(TAG, "Auto-Boot Cart bypassed by held button; entering GemOS");
+        }
+    }
+    if (!try_auto_boot_cart) {
+        set_crash_crumb("boot_splash");
+        run_boot_splash();
+    }
     set_crash_crumb("menu_init");
 
     std::string cur_dir = dir_exists("/sdcard/roms") ? "/sdcard/roms" : "/sdcard";
@@ -2270,8 +2289,12 @@ static void ui_task(void*) {
             g_ui.release_strip();
         });
     };
-    open_rom_dir(cur_dir);
     bool rom_index_dirty = false;
+    if (!try_auto_boot_cart) {
+        open_rom_dir(cur_dir);
+    } else {
+        rom_index_dirty = true;
+    }
 
     UiScreen screen               = g_ui_classic ? UiScreen::Browser : UiScreen::Home;
     UiScreen settings_return_scr  = screen;
@@ -2589,6 +2612,7 @@ static void ui_task(void*) {
         st.dmg_pal_label    = dmg_palette_label(g_dmg_palette);
         st.color_prof_label = color_profile_label(g_color_profile);
         st.gba_gbp          = g_gba_gbp;
+        st.auto_boot_cart   = g_auto_boot_cart;
         st.dock_use_builtin = g_dock_use_builtin;
         st.dock_swap_abxy   = g_dock_swap_abxy;
         st.power_on_hold    = g_power_on_hold;
@@ -3858,7 +3882,8 @@ static void ui_task(void*) {
     auto launch_cart_unified = [&](bool is_gb,
                                    const gamebub::core::PhysicalCartProbeResult* preprobed,
                                    const gamebub::hal::InputState& cur_in,
-                                   UiScreen ret_scr) __attribute__((noinline)) -> bool {
+                                   UiScreen ret_scr,
+                                   bool silent_if_empty = false) __attribute__((noinline)) -> bool {
         if (!g_launcher) return false;
         set_crash_crumb("launch_cart");
         rom_cheats_engine.clear();
@@ -3886,11 +3911,13 @@ static void ui_task(void*) {
             g_wifi.clear_auto_wake_cooldown();
             g_wifi.wake_async();
         }
-        g_ui.render_message(g_fpga,
-                            gb_cheat_mode
-                                ? TRW("LOADING CHEAT MODE...", 40)
-                                : (need_live_ra_scan ? TRW("IDENTIFYING CARTRIDGE...", 40) : TRW("BOOTING CARTRIDGE...", 40)),
-                            slot_lbl);
+        if (!silent_if_empty || need_live_ra_scan) {
+            g_ui.render_message(g_fpga,
+                                gb_cheat_mode
+                                    ? TRW("LOADING CHEAT MODE...", 40)
+                                    : (need_live_ra_scan ? TRW("IDENTIFYING CARTRIDGE...", 40) : TRW("BOOTING CARTRIDGE...", 40)),
+                                slot_lbl);
+        }
         auto lookup_cb = [&](const std::string& cart_key) -> std::vector<uint16_t> {
             if (auto it = session_cheats.find(cart_key); it != session_cheats.end()) {
                 return it->second;
@@ -3922,6 +3949,9 @@ static void ui_task(void*) {
             return true;
         }
         g_ra.end_game_session();
+        if (silent_if_empty && cerr == ESP_ERR_NOT_FOUND) {
+            return false;
+        }
         if (cerr == ESP_ERR_NOT_FOUND) {
             g_ui.render_message(g_fpga, TRW("CARTRIDGE NOT DETECTED", 40), TRW("Check seating, switch & clean pins", 40));
         } else {
@@ -4807,6 +4837,27 @@ static void ui_task(void*) {
             v.shrink_to_fit();
         }
     };
+
+    if (try_auto_boot_cart && g_launcher) {
+        g_usb.poll_vbus_undock();
+        const auto init_act = g_usb.consume_pending_actions();
+        if (init_act.dock_changed) {
+            g_launcher->set_dock_state(init_act.now_docked, g_dock_use_builtin);
+        }
+        const bool is_gb = (gpio_get_level(gamebub::rev4::PIN_CART_SWITCH) == 1);
+        g_usb.get_snapshot(dock_snap);
+        const auto cur_in = g_input.poll(g_fpga, &dock_snap);
+        const UiScreen ret_scr = g_ui_classic ? UiScreen::Browser : UiScreen::Home;
+        ESP_LOGI(TAG, "Auto-Boot Cart: direct physical launch (%s slot)", is_gb ? "GB/GBC" : "GBA");
+        if (!launch_cart_unified(is_gb, nullptr, cur_in, ret_scr, /*silent_if_empty=*/true)) {
+            ESP_LOGI(TAG, "Auto-Boot Cart: slot empty; falling back to GemOS boot");
+            set_crash_crumb("boot_splash");
+            run_boot_splash();
+            open_rom_dir(cur_dir);
+            rom_index_dirty = false;
+            needs_redraw = true;
+        }
+    }
 
     while (true) {
         if (screen != prev_screen) {
@@ -6622,9 +6673,9 @@ static void ui_task(void*) {
                                             TRW("A:Insert  B:Back  HOME:Resume", 35));
                 } else if (ingame_page == InGamePage::GhDisplay) {
                     const char* gh_note = (g_launcher->gh_display_support() == 1)
-                                              ? "Vivado FX + White Balance: LIVE"
-                                              : "Tuning by ghogan42 (Rev 4 LCD)";
-                    g_ui.render_ingame_menu(g_fpga, "FX / WHITE BALANCE [GHogan42]", rows, ingame_gh_sel,
+                                              ? "Hardware Pixel FX + White Balance: LIVE"
+                                              : "Rev 4 LCD Color Temp & White Balance";
+                    g_ui.render_ingame_menu(g_fpga, "FX / WHITE BALANCE", rows, ingame_gh_sel,
                                             gh_note, TRW("A/L/R:Adjust  B:Back  HOME:Resume", 35));
                 } else if (ingame_page == InGamePage::HudConfig) {
                     g_ui.render_ingame_menu(g_fpga, TRW("OVERLAY HUD CONFIG", 29), rows, ingame_hud_sel,
@@ -7758,6 +7809,13 @@ static void ui_task(void*) {
                         if (edge(cur.a, prev.a) || edge(cur.left, prev.left) || edge(cur.right, prev.right)) {
                             g_gba_gbp = !g_gba_gbp;
                             if (g_launcher) g_launcher->set_gba_gbp(g_gba_gbp);
+                            save_sys_settings(g_dac.get_volume(), g_user_brightness);
+                            needs_redraw = true;
+                        }
+                        break;
+                    case SI::AutoBootCart:
+                        if (edge(cur.a, prev.a) || edge(cur.left, prev.left) || edge(cur.right, prev.right)) {
+                            g_auto_boot_cart = !g_auto_boot_cart;
                             save_sys_settings(g_dac.get_volume(), g_user_brightness);
                             needs_redraw = true;
                         }
