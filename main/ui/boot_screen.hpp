@@ -17,16 +17,13 @@ enum class BootScreenKind : uint8_t {
     BuiltinDmg     = 3, // Built-in "Game Boy Classic" DMG dot-matrix drop + ba-DING! chime
     BuiltinPsx     = 4, // Built-in "PlayStation Prism" 3D diamond prism + lush synth swell
     BuiltinNone    = 5, // Skip boot animation completely (Fast Boot)
-    CustomGbs      = 6, // /sdcard/bootscreens/<name>.gbs (animated RLE/RAW + optional PCM audio)
-    CustomDir      = 7, // /sdcard/bootscreens/<name>/ (boot.gbs or PNG frame(s) + optional boot.wav + boot.cfg)
-    CustomPng      = 8, // /sdcard/bootscreens/<name>.png (+ optional matching <name>.wav sidecar)
+    CustomGbs      = 6, // /sdcard/bootscreens/<name>.gbs (animated RLE/RAW + optional PCM1 audio)
 };
 
 struct BootScreenEntry {
-    std::string    id;        // Persistent NVS identifier ("default", "gemos_advance", "gemos_sega", "gemos_dmg", "gemos_psx", "none", or "sd:<name>")
-    std::string    name;      // Display label shown in Settings > Boot Screen
-    std::string    path;      // Full SD path for custom entries (empty for built-ins)
-    std::string    audio_path;// Companion WAV path if detected (empty for GBS embedded audio or silent)
+    std::string    id;        // Persistent NVS identifier ("default", "gemos_advance", "gemos_sega", "gemos_dmg", "gemos_psx", "none", or "sd:<name>.gbs")
+    std::string    name;      // Display label shown in Settings > Boot Screen (from SD filename without .gbs)
+    std::string    path;      // Full SD path for custom .gbs entries (empty for built-ins)
     BootScreenKind kind{BootScreenKind::BuiltinDefault};
     bool           has_audio{false};
     bool           is_animated{false};
@@ -41,17 +38,17 @@ struct BootPlayCallbacks {
     std::function<bool()> poll_dock;
 };
 
-// Directory scanned for user-droppable custom boot screens.
+// Directory scanned for user-droppable custom .gbs boot screens.
 inline constexpr const char* kBootScreensDir = "/sdcard/bootscreens";
 
-// Scans built-ins + /sdcard/bootscreens/ (creating the folder if create_dir_if_missing=true).
+// Scans built-ins + /sdcard/bootscreens/*.gbs (creating the folder if create_dir_if_missing=true).
 std::vector<BootScreenEntry> scan_boot_screens(bool create_dir_if_missing = false);
 
 // Resolves an NVS boot screen ID to a concrete BootScreenEntry (falls back to BuiltinDefault).
 BootScreenEntry resolve_boot_screen(const std::string& id,
                                     const std::vector<BootScreenEntry>& entries);
 
-// Plays a selected boot screen (BuiltinAdvance, CustomGbs, CustomDir, or CustomPng).
+// Plays a selected boot screen (built-in retro demos or CustomGbs).
 // Uses the unified launcher bitstream's PCM1 hardware FIFO when pcm_audio_ready is true.
 // Returns true if playback ran (caller handles BuiltinDefault and BuiltinNone directly).
 bool play_boot_screen(const BootScreenEntry& entry,

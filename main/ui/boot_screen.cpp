@@ -17,7 +17,6 @@
 
 #include "core/raii.hpp"
 #include "hal/board_rev4.hpp"
-#include "net/paged_inflate.hpp"
 #include "ui/gba_boot_art.hpp"
 #include "ui/retro_boot_art.hpp"
 
@@ -63,11 +62,6 @@ bool ends_with_ci(const std::string& s, const char* ext) {
         }
     }
     return true;
-}
-
-bool file_exists(const std::string& path) {
-    struct stat st{};
-    return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
 }
 
 bool dir_exists(const std::string& path) {
@@ -134,54 +128,6 @@ bool read_gbs_header(const std::string& path, GbsHeader& out) {
     if (out.width == 0 || out.width > SCREEN_W || out.height == 0 || out.height > SCREEN_H) return false;
     if (out.frame_count == 0 || out.frame_count > 1200 || out.fps == 0 || out.fps > 60) return false;
     return true;
-}
-
-// Optional boot.cfg parser for folder boot screens
-struct BootDirConfig {
-    std::string name;
-    int         fps{20};
-    int         duration_ms{2400};
-    int         audio_delay_ms{0};
-    uint16_t    bg_color{0x8000u}; // opaque black
-};
-
-void parse_boot_cfg(const std::string& cfg_path, BootDirConfig& cfg) {
-    core::ScopedFile f(std::fopen(cfg_path.c_str(), "r"));
-    if (!f) return;
-    char line[160];
-    while (std::fgets(line, sizeof(line), f.get())) {
-        char* p = line;
-        while (*p == ' ' || *p == '\t') ++p;
-        if (*p == '\0' || *p == '#' || *p == ';' || *p == '\r' || *p == '\n') continue;
-        char* eq = std::strchr(p, '=');
-        if (!eq) continue;
-        *eq = '\0';
-        std::string key(p);
-        std::string val(eq + 1);
-        while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) key.pop_back();
-        while (!val.empty() && (val.back() == '\r' || val.back() == '\n' || val.back() == ' ' || val.back() == '\t')) {
-            val.pop_back();
-        }
-        size_t vs = 0;
-        while (vs < val.size() && (val[vs] == ' ' || val[vs] == '\t')) ++vs;
-        val.erase(0, vs);
-        key = to_lower_copy(key);
-        if (key == "name" && !val.empty()) {
-            cfg.name = val.substr(0, 28);
-        } else if (key == "fps") {
-            cfg.fps = std::clamp(std::atoi(val.c_str()), 1, 60);
-        } else if (key == "duration_ms") {
-            cfg.duration_ms = std::clamp(std::atoi(val.c_str()), 300, 15000);
-        } else if (key == "audio_delay_ms") {
-            cfg.audio_delay_ms = std::clamp(std::atoi(val.c_str()), 0, 10000);
-        } else if (key == "bg" && val.size() >= 6) {
-            const char* hex = (val[0] == '#') ? (val.c_str() + 1) : val.c_str();
-            unsigned int rgb = 0;
-            if (std::sscanf(hex, "%6x", &rgb) == 1) {
-                cfg.bg_color = pack_rgb((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
-            }
-        }
-    }
 }
 
 // ============================================================================
@@ -294,195 +240,6 @@ private:
     uint32_t        rate_bits_{rev4::reg::pcm_audio::RATE_24K};
     uint8_t         vol_{0xFF};
     uint32_t*       dma_buf_{nullptr};
-};
-
-// ============================================================================
-// Streaming WAV File Reader (8/16-bit PCM, Mono/Stereo, Any Rate -> FPGA PCM1)
-// ============================================================================
-class WavStreamer {
-public:
-    bool open(const std::string& path) {
-        close();
-        fp_ = std::fopen(path.c_str(), "rb");
-        if (!fp_) return false;
-
-        uint8_t riff[12]{};
-        if (std::fread(riff, 1, 12, fp_) != 12 ||
-            std::memcmp(riff, "RIFF", 4) != 0 ||
-            std::memcmp(riff + 8, "WAVE", 4) != 0) {
-            close();
-            return false;
-        }
-
-        auto rd16 = [](const uint8_t* p) -> uint16_t {
-            return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
-        };
-        auto rd32 = [](const uint8_t* p) -> uint32_t {
-            return static_cast<uint32_t>(p[0])
-                 | (static_cast<uint32_t>(p[1]) << 8)
-                 | (static_cast<uint32_t>(p[2]) << 16)
-                 | (static_cast<uint32_t>(p[3]) << 24);
-        };
-
-        bool got_fmt = false;
-        bool got_data = false;
-        constexpr uint32_t kMaxChunkBytes = 64u * 1024u * 1024u;
-        while (!got_data) {
-            uint8_t ch[8]{};
-            if (std::fread(ch, 1, 8, fp_) != 8) break;
-            const uint32_t sz = rd32(ch + 4);
-            if (sz > kMaxChunkBytes) break;
-            if (std::memcmp(ch, "fmt ", 4) == 0 && sz >= 16) {
-                uint8_t fmt[16]{};
-                if (std::fread(fmt, 1, 16, fp_) != 16) break;
-                const uint16_t audio_fmt = rd16(fmt + 0);
-                channels_   = rd16(fmt + 2);
-                src_rate_   = rd32(fmt + 4);
-                bits_       = rd16(fmt + 14);
-                if (sz > 16) {
-                    const uint32_t rem = (sz - 16u) + (sz & 1u);
-                    if (std::fseek(fp_, static_cast<long>(rem), SEEK_CUR) != 0) break;
-                }
-                if (audio_fmt == 1 && (channels_ == 1 || channels_ == 2) &&
-                    (bits_ == 8 || bits_ == 16) && src_rate_ >= 8000 && src_rate_ <= 48000) {
-                    got_fmt = true;
-                }
-            } else if (std::memcmp(ch, "data", 4) == 0) {
-                data_rem_ = sz;
-                got_data = true;
-            } else {
-                const uint32_t skip = sz + (sz & 1u);
-                if (std::fseek(fp_, static_cast<long>(skip), SEEK_CUR) != 0) break;
-            }
-        }
-
-        if (!got_fmt || !got_data || data_rem_ == 0) {
-            close();
-            return false;
-        }
-
-        // Choose native FPGA rate when exact, else resample smoothly to 24 kHz
-        if (src_rate_ == 48000)      { dst_rate_ = 48000; rate_bits_ = rev4::reg::pcm_audio::RATE_48K; }
-        else if (src_rate_ == 24000) { dst_rate_ = 24000; rate_bits_ = rev4::reg::pcm_audio::RATE_24K; }
-        else if (src_rate_ == 16000) { dst_rate_ = 16000; rate_bits_ = rev4::reg::pcm_audio::RATE_16K; }
-        else if (src_rate_ == 12000) { dst_rate_ = 12000; rate_bits_ = rev4::reg::pcm_audio::RATE_12K; }
-        else                         { dst_rate_ = 24000; rate_bits_ = rev4::reg::pcm_audio::RATE_24K; }
-
-        phase_step_q16_ = static_cast<uint32_t>((static_cast<uint64_t>(src_rate_) << 16) / dst_rate_);
-        phase_q16_ = 0;
-        have_prev_ = false;
-        eof_ = false;
-        return true;
-    }
-
-    void close() {
-        if (fp_) {
-            std::fclose(fp_);
-            fp_ = nullptr;
-        }
-        data_rem_ = 0;
-        eof_ = true;
-    }
-
-    ~WavStreamer() { close(); }
-
-    bool     is_stereo() const { return channels_ == 2; }
-    uint32_t rate_bits() const { return rate_bits_; }
-    bool     eof() const { return eof_; }
-
-    // Feeds available space in PCM1 FIFO (up to max_words) without blocking.
-    void pump(PcmSession& pcm, uint32_t max_words = 3800) {
-        if (eof_ || !fp_ || !pcm.active()) return;
-        uint32_t free_w = pcm.fifo_free_words();
-        if (free_w < 128) return;
-        const uint32_t target = std::min(free_w - 64u, max_words);
-
-        uint32_t words[64];
-        uint32_t pushed = 0;
-        while (pushed < target && !eof_) {
-            const uint32_t batch = std::min<uint32_t>(target - pushed, 64u);
-            uint32_t n = 0;
-            if (is_stereo()) {
-                while (n < batch) {
-                    int16_t l = 0, r = 0;
-                    if (!next_output_frame(l, r)) break;
-                    words[n++] = static_cast<uint16_t>(l) | (static_cast<uint32_t>(static_cast<uint16_t>(r)) << 16);
-                }
-            } else {
-                while (n < batch) {
-                    int16_t s0 = 0, s1 = 0, dummy = 0;
-                    if (!next_output_frame(s0, dummy)) break;
-                    if (!next_output_frame(s1, dummy)) s1 = 0;
-                    words[n++] = static_cast<uint16_t>(s0) | (static_cast<uint32_t>(static_cast<uint16_t>(s1)) << 16);
-                }
-            }
-            if (n == 0) break;
-            pcm.push_words(words, n);
-            pcm.enable_playback();
-            pushed += n;
-        }
-    }
-
-private:
-    bool read_src_frame(int16_t& l, int16_t& r) {
-        const uint32_t frame_bytes = static_cast<uint32_t>(channels_) * (bits_ / 8u);
-        if (data_rem_ < frame_bytes) {
-            eof_ = true;
-            return false;
-        }
-        uint8_t raw[4]{};
-        if (std::fread(raw, 1, frame_bytes, fp_) != frame_bytes) {
-            eof_ = true;
-            return false;
-        }
-        data_rem_ -= frame_bytes;
-        if (bits_ == 16) {
-            l = static_cast<int16_t>(raw[0] | (static_cast<uint16_t>(raw[1]) << 8));
-            r = (channels_ == 2) ? static_cast<int16_t>(raw[2] | (static_cast<uint16_t>(raw[3]) << 8)) : l;
-        } else {
-            l = static_cast<int16_t>((static_cast<int>(raw[0]) - 128) << 8);
-            r = (channels_ == 2) ? static_cast<int16_t>((static_cast<int>(raw[1]) - 128) << 8) : l;
-        }
-        return true;
-    }
-
-    bool next_output_frame(int16_t& l, int16_t& r) {
-        if (src_rate_ == dst_rate_) {
-            return read_src_frame(l, r);
-        }
-        if (!have_prev_) {
-            if (!read_src_frame(prev_l_, prev_r_)) return false;
-            if (!read_src_frame(curr_l_, curr_r_)) {
-                curr_l_ = prev_l_;
-                curr_r_ = prev_r_;
-            }
-            have_prev_ = true;
-        }
-        while (phase_q16_ >= 65536u) {
-            phase_q16_ -= 65536u;
-            prev_l_ = curr_l_;
-            prev_r_ = curr_r_;
-            if (!read_src_frame(curr_l_, curr_r_)) return false;
-        }
-        const int64_t frac = static_cast<int64_t>(phase_q16_);
-        l = static_cast<int16_t>(prev_l_ + ((static_cast<int64_t>(curr_l_ - prev_l_) * frac) >> 16));
-        r = static_cast<int16_t>(prev_r_ + ((static_cast<int64_t>(curr_r_ - prev_r_) * frac) >> 16));
-        phase_q16_ += phase_step_q16_;
-        return true;
-    }
-
-    FILE*    fp_{nullptr};
-    uint16_t channels_{1};
-    uint16_t bits_{16};
-    uint32_t src_rate_{24000};
-    uint32_t dst_rate_{24000};
-    uint32_t rate_bits_{rev4::reg::pcm_audio::RATE_24K};
-    uint32_t data_rem_{0};
-    uint32_t phase_q16_{0};
-    uint32_t phase_step_q16_{65536};
-    int16_t  prev_l_{0}, prev_r_{0}, curr_l_{0}, curr_r_{0};
-    bool     have_prev_{false};
-    bool     eof_{true};
 };
 
 // ============================================================================
@@ -996,7 +753,6 @@ void play_gemos_advance(hal::FpgaBus& fpga,
 // GBS1 Animated Boot Screen Player (Zero Full-Frame Heap, Strip-Decoded RLE16)
 // ============================================================================
 bool play_gbs_file(const std::string& gbs_path,
-                   const std::string& fallback_wav_path,
                    hal::FpgaBus& fpga,
                    hal::DacTlv320& dac,
                    bool pcm_audio_ready,
@@ -1022,12 +778,10 @@ bool play_gbs_file(const std::string& gbs_path,
     StripBuf strip;
     if (!strip) return false;
 
-    // Optional embedded PCM audio stream (separate FILE handle so video seeks never disturb audio)
+    // Optional embedded PCM1 audio stream (separate FILE handle so video seeks never disturb audio)
     PcmSession pcm(fpga, dac, pcm_audio_ready, audio_muted);
     core::ScopedFile aud_fp;
-    WavStreamer wav;
     bool use_embedded_aud = false;
-    bool use_wav_aud = false;
     uint32_t emb_rem = 0;
     uint32_t aud_delay_ms = hdr.audio_delay_ms;
 
@@ -1040,10 +794,6 @@ bool play_gbs_file(const std::string& gbs_path,
                 emb_rem = hdr.audio_bytes & ~3u;
                 use_embedded_aud = true;
             }
-        }
-    } else if (!fallback_wav_path.empty() && pcm_audio_ready && !audio_muted) {
-        if (wav.open(fallback_wav_path) && pcm.start(wav.is_stereo(), wav.rate_bits(), 0xFF)) {
-            use_wav_aud = true;
         }
     }
 
@@ -1066,8 +816,6 @@ bool play_gbs_file(const std::string& gbs_path,
                 emb_rem -= static_cast<uint32_t>(got * 4u);
                 done += static_cast<uint32_t>(got);
             }
-        } else if (use_wav_aud) {
-            wav.pump(pcm);
         }
     };
 
@@ -1160,12 +908,11 @@ bool play_gbs_file(const std::string& gbs_path,
     }
 
     // If audio is still playing after the last frame, hold cleanly until done or skipped (max 2.5 s)
-    if (!skip && (use_embedded_aud || use_wav_aud)) {
+    if (!skip && use_embedded_aud) {
         const int64_t tail_end = esp_timer_get_time() + 2'500'000LL;
         while (!skip && esp_timer_get_time() < tail_end) {
             pump_audio();
-            const bool more_data = (use_embedded_aud && emb_rem >= 4) || (use_wav_aud && !wav.eof());
-            if (!more_data && pcm.fifo_level_words() == 0) break;
+            if (emb_rem < 4 && pcm.fifo_level_words() == 0) break;
             if (cbs.poll_dock) cbs.poll_dock();
             if (cbs.poll_skip && cbs.poll_skip()) { skip = true; break; }
             vTaskDelay(pdMS_TO_TICKS(10));
@@ -1174,152 +921,6 @@ bool play_gbs_file(const std::string& gbs_path,
 
     pcm.stop(!skip);
     return true;
-}
-
-// ============================================================================
-// Static / Multi-PNG Custom Boot Screen Player (PagedInflater -> GBAR -> Strip)
-// ============================================================================
-bool stream_gbar_frame(const std::string& raw_path,
-                       hal::FpgaBus& fpga,
-                       uint16_t* strip,
-                       uint16_t bg_col,
-                       int gain256) {
-    core::ScopedFile f(std::fopen(raw_path.c_str(), "rb"));
-    if (!f) return false;
-    struct { char magic[4]; uint16_t w; uint16_t h; } hdr{};
-    if (std::fread(&hdr, sizeof(hdr), 1, f.get()) != 1 ||
-        std::memcmp(hdr.magic, "GBAR", 4) != 0 ||
-        hdr.w == 0 || hdr.w > SCREEN_W || hdr.h == 0 || hdr.h > SCREEN_H) {
-        return false;
-    }
-
-    const int ox = (SCREEN_W - static_cast<int>(hdr.w)) / 2;
-    const int oy = (SCREEN_H - static_cast<int>(hdr.h)) / 2;
-    const uint16_t bg_scaled = scale_argb1555(bg_col, gain256);
-
-    for (int sy = 0; sy < SCREEN_H; sy += STRIP_H) {
-        const int rows = std::min(STRIP_H, SCREEN_H - sy);
-        std::fill(strip, strip + rows * SCREEN_W, bg_scaled);
-        for (int dy = 0; dy < rows; ++dy) {
-            const int y = sy + dy;
-            if (y < oy || y >= oy + static_cast<int>(hdr.h)) continue;
-            uint16_t* dst = strip + dy * SCREEN_W + ox;
-            if (std::fread(dst, sizeof(uint16_t), hdr.w, f.get()) != hdr.w) break;
-            if (gain256 < 256) {
-                for (uint16_t x = 0; x < hdr.w; ++x) dst[x] = scale_argb1555(dst[x], gain256);
-            } else {
-                for (uint16_t x = 0; x < hdr.w; ++x) dst[x] |= 0x8000u;
-            }
-        }
-        flush_overlay_strip(fpga, strip, sy);
-    }
-    return true;
-}
-
-bool play_png_sequence_or_static(const std::vector<std::string>& pngs,
-                                 const std::string& wav_path,
-                                 const BootDirConfig& cfg,
-                                 hal::FpgaBus& fpga,
-                                 hal::DacTlv320& dac,
-                                 bool pcm_audio_ready,
-                                 bool audio_muted,
-                                 const BootPlayCallbacks& cbs) {
-    if (pngs.empty()) return false;
-    ::mkdir("/sdcard/.gemos", 0755);
-    ::mkdir("/sdcard/.gemos/tmp", 0755);
-    const std::string tmp_raw = "/sdcard/.gemos/tmp/_boot_frame.raw";
-
-    if (pngs.size() == 1) {
-        // Static PNG splash: decode BEFORE allocating 13.5 KiB StripBuf + PcmSession DMA buffers!
-        uint16_t ow = 0, oh = 0;
-        bool oom = false;
-        if (!net::decode_png_to_raw_paged(pngs[0].c_str(), tmp_raw.c_str(), SCREEN_W, SCREEN_H, ow, oh, oom)) {
-            ESP_LOGW(TAG, "Failed decoding boot PNG: %s (oom=%d)", pngs[0].c_str(), oom ? 1 : 0);
-            std::remove(tmp_raw.c_str());
-            return false;
-        }
-    }
-
-    StripBuf strip;
-    if (!strip) {
-        std::remove(tmp_raw.c_str());
-        return false;
-    }
-
-    PcmSession pcm(fpga, dac, pcm_audio_ready, audio_muted);
-    WavStreamer wav;
-    bool has_wav = false;
-    if (!wav_path.empty() && pcm_audio_ready && !audio_muted) {
-        if (wav.open(wav_path) && pcm.start(wav.is_stereo(), wav.rate_bits(), 0xFF)) {
-            has_wav = true;
-        }
-    }
-
-    const int64_t t0_us = esp_timer_get_time();
-    auto pump_wav = [&]() {
-        if (!has_wav) return;
-        const int64_t elapsed_ms = (esp_timer_get_time() - t0_us) / 1000LL;
-        if (elapsed_ms >= cfg.audio_delay_ms) {
-            wav.pump(pcm);
-        }
-    };
-
-    bool skip = false;
-    bool any_drawn = false;
-    if (pngs.size() == 1) {
-        any_drawn = true;
-        // Smooth 6-step fade-in (~180 ms) while streaming WAV
-        for (int step = 1; step <= 6 && !skip; ++step) {
-            pump_wav();
-            stream_gbar_frame(tmp_raw, fpga, strip.ptr, cfg.bg_color, (step * 256) / 6);
-            if (cbs.poll_dock) cbs.poll_dock();
-            if (cbs.poll_skip && cbs.poll_skip()) skip = true;
-            vTaskDelay(pdMS_TO_TICKS(18));
-        }
-
-        const int64_t hold_end = esp_timer_get_time() + static_cast<int64_t>(cfg.duration_ms) * 1000LL;
-        while (!skip && esp_timer_get_time() < hold_end) {
-            pump_wav();
-            if (cbs.poll_dock && cbs.poll_dock()) {
-                stream_gbar_frame(tmp_raw, fpga, strip.ptr, cfg.bg_color, 256);
-            }
-            if (cbs.poll_skip && cbs.poll_skip()) { skip = true; break; }
-            vTaskDelay(pdMS_TO_TICKS(12));
-        }
-
-        // Smooth 5-step fade-out (~150 ms)
-        for (int step = 4; step >= 0 && !skip; --step) {
-            pump_wav();
-            stream_gbar_frame(tmp_raw, fpga, strip.ptr, cfg.bg_color, (step * 256) / 5);
-            if (cbs.poll_skip && cbs.poll_skip()) skip = true;
-            vTaskDelay(pdMS_TO_TICKS(18));
-        }
-    } else {
-        // Multi-frame PNG sequence
-        const uint32_t frame_ms = std::max<uint32_t>(33u, 1000u / std::max(1, cfg.fps));
-        for (const auto& p : pngs) {
-            if (skip) break;
-            const int64_t ft0 = esp_timer_get_time();
-            pump_wav();
-            uint16_t ow = 0, oh = 0;
-            bool oom = false;
-            if (net::decode_png_to_raw_paged(p.c_str(), tmp_raw.c_str(), SCREEN_W, SCREEN_H, ow, oh, oom)) {
-                stream_gbar_frame(tmp_raw, fpga, strip.ptr, cfg.bg_color, 256);
-                any_drawn = true;
-            }
-            const int64_t fend = ft0 + static_cast<int64_t>(frame_ms) * 1000LL;
-            while (esp_timer_get_time() < fend) {
-                pump_wav();
-                if (cbs.poll_dock) cbs.poll_dock();
-                if (cbs.poll_skip && cbs.poll_skip()) { skip = true; break; }
-                vTaskDelay(pdMS_TO_TICKS(10));
-            }
-        }
-    }
-
-    std::remove(tmp_raw.c_str());
-    pcm.stop(!skip && any_drawn);
-    return any_drawn;
 }
 
 // ============================================================================
@@ -2032,99 +1633,22 @@ std::vector<BootScreenEntry> scan_boot_screens(bool create_dir_if_missing) {
         const char* dn = de->d_name;
         if (!dn || dn[0] == '.') continue;
         const std::string entry_name(dn);
+        if (!ends_with_ci(entry_name, ".gbs")) continue;
         const std::string full = std::string(kBootScreensDir) + "/" + entry_name;
 
         struct stat st{};
-        if (::stat(full.c_str(), &st) != 0) continue;
+        if (::stat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
 
-        if (S_ISDIR(st.st_mode)) {
-            // Check for valid boot.gbs or any .png inside folder
-            const std::string gbs = full + "/boot.gbs";
-            const std::string wav = full + "/boot.wav";
-            const bool has_gbs = file_exists(gbs);
-            GbsHeader gh{};
-            if (has_gbs && !read_gbs_header(gbs, gh)) {
-                continue; // Skip corrupt/unrecognized boot.gbs folders consistently with standalone .gbs
-            }
-            bool has_png = false;
-            bool has_single_named_png = false;
-            int  png_cnt = 0;
-            if (!has_gbs) {
-                has_single_named_png = file_exists(full + "/splash.png") || file_exists(full + "/boot.png");
-                if (has_single_named_png) {
-                    has_png = true;
-                    png_cnt = 1;
-                } else {
-                    DIR* sub = ::opendir(full.c_str());
-                    if (sub) {
-                        while (struct dirent* sde = ::readdir(sub)) {
-                            if (sde->d_name[0] != '.' && ends_with_ci(sde->d_name, ".png")) {
-                                has_png = true;
-                                ++png_cnt;
-                            }
-                        }
-                        ::closedir(sub);
-                    }
-                }
-            }
-            if (!has_gbs && !has_png) continue;
-
-            BootDirConfig cfg{};
-            parse_boot_cfg(full + "/boot.cfg", cfg);
-
-            BootScreenEntry e{};
-            e.id   = "sd:" + entry_name;
-            e.name = cfg.name.empty() ? prettify_name(entry_name) : cfg.name;
-            e.path = full;
-            e.kind = BootScreenKind::CustomDir;
-            if (file_exists(wav)) {
-                e.audio_path = wav;
-                e.has_audio  = true;
-            }
-            if (has_gbs) {
-                if (cfg.name.empty() && gh.title[0] != '\0') {
-                    e.name = std::string(gh.title, strnlen(gh.title, sizeof(gh.title)));
-                }
-                if (gh.audio_flags & 1u) e.has_audio = true;
-                e.is_animated = gh.frame_count > 1;
-            } else {
-                e.is_animated = !has_single_named_png && (png_cnt > 1);
-            }
-            custom.push_back(std::move(e));
-        } else if (S_ISREG(st.st_mode)) {
-            if (ends_with_ci(entry_name, ".gbs")) {
-                GbsHeader gh{};
-                if (!read_gbs_header(full, gh)) continue;
-                BootScreenEntry e{};
-                e.id   = "sd:" + entry_name;
-                e.name = (gh.title[0] != '\0')
-                             ? std::string(gh.title, strnlen(gh.title, sizeof(gh.title)))
-                             : prettify_name(strip_ext(entry_name));
-                e.path = full;
-                e.kind = BootScreenKind::CustomGbs;
-                e.has_audio   = (gh.audio_flags & 1u) != 0;
-                e.is_animated = (gh.frame_count > 1);
-                const std::string sidecar_wav = std::string(kBootScreensDir) + "/" + strip_ext(entry_name) + ".wav";
-                if (!e.has_audio && file_exists(sidecar_wav)) {
-                    e.audio_path = sidecar_wav;
-                    e.has_audio  = true;
-                }
-                custom.push_back(std::move(e));
-            } else if (ends_with_ci(entry_name, ".png")) {
-                BootScreenEntry e{};
-                e.id   = "sd:" + entry_name;
-                e.name = prettify_name(strip_ext(entry_name));
-                e.path = full;
-                e.kind = BootScreenKind::CustomPng;
-                e.is_animated = false;
-                const std::string sidecar_wav = std::string(kBootScreensDir) + "/" + strip_ext(entry_name) + ".wav";
-                if (file_exists(sidecar_wav)) {
-                    e.audio_path = sidecar_wav;
-                    e.has_audio  = true;
-                }
-                custom.push_back(std::move(e));
-            }
-        }
+        GbsHeader gh{};
+        if (!read_gbs_header(full, gh)) continue;
+        BootScreenEntry e{};
+        e.id          = "sd:" + entry_name;
+        e.name        = prettify_name(strip_ext(entry_name));
+        e.path        = full;
+        e.kind        = BootScreenKind::CustomGbs;
+        e.has_audio   = (gh.audio_flags & 1u) != 0;
+        e.is_animated = (gh.frame_count > 1);
+        custom.push_back(std::move(e));
     }
     ::closedir(dir);
 
@@ -2176,42 +1700,7 @@ bool play_boot_screen(const BootScreenEntry& entry,
             return true;
 
         case BootScreenKind::CustomGbs:
-            return play_gbs_file(entry.path, entry.audio_path, fpga, dac, pcm_audio_ready, audio_muted, cbs);
-
-        case BootScreenKind::CustomPng: {
-            BootDirConfig cfg{};
-            return play_png_sequence_or_static({entry.path}, entry.audio_path, cfg,
-                                               fpga, dac, pcm_audio_ready, audio_muted, cbs);
-        }
-
-        case BootScreenKind::CustomDir: {
-            const std::string gbs = entry.path + "/boot.gbs";
-            if (file_exists(gbs)) {
-                return play_gbs_file(gbs, entry.audio_path, fpga, dac, pcm_audio_ready, audio_muted, cbs);
-            }
-            BootDirConfig cfg{};
-            parse_boot_cfg(entry.path + "/boot.cfg", cfg);
-
-            std::vector<std::string> pngs;
-            if (file_exists(entry.path + "/splash.png")) {
-                pngs.push_back(entry.path + "/splash.png");
-            } else if (file_exists(entry.path + "/boot.png")) {
-                pngs.push_back(entry.path + "/boot.png");
-            } else {
-                DIR* sub = ::opendir(entry.path.c_str());
-                if (sub) {
-                    while (struct dirent* sde = ::readdir(sub)) {
-                        if (sde->d_name[0] != '.' && ends_with_ci(sde->d_name, ".png")) {
-                            pngs.push_back(entry.path + "/" + sde->d_name);
-                        }
-                    }
-                    ::closedir(sub);
-                }
-                std::sort(pngs.begin(), pngs.end());
-            }
-            return play_png_sequence_or_static(pngs, entry.audio_path, cfg,
-                                               fpga, dac, pcm_audio_ready, audio_muted, cbs);
-        }
+            return play_gbs_file(entry.path, fpga, dac, pcm_audio_ready, audio_muted, cbs);
     }
     return false;
 }

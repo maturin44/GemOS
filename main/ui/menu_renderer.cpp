@@ -5629,7 +5629,7 @@ void MenuRenderer::render_settings_category(hal::FpgaBus& fpga,
                 ? items[static_cast<size_t>(selected_row)]
                 : SettingsItem::Volume;
         if (cur_item == SettingsItem::BootScreen) {
-            info_line = "Custom boot screens (/sdcard/bootscreens)";
+            info_line = "Custom .gbs boot screens (/bootscreens)";
         } else if (cur_item == SettingsItem::UiTheme) {
             info_line = TRW("Press A to browse 13 themes & preview", 41);
         } else if (cur_item == SettingsItem::PipBoyOptions) {
@@ -5830,17 +5830,15 @@ void MenuRenderer::render_boot_screen_picker(hal::FpgaBus& fpga,
 
     size_t custom_cnt = 0;
     for (const auto& e : entries) {
-        if (e.kind == BootScreenKind::CustomGbs ||
-            e.kind == BootScreenKind::CustomDir ||
-            e.kind == BootScreenKind::CustomPng) {
+        if (e.kind == BootScreenKind::CustomGbs) {
             ++custom_cnt;
         }
     }
 
     char info_buf[64];
-    std::snprintf(info_buf, sizeof(info_buf), "SD /bootscreens: %u  |  Audio: %s",
+    std::snprintf(info_buf, sizeof(info_buf), "SD /bootscreens (.gbs): %u | Audio: %s",
                   static_cast<unsigned>(custom_cnt),
-                  pcm_audio_ready ? "PCM1 OK" : "No PCM1");
+                  pcm_audio_ready ? "OK" : "OFF");
 
     auto badge_for = [](const BootScreenEntry& e) -> const char* {
         switch (e.kind) {
@@ -5851,8 +5849,6 @@ void MenuRenderer::render_boot_screen_picker(hal::FpgaBus& fpga,
             case BootScreenKind::BuiltinPsx:     return "PSX+SFX";
             case BootScreenKind::BuiltinNone:    return "FAST";
             case BootScreenKind::CustomGbs:      return e.has_audio ? "GBS+SFX" : "GBS";
-            case BootScreenKind::CustomDir:      return e.has_audio ? "DIR+SFX" : "DIR";
-            case BootScreenKind::CustomPng:      return e.has_audio ? "PNG+SFX" : "PNG";
         }
         return "";
     };
@@ -5882,7 +5878,7 @@ void MenuRenderer::render_boot_screen_picker(hal::FpgaBus& fpga,
             draw_text_in_strip(sy, 280, ry + 1, bdg, bdg_col, 8);
         }
 
-        draw_text_in_strip(sy, 18, 174, "Drop .gbs, .png+.wav, or folder into SD!", p.dim, 41);
+        draw_text_in_strip(sy, 18, 174, "Drop .gbs in /bootscreens (BootCreator!)", p.dim, 41);
 
         fill_rect_in_strip(sy, 10, 194, 340, 20, p.panel);
         fill_rect_in_strip(sy, 10, 194, 340, 1, p.border);

@@ -1,4 +1,4 @@
-# GEM OS v1.3.0-beta3
+# GEM OS v1.3.0
 
 Custom C++20 / ESP-IDF firmware for the **Game Bub (Rev 4)** open-source FPGA handheld (ESP32-S3 + Xilinx XC7A100T).
 
@@ -21,7 +21,8 @@ Custom C++20 / ESP-IDF firmware for the **Game Bub (Rev 4)** open-source FPGA ha
 ## Highlights (New in v1.3.0)
 
 - **FX / White Balance (Vivado 2025.2 Hardware Bitstreams Built In!):** New **Settings › Emulation & Cores › FX / White Balance...** submenu and live in-game **Pause Menu › FX / White Balance...** page offering Rev 4 panel **Color Temperature** (Normal / Warm / Cool via ILI9806E gamma tables), live **White Balance** (None / D75 / Custom 1 / Custom 2 in FPGA hardware + true D65 via 3×3 matrix, automatically neutral on HDMI and stacking cleanly with all existing color profiles), and native FPGA **GB/GBC & GBA Pixel FX** (Grid, Stripe, RGB Grid, DMG/CGB Shadow 1–3, and GBA Scanlines Light/Dark). Huge thanks to **[ghogan42](https://github.com/ghogan42/gamebub)** for the panel gamma research, `WhitePointFix`, and `PixelEffects` gateware!
-- **Custom Drop-In Boot Screens + 4 Built-In Retro Demos with Hardware Boot Audio:** Unified Vivado 2025.2 `system_data/boot.bit.hs` integrates both the Pip-Boy `CRT1` synth and a 4096-word hardware `PCM1` audio FIFO (48/24/16/12 kHz mono/stereo), saving ~385 KiB of app flash by eliminating the duplicate embedded bitstream. Choose or live-preview (`X`) in **Settings › Display & Audio › Boot Screen...** from 4 built-in retro demos — **GemOS Advance (GBA)** (`GAME BUB / By Gem OS` + chime), **Mega Drive (Game Bub!)** (chrome logo + 3-voice bright neural human choir singing `"GAAAAME — BUUUUB!"`), **Game Boy Classic** (DMG dot-matrix drop + `"ba-DING!"`), and **PlayStation Prism** (2-stage White SCE diamond → Black 4-color 3D emblem + lush brass-organ & glass-bell audio) — or drop your own `.gbs` ([`tools/make_bootscreen.py`](tools/make_bootscreen.py)), `.png` + `.wav`, or folders into `/sdcard/bootscreens/`.
+- **Custom Drop-In `.gbs` Boot Screens + 4 Built-In Retro Demos with Hardware Boot Audio:** Unified Vivado 2025.2 `system_data/boot.bit.hs` integrates both the Pip-Boy `CRT1` synth and a 4096-word hardware `PCM1` audio FIFO (48/24/16/12 kHz mono/stereo), saving ~385 KiB of app flash by eliminating the duplicate embedded bitstream. Choose or live-preview (`X`) in **Settings › Display & Audio › Boot Screen...** from 4 built-in retro demos — **GemOS Advance (GBA)** (`GAME BUB / By Gem OS` + chime), **Mega Drive (Game Bub!)** (chrome logo + 3-voice bright neural human choir singing `"GAAAAME — BUUUUB!"`), **Game Boy Classic** (DMG dot-matrix drop + `"ba-DING!"`), and **PlayStation Prism** (2-stage White SCE diamond → Black 4-color 3D emblem + lush brass-organ & glass-bell audio) — or drop your own `.gbs` files straight into `/bootscreens/` on your SD card!
+  - **Tip:** Download our free all-in-one visual editor **[GemOS-BootCreator](https://github.com/maturin44/GemOS-BootCreator/releases/latest)** (standalone Linux AppImage & Windows `.exe`, zero installs!) to crop, trim, preview, and convert any `.mp4`, `.avi`, `.mkv`, `.gif`, or `.png` into a ready-to-share `.gbs` boot screen with audio.
 - **Improved GB / GBA Flashcart Compatibility & Auto-Boot Cart:** Physical cartridge boot now gives EverDrive GB/GBA, EZ-Flash Omega/DE/Jr, and insideGadgets flashcarts proper rail settle (220 ms) and discharge (100 ms) timing, retries slow-waking flashcart FPGAs automatically, accepts blank-title/custom-header flashcart OS bootloaders instead of refusing to boot, and skips invasive 32 MiB RetroAchievements scans across flashcart OS control registers. Plus, enable **Settings › Emulation & Cores › Auto-Boot Cart** to power straight into an inserted physical cartridge like original hardware (falls back to GemOS if the slot is empty; hold **B**/**SELECT**/**HOME** on boot or use the in-game Pause Menu to return to GemOS anytime).
 - **v1.2.8–v1.3.0 Stability & Code Quality Pass:** Hardened MCR adaptive QSPI step-down + atomic speed cache, unified pre-launch RAM reclamation, `rcheevos` leak & worker lifecycle fixes, panic diagnostics (`-Wl,--wrap=esp_panic_handler`), and zero-warning ESP-IDF v6.1.1 compilation.
 
@@ -33,7 +34,7 @@ Custom C++20 / ESP-IDF firmware for the **Game Bub (Rev 4)** open-source FPGA ha
 - **Softcore RetroAchievements (`rcheevos` v12.5.0):** On-console login, pre-launch achievement set loading, SD-paged metadata and compact 20-byte triggers supporting huge 96–250+ achievement sets on 512 KiB ESP32-S3 SRAM, full 5-second unlock banners, optional challenge/progress HUD pills, haptic unlock buzz, offline unlock queue, and automatic sync on exit, sleep, and clean power-off.
 - **10-Language UI & Unicode Font Engine:** Full localization in English, German, Spanish, French, Italian, Portuguese, Simplified Chinese, Japanese, Korean, and Hindi with native-script picker and pixel-width-verified layouts across all themes.
 - **Official Game Bub Dock Support:** Plug-and-play HDMI TV output with live hot-dock/undock switching (plus an optional **Dock Display** setting to keep the built-in LCD active while docked), up to 4 USB/Bluetooth controllers, and automatic USB HID mouse/keyboard/lightgun routing when supported by dock firmware.
-- **13 Built-In UI Themes, Curved Pip-Boy CRT Mode & Custom Boot Screens:** Live-preview **Theme Picker** spanning Modern and Classic modes with custom Home hero artwork, dedicated **Pip-Boy CRT** mode with hardware FPGA CRT audio, and **Custom Boot Screens** (`/sdcard/bootscreens/`) with hardware `PCM1` boot audio, live preview, and 4 built-in retro demos (GBA, Mega Drive vocal choir, Game Boy Classic, PlayStation Prism).
+- **13 Built-In UI Themes, Curved Pip-Boy CRT Mode & Custom `.gbs` Boot Screens:** Live-preview **Theme Picker** spanning Modern and Classic modes with custom Home hero artwork, dedicated **Pip-Boy CRT** mode with hardware FPGA CRT audio, and drop-in **`.gbs` Boot Screens** (`/bootscreens/`) with hardware `PCM1` audio, live preview, 4 built-in retro demos, and our companion **[GemOS-BootCreator](https://github.com/maturin44/GemOS-BootCreator)** desktop app.
 - **Pre-Launch & Live Cheat Engine (6 Systems + Physical Cartridges):** Download and configure GameShark, Action Replay, and Game Genie cheats from **ROM / Cartridge Options** for **GB, GBC, GBA, NES, SNES, and Mega Drive / Genesis**—plus physical GBA and opt-in GB/GBC cartridges—backed by full-ROM CRC32/No-Intro matching, a **Cheat Source Picker**, on-screen manual search, persistent zero-rewrite SD catalog caching, and strictly offline in-game toggling (auto-hidden when no `.cht` exists).
 - **Modern Home Dashboard (+ Classic & Minimal Styles):** Clean 5-tile dashboard (**Play Games**, **Launch Core**, **File Manager**, **Settings**, **Power & Cartridge**), categorized Settings submenus, floating **Power Menu**, smooth ping-pong marquee + smart truncation, debounced controls, a **Classic** style that boots straight into the ROM browser, and a **Minimal** style with a plain full-width ROM list (no box art).
 - **Fast ROM Indexing & Built-In SD File Manager:** Single-pass in-RAM indexing with instant session folder caching, quick folder/ROM hiding with live `HID` mode indicators, plus on-device **Move**, **Copy**, **Rename**, **Delete**, and **New Folder** tools.
@@ -55,7 +56,7 @@ Custom C++20 / ESP-IDF firmware for the **Game Bub (Rev 4)** open-source FPGA ha
   - Hardware `WhitePointFix` (`0xF100_1020`, modes 0–3) and `PixelEffects` (`0xF100_1024`/`0xF100_1028`) probed once per bitstream load; `D65` (~6844 K) bypasses hardware `WhitePointFix` (`0`) and applies exact D65 gains in the 3×3 color matrix (neutral on HDMI).
   - Placed under **Settings › Emulation & Cores › FX / White Balance...** (so **Display & Audio** fits cleanly without scrolling) and live in-game via **Pause Menu › FX / White Balance...** (`InGamePage::GhDisplay`).
 - **Boot Screen Engine & 4 Built-In Retro Demos (`main/ui/boot_screen.*`, `main/ui/gba_boot_art.hpp`, `main/ui/retro_boot_art.hpp`):**
-  - Fixed-point LUT synthesis & 4-bit IMA-ADPCM 16 kHz audio decoder (3-voice bright neural human Praat TD-PSOLA choir for **Mega Drive (Game Bub!)**, 2-stage SCE/PlayStation brass-organ + glass-bell synth & 60 FPS cubic-eased animation for **PlayStation Prism**) feeding the 4096-word `PCM1` FIFO with mid-frame pumping (`0` underruns), `int64_t` WAV resampler interpolation, 260-byte NVS ID buffer, automatic Pip-Boy DAC state restore after preview, and input resync after skip.
+  - Fixed-point LUT synthesis & 4-bit IMA-ADPCM 16 kHz audio decoder (3-voice bright neural human Praat TD-PSOLA choir for **Mega Drive (Game Bub!)**, 2-stage SCE/PlayStation brass-organ + glass-bell synth & 60 FPS cubic-eased animation for **PlayStation Prism**) feeding the 4096-word `PCM1` FIFO with mid-frame pumping (`0` underruns), zero-heap strip-decoded `GBS1` `RLE16` playback with filename-derived naming, 260-byte NVS ID buffer, automatic Pip-Boy DAC state restore after preview, and input resync after skip.
 - **GB / GBA Flashcart Compatibility & Auto-Boot Cart (`main/core/core_launcher.cpp`, `main/hal/lk_cart_client.cpp`, `main/main.cpp`):**
   - Raised rail power-on settle to 220 ms (200 ms in `LkCartClient`) and power-off discharge to 100 ms for EverDrive GB/GBA, EZ-Flash Omega/DE/Jr, and insideGadgets carts; added GBA header retry, non-open-bus custom-header boot fallback, blank-title flashcart acceptance, and automatic RA hash skip on flashcart OS menus.
   - Added **Settings › Emulation & Cores › Auto-Boot Cart** (`NVS boot_cart`): bypasses boot splash & Home screen on cold boot to launch any inserted GB/GBC/GBA physical cartridge directly (with silent fallback to normal GemOS boot if empty, and `B`/`SELECT`/`HOME` hold override).
@@ -73,43 +74,31 @@ Custom C++20 / ESP-IDF firmware for the **Game Bub (Rev 4)** open-source FPGA ha
 
 ---
 
-## Custom Boot Screens (How-To)
+## Custom Boot Screens (`.gbs`)
 
-Drop your own custom boot screens into `/sdcard/bootscreens/` on your SD card, then choose or live-preview (`X`) them under **Settings › Display & Audio › Boot Screen...**. Press **A** or **START** during boot anytime to skip.
+Drop self-contained **`.gbs`** boot screen files directly into **`/bootscreens/`** at the root of your Game Bub SD card (`/sdcard/bootscreens/` on device), then choose or live-preview (`X`) them under **Settings › Display & Audio › Boot Screen...**. Press **A** or **START** during boot anytime to skip.
 
-### Option 1: Visual Video & Boot Screen Editor — [GemOS-BootCreator](https://github.com/maturin44/GemOS-BootCreator) (Recommended — Zero Installs!)
-Want to turn **any `.mp4`, `.avi`, `.mkv`, `.mov`, `.webm`, `.gif`, or `.png`** into a Game Bub boot screen with sound?
-1. Download the all-in-one standalone app (everything bundled—no Python, Pillow, or `ffmpeg` install required!) from **[maturin44/GemOS-BootCreator Releases](https://github.com/maturin44/GemOS-BootCreator/releases/latest)**:
-   - **Linux (`x86_64`):** `GemOSBootCreator-x86_64.AppImage` (`chmod +x` or mark executable and double-click)
-   - **Windows:** `GemOSBootCreator.exe`
-   - **macOS / Source:** `gemos-bootcreator.py` (`pip install pillow imageio-ffmpeg && ./gemos-bootcreator.py`)
-2. Drag-and-drop any video, GIF, image, or PNG folder onto the window (or click **Open Video / Image...**).
-3. **Crop & Frame:** Drag inside the **3:2 Game Bub crop box** to pan or drag any corner handle to zoom/crop to the exact 3:2 screen ratio (or click **Full Frame (Letterbox)** to fit the entire frame).
-4. **Trim:** Drag the timeline handles to pick up to **5 seconds** from any video.
-5. **Exact Game Bub Preview & Export:** Click **▶ Play Exact Game Bub Preview** to see and hear the exact `360×240` `ARGB1555` 15-bit video and normalized `PCM1` audio as it will play on Game Bub, then click **Export `.gbs` Boot Screen...** (automatically handles `RLE16` compression, 3:2 framing, and hardware audio formatting).
-6. Copy the exported `.gbs` file into **`/bootscreens/`** at the root of your SD card (`/sdcard/bootscreens/` on device)—GEM OS names it from your filename (without `.gbs`, zero embedded EXIF/title metadata).
+> **Tip — Create & Share Boot Screens Easily with [GemOS-BootCreator](https://github.com/maturin44/GemOS-BootCreator/releases/latest)!**
+> Download our free all-in-one visual editor (**`GemOSBootCreator-x86_64.AppImage`** on Linux, **`GemOSBootCreator.exe`** on Windows, or **`gemos-bootcreator.py`** on macOS—zero installs required on Linux & Windows!). Drop in **any `.mp4`, `.avi`, `.mkv`, `.mov`, `.webm`, `.gif`, or `.png`**, visually crop to the Game Bub's exact 3:2 ratio, trim up to 5 seconds, preview the exact `360×240` `ARGB1555` video + `PCM1` audio, and export a single `.gbs` file ready to share or drop straight into `/bootscreens/`.
 
-### Option 2: Simple Static Image (+ Optional Sound) — Zero Tools Needed
-Drop files straight into `/bootscreens/` on your SD card:
-- **Image only:** `my_splash.png`
-- **Image + sound:** `my_splash.png` + `my_splash.wav` (same filename!)
+### How to Create a Custom `.gbs` Boot Screen
+1. Download **[GemOS-BootCreator](https://github.com/maturin44/GemOS-BootCreator/releases/latest)** (`GemOSBootCreator-x86_64.AppImage` for Linux, `GemOSBootCreator.exe` for Windows, or `gemos-bootcreator.py` for macOS).
+2. Drag-and-drop any video, GIF, image, or PNG folder onto the editor (or click **Open Video / Image...**).
+3. **Crop & Frame:** Drag inside the **3:2 Game Bub crop box** to pan or drag any corner handle to zoom/crop (or click **Full Frame** to letterbox).
+4. **Trim:** Drag the timeline handles to select up to **5.0 seconds**.
+5. **Exact Game Bub Preview & Export:** Click **▶ Play Game Bub Preview** to verify the exact `360×240` 15-bit video and normalized `PCM1` audio, then click **Export `.gbs` Boot Screen...**.
+6. Drop the `.gbs` file into **`/bootscreens/`** on your SD card—GEM OS automatically names it from your filename (without `.gbs`, with zero embedded title/EXIF metadata).
 
-### Option 3: Built-In CLI Converter (`tools/make_bootscreen.py`) or Custom Folder
-Prefer the command line? Convert any video, GIF, or PNG folder directly with [`tools/make_bootscreen.py`](tools/make_bootscreen.py):
-```bash
-pip install pillow   # plus ffmpeg on PATH for video / MP3 inputs
-python3 tools/make_bootscreen.py -i intro.mp4 -o my_boot.gbs --start 1.5 --duration 4 --fit cover
-```
-Or create a folder like `/bootscreens/my_intro/` with `splash.png` (or numbered PNG frames), optional `boot.wav`, and optional `boot.cfg` (`name`, `fps`, `duration_ms`, `audio_delay_ms`, `bg`).
+*(Command-line users can also use `gemos-bootcreator.py --cli` or [`tools/make_bootscreen.py`](tools/make_bootscreen.py) to generate `.gbs` files.)*
 
-### Format & Size Limits
-| Setting | Limit / Recommendation |
+### `.gbs` (`GBS1`) Format & Specs
+| Setting | Spec / Recommendation |
 | :--- | :--- |
-| **Resolution & Ratio** | **360×240** native (**3:2**), `ARGB1555` (15-bit color, `RLE16` compressed). Larger PNGs auto-scale down cleanly; BootCreator gives you an interactive 3:2 crop box or 1-click letterbox. |
-| **Length & FPS (`.gbs`)** | **Up to 5.0 seconds** in GemOS-BootCreator (`1–60` FPS, `24` FPS recommended; hardware `GBS1` max `1,200` frames). |
-| **Static Hold** | **300–15,000 ms** via `boot.cfg` (`duration_ms`, default `2400` ms). |
-| **Audio (`.wav` / `.gbs`)** | Uncompressed **8-bit or 16-bit PCM WAV**, mono (recommended) or stereo. Native hardware rates: **48 / 24 / 16 / 12 kHz** (other WAV rates auto-resample on device; BootCreator auto-normalizes to `-1 dBFS` with pop-free fades at **24 kHz mono**). |
-| **Display Name & Folder** | Drop into **`/bootscreens/`** at the SD card root (`/sdcard/bootscreens/` on device). Named automatically from the filename (extension hidden; BootCreator strips all embedded title/EXIF metadata). |
+| **Format** | Single self-contained **`.gbs`** (`GBS1`) file—easy to share and drop straight into **`/bootscreens/`** |
+| **Resolution & Ratio** | **360×240** native (**3:2**), `ARGB1555` (15-bit color, `RLE16` compressed) |
+| **Length & FPS** | **Up to 5.0 seconds** in GemOS-BootCreator (`1–60` FPS, `24` FPS recommended; hardware `GBS1` max `1,200` frames) |
+| **Embedded Audio (`PCM1`)** | 16-bit signed PCM at **48 / 24 / 16 / 12 kHz**, mono (recommended) or stereo (BootCreator auto-normalizes to `-1 dBFS` with pop-free fades at **24 kHz mono**) |
+| **Display Name** | Taken directly from your SD card filename (`.gbs` extension hidden; zero embedded metadata) |
 
 ---
 
@@ -121,14 +110,14 @@ idf.py build
 python3 pack_uf2.py
 ```
 
-Copy `gem_os_v1.3.0-beta3.uf2` (standalone prebuilt UF2 at the repository root, attached to each [GitHub Release](../../releases), and also written to `build/gem_os_v<VERSION>.uf2`) onto the Game Bub `GAME BUB` DFU UF2 drive.
+Copy `gem_os_v1.3.0.uf2` (standalone prebuilt UF2 at the repository root, attached to each [GitHub Release](../../releases), and also written to `build/gem_os_v<VERSION>.uf2`) onto the Game Bub `GAME BUB` DFU UF2 drive.
 
 ---
 
 ## Attribution & Licenses
 
 - **Game Bub Hardware, Gateware & Stock Firmware:** Eli Lipsitz ([elipsitz/gamebub](https://github.com/elipsitz/gamebub), [gamebub/dock-firmware](https://github.com/gamebub/dock-firmware)).
-- **FX / White Balance (Color Temperature, White Balance, Pixel Effects):** [ghogan42](https://github.com/ghogan42/gamebub) (branch `v1.0.3-beta2-all-features`), itself derived from Eli Lipsitz's Game Bub (CERN-OHL-S-2.0 / GPL-3.0-or-later). Panel gamma tables, `WhitePointFix`, and `PixelEffects` gateware/register designs are integrated with full attribution; see [`fpga/ghogan42_display/`](fpga/ghogan42_display/).
+- **FX / White Balance (Color Temperature, White Balance, Pixel Effects):** [ghogan42](https://github.com/ghogan42/gamebub), itself derived from Eli Lipsitz's Game Bub (CERN-OHL-S-2.0 / GPL-3.0-or-later). Panel gamma tables, `WhitePointFix`, and `PixelEffects` gateware/register designs are integrated with full attribution; see [`fpga/ghogan42_display/`](fpga/ghogan42_display/).
 - **RetroAchievements Client Library:** [rcheevos](https://github.com/RetroAchievements/rcheevos) (MIT License) & [RetroAchievements.org](https://retroachievements.org/).
 - **Cartridge Backup / FlashGBX Firmware:** Lesserkuma (`fw_cart_backup.bin`, FlashGBX).
 - **Open-Source Boot ROMs / BIOSes:** SameBoy DMG/CGB boot ROMs (MIT) and Cult-of-GBA-BIOS (MIT).
