@@ -79,9 +79,12 @@ Drop your own custom boot screens into `/sdcard/bootscreens/` on your SD card, t
 
 ### Option 1: Visual Video & Boot Screen Editor — [GemOS-BootCreator](https://github.com/maturin44/GemOS-BootCreator) (Recommended)
 Want to turn **any `.mp4`, `.avi`, `.mkv`, `.mov`, `.webm`, `.gif`, or `.png`** into a Game Bub boot screen with sound?
-1. Download **`GemOSBootCreator.exe`** (standalone Windows app with bundled `ffmpeg`—no installs required!) or run `gemos-bootcreator.py` on macOS/Linux from **[maturin44/GemOS-BootCreator](https://github.com/maturin44/GemOS-BootCreator)**.
-2. Drag-and-drop your video/GIF/image, use the timeline to trim up to **5 seconds**, preview it live at `360×240` with audio, and click **Export `.gbs` Boot Screen...**.
-3. Copy the `.gbs` file into `/sdcard/bootscreens/`.
+1. Download **`GemOSBootCreator.exe`** (standalone Windows app with bundled `ffmpeg`—zero installs!) or **`gemos-bootcreator.py`** (opens the visual UI directly via `./gemos-bootcreator.py` or `python3 gemos-bootcreator.py` on Windows, macOS, and Linux) from **[maturin44/GemOS-BootCreator Releases](https://github.com/maturin44/GemOS-BootCreator/releases)**.
+2. Drag-and-drop any video, GIF, image, or PNG folder onto the window (or click **Open Video / Image...**).
+3. **Crop & Frame:** Drag inside the **3:2 Game Bub crop box** to pan or drag any corner handle to zoom/crop to the exact 3:2 screen ratio (or click **Full Frame (Letterbox)** to fit the entire frame).
+4. **Trim:** Drag the timeline handles to pick up to **5 seconds** from any video.
+5. **Exact Game Bub Preview & Export:** Click **▶ Play Exact Game Bub Preview** to see and hear the exact `360×240` `ARGB1555` 15-bit video and normalized `PCM1` audio as it will play on Game Bub, then click **Export `.gbs` Boot Screen...** (automatically handles `RLE16` compression, 3:2 framing, and hardware audio formatting).
+6. Copy the exported `.gbs` file into `/sdcard/bootscreens/` on your SD card.
 
 ### Option 2: Simple Static Image (+ Optional Sound) — Zero Tools Needed
 Drop files straight into `/sdcard/bootscreens/`:
@@ -99,10 +102,10 @@ Or create a folder like `/sdcard/bootscreens/my_intro/` with `splash.png` (or nu
 ### Format & Size Limits
 | Setting | Limit / Recommendation |
 | :--- | :--- |
-| **Resolution** | **360×240** native (3:2), `ARGB1555`. Larger PNGs auto-scale down cleanly; BootCreator lets you letterbox, crop-fill, or zoom/pan. |
-| **Length & FPS (`.gbs`)** | **Up to 5 seconds recommended** (enforced by GemOS-BootCreator; `1–60` FPS, `24` FPS recommended; hardware max `1,200` frames). |
+| **Resolution & Ratio** | **360×240** native (**3:2**), `ARGB1555` (15-bit color, `RLE16` compressed). Larger PNGs auto-scale down cleanly; BootCreator gives you an interactive 3:2 crop box or 1-click letterbox. |
+| **Length & FPS (`.gbs`)** | **Up to 5.0 seconds** in GemOS-BootCreator (`1–60` FPS, `24` FPS recommended; hardware `GBS1` max `1,200` frames). |
 | **Static Hold** | **300–15,000 ms** via `boot.cfg` (`duration_ms`, default `2400` ms). |
-| **Audio (`.wav` / `.gbs`)** | Uncompressed **8-bit or 16-bit PCM WAV**, mono (recommended) or stereo. Native hardware rates: **48 / 24 / 16 / 12 kHz** (other WAV rates auto-resample on device; **24 kHz mono** recommended). |
+| **Audio (`.wav` / `.gbs`)** | Uncompressed **8-bit or 16-bit PCM WAV**, mono (recommended) or stereo. Native hardware rates: **48 / 24 / 16 / 12 kHz** (other WAV rates auto-resample on device; BootCreator auto-normalizes to `-1 dBFS` with pop-free fades at **24 kHz mono**). |
 | **Display Name** | Up to **31 characters** (`.gbs` title) or **28 characters** (`boot.cfg` `name`). |
 
 ---
