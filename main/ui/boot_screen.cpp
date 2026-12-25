@@ -11,6 +11,7 @@
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -750,7 +751,8 @@ void play_gemos_advance(hal::FpgaBus& fpga,
 }
 
 // ============================================================================
-// GBS1 Animated Boot Screen Player (Zero Full-Frame Heap, Strip-Decoded RLE16)
+// GBS1 Animated Boot Screen Player (Zero Full-Frame Heap, Fast Strip RLE16,
+// Wall-Clock Master Sync — exact runtime & audio lock up to 60 FPS!)
 // ============================================================================
 bool play_gbs_file(const std::string& gbs_path,
                    hal::FpgaBus& fpga,
@@ -775,8 +777,26 @@ bool play_gbs_file(const std::string& gbs_path,
         return false;
     }
 
+    // Precompute exact cumulative end timestamp (ms) for every frame so wall-clock sync
+    // guarantees the real hardware runtime ALWAYS matches the exact authored clip duration.
+    std::unique_ptr<uint32_t[]> frame_end_ms(new (std::nothrow) uint32_t[hdr.frame_count]);
+    if (!frame_end_ms) return false;
+    const uint32_t default_ms = std::max<uint32_t>(16u, (1000u + hdr.fps / 2u) / hdr.fps);
+    uint32_t total_ms = 0;
+    for (uint16_t i = 0; i < hdr.frame_count; ++i) {
+        total_ms += frames[i].hold_ms ? frames[i].hold_ms : default_ms;
+        frame_end_ms[i] = total_ms;
+    }
+
     StripBuf strip;
     if (!strip) return false;
+
+    // 16 KiB streaming read buffer (16x fewer FatFs/SD calls than 1 KiB); falls back cleanly to 2 KiB stack if tight
+    constexpr size_t kHeapIoBufSz = 16384;
+    std::unique_ptr<uint8_t[]> heap_io(new (std::nothrow) uint8_t[kHeapIoBufSz]);
+    uint8_t stack_io[2048];
+    uint8_t* const io_buf = heap_io ? heap_io.get() : stack_io;
+    const size_t io_buf_sz = heap_io ? kHeapIoBufSz : sizeof(stack_io);
 
     // Optional embedded PCM1 audio stream (separate FILE handle so video seeks never disturb audio)
     PcmSession pcm(fpga, dac, pcm_audio_ready, audio_muted);
@@ -797,125 +817,189 @@ bool play_gbs_file(const std::string& gbs_path,
         }
     }
 
-    const int64_t t0_us = esp_timer_get_time();
+    int64_t t0_us = 0;
+    auto pump_audio_now = [&]() {
+        if (!use_embedded_aud || emb_rem < 4) return;
+        const uint32_t free_w = pcm.fifo_free_words();
+        if (free_w < 128) return;
+        const uint32_t want_w = std::min<uint32_t>({free_w - 64u, 3800u, emb_rem / 4u});
+        uint32_t buf[64];
+        uint32_t done = 0;
+        while (done < want_w) {
+            const uint32_t n = std::min<uint32_t>(want_w - done, 64u);
+            const size_t got = std::fread(buf, 4, n, aud_fp.get());
+            if (got == 0) { emb_rem = 0; break; }
+            pcm.push_words(buf, got);
+            pcm.enable_playback();
+            emb_rem -= static_cast<uint32_t>(got * 4u);
+            done += static_cast<uint32_t>(got);
+        }
+    };
     auto pump_audio = [&]() {
+        if (!use_embedded_aud || emb_rem < 4) return;
         const int64_t elapsed_ms = (esp_timer_get_time() - t0_us) / 1000LL;
         if (elapsed_ms < static_cast<int64_t>(aud_delay_ms)) return;
-        if (use_embedded_aud && emb_rem >= 4) {
-            const uint32_t free_w = pcm.fifo_free_words();
-            if (free_w < 128) return;
-            const uint32_t want_w = std::min<uint32_t>({free_w - 64u, 3800u, emb_rem / 4u});
-            uint32_t buf[64];
-            uint32_t done = 0;
-            while (done < want_w) {
-                const uint32_t n = std::min<uint32_t>(want_w - done, 64u);
-                const size_t got = std::fread(buf, 4, n, aud_fp.get());
-                if (got == 0) { emb_rem = 0; break; }
-                pcm.push_words(buf, got);
-                pcm.enable_playback();
-                emb_rem -= static_cast<uint32_t>(got * 4u);
-                done += static_cast<uint32_t>(got);
-            }
-        }
+        pump_audio_now();
     };
 
     const int ox = (SCREEN_W - static_cast<int>(hdr.width)) / 2;
     const int oy = (SCREEN_H - static_cast<int>(hdr.height)) / 2;
-    const uint32_t default_ms = std::max<uint32_t>(16u, 1000u / hdr.fps);
+    const bool full_screen = (hdr.width == SCREEN_W && hdr.height == SCREEN_H && ox == 0 && oy == 0);
 
-    // Small 1 KiB read buffer for streaming RLE16/RAW without large mallocs
-    uint8_t io_buf[1024];
+    // Lock master wall clock right as audio (if delay==0) and frame 0 kick off
+    t0_us = esp_timer_get_time();
+    if (use_embedded_aud && aud_delay_ms == 0) {
+        pump_audio_now();
+    }
+
     bool skip = false;
+    uint16_t fi = 0;
+    uint32_t cur_vid_off = 0xFFFFFFFFu;
 
-    for (uint16_t fi = 0; fi < hdr.frame_count && !skip; ++fi) {
+    while (fi < hdr.frame_count && !skip) {
         const auto& fe = frames[fi];
-        const int64_t frame_t0 = esp_timer_get_time();
         pump_audio();
 
-        if (std::fseek(vid_fp.get(), static_cast<long>(fe.offset), SEEK_SET) != 0) break;
+        if (cur_vid_off != fe.offset) {
+            if (std::fseek(vid_fp.get(), static_cast<long>(fe.offset), SEEK_SET) != 0) break;
+            cur_vid_off = fe.offset;
+        }
         uint32_t file_rem = fe.size;
         size_t buf_pos = 0, buf_len = 0;
-        auto read_byte = [&](uint8_t& out) -> bool {
-            if (buf_pos >= buf_len) {
-                if (file_rem == 0) return false;
-                const size_t want = std::min<size_t>(sizeof(io_buf), file_rem);
-                buf_len = std::fread(io_buf, 1, want, vid_fp.get());
-                buf_pos = 0;
-                if (buf_len == 0) { file_rem = 0; return false; }
-                file_rem -= static_cast<uint32_t>(buf_len);
-            }
-            out = io_buf[buf_pos++];
+        auto refill = [&]() -> bool {
+            if (file_rem == 0) return false;
+            const size_t want = std::min<size_t>(io_buf_sz, file_rem);
+            buf_len = std::fread(io_buf, 1, want, vid_fp.get());
+            buf_pos = 0;
+            if (buf_len == 0) { file_rem = 0; return false; }
+            file_rem -= static_cast<uint32_t>(buf_len);
+            cur_vid_off += static_cast<uint32_t>(buf_len);
             return true;
         };
-        auto read_u16 = [&](uint16_t& out) -> bool {
-            uint8_t b0 = 0, b1 = 0;
-            if (!read_byte(b0) || !read_byte(b1)) return false;
-            out = static_cast<uint16_t>(b0 | (static_cast<uint16_t>(b1) << 8));
+        auto read_exact = [&](uint8_t* dst, size_t n) -> bool {
+            while (n > 0) {
+                if (buf_pos >= buf_len && !refill()) return false;
+                const size_t take = std::min(n, buf_len - buf_pos);
+                std::memcpy(dst, io_buf + buf_pos, take);
+                buf_pos += take;
+                dst += take;
+                n -= take;
+            }
             return true;
         };
 
-        // RLE decoder state across strips
+        // Tight strip decoder: fast path for full-screen 360x240 raw & RLE16 frames
         int      rle_rem = 0;
         bool     rle_is_run = false;
         uint16_t rle_val = 0x8000u;
 
-        auto next_src_pixel = [&]() -> uint16_t {
+        auto decode_pixels = [&](uint16_t* dst, size_t count) {
             if (fe.encoding == 0) {
-                uint16_t px = 0x8000u;
-                read_u16(px);
-                return px | 0x8000u;
-            }
-            if (rle_rem <= 0) {
-                uint8_t ctrl = 0;
-                if (!read_byte(ctrl)) return 0x8000u;
-                rle_is_run = (ctrl & 0x80u) != 0;
-                rle_rem    = (ctrl & 0x7Fu) + 1;
-                if (rle_is_run) {
-                    if (!read_u16(rle_val)) rle_val = 0x8000u;
-                    rle_val |= 0x8000u;
+                if (!read_exact(reinterpret_cast<uint8_t*>(dst), count * sizeof(uint16_t))) {
+                    std::fill_n(dst, count, static_cast<uint16_t>(0x8000u));
+                    return;
                 }
+                // Force opaque alpha bit (0x8000) in 32-bit pairs
+                uint32_t* p32 = reinterpret_cast<uint32_t*>(dst);
+                const size_t pairs = count >> 1;
+                for (size_t i = 0; i < pairs; ++i) p32[i] |= 0x80008000u;
+                if (count & 1u) dst[count - 1] |= 0x8000u;
+                return;
             }
-            --rle_rem;
-            if (rle_is_run) return rle_val;
-            uint16_t px = 0x8000u;
-            read_u16(px);
-            return px | 0x8000u;
+            size_t out_i = 0;
+            while (out_i < count) {
+                if (rle_rem <= 0) {
+                    if (buf_pos >= buf_len && !refill()) {
+                        std::fill_n(dst + out_i, count - out_i, static_cast<uint16_t>(0x8000u));
+                        return;
+                    }
+                    const uint8_t ctrl = io_buf[buf_pos++];
+                    rle_is_run = (ctrl & 0x80u) != 0;
+                    rle_rem    = (ctrl & 0x7Fu) + 1;
+                    if (rle_is_run) {
+                        uint8_t raw2[2]{};
+                        if (!read_exact(raw2, 2)) {
+                            rle_val = 0x8000u;
+                        } else {
+                            rle_val = static_cast<uint16_t>(raw2[0] | (static_cast<uint16_t>(raw2[1]) << 8)) | 0x8000u;
+                        }
+                    }
+                }
+                const size_t take = std::min<size_t>(static_cast<size_t>(rle_rem), count - out_i);
+                if (rle_is_run) {
+                    std::fill_n(dst + out_i, take, rle_val);
+                } else {
+                    if (!read_exact(reinterpret_cast<uint8_t*>(dst + out_i), take * sizeof(uint16_t))) {
+                        std::fill_n(dst + out_i, count - out_i, static_cast<uint16_t>(0x8000u));
+                        return;
+                    }
+                    for (size_t k = 0; k < take; ++k) dst[out_i + k] |= 0x8000u;
+                }
+                out_i += take;
+                rle_rem -= static_cast<int>(take);
+            }
         };
 
         for (int sy = 0; sy < SCREEN_H; sy += STRIP_H) {
             const int rows = std::min(STRIP_H, SCREEN_H - sy);
-            std::fill(strip.ptr, strip.ptr + rows * SCREEN_W, static_cast<uint16_t>(0x8000u));
-            for (int dy = 0; dy < rows; ++dy) {
-                const int y = sy + dy;
-                if (y < oy || y >= oy + static_cast<int>(hdr.height)) continue;
-                uint16_t* dst = strip.ptr + dy * SCREEN_W + ox;
-                for (uint16_t x = 0; x < hdr.width; ++x) {
-                    dst[x] = next_src_pixel();
+            if (full_screen) {
+                decode_pixels(strip.ptr, static_cast<size_t>(rows) * SCREEN_W);
+            } else {
+                std::fill_n(strip.ptr, static_cast<size_t>(rows) * SCREEN_W, static_cast<uint16_t>(0x8000u));
+                for (int dy = 0; dy < rows; ++dy) {
+                    const int y = sy + dy;
+                    if (y < oy || y >= oy + static_cast<int>(hdr.height)) continue;
+                    decode_pixels(strip.ptr + dy * SCREEN_W + ox, hdr.width);
                 }
             }
             flush_overlay_strip(fpga, strip.ptr, sy);
             if ((sy & 63) == 32) pump_audio();
         }
 
-        const uint32_t hold_ms = fe.hold_ms ? fe.hold_ms : default_ms;
-        const int64_t frame_end = frame_t0 + static_cast<int64_t>(hold_ms) * 1000LL;
-        while (esp_timer_get_time() < frame_end) {
+        // Wait cleanly until this frame's exact wall-clock deadline (using fine 1-tick sleeps
+        // for 60 FPS accuracy), or advance straight to the current wall-clock frame if behind!
+        const int64_t deadline_us = t0_us + static_cast<int64_t>(frame_end_ms[fi]) * 1000LL;
+        while (true) {
             pump_audio();
             if (cbs.poll_dock) cbs.poll_dock();
             if (cbs.poll_skip && cbs.poll_skip()) { skip = true; break; }
-            vTaskDelay(pdMS_TO_TICKS(8));
+            const int64_t rem_us = deadline_us - esp_timer_get_time();
+            if (rem_us <= 500LL) break;
+            if (rem_us > 12'000LL) {
+                vTaskDelay(pdMS_TO_TICKS(5));
+            } else if (rem_us > 2'000LL) {
+                vTaskDelay(1);
+            } else {
+                esp_rom_delay_us(static_cast<uint32_t>(rem_us));
+                break;
+            }
         }
+        if (skip) break;
+
+        // Wall-clock frame selection: guarantees total runtime == total_ms and audio/video stay locked!
+        const int64_t elapsed_ms = (esp_timer_get_time() - t0_us) / 1000LL;
+        if (elapsed_ms >= static_cast<int64_t>(total_ms)) {
+            break;
+        }
+        uint16_t next_fi = static_cast<uint16_t>(fi + 1u);
+        while (next_fi + 1u < hdr.frame_count &&
+               static_cast<int64_t>(frame_end_ms[next_fi]) <= elapsed_ms) {
+            ++next_fi;
+        }
+        fi = next_fi;
     }
 
-    // If audio is still playing after the last frame, hold cleanly until done or skipped (max 2.5 s)
+    // Drain any remaining audio tail cleanly (capped tightly so runtime matches authored clip)
     if (!skip && use_embedded_aud) {
-        const int64_t tail_end = esp_timer_get_time() + 2'500'000LL;
+        const int64_t tail_end = std::max(
+            t0_us + static_cast<int64_t>(total_ms) * 1000LL + 250'000LL,
+            esp_timer_get_time() + 150'000LL);
         while (!skip && esp_timer_get_time() < tail_end) {
             pump_audio();
             if (emb_rem < 4 && pcm.fifo_level_words() == 0) break;
             if (cbs.poll_dock) cbs.poll_dock();
             if (cbs.poll_skip && cbs.poll_skip()) { skip = true; break; }
-            vTaskDelay(pdMS_TO_TICKS(10));
+            vTaskDelay(pdMS_TO_TICKS(8));
         }
     }
 

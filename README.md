@@ -1,4 +1,4 @@
-# GEM OS v1.3.0
+# GEM OS v1.3.1
 
 Custom C++20 / ESP-IDF firmware for the **Game Bub (Rev 4)** open-source FPGA handheld (ESP32-S3 + Xilinx XC7A100T).
 
@@ -18,8 +18,9 @@ Custom C++20 / ESP-IDF firmware for the **Game Bub (Rev 4)** open-source FPGA ha
 
 ---
 
-## Highlights (New in v1.3.0)
+## Highlights (New in v1.3.1)
 
+- **Wall-Clock Synced `.gbs` Boot Playback (Up to 60 FPS, Exact Runtime Lock):** Upgraded the `GBS1` boot screen engine with a 16 KiB streaming buffer, fast-path full-screen RLE16/RAW strip decoding, and a true wall-clock master scheduler with automatic frame-skip—so custom `.gbs` boot screens exported at up to **60 FPS** in **[GemOS-BootCreator](https://github.com/maturin44/GemOS-BootCreator/releases/latest)** always match their exact preview runtime and stay locked to hardware `PCM1` audio with zero slow-motion drift.
 - **FX / White Balance (Vivado 2025.2 Hardware Bitstreams Built In!):** New **Settings › Emulation & Cores › FX / White Balance...** submenu and live in-game **Pause Menu › FX / White Balance...** page offering Rev 4 panel **Color Temperature** (Normal / Warm / Cool via ILI9806E gamma tables), live **White Balance** (None / D75 / Custom 1 / Custom 2 in FPGA hardware + true D65 via 3×3 matrix, automatically neutral on HDMI and stacking cleanly with all existing color profiles), and native FPGA **GB/GBC & GBA Pixel FX** (Grid, Stripe, RGB Grid, DMG/CGB Shadow 1–3, and GBA Scanlines Light/Dark). Huge thanks to **[ghogan42](https://github.com/ghogan42/gamebub)** for the panel gamma research, `WhitePointFix`, and `PixelEffects` gateware!
 - **Custom Drop-In `.gbs` Boot Screens + 4 Built-In Retro Demos with Hardware Boot Audio:** Unified Vivado 2025.2 `system_data/boot.bit.hs` integrates both the Pip-Boy `CRT1` synth and a 4096-word hardware `PCM1` audio FIFO (48/24/16/12 kHz mono/stereo), saving ~385 KiB of app flash by eliminating the duplicate embedded bitstream. Choose or live-preview (`X`) in **Settings › Display & Audio › Boot Screen...** from 4 built-in retro demos — **GemOS Advance (GBA)** (`GAME BUB / By Gem OS` + chime), **Mega Drive (Game Bub!)** (chrome logo + 3-voice bright neural human choir singing `"GAAAAME — BUUUUB!"`), **Game Boy Classic** (DMG dot-matrix drop + `"ba-DING!"`), and **PlayStation Prism** (2-stage White SCE diamond → Black 4-color 3D emblem + lush brass-organ & glass-bell audio) — or drop your own `.gbs` files straight into `/bootscreens/` on your SD card!
   - **Tip:** Download our free all-in-one visual editor **[GemOS-BootCreator](https://github.com/maturin44/GemOS-BootCreator/releases/latest)** (standalone Linux AppImage & Windows `.exe`, zero installs!) to crop, trim, preview, and convert any `.mp4`, `.avi`, `.mkv`, `.gif`, or `.png` into a ready-to-share `.gbs` boot screen with audio.
@@ -96,7 +97,7 @@ Drop self-contained **`.gbs`** boot screen files directly into **`/bootscreens/`
 | :--- | :--- |
 | **Format** | Single self-contained **`.gbs`** (`GBS1`) file—easy to share and drop straight into **`/bootscreens/`** |
 | **Resolution & Ratio** | **360×240** native (**3:2**), `ARGB1555` (15-bit color, `RLE16` compressed) |
-| **Length & FPS** | **Up to 5.0 seconds** in GemOS-BootCreator (`1–60` FPS, `24` FPS recommended; hardware `GBS1` max `1,200` frames) |
+| **Length & FPS** | **Up to 5.0 seconds** in GemOS-BootCreator (`1–60` FPS, **60 FPS** target default with wall-clock audio/video sync; hardware `GBS1` max `1,200` frames) |
 | **Embedded Audio (`PCM1`)** | 16-bit signed PCM at **48 / 24 / 16 / 12 kHz**, mono (recommended) or stereo (BootCreator auto-normalizes to `-1 dBFS` with pop-free fades at **24 kHz mono**) |
 | **Display Name** | Taken directly from your SD card filename (`.gbs` extension hidden; zero embedded metadata) |
 
@@ -110,7 +111,7 @@ idf.py build
 python3 pack_uf2.py
 ```
 
-Copy `gem_os_v1.3.0.uf2` (standalone prebuilt UF2 at the repository root, attached to each [GitHub Release](../../releases), and also written to `build/gem_os_v<VERSION>.uf2`) onto the Game Bub `GAME BUB` DFU UF2 drive.
+Copy `gem_os_v1.3.1.uf2` (standalone prebuilt UF2 at the repository root, attached to each [GitHub Release](../../releases), and also written to `build/gem_os_v<VERSION>.uf2`) onto the Game Bub `GAME BUB` DFU UF2 drive.
 
 ---
 
