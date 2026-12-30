@@ -27,6 +27,7 @@ public:
 
     esp_err_t configure_headphone_detection(bool enabled);
     esp_err_t configure_interrupts();
+    uint8_t   read_interrupt_status();
     bool      get_headphones_detected();
 
 private:

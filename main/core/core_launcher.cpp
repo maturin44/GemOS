@@ -683,12 +683,21 @@ esp_err_t CoreLauncher::poll_status(uint32_t expected, uint32_t timeout_ms, bool
            (esp_timer_get_time() - t_start) <= max_wall_us) {
         // Service CORE_REQUESTs unconditionally while waiting for SETUP_COMPLETE -> CORE_HALT
         // so cores probing optional/unmounted on-demand slots get clean responses instead of stalling.
-        if (service_core_requests && gpio_get_level(PIN_IRQ) == 0) {
-            uint32_t pending = 0;
-            if (fpga_.read_u32(reg::CTRL_IRQ_PENDING, pending) == ESP_OK &&
-                (pending & reg::irq::CORE_REQUEST)) {
+        if (service_core_requests) {
+            bool serviced = false;
+            if (gpio_get_level(PIN_IRQ) == 0) {
+                uint32_t pending = 0;
+                if (fpga_.read_u32(reg::CTRL_IRQ_PENDING, pending) == ESP_OK &&
+                    (pending & reg::irq::CORE_REQUEST)) {
+                    fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::CORE_REQUEST);
+                    serviced = handle_single_core_request();
+                }
+            }
+            if (!serviced && !on_demand_files_.empty() && handle_single_core_request()) {
                 fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::CORE_REQUEST);
-                handle_single_core_request();
+                serviced = true;
+            }
+            if (serviced) {
                 t0 = esp_timer_get_time(); // Active core I/O resets inactivity deadline
                 continue;
             }
@@ -708,11 +717,14 @@ esp_err_t CoreLauncher::poll_status(uint32_t expected, uint32_t timeout_ms, bool
 }
 
 esp_err_t CoreLauncher::start_core_execution(uint32_t setup_timeout_ms, bool already_running) {
-    // Clear stale IRQ latches and enable core IRQs before completing setup
+    // Clear stale non-CORE_REQUEST IRQ latches and enable core IRQs before completing setup.
+    // Never clear reg::irq::CORE_REQUEST here: HandheldTop latches coreRequest strictly on
+    // the rising edge of coreCommandCore.request, so clearing it would drop any request that
+    // was already asserted before SETUP_COMPLETE (matching stock CoreManager::finish_loading).
     const uint32_t irq_mask = reg::irq::BUTTON | reg::irq::CORE_REQUEST
                             | (vblank_irq_enabled_ ? reg::irq::CORE_VBLANK : 0u);
     fpga_.write_u32(reg::CTRL_IRQ_PENDING,
-                    reg::irq::BUTTON | reg::irq::CORE_REQUEST | reg::irq::CORE_VBLANK | reg::irq::SPI_RESP_UNDERFLOW);
+                    reg::irq::BUTTON | reg::irq::CORE_VBLANK | reg::irq::SPI_RESP_UNDERFLOW);
     fpga_.write_u32(reg::CTRL_IRQ_ENABLE, irq_mask);
     ra_read_hz_           = (fpga_.system_clock_hz() <= 10'000'000u) ? 4'000'000u : 10'000'000u;
     ra_underflow_cleared_ = true;
@@ -749,6 +761,15 @@ esp_err_t CoreLauncher::start_core_execution(uint32_t setup_timeout_ms, bool alr
     fpga_.write_u32(reg::CTRL_FOCUS, 1);
     uint32_t focus_req[2] = {cmd::NOTIFY_FOCUS, 1};
     if ((err = run_cmd(focus_req, {}, 500)) != ESP_OK) return err;
+
+    // Drain any immediate boot-time on-demand requests (e.g. CD-ROM TOC / .cue reads)
+    // before launch_external_core() writes settings to SD or returns to the main loop.
+    if (!on_demand_files_.empty()) {
+        for (int i = 0; i < 8; ++i) {
+            if (!handle_single_core_request()) break;
+            fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::CORE_REQUEST);
+        }
+    }
 
     ensure_lcd_backlight_ready();
     return ESP_OK;
@@ -4060,17 +4081,17 @@ CoreLauncher::OnDemandHandle* CoreLauncher::ensure_on_demand_open(uint16_t file_
     return h;
 }
 
-void CoreLauncher::handle_single_core_request() {
+bool CoreLauncher::handle_single_core_request() {
     uint32_t status = 0;
     if (fpga_.read_u32(reg::CTRL_CMD_CORE, status) != ESP_OK || (status & 0b1011u) != 0b1000u) {
-        return;
+        return false;
     }
 
     alignas(4) uint32_t words[6]{};
     if (fpga_.read_block(10'000'000, hal::WordSize::Bits32, reg::CMD_CORE_BASE,
                          {reinterpret_cast<uint8_t*>(words), sizeof(words)}) != ESP_OK) {
         fpga_.write_u32(reg::CTRL_CMD_CORE, 0b1011u);
-        return;
+        return true;
     }
 
     const uint32_t cmd_id = words[0];
@@ -4081,7 +4102,7 @@ void CoreLauncher::handle_single_core_request() {
     if (cmd_id < cmd::FILE_GET_SIZE || cmd_id > cmd::FILE_FLUSH) {
         ESP_LOGW(TAG, "Unknown core request 0x%04lX", static_cast<unsigned long>(cmd_id));
         fpga_.write_u32(reg::CTRL_CMD_CORE, 0b1011u);
-        return;
+        return true;
     }
 
     // Mark command as BUSY (0b1100) while servicing file I/O
@@ -4492,9 +4513,20 @@ void CoreLauncher::handle_single_core_request() {
         }
     }
 
+    if (!ok) {
+        ESP_LOGW(TAG, "Core request 0x%04lX failed: file_id=%lu st=%lu p1=0x%08lX p2=0x%08lX p4=%lu",
+                 static_cast<unsigned long>(cmd_id),
+                 static_cast<unsigned long>(p[0]),
+                 static_cast<unsigned long>(res[0]),
+                 static_cast<unsigned long>(p[1]),
+                 static_cast<unsigned long>(p[2]),
+                 static_cast<unsigned long>(p[4]));
+    }
+
     fpga_.write_block(10'000'000, hal::WordSize::Bits32, reg::CMD_CORE_BASE,
                       {reinterpret_cast<const uint8_t*>(res), sizeof(res)});
     fpga_.write_u32(reg::CTRL_CMD_CORE, ok ? 0b1010u : 0b1011u);
+    return true;
 }
 
 void CoreLauncher::set_vblank_irq_enabled(bool enabled) {
@@ -4693,31 +4725,58 @@ bool CoreLauncher::poll_core_requests(bool* out_button_activity, uint32_t* out_v
     if (!running_) return false;
 
     bool handled_req = false;
-    // Fast path: PIN_IRQ is active-low; skip SPI reads entirely when deasserted
+    bool dac_cleared = false;
+    bool hit_cap     = false;
     for (int iter = 0; iter < 64; ++iter) {
-        if (gpio_get_level(PIN_IRQ) != 0) break;
+        const bool irq_low = (gpio_get_level(PIN_IRQ) == 0);
+        if (irq_low) {
+            uint32_t pending = 0;
+            if (fpga_.read_u32(reg::CTRL_IRQ_PENDING, pending) != ESP_OK) break;
 
-        uint32_t pending = 0;
-        if (fpga_.read_u32(reg::CTRL_IRQ_PENDING, pending) != ESP_OK || pending == 0) break;
+            const uint32_t ack = pending & (reg::irq::BUTTON | reg::irq::CORE_REQUEST | reg::irq::CORE_VBLANK);
+            if (ack != 0) {
+                fpga_.write_u32(reg::CTRL_IRQ_PENDING, ack);
+            }
+            if ((pending & reg::irq::BUTTON) && out_button_activity) {
+                *out_button_activity = true;
+            }
+            if ((pending & reg::irq::CORE_VBLANK) && out_vblank_count) {
+                (*out_vblank_count)++;
+            }
+            if (pending & reg::irq::CORE_REQUEST) {
+                if (handle_single_core_request()) {
+                    handled_req = true;
+                }
+                if (iter == 63) hit_cap = true;
+                continue;
+            }
+            if (pending == 0) {
+                // Shared active-low PIN_IRQ asserted by a non-FPGA device (e.g. DAC INT1):
+                // read & clear TLV320DAC3101 sticky interrupt flags once (matches stock interrupt.rs).
+                if (dac_ && !dac_cleared) {
+                    (void)dac_->read_interrupt_status();
+                    dac_cleared = true;
+                }
+            } else if (gpio_get_level(PIN_IRQ) == 0) {
+                // Another FPGA IRQ (e.g. CORE_REQUEST arriving concurrently with BUTTON/VBLANK)
+                // kept PIN_IRQ low without generating a new falling edge — keep draining.
+                continue;
+            }
+        }
 
-        const uint32_t ack = pending & (reg::irq::BUTTON | reg::irq::CORE_REQUEST | reg::irq::CORE_VBLANK);
-        if (ack != 0) {
-            fpga_.write_u32(reg::CTRL_IRQ_PENDING, ack);
-        }
-        if ((pending & reg::irq::BUTTON) && out_button_activity) {
-            *out_button_activity = true;
-        }
-        if ((pending & reg::irq::CORE_VBLANK) && out_vblank_count) {
-            (*out_vblank_count)++;
-        }
-        if (pending & reg::irq::CORE_REQUEST) {
+        // Direct CTRL_CMD_CORE fallback for on-demand cores:
+        // HandheldTop latches CORE_REQUEST strictly on rising edges and ESP32-S3 watches
+        // PIN_IRQ on falling edges, so probing CTRL_CMD_CORE guarantees a lost or coalesced
+        // IRQ edge can never deadlock CD-ROM / HDD streaming.
+        if (!on_demand_files_.empty() && handle_single_core_request()) {
+            fpga_.write_u32(reg::CTRL_IRQ_PENDING, reg::irq::CORE_REQUEST);
             handled_req = true;
-            handle_single_core_request();
-        } else {
-            break;
+            if (iter == 63) hit_cap = true;
+            continue;
         }
+        break;
     }
-    return handled_req && (gpio_get_level(PIN_IRQ) == 0);
+    return hit_cap || (handled_req && (gpio_get_level(PIN_IRQ) == 0));
 }
 
 void CoreLauncher::send_external_setting(const CoreSettingSpec& spec, uint32_t val) {
