@@ -3868,6 +3868,9 @@ static void ui_task(void*) {
         last_input_us      = last_imu_us;
         last_cheat_tick_us = 0;
         sync_perf_hud_state();
+        if (g_launcher && g_launcher->has_on_demand_files()) {
+            g_launcher->poll_core_requests();
+        }
     };
 
     auto stage_pending_cheats = [&](const std::string& full_path) {
@@ -5752,10 +5755,12 @@ static void ui_task(void*) {
                 if (more_core_req) {
                     continue; // Drain back-to-back on-demand IDE/CD sector bursts with zero sleep latency
                 }
+                const bool has_od    = g_launcher->has_on_demand_files();
                 const bool need_60hz = g_launcher->has_active_imu() ||
                                        g_launcher->cheats().has_active_live_ram() ||
                                        g_ra.is_session_active();
-                ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(need_60hz ? 16 : 40));
+                const uint32_t wait_ms = has_od ? 4u : (need_60hz ? 16u : 40u);
+                ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait_ms));
                 continue;
             }
 

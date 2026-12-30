@@ -416,7 +416,7 @@ private:
     bool      ensure_od_dma_buf();
     void      free_od_dma_buf();
     OnDemandHandle* ensure_on_demand_open(uint16_t file_id, const OnDemandEntry*& out_entry, uint32_t& out_err_status);
-    void      handle_single_core_request();
+    bool      handle_single_core_request();
     void      send_external_setting(const CoreSettingSpec& spec, uint32_t val);
     bool      persist_external_writable_slots(
                   bool only_save_on_pause,

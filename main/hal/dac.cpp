@@ -171,7 +171,16 @@ esp_err_t DacTlv320::configure_headphone_detection(bool enabled) {
 esp_err_t DacTlv320::configure_interrupts() {
     esp_err_t err = write_reg(0, 0x30, 0x80);
     if (err != ESP_OK) return err;
-    return write_reg(0, 0x33, 0x14);
+    err = write_reg(0, 0x33, 0x14);
+    if (err != ESP_OK) return err;
+    (void)read_interrupt_status();
+    return ESP_OK;
+}
+
+uint8_t DacTlv320::read_interrupt_status() {
+    uint8_t val = 0;
+    if (read_reg(0, 0x2C, val) != ESP_OK) return 0;
+    return val;
 }
 
 bool DacTlv320::get_headphones_detected() {
